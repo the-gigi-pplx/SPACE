@@ -245,11 +245,21 @@ pub(super) async fn consume_activation_completion_receipts(
     node_id: NodeId,
     rows_json: serde_json::Value,
 ) -> Result<Vec<SandboxId>, Status> {
-    pplx_space_sandbox_store::ingest::release_completed_activations(conn, node_id, rows_json)
+    let status =
+        |error| Status::internal(format!("consume activation completion receipts: {error}"));
+    // Enforce mode settles each projected sandbox's document in this
+    // transaction, as the restore converge does.
+    if pplx_space_sandbox_store::aggregate_enforce::enforced() {
+        pplx_space_sandbox_store::ingest_enforce::release_completed_activations_enforced(
+            conn, node_id, rows_json,
+        )
         .await
-        .map_err(|error| {
-            Status::internal(format!("consume activation completion receipts: {error}"))
-        })
+        .map_err(|error| status(error.to_string()))
+    } else {
+        pplx_space_sandbox_store::ingest::release_completed_activations(conn, node_id, rows_json)
+            .await
+            .map_err(|error| status(error.to_string()))
+    }
 }
 
 /// Lock only rollback receipts that still own the active central execution.

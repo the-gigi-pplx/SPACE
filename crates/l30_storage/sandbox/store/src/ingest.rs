@@ -872,80 +872,42 @@ pub async fn converge_published_stopped(
     Ok(converged)
 }
 
-/// Release the exact activation attempts that published activation-completed
-/// receipts, and project each receipt's target lifecycle onto its sandbox,
-/// returning the ids projected. **Operation step**: ends the in-flight
-/// activation the receipt names.
-///
-/// `rows` is a recordset of [`TRANSITION_RECEIPT_RECORD_COLUMNS`]. The
-/// execution release requires an activation-completed receipt whose
-/// published lifecycle equals its target state, naming the active execution's
-/// generation, activation attempt and target state; a route activation to be
-/// present; and either a `created` lifecycle (for a `created` target) or a
-/// running execution with a pod IP (for `started` and `paused`). Only matching
-/// receipts lock sandboxes still on `node_id`, before updating their executions
-/// to match teardown's lock order. The lifecycle projection also requires
-/// that the row is outside the suspend, hold and delete lifecycles: if a newer
-/// suspend owns the row, the attempt is still released but its stale target
-/// is not projected.
-///
-/// A projected `started` target also clears `command_ready_pending`. The node
-/// writes an activation-completed receipt only once the guest has passed its
-/// readiness gate, so the receipt for the attempt a create gave up waiting on
-/// is the evidence the marker was waiting for. A receipt that releases
-/// nothing leaves the marker to the data-plane confirmation. A projected
-/// `started` or `paused` target also clears a `disk` local-artifact pin (matching
-/// `action_stamp::stamp_started_after_start`), while preserving a `full`
-/// suspend pin for started-recovery until guest activity invalidates it.
-pub async fn release_completed_activations(
-    executor: impl GuardedWriteHandle,
-    node_id: NodeId,
-    rows: JsonValue,
-) -> Result<Vec<SandboxId>, DbError> {
-    let mut tx = executor.begin_guard_tx().await?;
-    // Acquire `FOR NO KEY UPDATE OF sandbox` in a separate statement before checking
-    // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
-    static LOCK_QUERY: LazyLock<String> = LazyLock::new(|| {
-        sql!(format!(
+// The lock and the projection of [`release_completed_activations`], shared
+// with its enforce-mode variant in `ingest_enforce`.
+pub(crate) static RELEASE_COMPLETED_PRELOCK: LazyLock<String> = LazyLock::new(|| {
+    sql!(
+        format!(
             "SELECT sandbox.id
-               FROM jsonb_to_recordset($2::jsonb) AS input({TRANSITION_RECEIPT_RECORD_COLUMNS})
-               JOIN sandboxes sandbox ON sandbox.id = input.sandbox_id
-               JOIN sandbox_k8s_executions execution ON execution.sandbox_id = sandbox.id
-              WHERE sandbox.active_node_id = $1
-                AND input.transition_receipt_kind = $3
-                AND input.published_lifecycle = input.transition_receipt_target_state
-                AND execution.active
-                AND execution.generation = input.transition_receipt_execution_generation
-                AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
-                AND execution.route_activation_id IS NOT NULL
-                AND execution.activation_attempt_target_state = input.transition_receipt_target_state
-                AND (
-                    (
-                        input.transition_receipt_target_state = 'created'
-                        AND LOWER(TRIM(sandbox.lifecycle)) = 'created'
-                    )
-                    OR (
-                        input.transition_receipt_target_state IN ('started', 'paused')
-                        AND execution.state = 'running'
-                        AND execution.pod_ip IS NOT NULL
-                    )
+           FROM jsonb_to_recordset($2::jsonb) AS input({TRANSITION_RECEIPT_RECORD_COLUMNS})
+           JOIN sandboxes sandbox ON sandbox.id = input.sandbox_id
+           JOIN sandbox_k8s_executions execution ON execution.sandbox_id = sandbox.id
+          WHERE sandbox.active_node_id = $1
+            AND input.transition_receipt_kind = $3
+            AND input.published_lifecycle = input.transition_receipt_target_state
+            AND execution.active
+            AND execution.generation = input.transition_receipt_execution_generation
+            AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
+            AND execution.route_activation_id IS NOT NULL
+            AND execution.activation_attempt_target_state = input.transition_receipt_target_state
+            AND (
+                (
+                    input.transition_receipt_target_state = 'created'
+                    AND LOWER(TRIM(sandbox.lifecycle)) = 'created'
                 )
-              ORDER BY sandbox.id
-                FOR NO KEY UPDATE OF sandbox"
+                OR (
+                    input.transition_receipt_target_state IN ('started', 'paused')
+                    AND execution.state = 'running'
+                    AND execution.pod_ip IS NOT NULL
+                )
+            )
+          ORDER BY sandbox.id
+            FOR NO KEY UPDATE OF sandbox"
         )
-        .as_str())
-    });
-    let locked: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(LOCK_QUERY.as_str()))
-        .bind(node_id)
-        .bind(Json(&rows))
-        .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
-        .fetch_all(tx.as_sqlx())
-        .await?;
-    if locked.is_empty() {
-        tx.finish().await?;
-        return Ok(Vec::new());
-    }
-    let query = format!(
+        .as_str()
+    )
+});
+pub(crate) static RELEASE_COMPLETED_UPDATE: LazyLock<String> = LazyLock::new(|| {
+    sql!(format!(
         "WITH input AS (
              SELECT *
                FROM jsonb_to_recordset($2::jsonb) AS published({TRANSITION_RECEIPT_RECORD_COLUMNS})
@@ -1046,8 +1008,54 @@ pub async fn release_completed_activations(
                 'suspending', 'suspended', 'quarantined', 'deleting', 'deleted'
             )
          RETURNING sandbox.id"
-    );
-    let projected = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
+    ))
+});
+
+/// Release the exact activation attempts that published activation-completed
+/// receipts, and project each receipt's target lifecycle onto its sandbox,
+/// returning the ids projected. **Operation step**: ends the in-flight
+/// activation the receipt names.
+///
+/// `rows` is a recordset of [`TRANSITION_RECEIPT_RECORD_COLUMNS`]. The
+/// execution release requires an activation-completed receipt whose
+/// published lifecycle equals its target state, naming the active execution's
+/// generation, activation attempt and target state; a route activation to be
+/// present; and either a `created` lifecycle (for a `created` target) or a
+/// running execution with a pod IP (for `started` and `paused`). Only matching
+/// receipts lock sandboxes still on `node_id`, before updating their executions
+/// to match teardown's lock order. The lifecycle projection also requires
+/// that the row is outside the suspend, hold and delete lifecycles: if a newer
+/// suspend owns the row, the attempt is still released but its stale target
+/// is not projected.
+///
+/// A projected `started` target also clears `command_ready_pending`. The node
+/// writes an activation-completed receipt only once the guest has passed its
+/// readiness gate, so the receipt for the attempt a create gave up waiting on
+/// is the evidence the marker was waiting for. A receipt that releases
+/// nothing leaves the marker to the data-plane confirmation. A projected
+/// `started` or `paused` target also clears a `disk` local-artifact pin (matching
+/// `action_stamp::stamp_started_after_start`), while preserving a `full`
+/// suspend pin for started-recovery until guest activity invalidates it.
+pub async fn release_completed_activations(
+    executor: impl GuardedWriteHandle,
+    node_id: NodeId,
+    rows: JsonValue,
+) -> Result<Vec<SandboxId>, DbError> {
+    let mut tx = executor.begin_guard_tx().await?;
+    // Acquire `FOR NO KEY UPDATE OF sandbox` in a separate statement before checking
+    // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
+    let locked: Vec<Uuid> =
+        sqlx::query_scalar(sqlx::AssertSqlSafe(RELEASE_COMPLETED_PRELOCK.as_str()))
+            .bind(node_id)
+            .bind(Json(&rows))
+            .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())
+            .fetch_all(tx.as_sqlx())
+            .await?;
+    if locked.is_empty() {
+        tx.finish().await?;
+        return Ok(Vec::new());
+    }
+    let projected = sqlx::query_scalar(sqlx::AssertSqlSafe(RELEASE_COMPLETED_UPDATE.as_str()))
         .bind(node_id)
         .bind(Json(rows))
         .bind(SandboxTransitionReceiptKind::ActivationCompleted.as_str())

@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::{EnforceError, WRITER_SETTING, commit, plan, project_lifecycle};
 use crate::ingest::{
     SuspendedCaptureFinalizationCandidate, converge_published_restoring_to_started,
-    finalize_suspended_with_captures,
+    finalize_suspended_with_captures, release_completed_activations,
 };
 use crate::{
     SandboxCreate, SandboxMetadata, ingest_enforce, insert_unplaced, restore_lease, suspend,
@@ -756,6 +756,96 @@ async fn an_ingest_restore_converge_of_a_legacy_claim_settles_its_restore() -> T
     assert_eq!(settled.document.lifecycle, live(L::Started));
     assert_eq!(settled.document.operation, None);
     assert_eq!(settled.version, fenced.version.next());
+    Ok(())
+}
+
+/// The internal API's ingest of the activation-completed receipt the node
+/// publishes for the restore's activation attempt, enforced or not.
+async fn ingest_receipt(
+    pool: &PgPool,
+    handle: &Db,
+    id: SandboxId,
+    node: NodeId,
+    enforce: bool,
+) -> TestResult<bool> {
+    let attempt = Uuid::now_v7();
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET activation_attempt_id = $2,
+                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                activation_attempt_target_state = 'started',
+                route_activation_id = gen_random_uuid()
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(id.as_uuid())
+    .bind(attempt)
+    .execute(pool)
+    .await?;
+    let rows = serde_json::json!([{
+        "sandbox_id": id.as_uuid(),
+        "published_lifecycle": "started",
+        "transition_receipt_kind": "activation_completed",
+        "transition_receipt_target_state": "started",
+        "transition_receipt_execution_generation": 1,
+        "transition_receipt_activation_attempt_id": attempt,
+    }]);
+    let mut tx = handle.begin().await?;
+    let projected = if enforce {
+        let projected =
+            ingest_enforce::release_completed_activations_enforced(&mut tx, node, rows).await?;
+        let mark: String = sqlx::query_scalar(sql!("SELECT current_setting($1, TRUE)"))
+            .bind(WRITER_SETTING)
+            .fetch_one(Executor::into_sqlx(&mut tx))
+            .await?;
+        assert_eq!(mark, "", "the ingest left its transaction marked enforced");
+        projected
+    } else {
+        release_completed_activations(&mut tx, node, rows).await?
+    };
+    tx.commit().await?;
+    Ok(projected.contains(&id))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_receipt_release_before_the_controller_s_settles_the_document() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let owner = Uuid::now_v7();
+    let (id, node, claimed) = claimed_restore_on_node(pool, &handle, owner).await?;
+
+    assert!(ingest_receipt(pool, &handle, id, node, true).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "started");
+    let settled = document(pool, id).await?;
+    assert_eq!(settled.document.lifecycle, live(L::Started));
+    assert_eq!(settled.document.operation, None);
+    assert_eq!(
+        settled.version,
+        claimed.version.next(),
+        "one settle, no fence"
+    );
+
+    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
+    assert_eq!(document(pool, id).await?.version, settled.version);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_receipt_release_leaves_the_document_restoring() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let (id, node, claimed) = claimed_restore_on_node(pool, &handle, Uuid::now_v7()).await?;
+
+    assert!(ingest_receipt(pool, &handle, id, node, false).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "started");
+    let fenced = document(pool, id).await?;
+    assert_eq!(fenced.version, claimed.version.next(), "the trigger fences");
+    assert_eq!(fenced.document.lifecycle, live(L::Restoring));
     Ok(())
 }
 
