@@ -42,6 +42,10 @@ conditional write, can carry all of these at once, so that
 | Store | `crates/l30_storage/sandbox/store/src/lifecycle_lease.rs` | `acquire` (one upsert that bumps the epoch and opens the operation, or reports busy/held/not found), `close`, `close_at` (a close that only lands while the row rests at a given state), `quarantine`, `take_over`, `clear_hold`, `write_lifecycle_fenced` (a `sandboxes.lifecycle` CAS that only lands while the epoch is current; the fencing primitive an owner's in-operation writes would use), and the reconciler's `census` and `expired` scans. |
 | API | `crates/l40_api/control/plane/src/golden_lifecycle.rs` | The config flag, the action → operation mapping, and `Gate::guard`, which wraps each lifecycle delegate (actions, connect-time wake, delete). |
 | Reconciler | `crates/l40_api/control/plane/src/golden_lifecycle/reconciler.rs` | A periodic task in the API: classifies every leased sandbox, logs the census, and takes over each expired operation to converge it, roll it back or quarantine it. |
+| Fencing token | `crates/l10_foundation/fencing/token` | A task-local `(sandbox, epoch)` token. An operation runs inside its scope, and the store writes and node RPCs below it read the token and carry it. Detached work re-enters the scope explicitly. |
+| Fence (schema) | `db/postgres/20261224040000_sandbox_lifecycle_fence.*.sql` | `sandbox_lifecycle_fence_holds(sandbox, epoch)`, which a fenced write adds to its `WHERE`, and `sandbox_lifecycle_fence_assert`, which raises `LF001` for writes with no row count to report through. Plus `op_key` and `op_key_epoch`, which let an engine retry reuse its epoch. |
+| Worker floor | `crates/l40_api/sbx/mgr/server/src/service/lifecycle_epoch.rs`, `crates/l40_api/node/api/client/src/connected.rs` | The node API client puts the token on each lifecycle RPC. sandbox-manager keeps the highest epoch it has admitted per sandbox and refuses a lower one with `FAILED_PRECONDITION`. |
+| KinD scenarios | `space_smoke/golden_lifecycle.py`, `space_smoke/scenarios/local_golden_lifecycle_*.py` | Typed, manual-tier scenarios that flip the flag, read the lease table and replay lifecycle races on the stack. |
 
 ## The flag
 
@@ -62,6 +66,9 @@ the lifecycle delegates the gate wraps. Set it on both.
   caller sees `409` or `503`. Through the public API, the request is
   accepted (`202`) and the operation ends `failed` with
   `terminal_error_code: conflict`, because the gate runs in the executor.
+  One exception: a wake that finds the same wake open (concurrent connects
+  to one suspended sandbox) waits for it and answers with it, up to the
+  operation deadline, instead of failing.
 
 Tuning, all whole seconds: `SPACE_GOLDEN_LIFECYCLE_OP_DEADLINE_SECS`
 (default 300), `SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS` (10),
@@ -80,11 +87,43 @@ took the operation over in between, the epoch moved, the close matches no
 row, and the API logs `stale epoch, completion rejected`; the reconciler's
 repair stands.
 
-The fenced lifecycle write, `write_lifecycle_fenced`, is a CAS on
-`sandboxes.lifecycle` that joins the lease row `FOR SHARE` and requires the
-writer's epoch, so an actor that lost a takeover can't land one. The tests
-use it as the owner's write; the reconciler itself never writes the
-sandbox row.
+In `enforce`, the operation itself runs fenced at its epoch. The gate wraps
+the delegate in a fencing-token scope, and each in-operation lifecycle write
+in the sandbox store adds `sandbox_lifecycle_fence_holds($id, $epoch)` to
+its `WHERE`: the wake claim and completion, the suspend intent, record and
+finalize, the restore lease claim, end and completion, the direct restore's
+claim, completion and reverts, action stamps, and delete. That function reads
+the lease row `FOR SHARE` and holds only while the epoch is still the
+lease's. A write whose caller already locked and re-checked the row, so it
+has no row count to report a refusal through, calls
+`sandbox_lifecycle_fence_assert` first, which raises `LF001` and aborts the
+transaction. Either way, a superseded actor's write matches nothing, which
+its caller already reads as "another writer won". A takeover's upsert waits
+on the `FOR SHARE` lock, so a write that passed the fence commits before the
+epoch moves. A NULL epoch (the flag off or in shadow, a sweeper, an older
+caller) always passes, so every path outside the gate is unchanged.
+
+The token also crosses the node boundary. The node API client's interceptor
+sends it as `x-space-fencing-token: <sandbox>:<epoch>` on each lifecycle
+RPC, and sandbox-manager refuses a call below the highest epoch it has
+admitted for that sandbox with `FAILED_PRECONDITION`, before it runs. That's
+an admission check with an in-memory floor, so the database fence is still
+what refuses the writes. Detached work an operation spawns (the k8s suspend
+continuation, the wake redrive, the direct substrate's lease release)
+re-enters the scope explicitly, since a task-local doesn't follow a spawn.
+
+An engine retry of the same public operation reuses its epoch. `acquire`
+records the operation ID as `op_key` with the epoch it opened
+(`op_key_epoch`). A retry whose last attempt closed `failed` reopens at
+that epoch instead of bumping it, as long as nothing else has opened since.
+Every other outcome (a takeover's included) and any other opener still bump
+it, and a release without the column bumps
+the epoch past `op_key_epoch`, so a later retry can't reuse an epoch it
+didn't open.
+
+`write_lifecycle_fenced` is the same CAS as a standalone store call, which
+the lease tests use as the owner's write. The reconciler itself never
+writes the sandbox row.
 
 For an expired operation, the reconciler takes it over first (bumping the
 epoch), then re-reads that sandbox's facts and compares them against the
@@ -173,7 +212,8 @@ API tests (testcontainers):
   hold);
 - `off` never writes a lease;
 - in `enforce`, a second operation while one is in flight gets `409` and
-  never runs; in `shadow` it runs and the refusal is logged;
+  never runs, unless it's the same wake, which joins the one in flight; in
+  `shadow` it runs and the refusal is logged;
 - in `enforce`, an operation on a lifecycle a newer release wrote gets `503`
   and never runs, and no lease is committed;
 - the stale-writer case end to end: an in-flight suspend outlives its
@@ -301,37 +341,213 @@ Stage 2 findings:
   message "sandbox create conflicted", whatever the operation was. That's
   the engine's existing conflict mapping, not this branch.
 
+### Stage 2 hardening: fencing, replays and metrics
+
+The hardening pass, still on the KinD stack, closes the stale-writer gap
+the first stage 2 run left open, replays lifecycle races as typed KinD
+scenarios, and measures the branch against an unmodified base on the same
+bench.
+
+Tests that a late actor's in-operation write is refused:
+
+| Test | What it shows |
+|---|---|
+| `in_operation_writes_refuse_a_stale_epoch` (store, Postgres) | After a takeover, each fenced store write under the old epoch matches nothing or fails with `LF001`, and the row keeps the newer actor's state. Under the current epoch, the same writes land. |
+| `a_passed_fence_holds_off_a_takeover_until_commit` (store) | A takeover started after a write passed the fence waits for that write's transaction, then bumps the epoch. |
+| `enforce_refuses_a_late_actors_in_operation_write` (control plane) | An operation through the gate whose lease is taken over mid-flight can't land its own lifecycle write afterwards. |
+| `the_fence_passes_the_current_epoch_and_is_off_in_shadow` (control plane) | In `shadow` the operation runs unfenced, so the flag's rollout order is safe. |
+| `a_call_from_a_superseded_epoch_is_refused` (sandbox-manager) | A lifecycle RPC below the sandbox's floor gets `FAILED_PRECONDITION`. An unfenced call is admitted and leaves the floor alone. |
+| `the_channel_interceptor_carries_the_callers_fencing_token`, `a_fenced_caller_carries_its_token_and_an_unfenced_one_carries_none` (node API client) | The token rides on the RPC only inside a fenced scope. |
+| `spawned_work_is_unfenced_unless_it_re_enters_the_scope` (fencing token) | Detached work doesn't inherit a token by accident. |
+| `a_failed_operations_retry_reuses_its_epoch`, `a_retry_of_a_failed_operation_keeps_its_epoch`, `a_retry_never_reuses_an_epoch_an_older_release_opened` | An engine retry reuses its epoch, and a mixed-version bump (the previous release's acquire SQL, run verbatim) stops a later retry from reusing it. |
+
+The seven touched Rust packages pass in full under `cargo nextest` (4,228
+tests), as does `pplx-space-substrate-kubernetes` (1,152). Clippy with
+`-D warnings` is clean on the touched crates apart from one dead-code
+warning the base already carries, and the smoke package's Python tests pass
+(866, 1 skipped). A Codex review of the fencing commit found six gaps: the
+interceptor on connected clients, scopes on three detached paths, delete's
+fence, and the retry key's epoch binding. All six are fixed, with tests.
+
+#### Scenarios
+
+Four manual-tier typed scenarios, run by name with
+`scripts/tests/smoke-kind-typed.sh <id>`. Each builds on a public scenario
+that already exists for the same behavior with the gate off, turns
+`enforce` on for its body, and adds lease checks.
+
+| Scenario | Race it replays | Lease claims | Result |
+|---|---|---|---|
+| `local.golden_lifecycle_reconnect_after_suspend_rollback` | An idle suspend whose acknowledgement is lost, then one that fails before it registers a capture, each rolled back on the worker, with a reconnect after each (`local.ecw_reconnect_after_suspend_rollback`) | Every reconnect resumes the same guest, and the lease settles with nothing open, expired or held | pass (54s): both reconnects resumed the same guest, and the lease ended at epoch 2, `completed` |
+| `local.golden_lifecycle_concurrent_restore_converges` | Twenty connects to a suspended sandbox across two or more API replicas, then twenty after its pod is deleted (`local.concurrent_restore_converges_to_one_execution`) | Each race makes exactly one new execution, and the lease settles at a later epoch | First run failed: one execution and one pod, but 19 of 20 callers got `409` (see below). Rerun with the join fix: pending |
+| `local.golden_lifecycle_interrupted_cross_node_restore` | A restore onto another node with sandbox-manager killed mid-download, as a drain's evacuation can leave one (`local.interrupted_streamed_restore_retries_with_new_scope`) | The retry gets the lease and lands on the destination with data intact, and nothing is left past its deadline or held | pass (67s): the kill left a partial, unpublished instance under the first scope. The retry took a new scope, landed on the destination with the payload digest intact, and closed the restore at epoch 2 (the suspend was epoch 1) |
+| `local.golden_lifecycle_mode_rollback` | The flag moving `enforce`, `off`, `shadow`, `enforce` with an operation left open (a dead actor's lease) | Described below | pass (6.7 min) |
+
+The concurrent race's first run failed, and the failure is a real gap in
+the gate, not in the harness. Convergence held (one new execution, one
+pod), but 19 of the 20 callers got `409 Conflict` ("a restore operation
+open at epoch 2") instead of `200`. With the gate off, those callers join
+the one restore in flight. In `enforce`, the gate refused every wake that
+found the lease open, including a wake of the same kind, so racing
+connects turned into errors. The fix: in `enforce`, a wake (start, resume
+or restore) that finds the same wake open waits for that epoch to close,
+polling the lease with a backoff from 50ms to 250ms for up to the
+operation deadline. If the row reached `started` with nothing open and no
+hold, the wake runs fenced at the epoch the joined wake closed under. It
+writes nothing on a started sandbox, and if another operation opens first,
+its writes match nothing. If the joined wake failed or was rolled back, or
+another operation opened, the wake goes back to the lease: it opens the
+next epoch itself or is refused. A wake that loses the lease's write race
+retries up to three times instead of returning `409`. Any other kind is
+still refused at once, and so is a join that outlives the deadline.
+`shadow` doesn't wait. A Codex review of the first cut found that it ran
+the joiner ungated even when a newer operation had opened, and that the
+deadline didn't bound its retries. Both are fixed. Four control-plane
+tests cover the join:
+`a_wake_joins_the_same_wake_open_and_answers_when_it_lands` (start, resume
+and restore), `a_joined_wake_that_fails_hands_the_lease_to_the_joiner`,
+`a_joiner_doesnt_run_past_a_newer_operation` and
+`a_join_gives_up_at_the_deadline_and_other_kinds_never_join`.
+
+#### Mixed versions and rollback
+
+`local.golden_lifecycle_mode_rollback` checks the flag's rollout and
+rollback contract on one sandbox. The scenario plays a dead actor by leaving
+an open `pause` on the sandbox's lease (`hold`, a direct write to the lease
+table). It passed with these epochs:
+
+1. `enforce`, with the hold open at epoch 1 (60s deadline): a pause of the
+   sandbox got a `409` and the row stayed `started` while the hold was
+   live. After the
+   deadline, the reconciler took the hold over and rolled it back (epoch 2,
+   `rolled_back`), since the row still rested at `started`.
+2. With a new hold open at epoch 3 (300s), the flag went back to `off`
+   while that operation was still open. A pause and a reconnect worked, as
+   they do without the prototype, and the lease stayed at epoch 3 with the
+   operation open: the gate didn't read or write it.
+3. `shadow`: a pause and a reconnect worked again. The gate saw the open
+   operation and only logged it.
+4. `enforce` again: after the hold's deadline, the reconciler rolled it
+   back (epoch 4), and the next pause and resume each opened and closed a
+   lease at a new epoch (5 and 6, `completed`). At the end the stack had no
+   open, expired or held leases.
+
+Each flag switch rolled both Deployments in about 10s, the cluster
+controller first, so no operation ran ungated while the API enforced. The
+scenario restored the standing env (the flag unset) when it ended.
+
+Two mixed-version cases are covered by tests, not by a stack running two
+builds:
+
+- A release without the `op_key_epoch` column bumps the epoch without
+  writing the key. `a_retry_never_reuses_an_epoch_an_older_release_opened`
+  runs the previous release's `acquire` SQL verbatim between two attempts
+  of one operation and checks that the retry doesn't reuse the older
+  release's epoch.
+- A caller that sends no token (an older control plane, or the flag off or
+  in `shadow`) is admitted by the worker floor and passes the database
+  fence, as `an_unfenced_call_is_admitted_and_leaves_the_floor_alone` and
+  `the_fence_passes_the_current_epoch_and_is_off_in_shadow` show. So a
+  rolling deploy of either side never refuses a write the old build would
+  land.
+
+#### Metrics
+
+The same bench drove each stack: 12 cycles of pause, resume, suspend,
+restore, stop and start on 2 sandboxes (144 operations), timed from the
+`POST` to the operation's terminal state, polled every 0.2s. The baseline is
+an unmodified `a229e69e8f` stack, and the branch stack ran at
+`60abe2d5c5` with the flag off and then on `enforce`, all on the same bench.
+All 432 operations succeeded.
+
+| Step | Baseline p50 / p99 (s) | Branch, off | Branch, enforce |
+|---|---|---|---|
+| pause | 0.24 / 0.24 | 0.24 / 0.25 | 0.24 / 0.24 |
+| resume | 0.24 / 0.24 | 0.24 / 0.24 | 0.24 / 0.24 |
+| suspend | 3.40 / 4.44 | 3.39 / 3.60 | 3.40 / 4.25 |
+| restore | 1.08 / 1.08 | 1.08 / 1.09 | 1.08 / 1.08 |
+| stop | 0.87 / 0.87 | 0.87 / 0.87 | 0.87 / 0.88 |
+| start | 3.18 / 3.19 | 3.08 / 3.19 | 2.34 / 3.35 |
+
+With 24 samples per step, p99 is the maximum, so a single slow suspend or
+start moves it. Start is bimodal on every stack, with samples clustered at
+2.13s and 3.18s, so its p50 lands in whichever cluster holds the middle
+sample: 7 of 24 baseline starts, 11 off and 13 enforce took under 2.4s,
+and the means are 2.88s, 2.72s and 2.63s. The other p50s match within the
+poll interval. The gate and the fence add no visible latency at this
+resolution.
+
+DB load per operation, from `pg_stat_database` and `pg_stat_user_tables`
+around the bench. The first three rows subtract a 60s idle window measured
+just before the bench. The per-table rows are raw counts over the bench
+window:
+
+| Measure | Baseline | Branch, off | Branch, enforce |
+|---|---:|---:|---:|
+| Transactions | 65.1 | 64.7 | 66.7 |
+| Rows inserted | 5.7 | 7.2 | 5.8 |
+| Rows updated | 14.1 | 15.9 | 19.2 |
+| Writes to `sandboxes` | 2.78 | 2.75 | 2.74 |
+| Writes to `sandbox_k8s_executions` | 2.86 | 2.89 | 2.85 |
+| Writes to `public_operations` | 2.99 | 2.99 | 2.99 |
+| Writes to `sandbox_lifecycle_leases` | n/a | 0 | 1.99 |
+| Scans of `sandbox_lifecycle_leases` | n/a | 0 | 7.6 |
+
+`enforce` adds two lease writes per operation (open and close), about 1.6
+transactions, and the fence's `FOR SHARE` reads, which also count the two
+API replicas' reconciler ticks every 5s. Flag off, the branch matches the
+base. Row reads (`tup_returned`) aren't in the table: they're dominated by
+background scans whose size tracks each stack's history, so they don't
+compare across stacks.
+
+Retry epoch churn: on the bench, every operation opened one epoch (epoch sum
+144 for 144 operations, and no operation retried). To force retries, a
+suspend and a stop were posted together on a fresh sandbox, three times.
+Each time the losing operation failed and the engine retried it 16 times.
+In stage 2, each of those attempts bumped the epoch (16 epochs per losing
+operation). Now each retry reopened at its operation's epoch: the
+controller logged 45 `reused: true` opens out of 48 attempts, and each
+sandbox's lease ended at epoch 2, one for each operation.
+
 ## Simplification scorecard
 
-Measured at base `a229e69e8f` against code head `920891bd49`. The commit that adds this scorecard only changes this README. Today's branch is
-additive behind a flag that defaults to off: it deletes nothing, and it adds
-a table, a lock mechanism and a set of concepts on top of everything main
-already has. The deletion projection below is what retiring the legacy path
-could remove once the design runs in enforce. It isn't what the branch
-removes.
+Measured at base `a229e69e8f` against the hardened head. The first stage 2 scorecard
+was taken at `920891bd49`, and the hardening adds the fence, the worker floor and
+the KinD scenarios on top. The branch is still additive behind a flag that
+defaults to off: it deletes nothing, and it adds a table, a lock mechanism
+and a set of concepts on top of everything main already has. The deletion
+projection below is what retiring the legacy path could remove once the
+design runs in enforce. It isn't what the branch removes.
+
+The lock-mechanism and table counts use one definition across the
+prototypes, so they compare with the other experiments run on this base.
+The first scorecard counted 8 lock mechanisms and 5 tables with a looser definition.
 
 ### Net LOC by category
 
 | Category | Added | Removed | Net |
 | --- | ---: | ---: | ---: |
-| Prod (Rust, non-test files) | 2,413 | 17 | +2,396 |
-| of which: code / comments / blank | 2,048 / 218 / 147 | | |
-| Inline `#[cfg(test)]` | 6 | 0 | +6 (three `mod tests;` stubs; counted in prod) |
-| Test (sibling `tests.rs`) | 1,670 | 0 | +1,670 |
-| Migration | 69 | 0 | +69 |
-| Build (`BUILD.bazel`, `Cargo.toml`, `Cargo.lock`) | 94 | 0 | +94 |
-| Docs | 274 | 0 | +274 (before this scorecard and the stage 2 results) |
-| Total | 4,520 | 17 | +4,503 |
+| Prod (Rust, non-test files) | 2,947 | 64 | +2,883 |
+| Test (Rust, sibling `tests.rs`) | 2,363 | 8 | +2,355 |
+| Migration | 148 | 0 | +148 |
+| Build (`BUILD.bazel`, `Cargo.toml`, `Cargo.lock`) | 208 | 0 | +208 |
+| Smoke scenarios and harness (Python) | 613 | 0 | +613 |
+| Smoke tests (Python) | 138 | 0 | +138 |
+| Docs | 557 | 0 | +557 |
+| Total | 6,974 | 72 | +6,902 |
 
-The 17 removed lines are the call sites in `lifecycle_delegates.rs` that the
-gate now wraps.
+The first scorecard stood at +2,396 prod and +1,670 test. The hardening adds about 490 prod
+lines: the fencing-token crate, the fence on 20 store write sites in 7 files, the
+node API interceptor and the worker floor. The 64 removed prod lines are the
+call sites in `lifecycle_delegates.rs` that the gate wraps, plus the store
+statements whose `WHERE` gained the fence.
 
 ### Deletion projection
 
 Tiers:
 
 - Confident: the prototype already does the job, so the code goes once enforce is on and the legacy path is retired.
-- Likely: it goes once the README's documented next steps land: every in-operation write moves to `write_lifecycle_fenced`, and the reconciler moves into the cluster controller.
+- Likely: it goes once the README's documented next steps land: the writes outside the gate (drain, sweepers, background loops) take the fence too, and the reconciler moves into the cluster controller. The hardening fenced the gated operations' own writes.
 - Speculative: it needs design work the prototype doesn't do.
 
 | # | Main code at `a229e69e8f` | LOC | Tier | Why |
@@ -340,7 +556,7 @@ Tiers:
 | 2 | `crates/l30_storage/sandbox/store/src/stuck.rs:1-149` and `crates/l40_api/cluster/controller/server/src/transient_lifecycle_census.rs:1-79` | 228 | Likely | It's a read-only census of rows sitting in a transient lifecycle. The reconciler's census already classifies every row as golden, converging or problem. The gauges (`metrics/sandbox/transient_lifecycle.rs`, 124 LOC) would be repointed rather than deleted. |
 | 3 | `crates/l30_storage/sandbox/store/src/row_locks.rs:29-43` (`lock_lifecycle`) and its lock-then-recheck blocks at `create.rs:632`, `create.rs:751`, `create.rs:825`, `cluster/controller/server/src/lost_started_sandboxes/store.rs:92` and `suspended_execution_reaper/store.rs:101` | ~65 | Speculative | The lease serializes whole operations, but the row lock also orders these paths against writers of other columns in the same transaction. |
 | 4 | Transient-lifecycle sweeper age-out in `crates/l30_storage/sandbox/store/src/sweeper.rs:283-646` (aged-transient guards, select and row) and `sweeper.rs:865-994` (`fail_aged_candidate` and its undo) | ~494 | Speculative | Under enforce, a transitional row with an expired lease is the reconciler's problem cell. But the reconciler quarantines it for an operator instead of failing or reverting it, and the sweeper's probe-first, verify-before-destroy checks and evacuation guards have no counterpart. The controller side (`transient_lifecycle_sweeper/`, 4,757 LOC non-test) isn't counted, because only part of it is the age-out. |
-| 5 | `crates/l30_storage/sandbox/store/src/restore_lease.rs:1-1155` and `restore_dispatch_fence.rs:1-457` | ~1,612 | Speculative | The restore lease (`restore_lease_token` and `restore_lease_expires_at`) plus the dispatch fence form a restore-only lease with takeover. The epoch lease generalizes that to every operation, but the dispatch fence also fences node work (the Wake), and the prototype doesn't fence in-operation writes. |
+| 5 | `crates/l30_storage/sandbox/store/src/restore_lease.rs:1-1155` and `restore_dispatch_fence.rs:1-457` | ~1,612 | Speculative | The restore lease (`restore_lease_token` and `restore_lease_expires_at`) plus the dispatch fence form a restore-only lease with takeover. The epoch lease generalizes that to every operation, but the dispatch fence also fences node work (the Wake), and the hardening's worker floor is only an admission check with an in-memory floor, not a fence at the node's mutation point. |
 | 6 | The 68 non-test `SET lifecycle =` sites in 18 files (of 149 sites in 64 files; the other 81 are in tests) | 0 | n/a | They aren't deleted. Each becomes a fenced write, so its hand-written `WHERE lifecycle = ANY(...)` guard turns into an epoch check. The net LOC change is about zero. |
 
 Totals:
@@ -348,16 +564,16 @@ Totals:
 - Confident: 0 LOC.
 - Likely: about 276 LOC (items 1 and 2).
 - Speculative: about 2,171 LOC (items 3, 4 and 5).
-- Likely and speculative together: about 2,447 LOC, compared with the +2,396 prod LOC the branch adds. Even the speculative ceiling only roughly breaks even on LOC, and the gate would still have to grow to fence the 68 write sites. So the case for the design rests on concepts and invariants, not on line count.
+- Likely and speculative together: about 2,447 LOC, compared with the +2,883 prod LOC the branch adds after the hardening. Even the speculative ceiling doesn't break even on LOC, and fencing the writes outside the gate would add more. So the case for the design rests on concepts and invariants, not on line count.
 
 ### Concept count
 
 | Concept | Before (main) | Branch today | Projected (enforce, legacy retired) |
 | --- | --- | --- | --- |
 | Lifecycle states | 16 stored: 5 steady (created, started, paused, suspended, stopped), 9 transient (creating, starting, restoring, pausing, resuming, suspending, stopping, deleting, checkpointing), and quarantined and failed | 16 stored, plus 6 golden states (the 5 steady ones and absent) and 7 operation kinds as a projection | Speculative: a transient lifecycle becomes "golden state plus open operation", so the stored set could shrink to the 6 golden states plus holds (about 8) |
-| Lock mechanisms used for lifecycle serialization | 8: `sandboxes` row `FOR UPDATE`/`FOR NO KEY UPDATE`; the lifecycle CAS in each write's `WHERE`; the restore lease token and expiry; the restore dispatch fence; execution row locks and state CAS; advisory xact locks (3 sites); `NOWAIT` contention probes; the quarantine-state row lock. That's 85 lock sites in non-test sandbox storage. | 9 (adds the epoch lease) | Speculative: about 5. The restore lease and dispatch fence fold into the epoch lease, and the CAS becomes the epoch check. |
+| Lock mechanisms used for lifecycle serialization | 6 distinct mechanisms a writer uses to serialize or fence a lifecycle change: row locks on `sandboxes`, `sandbox_k8s_executions` and `sandbox_quarantine_state` (`FOR UPDATE`/`FOR NO KEY UPDATE`, with the `NOWAIT` and `SKIP LOCKED` probes); the guarded-`WHERE` CAS on the state column; advisory xact locks (the fork source and the per-sandbox operation key); the restore lease token and expiry; the restore dispatch fence; and the sweeper and compensation write tokens (`LIFECYCLE_WRITE_TOKEN`, the `lifecycle_changed_at` token that binds a compensation). Trigger-cleared markers aren't counted. Lock sites are a separate count: 85 in non-test sandbox storage. | 7: adds the epoch lease, whose fence now also guards the in-operation writes of the gated operations | Speculative: about 5. The restore lease and dispatch fence fold into the epoch lease, and the CAS becomes the epoch check. |
 | Places a transition can originate | 18 writer modules with 68 non-test `SET lifecycle =` sites. They're referenced from about 23 caller subsystems (API and control-plane routes, the public operation engine, the lifecycle crate, node ingest, sbx-mgr, 3 substrates, the cluster controller and 7 of its loops, and 6 storage coordinators). That's an upper bound, since some callers only read. | Same. The gate covers one entry point, the control plane's lifecycle delegates (start, suspend, restore, resume, pause, stop, delete). | The same writers, but one authority: only the holder of the current epoch can land a write |
-| Tables involved | 5: `sandboxes`, `sandbox_k8s_executions`, `sandbox_runtime_upgrade_dispatches`, `sandbox_observed_states`, `sandbox_quarantine_state` | 6 (adds `sandbox_lifecycle_leases`) | 6, though the restore-lease columns on `sandboxes` and the fence columns on executions could go |
+| Tables involved | 6 written in the same transaction as a lifecycle change: `sandboxes`, `sandbox_k8s_executions`, `sandbox_port_exposures`, `sandbox_observed_states`, `sandbox_quarantine_history` and `sandbox_quarantine_state`. `sandbox_runtime_upgrade_dispatches` isn't counted: a lifecycle transaction only reads it as a guard. | 7: adds `sandbox_lifecycle_leases`, which every gated write now reads `FOR SHARE` | 7, though the restore-lease columns on `sandboxes` and the fence columns on executions could go |
 
 ### Invariants now checked mechanically
 
@@ -374,16 +590,28 @@ locks.
 7. The reconciler never moves a transitional row. It finalizes only from rest and otherwise quarantines, checked by `expired_operations_finalize_only_from_rest_and_quarantine_transitional_rows` and `close_at_finalizes_only_while_the_row_holds_the_state`.
 8. A hold blocks every new operation until an operator clears it, checked by `quarantine_holds_every_operation_until_cleared`.
 9. The lease SQL agrees with a reference model under random interleavings, checked by `the_sql_agrees_with_the_reference_model` and `lease_protocol_invariants_hold_under_random_interleavings`.
+10. In `enforce`, a superseded actor's in-operation lifecycle write never lands, and a write that passed the fence commits before a takeover. It's enforced by `sandbox_lifecycle_fence_holds` and `_assert` on the gated writes, and checked by `in_operation_writes_refuse_a_stale_epoch`, `a_passed_fence_holds_off_a_takeover_until_commit` and `enforce_refuses_a_late_actors_in_operation_write`.
+11. A worker never runs a lifecycle RPC from an epoch below one it already admitted for that sandbox, checked by `a_call_from_a_superseded_epoch_is_refused`.
+12. An engine retry reuses only the epoch its own operation opened, checked by `a_failed_operations_retry_reuses_its_epoch` and `a_retry_never_reuses_an_epoch_an_older_release_opened`.
 
 ## Limitations
 
-- Only the lease open, close and the reconciler's repair writes are
-  fenced. The writes the existing lifecycle controller makes inside an
-  operation still use their own CAS on `sandboxes.lifecycle` and don't carry
-  the epoch, so a superseded actor's in-operation writes can still land;
-  `enforce` shrinks the window (nothing else opens while the operation is
-  open) but doesn't close it. Threading the epoch into those writes is the
-  next step and the bulk of a real change.
+- The fence covers the gated operations' own writes in the sandbox store
+  (wake, suspend, the restore lease, the direct restore, action stamps and
+  delete) in `enforce`. Writers outside the gate still use only their own
+  CAS: node drain and evacuation, the transient-lifecycle sweepers and
+  compensations, the lost-started and orphan loops, and node ingest. Their
+  writes carry no epoch, so the fence passes them, and a stale one of them
+  can still land. Bringing them under the lease means turning each loop's
+  work into an operation, which is the bulk of a real change.
+- The worker floor is an admission check, not a fence at the node's
+  mutation point. It's in memory, so a sandbox-manager restart forgets it;
+  a stale call that arrives before any newer one is admitted; and a call
+  already admitted runs to completion. The database fence still refuses
+  that call's writes.
+- `shadow` runs operations unfenced on purpose, so turning the flag on in
+  that order can't refuse a write that `off` would land. That also means
+  `shadow` doesn't exercise the fence.
 - The reconciler never writes `sandboxes.lifecycle` and never drives the
   node (it never resends a suspend or a stop). It only finalizes leases
   whose row and node already rest at a golden state, and quarantines the

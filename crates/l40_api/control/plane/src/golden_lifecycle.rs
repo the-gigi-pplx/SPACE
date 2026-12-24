@@ -9,7 +9,9 @@
 //!   reconciler logs its census and repairs expired operations, but a refused
 //!   lease only logs: the operation runs as it does today.
 //! - `enforce`: a refused lease (another operation open, an operator hold)
-//!   fails the request with `409 Conflict` before the operation starts, and
+//!   fails the request with `409 Conflict` before the operation starts, but
+//!   a wake that finds the same wake open joins it instead (see [`joins`]);
+//!   and
 //!   the operation runs fenced at its epoch: once a takeover or a newer
 //!   operation bumps the epoch, its in-operation lifecycle writes match
 //!   nothing (`lifecycle_lease::fenced`), and the node RPCs it makes carry the
@@ -23,7 +25,7 @@ use std::time::Duration;
 
 use pplx_space_golden_lifecycle::classify::Bounds;
 use pplx_space_golden_lifecycle::graph::OperationKind;
-use pplx_space_golden_lifecycle::lease::Outcome;
+use pplx_space_golden_lifecycle::lease::{Epoch, Outcome};
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_lifecycle::action::SandboxAction;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
@@ -226,72 +228,113 @@ impl Gate {
             Mode::Enforce => true,
         };
         let key = pplx_space_fencing_token::claimant();
-        let acquired = lease::acquire(
-            db,
-            sandbox_id,
-            kind,
-            &self.owner,
-            key.as_deref(),
-            self.config.op_deadline,
-        )
-        .await;
-        let refusal = match acquired {
-            Ok(Acquired::Opened {
-                epoch,
-                origin,
-                reused,
-            }) => {
-                tracing::info!(
-                    %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %origin, reused,
-                    "golden lifecycle: lease opened"
-                );
-                let result = if enforce {
-                    lease::fenced(sandbox_id, epoch, operation).await
-                } else {
-                    operation.await
-                };
-                let outcome = if result.is_ok() {
-                    Outcome::Completed
-                } else {
-                    Outcome::Failed
-                };
-                match lease::close(db, sandbox_id, epoch, outcome).await {
-                    Ok(true) => tracing::info!(
-                        %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-                        outcome = outcome.as_str(), "golden lifecycle: lease closed"
-                    ),
-                    // A delete removes the row, and its lease with it.
-                    Ok(false) if kind == OperationKind::Delete && result.is_ok() => {}
-                    Ok(false) => tracing::warn!(
-                        %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-                        outcome = outcome.as_str(),
-                        "golden lifecycle: stale epoch, completion rejected"
-                    ),
-                    Err(error) => tracing::warn!(
-                        %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
-                        "golden lifecycle: lease close failed"
-                    ),
+        let join_until = tokio::time::Instant::now() + self.config.op_deadline;
+        let mut contended = 0;
+        let refusal = loop {
+            let acquired = lease::acquire(
+                db,
+                sandbox_id,
+                kind,
+                &self.owner,
+                key.as_deref(),
+                self.config.op_deadline,
+            )
+            .await;
+            break match acquired {
+                Ok(Acquired::Opened {
+                    epoch,
+                    origin,
+                    reused,
+                }) => {
+                    tracing::info!(
+                        %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %origin, reused,
+                        "golden lifecycle: lease opened"
+                    );
+                    let result = if enforce {
+                        lease::fenced(sandbox_id, epoch, operation).await
+                    } else {
+                        operation.await
+                    };
+                    let outcome = if result.is_ok() {
+                        Outcome::Completed
+                    } else {
+                        Outcome::Failed
+                    };
+                    match lease::close(db, sandbox_id, epoch, outcome).await {
+                        Ok(true) => tracing::info!(
+                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                            outcome = outcome.as_str(), "golden lifecycle: lease closed"
+                        ),
+                        // A delete removes the row, and its lease with it.
+                        Ok(false) if kind == OperationKind::Delete && result.is_ok() => {}
+                        Ok(false) => tracing::warn!(
+                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                            outcome = outcome.as_str(),
+                            "golden lifecycle: stale epoch, completion rejected"
+                        ),
+                        Err(error) => tracing::warn!(
+                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
+                            "golden lifecycle: lease close failed"
+                        ),
+                    }
+                    return result;
                 }
-                return result;
-            }
-            // The operation reports its own not-found.
-            Ok(Acquired::NotFound) => return operation.await,
-            Ok(Acquired::Busy { kind: open, epoch }) => {
-                format!("sandbox {sandbox_id} has a {open} operation open at epoch {epoch}")
-            }
-            Ok(Acquired::Held { reason }) => {
-                format!("sandbox {sandbox_id} is held for an operator: {reason}")
-            }
-            Ok(Acquired::Contended) => format!("sandbox {sandbox_id}: lease contended, retry"),
-            Err(error) => {
-                tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
-                if enforce {
-                    return Err(ControllerError::service_unavailable(
-                        "lifecycle lease unavailable",
-                    ));
+                // The operation reports its own not-found.
+                Ok(Acquired::NotFound) => return operation.await,
+                Ok(Acquired::Busy { kind: open, epoch }) if enforce && joins(kind, open) => {
+                    match join(db, sandbox_id, epoch, join_until).await {
+                        // Fenced at the epoch the joined wake closed under: if
+                        // another operation opens before this one's writes,
+                        // they match nothing.
+                        Ok(Joined::Started(at)) => {
+                            tracing::info!(
+                                %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                                "golden lifecycle: joined the open wake"
+                            );
+                            return lease::fenced(sandbox_id, at, operation).await;
+                        }
+                        Ok(Joined::Retry) if tokio::time::Instant::now() < join_until => continue,
+                        Ok(Joined::Gone) => return operation.await,
+                        Ok(Joined::Retry | Joined::TimedOut) => format!(
+                            "sandbox {sandbox_id} has a {open} operation open at epoch {epoch}"
+                        ),
+                        Err(error) => {
+                            tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
+                            return Err(ControllerError::service_unavailable(
+                                "lifecycle lease unavailable",
+                            ));
+                        }
+                    }
                 }
-                return operation.await;
-            }
+                Ok(Acquired::Busy { kind: open, epoch }) => {
+                    format!("sandbox {sandbox_id} has a {open} operation open at epoch {epoch}")
+                }
+                Ok(Acquired::Held { reason }) => {
+                    format!("sandbox {sandbox_id} is held for an operator: {reason}")
+                }
+                // A wake racing others retries a few times: the winner already
+                // closed. (A lifecycle this release can't read also reports
+                // contended, so the retries are capped, not timed.)
+                Ok(Acquired::Contended)
+                    if enforce
+                        && is_wake(kind)
+                        && contended < CONTENDED_RETRIES
+                        && tokio::time::Instant::now() < join_until =>
+                {
+                    contended += 1;
+                    continue;
+                }
+                Ok(Acquired::Contended) => format!("sandbox {sandbox_id}: lease contended, retry"),
+                Err(error) => {
+                    tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
+                    if enforce {
+                        return Err(ControllerError::service_unavailable(
+                            "lifecycle lease unavailable",
+                        ));
+                    }
+                    return operation.await;
+                }
+            };
         };
         tracing::warn!(
             %sandbox_id, op = kind.as_str(), enforce, refusal = %refusal,
@@ -301,6 +344,88 @@ impl Gate {
             return Err(ControllerError::conflict(refusal));
         }
         operation.await
+    }
+}
+
+fn is_wake(kind: OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::Start | OperationKind::Resume | OperationKind::Restore
+    )
+}
+
+/// Whether a `kind` that finds `open` in flight joins it instead of being
+/// refused: a wake that finds the same wake open. Concurrent connects to one
+/// sandbox converge on one restore (or resume, or start) with every caller
+/// answered, as they do with the prototype off; refusing all but one would
+/// turn the race into errors.
+fn joins(kind: OperationKind, open: OperationKind) -> bool {
+    kind == open && is_wake(kind)
+}
+
+/// What a wake that joined an open one found when that one closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Joined {
+    /// The row reached `started` with no operation open and no hold: the
+    /// wake has nothing left to do. It runs fenced at this epoch.
+    Started(Epoch),
+    /// The joined operation closed short of `started` (it failed or was
+    /// rolled back), another one opened, or a hold landed: the wake tries
+    /// for the lease again, and the lease decides.
+    Retry,
+    /// The row is gone; the wake reports its own not-found.
+    Gone,
+    /// The joined operation stayed open past the wait.
+    TimedOut,
+}
+
+const CONTENDED_RETRIES: u32 = 3;
+const JOIN_POLL_FIRST: Duration = Duration::from_millis(50);
+const JOIN_POLL_MAX: Duration = Duration::from_millis(250);
+
+#[cfg(test)]
+pub(crate) static JOINING: std::sync::Mutex<Vec<SandboxId>> = std::sync::Mutex::new(Vec::new());
+
+/// Waits until the operation open at `epoch` closes, or `until`. Polls with
+/// a backoff from 50ms to 250ms: a restore takes about a second, so twenty
+/// joiners cost about eighty one-row reads a second while it runs.
+async fn join(
+    db: &Db,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    until: tokio::time::Instant,
+) -> Result<Joined, lease::LeaseError> {
+    use pplx_space_golden_lifecycle::classify::StoredFact;
+    #[cfg(test)]
+    JOINING.lock().expect("joining").push(sandbox_id);
+    let mut poll = JOIN_POLL_FIRST;
+    loop {
+        let Ok(read) = tokio::time::timeout_at(until, lease::facts_of(db, sandbox_id)).await else {
+            return Ok(Joined::TimedOut);
+        };
+        let Some(facts) = read? else {
+            return Ok(Joined::Gone);
+        };
+        let Some(view) = facts.lease else {
+            return Ok(Joined::Retry);
+        };
+        if view.epoch == epoch && view.open.is_some() {
+            if tokio::time::Instant::now() + poll > until {
+                return Ok(Joined::TimedOut);
+            }
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(JOIN_POLL_MAX);
+            continue;
+        }
+        return Ok(match facts.stored {
+            StoredFact::Live(SandboxLifecycle::Started)
+                if view.open.is_none() && view.hold.is_none() =>
+            {
+                Joined::Started(view.epoch)
+            }
+            StoredFact::Tombstone => Joined::Gone,
+            StoredFact::Live(_) | StoredFact::Unknown(_) => Joined::Retry,
+        });
     }
 }
 

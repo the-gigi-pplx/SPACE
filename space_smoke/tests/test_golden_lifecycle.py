@@ -7,14 +7,16 @@ else, and the lease row parser's reading of empty columns.
 
 from __future__ import annotations
 
+import contextlib
 import unittest
+from collections.abc import Iterator
 from unittest import mock
 
 from space_smoke.adapters import (
     HOLD_LIFECYCLE_LEASE_SQL,
     KindHarness,
 )
-from space_smoke.golden_lifecycle import MODE_ENV, LifecycleLease, mode_values
+from space_smoke.golden_lifecycle import MODE_ENV, GoldenLifecycle, LifecycleLease, mode_values
 
 
 class ModeValuesTest(unittest.TestCase):
@@ -88,6 +90,48 @@ class HarnessTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 harness.set_golden_lifecycle_env({f"api:{MODE_ENV}": "on"})
             apply.assert_not_called()
+
+
+class _Fixture:
+    def record(self, key: str, value: object) -> None:
+        pass
+
+    @contextlib.contextmanager
+    def phase(self, name: str) -> Iterator[None]:
+        yield
+
+
+class _Control:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+
+    def acquire_public_api_mutation(self, *, duration_seconds: int) -> object:
+        self.events.append("acquire")
+        return lambda: self.events.append("release")
+
+    def golden_lifecycle_env(self) -> dict[str, str | None]:
+        self.events.append("read")
+        return {f"api:{MODE_ENV}": None}
+
+    def set_golden_lifecycle_env(self, values: dict[str, str | None]) -> None:
+        self.events.append(f"write:{values.get(f'api:{MODE_ENV}')}")
+
+
+class ModeTest(unittest.TestCase):
+    def test_every_env_write_runs_under_the_mutation_lease(self) -> None:
+        events: list[str] = []
+        gate = GoldenLifecycle(_Fixture(), _Control(events))  # type: ignore[arg-type]
+        with gate.mode("enforce"):
+            gate.switch("off")
+        self.assertEqual(events, ["acquire", "read", "write:enforce", "write:off", "write:None", "release"])
+
+    def test_the_lease_is_released_when_the_block_fails(self) -> None:
+        events: list[str] = []
+        gate = GoldenLifecycle(_Fixture(), _Control(events))  # type: ignore[arg-type]
+        with self.assertRaises(RuntimeError):
+            with gate.mode("shadow"):
+                raise RuntimeError("body")
+        self.assertEqual(events[-2:], ["write:None", "release"])
 
 
 if __name__ == "__main__":

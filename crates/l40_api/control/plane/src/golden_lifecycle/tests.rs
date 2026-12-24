@@ -263,6 +263,261 @@ async fn shadow_logs_a_refusal_and_runs_the_operation_anyway() -> TestResult {
     Ok(())
 }
 
+async fn set_lifecycle(
+    pool: &PgPool,
+    id: SandboxId,
+    lifecycle: &str,
+) -> Result<(), ControllerError> {
+    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+        .bind(id)
+        .bind(lifecycle)
+        .execute(pool)
+        .await
+        .map(drop)
+        .map_err(|error| ControllerError::internal(error.to_string()))
+}
+
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT, future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} took over {WAIT:?}"))
+}
+
+/// A wake of `kind` held open by the gate until `release`, which then lands
+/// (`started`) or fails. Resolves once it's running under its lease.
+async fn open_wake(
+    gate: &Gate,
+    pool: &PgPool,
+    id: SandboxId,
+    kind: OperationKind,
+    lands: bool,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), ControllerError>>,
+) {
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let ran = Arc::new(AtomicBool::new(false));
+    let (gate, pool, flag) = (gate.clone(), pool.clone(), ran.clone());
+    let first = tokio::spawn(async move {
+        let db = Db::from(pool.clone());
+        let operation = async move {
+            held_open(flag, hold).await?;
+            if lands {
+                set_lifecycle(&pool, id, "started").await
+            } else {
+                Err(ControllerError::internal("the wake failed"))
+            }
+        };
+        gate.guard(&db, id, Some(kind), operation).await
+    });
+    within("the first wake opening", async {
+        while !ran.load(Ordering::SeqCst) {
+            assert!(!first.is_finished(), "the first wake ended before it ran");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    (release, first)
+}
+
+/// A gated wake of `kind` that records that it ran, spawned.
+fn joiner(
+    gate: &Gate,
+    db: &Db,
+    id: SandboxId,
+    kind: OperationKind,
+) -> (
+    Arc<AtomicBool>,
+    tokio::task::JoinHandle<Result<(), ControllerError>>,
+) {
+    let ran = Arc::new(AtomicBool::new(false));
+    let (gate, db, flag) = (gate.clone(), db.clone(), ran.clone());
+    let task = tokio::spawn(async move {
+        gate.guard(&db, id, Some(kind), async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await
+    });
+    (ran, task)
+}
+
+/// Waits until a wake on `id` is in [`super::join`], so the test knows it
+/// saw the open lease rather than arriving after it closed.
+async fn until_joining(id: SandboxId) {
+    within("the joiner reaching the lease", async {
+        while !super::JOINING.lock().expect("joining").contains(&id) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+/// Concurrent connects converge on one wake with every caller answered, as
+/// they do with the prototype off: a second wake of the same kind waits for
+/// the open one instead of failing with `409`, answers once it lands, and
+/// opens no epoch of its own. For each wake kind, from its origin.
+#[tokio::test]
+async fn a_wake_joins_the_same_wake_open_and_answers_when_it_lands() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let gate = gate(Mode::Enforce, Duration::from_secs(60));
+    for (kind, origin) in [
+        (OperationKind::Start, "stopped"),
+        (OperationKind::Resume, "paused"),
+        (OperationKind::Restore, "suspended"),
+    ] {
+        let id = insert_sandbox(&test_db.pool, origin).await?;
+        let (release, first) = open_wake(&gate, &test_db.pool, id, kind, true).await;
+        let (second_ran, second) = joiner(&gate, &db, id, kind);
+        until_joining(id).await;
+        assert!(!second.is_finished(), "{kind:?}: the second wake waits");
+        assert!(!second_ran.load(Ordering::SeqCst), "{kind:?}");
+
+        let _ = release.send(());
+        within("the first wake", first).await??;
+        within("the joiner", second).await??;
+        assert!(
+            second_ran.load(Ordering::SeqCst),
+            "{kind:?}: the joiner answered"
+        );
+        assert_eq!(
+            lease_row(&test_db.pool, id).await?,
+            (1, Some("completed".into()), None),
+            "{kind:?}: the joiner opened no epoch of its own"
+        );
+    }
+    Ok(())
+}
+
+/// A joined wake that fails leaves the sandbox where it was, so the joiner
+/// takes the lease at the next epoch and runs the wake itself.
+#[tokio::test]
+async fn a_joined_wake_that_fails_hands_the_lease_to_the_joiner() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "paused").await?;
+    let gate = gate(Mode::Enforce, Duration::from_secs(60));
+    let (release, first) = open_wake(&gate, &test_db.pool, id, OperationKind::Resume, false).await;
+    let (second_ran, second) = joiner(&gate, &db, id, OperationKind::Resume);
+    until_joining(id).await;
+    assert_eq!(lease_row(&test_db.pool, id).await?.0, 1);
+
+    let _ = release.send(());
+    assert!(within("the first wake", first).await?.is_err());
+    within("the joiner", second).await??;
+    assert!(second_ran.load(Ordering::SeqCst));
+    assert_eq!(
+        lease_row(&test_db.pool, id).await?,
+        (2, Some("completed".into()), None),
+        "the joiner ran under its own lease"
+    );
+    Ok(())
+}
+
+/// A joiner never runs past a newer operation: if the joined wake lands and
+/// another operation opens before the joiner looks again, the joiner goes
+/// back to the lease, which refuses it.
+#[tokio::test]
+async fn a_joiner_doesnt_run_past_a_newer_operation() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "paused").await?;
+    assert!(matches!(
+        lease::acquire(
+            &db,
+            id,
+            OperationKind::Resume,
+            "other",
+            None,
+            Duration::from_secs(60)
+        )
+        .await?,
+        Acquired::Opened { .. }
+    ));
+    let gate = gate(Mode::Enforce, Duration::from_secs(60));
+    let (ran, joining) = joiner(&gate, &db, id, OperationKind::Resume);
+    until_joining(id).await;
+
+    // The resume lands and a stop opens in one commit, so the joiner can't
+    // see the gap between them.
+    let mut tx = test_db.pool.begin().await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = 'stop', op_owner = 'other',
+                op_origin = 'started', op_opened_at = now(),
+                op_deadline = now() + interval '60 seconds',
+                updated_at = now()
+          WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let refused = within("the joiner", joining)
+        .await?
+        .expect_err("the joiner is refused");
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(!ran.load(Ordering::SeqCst), "the joiner never ran");
+    Ok(())
+}
+
+/// The join is bounded by the operation deadline: a wake still open past it
+/// refuses the joiner with `409`, as before. Other kinds never join, so
+/// they're refused without waiting.
+#[tokio::test]
+async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "paused").await?;
+    let deadline = Duration::from_secs(3);
+    let gate = gate(Mode::Enforce, deadline);
+    let (release, first) = open_wake(&gate, &test_db.pool, id, OperationKind::Resume, true).await;
+
+    let started = tokio::time::Instant::now();
+    let refused = gate
+        .guard(&db, id, Some(OperationKind::Stop), async { Ok(()) })
+        .await
+        .expect_err("a stop doesn't join a resume");
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(started.elapsed() < deadline / 2, "refused without waiting");
+    assert!(!super::JOINING.lock().expect("joining").contains(&id));
+
+    let started = tokio::time::Instant::now();
+    let refused = gate
+        .guard(&db, id, Some(OperationKind::Resume), async { Ok(()) })
+        .await
+        .expect_err("the join gives up");
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let waited = started.elapsed();
+    assert!(
+        waited >= deadline - Duration::from_millis(300),
+        "waited {waited:?}"
+    );
+    assert!(waited < deadline * 2, "waited {waited:?}");
+
+    let _ = release.send(());
+    within("the first wake", first).await??;
+    Ok(())
+}
+
 /// The stale-writer case end to end: the API's suspend outlives its
 /// deadline, the reconciler takes it over and rolls it back, and the API's
 /// late completion carries the superseded epoch and is rejected.

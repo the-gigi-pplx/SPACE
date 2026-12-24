@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import contextlib
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
@@ -38,6 +38,9 @@ SETTLED_OUTCOMES = frozenset({"completed", "failed", "converged", "rolled_back"}
 REPAIRED_OUTCOMES = frozenset({"converged", "rolled_back"})
 # The owner `hold()` writes, so a scenario can tell its hold from a real one.
 HOLD_OWNER = "space-smoke-hold"
+# The public-API mutation Lease a mode switch holds; a scenario that waits out
+# an operation deadline under it runs well inside an hour.
+MUTATION_LEASE_SECONDS = 3600
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,8 @@ class LeaseCensus:
 
 
 class GoldenLifecycleControl(Protocol):
+    def acquire_public_api_mutation(self, *, duration_seconds: int) -> Callable[[], None]: ...
+
     def golden_lifecycle_env(self) -> dict[str, str | None]: ...
 
     def set_golden_lifecycle_env(self, values: Mapping[str, str | None]) -> None: ...
@@ -103,19 +108,30 @@ class GoldenLifecycle:
 
     @contextlib.contextmanager
     def mode(self, mode: str, *, deadline_seconds: int = 60, reconcile_seconds: int = 5) -> Iterator[GoldenLifecycle]:
-        """Run the block with the gate in `mode`, then put the standing literals back."""
+        """Run the block with the gate in `mode`, then put the standing literals back.
 
-        standing = self._control.golden_lifecycle_env()
-        self._fixture.record("golden_lifecycle_env_before", dict(standing))
-        self.deadline_seconds = deadline_seconds
-        self.reconcile_seconds = reconcile_seconds
+        The block runs under the public-API mutation Lease, which the
+        harness requires for every Deployment env write (the switch, any
+        `switch()` inside the block, and the restore), and which keeps a
+        concurrent run from rolling the same Deployments. It's released only
+        after the restore.
+        """
+
+        release = self._control.acquire_public_api_mutation(duration_seconds=MUTATION_LEASE_SECONDS)
         try:
-            with self._fixture.phase(f"golden lifecycle: {mode}"):
-                self.switch(mode)
-            yield self
+            standing = self._control.golden_lifecycle_env()
+            self._fixture.record("golden_lifecycle_env_before", dict(standing))
+            self.deadline_seconds = deadline_seconds
+            self.reconcile_seconds = reconcile_seconds
+            try:
+                with self._fixture.phase(f"golden lifecycle: {mode}"):
+                    self.switch(mode)
+                yield self
+            finally:
+                with self._fixture.phase("golden lifecycle: restore the standing env"):
+                    self._control.set_golden_lifecycle_env(standing)
         finally:
-            with self._fixture.phase("golden lifecycle: restore the standing env"):
-                self._control.set_golden_lifecycle_env(standing)
+            release()
 
     def switch(self, mode: str) -> None:
         """Move both Deployments to `mode` and wait for the rollouts."""
