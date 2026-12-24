@@ -259,8 +259,9 @@ pub async fn compare_and_set_document(
         .and_then(DocumentVersion::new))
 }
 
-/// Delete the documents of `sandbox_ids`, for a follower pruning documents
-/// whose sandbox row is gone. Returns how many it deleted.
+/// Delete the documents of `sandbox_ids` that this code can read, for a
+/// follower pruning documents whose sandbox row is gone. A newer schema is
+/// held. Returns how many it deleted.
 ///
 /// # Errors
 ///
@@ -270,10 +271,14 @@ pub async fn delete_documents(
     sandbox_ids: &[SandboxId],
 ) -> Result<u64, DocumentStoreError> {
     let ids: Vec<Uuid> = sandbox_ids.iter().map(|id| id.as_uuid()).collect();
+    // A schema this code can't read is held, as everywhere else: a newer
+    // follower may still need it during a mixed-version rollout.
     Ok(sqlx::query(sql!(
-        "DELETE FROM sandbox_documents WHERE sandbox_id = ANY($1)"
+        "DELETE FROM sandbox_documents
+         WHERE sandbox_id = ANY($1) AND doc -> 'schema' <= to_jsonb($2::integer)"
     ))
     .bind(ids)
+    .bind(i32::try_from(SandboxDocument::SCHEMA).unwrap_or(i32::MAX))
     .execute(executor.into_sqlx())
     .await
     .map_err(DbError::from)?

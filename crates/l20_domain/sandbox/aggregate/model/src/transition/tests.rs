@@ -346,18 +346,47 @@ fn an_observation_with_an_older_timestamp_still_mirrors() {
 }
 
 #[test]
-fn an_older_timestamp_on_an_unchanged_lifecycle_is_no_reentry() {
+fn an_earlier_timestamp_on_an_unchanged_transient_lifecycle_is_reentry() {
+    // Left and re-entered checkpointing between polls, the second time in a
+    // transaction that started before the first one's.
     let later = t0() + Duration::from_secs(5);
-    let started = Versioned {
+    let checkpointing = Versioned {
         version: DocumentVersion::FIRST.next(),
-        document: SandboxDocument::observed(live(L::Started), None, later),
+        document: SandboxDocument::observed(live(L::Checkpointing), None, later),
     };
     let earlier = Command::Observe {
-        lifecycle: live(L::Started),
+        lifecycle: live(L::Checkpointing),
         node: None,
         changed_at: t0(),
     };
-    assert_eq!(apply(&started, &earlier, later), Ok(Outcome::Unchanged));
+    let Ok(Outcome::Write { document, .. }) = apply(&checkpointing, &earlier, later) else {
+        panic!("a different stamp on a transient lifecycle is a new operation");
+    };
+    let op = document.operation.expect("open");
+    assert_eq!(op.epoch, checkpointing.version.next());
+    assert_eq!(document.lifecycle_changed_at, t0());
+}
+
+#[test]
+fn an_unchanged_document_rewritten_outside_the_transitions_fences_its_operation() {
+    let stopped = Versioned {
+        version: DocumentVersion::FIRST,
+        document: SandboxDocument::observed(live(L::Stopped), None, t0()),
+    };
+    let starting = step(&stopped, &begin(OperationKind::Start));
+    let epoch = starting.document.operation.as_ref().expect("open").epoch;
+    // A raw compare-and-set wrote the same document at the next version.
+    let rewritten = Versioned {
+        version: starting.version.next(),
+        document: starting.document.clone(),
+    };
+    assert_eq!(
+        apply(&rewritten, &Command::Fail { epoch }, t0()),
+        Err(Refusal::StaleEpoch {
+            named: epoch,
+            open: Some(epoch),
+        })
+    );
 }
 
 #[test]

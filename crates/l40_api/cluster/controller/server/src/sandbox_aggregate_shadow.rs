@@ -280,6 +280,9 @@ enum Attempt {
     Done(SandboxDocument, StoredLifecycle),
     /// Lost the compare-and-set to another writer.
     Lost,
+    /// The row vanished or stopped parsing after the page read; there's
+    /// nothing to compare or classify.
+    Skipped,
 }
 
 /// Mirror `row` into its document. `stored` is the document as read with
@@ -334,6 +337,7 @@ pub(crate) async fn mirror(
     match done {
         Attempt::Done(document, lifecycle) => count(report, &document, lifecycle, now),
         Attempt::Lost => retry(store, row.id, now, report).await?,
+        Attempt::Skipped => {}
     }
     Ok(())
 }
@@ -350,17 +354,11 @@ async fn attempt(
     report.rereads += 1;
     let Some(row) = shadow_source_row(store.db(), id).await? else {
         // The row is gone; pruning removes the document.
-        return Ok(Attempt::Done(
-            current.document.clone(),
-            current.document.lifecycle,
-        ));
+        return Ok(Attempt::Skipped);
     };
     let Some((lifecycle, observe)) = observation(&row) else {
         report.unparsed += 1;
-        return Ok(Attempt::Done(
-            current.document.clone(),
-            current.document.lifecycle,
-        ));
+        return Ok(Attempt::Skipped);
     };
     match apply(&current, &observe, now) {
         Ok(Outcome::Unchanged) => {
@@ -402,10 +400,13 @@ async fn retry(
         let Some(current) = store.load(id).await? else {
             return Ok(());
         };
-        if let Attempt::Done(document, lifecycle) = attempt(store, id, current, now, report).await?
-        {
-            count(report, &document, lifecycle, now);
-            return Ok(());
+        match attempt(store, id, current, now, report).await? {
+            Attempt::Done(document, lifecycle) => {
+                count(report, &document, lifecycle, now);
+                return Ok(());
+            }
+            Attempt::Skipped => return Ok(()),
+            Attempt::Lost => {}
         }
     }
     tracing::warn!(sandbox_id = %id, retries = RETRIES, "shadow mirror gave up for this tick");

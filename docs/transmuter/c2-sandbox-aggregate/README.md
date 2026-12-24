@@ -35,7 +35,7 @@ by compare-and-set on its version. Three ideas fall out of that one rule:
 | Postgres store | `crates/l30_storage/sandbox/aggregate/store` | `PgDocumentStore` over `sandbox_documents (sandbox_id, version, doc jsonb, updated_at)`. Every write is `UPDATE ... SET version = version + 1 WHERE sandbox_id = $1 AND version = $2`. Includes the `race` example. |
 | Migration | `db/postgres/20261224014509_sandbox_documents.*.sql` | Additive table. No foreign key to `sandboxes`, on purpose: the key check would take `FOR KEY SHARE` on the parent row and could delay a legacy `SELECT ... FOR UPDATE`. |
 | Read verb | `pplx-space-sandbox-store`, `aggregate_shadow_source` | Pages `sandboxes` by id, returning id, stored lifecycle, active node and `lifecycle_changed_at`. |
-| Shadow follower | `pplx-space-cluster-controller-server`, `sandbox_aggregate_shadow` | Behind `SPACE_SANDBOX_AGGREGATE_SHADOW_ENABLED` (default off), leader only. Each tick mirrors every row into its document through `Command::Observe` and the compare-and-set path, sorts every lifecycle change a legacy writer made by whether the aggregate's operations explain it (direct, skipped transient, repair, missed settled state, illegal), and logs a golden/converging/problem census. It prunes documents whose `sandboxes` row is gone, a bounded page per tick, and stops between rows when the controller shuts down. |
+| Shadow follower | `pplx-space-cluster-controller-server`, `sandbox_aggregate_shadow` | Behind `SPACE_SANDBOX_AGGREGATE_SHADOW_ENABLED` (default off), leader only. Each tick mirrors every row into its document through `Command::Observe` and the compare-and-set path, sorts every lifecycle change a legacy writer made by whether the aggregate's operations explain it (direct, skipped transient, repair, missed settled state, illegal), and logs a golden/converging/problem census. It prunes documents whose `sandboxes` row is gone (never a schema it can't read), a bounded page per tick, and stops between rows when the controller shuts down. |
 
 ### Commands
 
@@ -45,12 +45,16 @@ by compare-and-set on its version. Three ideas fall out of that one rule:
   lifecycle. The write's version becomes the operation's epoch. Delete
   supersedes an open operation; any other kind is refused while one is open.
 - `Complete { epoch, node }` and `Fail { epoch }` close the operation opened
-  at `epoch`. Any other epoch is refused as stale.
+  at `epoch`. They're refused as stale unless `epoch` is both the open
+  operation's epoch and the version read, so any write since the opening,
+  even a raw rewrite of the same document, fences them.
 - `Observe { lifecycle, node, changed_at }` mirrors what a legacy writer
   stored. It's how shadow mode follows today's tables without changing them.
-  Re-entering the same transient lifecycle with a newer `changed_at` (the
-  row's `lifecycle_changed_at`, kept at Postgres's microsecond precision) opens a new
-  mirrored operation with a fresh deadline. An observation that keeps a
+  Re-entering the same transient lifecycle with a different `changed_at`
+  (the row's `lifecycle_changed_at`, kept at Postgres's microsecond
+  precision) opens a new mirrored operation with a fresh deadline. The
+  stamp can move backward, because the legacy trigger stamps the
+  transaction's start. An observation that keeps a
   shadow operation open but changes anything else (such as its node)
   re-stamps the operation's epoch with the new version.
 
@@ -131,9 +135,9 @@ on the cluster controller (and optionally
 
 ### Stage 1: code and tests
 
-59 tests, all passing:
+61 tests, all passing:
 
-- Domain model, 41: transition rules per command; exhaustive exploration of
+- Domain model, 42: transition rules per command; exhaustive exploration of
   every document reachable from a create within 8 writes, checking that an
   operation is open exactly while the lifecycle is transient, that only the
   open epoch completes or fails, and that observations converge to what they
@@ -144,27 +148,30 @@ on the cluster controller (and optionally
   re-stamping the open epoch so the old epoch is stale; custom deadlines
   stored at document precision; a re-entry a microsecond later opening a new
   operation; edges through an unseen settled state or a repair labeled
-  missed, not illegal; observations refused by `drive`.
+  missed, not illegal; observations refused by `drive`; an earlier stamp on
+  an unchanged transient lifecycle treated as re-entry; an operation fenced
+  by a raw rewrite of its document.
 - Postgres store, 7: round trip and create-once, stale writer rejected with
   the current version, 12 concurrent compare-and-sets with exactly one
   commit, 8 concurrent actors with exactly one winner, a superseded operation
-  that can't complete, a newer schema held rather than overwritten, and id
-  paging plus delete for pruning.
+  that can't complete, a newer schema held rather than overwritten or
+  pruned, and id paging plus delete for pruning.
 - Sandbox store read verb, 2: paging in id order, and re-reading one row
   plus reporting which ids still exist.
-- Shadow follower, 9: off unless flagged; a tick that mirrors rows,
+- Shadow follower, 10: off unless flagged; a tick that mirrors rows,
   classifies them and labels later legacy edges (a skipped transient, a
   direct completion, an illegal resurrection of a tombstone); two concurrent
   followers that write each change exactly once; a stale row read that
   isn't applied over a newer mirror; a stale node read that doesn't restore
   the old node; a change stamped earlier than the mirror that's still
-  followed; re-entry restarting the deadline; documents of removed rows
-  pruned; a cancelled tick writing nothing.
+  followed; a row removed after its page read left out of the census;
+  re-entry restarting the deadline; documents of removed rows pruned; a
+  cancelled tick writing nothing.
 
 The workspace's `cargo fmt`, `cargo clippy -D warnings` and archcheck pass on
 the changed packages.
 
-Two `codex review` passes against the base shaped the follower:
+Four `codex review` passes against the base shaped the follower:
 
 - The first pass found two P1 and five P2 issues: stale observations from a
   concurrent follower could regress a document; a node-only observation
@@ -182,6 +189,12 @@ Two `codex review` passes against the base shaped the follower:
   timestamps hid a legacy delete claim re-stamped a microsecond later; and
   reachability ignored repairs. `drive` now refuses observations, documents
   keep microseconds, and repairs count toward `missed`.
+- The fourth pass found three P2 issues and one P3: a raw compare-and-set of
+  an unchanged document didn't fence the open operation; re-entry stamped
+  earlier than the mirror wasn't detected; pruning could delete a newer
+  schema; and a row that vanished mid-tick was still counted. Completions
+  now check the version read, re-entry compares stamps for inequality,
+  pruning holds unknown schemas, and vanished rows are skipped.
 
 ### Stage 2: on the KinD stack
 

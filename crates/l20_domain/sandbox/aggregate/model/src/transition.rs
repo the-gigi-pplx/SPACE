@@ -167,7 +167,7 @@ pub fn apply(
             deadline,
         } => begin(doc, kind, actor, deadline, next_epoch, now),
         Command::Complete { epoch, node } => {
-            let op = open_at(doc, epoch)?;
+            let op = open_at(current, epoch)?;
             let node = match op.kind.node_after() {
                 NodeAfter::Placed => node.or(doc.node),
                 NodeAfter::Kept => doc.node,
@@ -182,7 +182,7 @@ pub fn apply(
             }))
         }
         Command::Fail { epoch } => {
-            open_at(doc, epoch)?;
+            open_at(current, epoch)?;
             Ok(write(SandboxDocument {
                 lifecycle: StoredLifecycle::Live(SandboxLifecycle::Failed),
                 operation: None,
@@ -241,10 +241,15 @@ fn begin(
     }))
 }
 
-/// The open operation, when `epoch` names it.
-fn open_at(doc: &SandboxDocument, epoch: DocumentVersion) -> Result<&OpenOperation, Refusal> {
-    match &doc.operation {
-        Some(op) if op.epoch == epoch => Ok(op),
+/// The open operation, when `epoch` names it and nothing has written the
+/// document since: the named epoch must be both the open operation's and
+/// the version read. Every transition that keeps an operation open re-stamps
+/// its epoch, so the two agree unless a write bypassed the transitions (a
+/// raw compare-and-set of an unchanged document, say), and that write
+/// fences the operation too.
+fn open_at(current: &Versioned, epoch: DocumentVersion) -> Result<&OpenOperation, Refusal> {
+    match &current.document.operation {
+        Some(op) if op.epoch == epoch && current.version == epoch => Ok(op),
         open => Err(Refusal::StaleEpoch {
             named: epoch,
             open: open.as_ref().map(|op| op.epoch),
@@ -257,9 +262,9 @@ fn open_at(doc: &SandboxDocument, epoch: DocumentVersion) -> Result<&OpenOperati
 /// the freshest source (see the shadow follower). The source's lifecycle
 /// timestamp isn't a revision (the legacy trigger stamps the transaction's
 /// start, and node-only changes don't touch it), so it's used only to spot
-/// re-entry: a newer timestamp on an unchanged lifecycle means the sandbox
-/// left and re-entered it between observations, so its operation, if any,
-/// is a new one.
+/// re-entry: a different timestamp, earlier or later, on an unchanged
+/// lifecycle means the sandbox left and re-entered it between
+/// observations, so its operation, if any, is a new one.
 fn observe(
     doc: &SandboxDocument,
     lifecycle: StoredLifecycle,
@@ -269,7 +274,7 @@ fn observe(
 ) -> Result<Outcome, Refusal> {
     let changed_at = to_document_precision(changed_at);
     let moved = doc.lifecycle != lifecycle;
-    let reentered = !moved && changed_at > doc.lifecycle_changed_at;
+    let reentered = !moved && changed_at != doc.lifecycle_changed_at;
     if !moved && !reentered && doc.node == node {
         return Ok(Outcome::Unchanged);
     }
@@ -287,11 +292,7 @@ fn observe(
             lifecycle,
             node,
             operation: shadow_operation(lifecycle, kept, epoch, changed_at),
-            lifecycle_changed_at: if moved || reentered {
-                changed_at
-            } else {
-                doc.lifecycle_changed_at
-            },
+            lifecycle_changed_at: changed_at,
             ..doc.clone()
         },
         edge,

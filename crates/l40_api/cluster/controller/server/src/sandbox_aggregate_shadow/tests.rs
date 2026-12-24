@@ -232,6 +232,25 @@ async fn a_stale_node_read_does_not_restore_the_old_node() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_row_removed_after_its_page_read_is_not_counted() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    let mut stale = shadow_source_row(pool, id).await?.expect("the row");
+    stale.active_node_id = Some(NodeId::new());
+    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+        .bind(id.as_uuid())
+        .execute(pool)
+        .await?;
+    let (report, _) = mirror_stale(&store, &stale).await?;
+    assert_eq!((report.rereads, report.mirrored), (1, 0), "{report:?}");
+    assert!(report.census.is_empty(), "{report:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_change_stamped_earlier_than_the_mirror_is_still_followed() -> TestResult {
     let db = pg_test_db_with_max_connections(2).await?;
     let pool = &db.pool;

@@ -298,8 +298,9 @@ async fn a_newer_schema_is_held_not_guessed_at() -> TestResult {
     // The version still reads, so a newer writer's row is never overwritten
     // by mistake: a compare-and-set needs the version and a document.
     assert_eq!(document_version(&db, id).await?, DocumentVersion::new(3));
-    assert_eq!(delete_documents(&db, &[id]).await?, 1);
-    assert_eq!(document_version(&db, id).await?, None);
+    // Pruning holds it too.
+    assert_eq!(delete_documents(&db, &[id]).await?, 0);
+    assert_eq!(document_version(&db, id).await?, DocumentVersion::new(3));
     Ok(())
 }
 
