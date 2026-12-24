@@ -2215,12 +2215,22 @@ async fn apply_suspended_k8s_finalization(
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let projected =
+    // Enforce mode settles each finalized sandbox's document in this
+    // transaction, so a report that lands before the controller's own
+    // finalize doesn't leave the document to the shadow follower.
+    let projected = if pplx_space_sandbox_store::aggregate_enforce::enforced() {
+        pplx_space_sandbox_store::suspend::finalize_observed_enforced(&mut *conn, candidates)
+            .await
+            .map_err(|err| {
+                Status::internal(format!("finalize suspended sandbox lifecycle: {err}"))
+            })?
+    } else {
         pplx_space_sandbox_store::ingest::finalize_suspended_with_captures(&mut *conn, candidates)
             .await
             .map_err(|err| {
                 Status::internal(format!("finalize suspended sandbox lifecycle: {err}"))
-            })?;
+            })?
+    };
 
     // A committed suspend finalization means the claimed pod was already torn
     // down, so the finalized sandbox's warm-pool slot row (if any) is only a

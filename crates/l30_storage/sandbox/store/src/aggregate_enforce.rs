@@ -301,6 +301,21 @@ pub async fn plan_with(
     })
 }
 
+/// Clear the transaction's enforce mark, so its later lifecycle writes are
+/// legacy writes the trigger fences again.
+///
+/// # Errors
+///
+/// The database's error.
+pub async fn unmark(tx: &mut Tx<'_>) -> Result<(), EnforceError> {
+    sqlx::query(sql!("SELECT set_config($1, '', TRUE)"))
+        .bind(WRITER_SETTING)
+        .execute(Executor::into_sqlx(&mut *tx))
+        .await
+        .map_err(DbError::from)?;
+    Ok(())
+}
+
 /// Write `sandboxes.lifecycle` as the plan decided, with no other column or
 /// precondition: the projection for a step whose only row change is the
 /// lifecycle. Returns whether the row was there.

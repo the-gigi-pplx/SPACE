@@ -19,10 +19,14 @@ use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle}
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 
 use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
-use pplx_space_sandbox_aggregate_model::{Actor, Command, OperationKind};
+use pplx_space_sandbox_aggregate_model::{
+    Actor, Command, OperationKind, StoredLifecycle, Versioned,
+};
+use pplx_space_sandbox_aggregate_store::DocumentStoreError;
 use pplx_space_sql_locator::sql;
 
 use crate::aggregate_enforce::{self, EnforceError, Plan};
+use crate::ingest::{SuspendedCaptureFinalizationCandidate, finalize_suspended_with_captures};
 
 /// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends,
 /// while it is `suspending` or `suspended` with `artifact_id` of
@@ -329,4 +333,100 @@ pub async fn finalize_enforced(
         .await?;
     aggregate_enforce::commit(tx, plan).await?;
     Ok(())
+}
+
+/// How many times [`finalize_observed_enforced`] re-plans a sandbox whose
+/// document moved between its plan and its commit.
+const OBSERVED_COMMIT_ATTEMPTS: usize = 3;
+
+/// The command an observed suspend decides on the document, as caught up
+/// to the row: settle the open unowned Suspend operation (the one an
+/// enforced claim opened), or else mirror the node's report as `suspended`,
+/// which closes whatever else is open, as the shadow follower would.
+fn observed_suspend(current: &Versioned) -> Command {
+    match &current.document.operation {
+        Some(op) if op.kind == OperationKind::Suspend && op.owner.is_none() => Command::Settle {
+            kind: OperationKind::Suspend,
+            owner: None,
+            node: None,
+        },
+        _ => Command::Observe {
+            lifecycle: StoredLifecycle::Live(SandboxLifecycle::Suspended),
+            node: None,
+            changed_at: current.document.lifecycle_changed_at,
+        },
+    }
+}
+
+/// **Observed projection**, enforce mode: the internal API's
+/// [`crate::ingest::finalize_suspended_with_captures`] as the projection of
+/// one plan per candidate, then each finalized row's document writes, so the
+/// document settles in the ingest's transaction instead of the trigger
+/// fencing it and the shadow follower settling it later. A node report that
+/// lands before the controller's own finalize then leaves the controller's
+/// settle nothing to write.
+///
+/// Every candidate is planned before the statement, under the caller's row
+/// locks. When any candidate's document refuses or doesn't decode (a newer
+/// schema), or its row's lifecycle doesn't parse, the whole batch falls back
+/// to the legacy write, which the trigger fences. Clears the
+/// transaction's enforce mark before returning, so the caller's later
+/// writes in the same transaction stay legacy writes the trigger fences.
+///
+/// # Errors
+///
+/// [`EnforceError::Raced`] when a document kept moving after
+/// [`OBSERVED_COMMIT_ATTEMPTS`] plans, and the database's or the document's
+/// errors.
+pub async fn finalize_observed_enforced(
+    tx: &mut Tx<'_>,
+    candidates: &[SuspendedCaptureFinalizationCandidate],
+) -> Result<Vec<(SandboxId, bool)>, EnforceError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut plans = Vec::with_capacity(candidates.len());
+    let mut refused = false;
+    for candidate in candidates {
+        match aggregate_enforce::plan_with(tx, candidate.sandbox_id, observed_suspend).await {
+            Ok(plan) => plans.push(plan),
+            Err(
+                EnforceError::Refused(_)
+                | EnforceError::Unreadable { .. }
+                | EnforceError::Document(DocumentStoreError::Decode { .. }),
+            ) => {
+                refused = true;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if refused {
+        aggregate_enforce::unmark(tx).await?;
+        return Ok(finalize_suspended_with_captures(&mut *tx, candidates).await?);
+    }
+    let finalized = finalize_suspended_with_captures(&mut *tx, candidates).await?;
+    for plan in plans {
+        let sandbox_id = plan.sandbox_id();
+        if !finalized.iter().any(|(id, _)| *id == sandbox_id) {
+            continue;
+        }
+        let mut attempt = plan;
+        let mut attempts = 1;
+        loop {
+            match aggregate_enforce::commit(tx, attempt).await {
+                Err(EnforceError::Raced(_)) if attempts < OBSERVED_COMMIT_ATTEMPTS => {
+                    attempts += 1;
+                    attempt =
+                        aggregate_enforce::plan_with(tx, sandbox_id, observed_suspend).await?;
+                }
+                committed => {
+                    committed?;
+                    break;
+                }
+            }
+        }
+    }
+    aggregate_enforce::unmark(tx).await?;
+    Ok(finalized)
 }

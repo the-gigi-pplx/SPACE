@@ -7,9 +7,9 @@ use pplx_space_db_test_fixtures::{
 };
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_k8s_ids::PodUid;
-use pplx_space_postgres_pool::Db;
+use pplx_space_postgres_pool::{Db, Executor};
 use pplx_space_sandbox_aggregate_model::{
-    Command, OperationKind, Refusal, SandboxDocument, StoredLifecycle, Versioned,
+    Command, DocumentVersion, OperationKind, Refusal, SandboxDocument, StoredLifecycle, Versioned,
 };
 use pplx_space_sandbox_aggregate_store::feed::{drain_lifecycle_changes, heartbeat_feed_consumer};
 use pplx_space_sandbox_aggregate_store::{document_by_id, insert_document};
@@ -21,7 +21,8 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{EnforceError, commit, plan, project_lifecycle};
+use super::{EnforceError, WRITER_SETTING, commit, plan, project_lifecycle};
+use crate::ingest::{SuspendedCaptureFinalizationCandidate, finalize_suspended_with_captures};
 use crate::{SandboxCreate, SandboxMetadata, insert_unplaced, restore_lease, suspend};
 
 async fn test_db() -> TestResult<Option<TestDb>> {
@@ -531,5 +532,144 @@ async fn a_legacy_write_keeps_a_newer_schema_s_fields() -> TestResult {
     .await?;
     assert_eq!(version, 5, "the fence still bumps the version");
     assert_eq!(doc.0, newer, "and leaves a newer release's document alone");
+    Ok(())
+}
+
+/// The internal API's node-state ingest of a suspended report: lock the
+/// candidate row as its selection does, then finalize it, enforced or not.
+async fn ingest_suspended(handle: &Db, id: SandboxId, enforce: bool) -> TestResult<bool> {
+    let mut tx = handle.begin().await?;
+    sqlx::query(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(id.as_uuid())
+        .execute(Executor::into_sqlx(&mut tx))
+        .await?;
+    let candidates = [SuspendedCaptureFinalizationCandidate {
+        sandbox_id: id,
+        clear_marker: false,
+        published_artifact: None,
+        published_execution_identity: None,
+        captured_artifact: None,
+    }];
+    let finalized = if enforce {
+        let finalized = suspend::finalize_observed_enforced(&mut tx, &candidates).await?;
+        let mark: String = sqlx::query_scalar(sql!("SELECT current_setting($1, TRUE)"))
+            .bind(WRITER_SETTING)
+            .fetch_one(Executor::into_sqlx(&mut tx))
+            .await?;
+        assert_eq!(mark, "", "the ingest left its transaction marked enforced");
+        finalized
+    } else {
+        finalize_suspended_with_captures(&mut tx, &candidates).await?
+    };
+    tx.commit().await?;
+    Ok(finalized.iter().any(|(finalized, _)| *finalized == id))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ingest_finalize_before_the_controller_s_settles_the_document() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    let pod_uid = pod();
+    running_execution(pool, id, &pod_uid).await?;
+    assert!(suspend::claim_enforced(&handle, id, generation(), &pod_uid).await?);
+    let claimed = document(pool, id).await?;
+
+    // The node reports the sandbox suspended before the controller
+    // finalizes its own claim.
+    assert!(ingest_suspended(&handle, id, true).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "suspended");
+    let settled = document(pool, id).await?;
+    assert_eq!(settled.document.lifecycle, live(L::Suspended));
+    assert_eq!(settled.document.operation, None);
+    assert_eq!(
+        settled.version,
+        claimed.version.next(),
+        "one settle, no fence"
+    );
+
+    // The controller's finalize then finds it done.
+    let mut tx = handle.begin().await?;
+    let late = suspend::settle_plan(&mut tx, id).await?;
+    assert!(!late.writes(), "the controller's settle had work left");
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_ingest_finalize_leaves_the_document_to_the_follower() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    let pod_uid = pod();
+    running_execution(pool, id, &pod_uid).await?;
+    assert!(suspend::claim_enforced(&handle, id, generation(), &pod_uid).await?);
+    let claimed = document(pool, id).await?;
+
+    assert!(ingest_suspended(&handle, id, false).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "suspended");
+    let fenced = document(pool, id).await?;
+    assert_eq!(fenced.version, claimed.version.next(), "the trigger fences");
+    assert_eq!(fenced.document.lifecycle, live(L::Suspending));
+
+    let mut tx = handle.begin().await?;
+    let late = suspend::settle_plan(&mut tx, id).await?;
+    assert!(late.writes(), "only a catch-up settles the document");
+    assert!(!late.decided());
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ingest_finalize_without_an_open_suspend_mirrors_the_report() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    // A legacy quarantine, before the sandbox had a document.
+    let id = create(pool, "quarantined").await?;
+
+    assert!(ingest_suspended(&handle, id, true).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "suspended");
+    let mirrored = document(pool, id).await?;
+    assert_eq!(mirrored.document.lifecycle, live(L::Suspended));
+    assert_eq!(mirrored.document.operation, None);
+    assert_eq!(mirrored.version, DocumentVersion::FIRST.next());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ingest_finalize_of_a_newer_schema_falls_back_to_the_legacy_write() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "suspending").await?;
+    let newer = serde_json::json!({ "schema": 2, "lifecycle": "suspending" });
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_documents (sandbox_id, version, doc) VALUES ($1, 4, $2)"
+    ))
+    .bind(id.as_uuid())
+    .bind(sqlx::types::Json(&newer))
+    .execute(pool)
+    .await?;
+
+    assert!(ingest_suspended(&handle, id, true).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "suspended");
+    let version: i64 = sqlx::query_scalar(sql!(
+        "SELECT version FROM sandbox_documents WHERE sandbox_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(version, 5, "the legacy write is fenced");
     Ok(())
 }
