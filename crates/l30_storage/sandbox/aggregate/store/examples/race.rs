@@ -7,7 +7,9 @@
 //! Creates a synthetic document (no `sandboxes` row; `sandbox_documents` has
 //! no foreign key), so run it against a database no shadow follower runs
 //! against: the follower prunes documents without a row. A scratch database
-//! with only the `sandbox_documents` migration applied is enough. It races
+//! with the baseline and `sandbox_documents` migrations applied is enough
+//! (the insert takes a share lock on the `sandboxes` row, when there is
+//! one). It races
 //! ACTORS writers (default 16) that each try to open
 //! a suspend or stop operation, then has a completer that read the winner's
 //! epoch finish after a delete superseded it. Prints one line per step and

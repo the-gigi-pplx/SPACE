@@ -193,7 +193,11 @@ async fn concurrent_followers_mirror_each_change_once() -> TestResult {
         // Version 1 is the create. The legacy write's fence (the
         // `sandboxes_aggregate_change` trigger) bumps it once, and the
         // followers mirror it once.
-        assert_eq!(doc.version.get(), 3, "one fence and one mirror write per change");
+        assert_eq!(
+            doc.version.get(),
+            3,
+            "one fence and one mirror write per change"
+        );
         assert_eq!(doc.document.lifecycle, StoredLifecycle::Live(L::Suspending));
     }
     Ok(())
@@ -370,6 +374,11 @@ async fn a_cancelled_tick_writes_nothing() -> TestResult {
     assert!(report.cancelled);
     assert_eq!((report.rows, report.created), (0, 0));
     assert_eq!(store.load(id).await?, None);
+    let heartbeats: i64 =
+        sqlx::query_scalar(sql!("SELECT count(*) FROM sandbox_lifecycle_feed_consumer"))
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(heartbeats, 0, "a former leader turned the feed on");
     Ok(())
 }
 

@@ -984,3 +984,36 @@ fn a_delete_supersedes_a_claimed_lease() {
         })
     ));
 }
+
+#[test]
+fn an_owned_operation_settles_and_reverts_only_for_its_owner() {
+    let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let claimed = step(&settled_in(L::Suspended), &claim(OperationKind::Restore, a));
+    for owner in [None, Some(b)] {
+        let settle = Command::Settle {
+            kind: OperationKind::Restore,
+            owner,
+            node: None,
+        };
+        assert!(
+            matches!(apply(&claimed, &settle, t0()), Err(Refusal::NotHeld { .. })),
+            "settle by {owner:?}"
+        );
+        let revert = Command::Revert {
+            kind: OperationKind::Restore,
+            owner,
+        };
+        assert!(
+            matches!(apply(&claimed, &revert, t0()), Err(Refusal::NotHeld { .. })),
+            "revert by {owner:?}"
+        );
+    }
+    let reverted = step(
+        &claimed,
+        &Command::Revert {
+            kind: OperationKind::Restore,
+            owner: Some(a),
+        },
+    );
+    assert_eq!(reverted.document.lifecycle, live(L::Suspended));
+}

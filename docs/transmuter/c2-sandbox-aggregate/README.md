@@ -122,8 +122,8 @@ cargo nextest run \
 
 The race example, against a database no shadow follower runs against (the
 follower prunes documents that have no `sandboxes` row, and the example's
-document has none); a scratch database with only the `sandbox_documents`
-migration applied is enough:
+document has none); a scratch database with the baseline and
+`sandbox_documents` migrations applied is enough:
 
 ```sh
 DATABASE_URL=postgres://... cargo run -p pplx-space-sandbox-aggregate-store --example race -- 16

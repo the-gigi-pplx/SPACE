@@ -60,6 +60,10 @@ const PAGE_SIZE: u32 = 500;
 const RETRIES: u32 = 3;
 /// Pages of feed changes a tick drains at most; the rest wait for the next.
 const FEED_PAGES: u32 = 20;
+/// How often the follower heartbeats the feed between ticks, well inside
+/// the trigger's five-minute expiry, so a tick longer than that (a long
+/// configured tick, or a first backfill) leaves no gap in the feed.
+const FEED_HEARTBEAT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
@@ -206,8 +210,15 @@ pub(crate) async fn run(config: Config, db: Db, shutdown_token: CancellationToke
     );
     let mut interval = tokio::time::interval(config.tick);
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut heartbeat = tokio::time::interval(FEED_HEARTBEAT);
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                if let Err(error) = heartbeat_feed_consumer(store.db()).await {
+                    tracing::warn!(error = %error, "sandbox aggregate feed heartbeat failed");
+                }
+            }
             _ = interval.tick() => {
                 let started = Instant::now();
                 match tick(&store, config.page_size, &shutdown_token, OffsetDateTime::now_utc).await {
@@ -240,11 +251,37 @@ pub(crate) async fn tick(
     cancel: &CancellationToken,
     now: impl Fn() -> OffsetDateTime,
 ) -> Result<TickReport, DocumentStoreError> {
+    let started = Instant::now();
     let mut report = TickReport::default();
-    drain_feed(store, page_size, &mut report).await?;
+    match scan(store, page_size, cancel, now, &mut report).await {
+        Ok(()) => Ok(report),
+        Err(error) => {
+            // The feed's changes were deleted as they drained, before the
+            // scan failed: report them, or they're gone.
+            if report.feed_changes > 0 {
+                report.log(started.elapsed());
+            }
+            Err(error)
+        }
+    }
+}
+
+async fn scan(
+    store: &PgDocumentStore,
+    page_size: u32,
+    cancel: &CancellationToken,
+    now: impl Fn() -> OffsetDateTime,
+    report: &mut TickReport,
+) -> Result<(), DocumentStoreError> {
+    drain_feed(store, page_size, cancel, report).await?;
     let mut after = None;
     let high_water = shadow_source_high_water(store.db()).await?;
     while let Some(upper) = high_water {
+        // Each page heartbeats the feed too, so a long scan keeps it on.
+        if stopped(cancel, report) {
+            return Ok(());
+        }
+        heartbeat_feed_consumer(store.db()).await?;
         let mut rows = shadow_source_page(store.db(), after, page_size).await?;
         let full = rows.len() >= usize::try_from(page_size).unwrap_or(usize::MAX);
         rows.retain(|row| row.id <= upper);
@@ -253,15 +290,15 @@ pub(crate) async fn tick(
         };
         let reached = last.id >= upper;
         after = Some(last.id);
-        if mirror_page(store, &rows, cancel, now(), &mut report).await? {
-            return Ok(report);
+        if mirror_page(store, &rows, cancel, now(), report).await? {
+            return Ok(());
         }
         if reached || !full {
             break;
         }
     }
-    prune(store, page_size, cancel, &mut report).await?;
-    Ok(report)
+    prune(store, page_size, cancel, report).await?;
+    Ok(())
 }
 
 /// Mirror one page of rows. Reads the page's documents, then which of
@@ -603,11 +640,19 @@ fn held<T>(
 async fn drain_feed(
     store: &PgDocumentStore,
     page_size: u32,
+    cancel: &CancellationToken,
     report: &mut TickReport,
 ) -> Result<(), DocumentStoreError> {
+    // A former leader neither keeps the feed on nor deletes from it.
+    if stopped(cancel, report) {
+        return Ok(());
+    }
     heartbeat_feed_consumer(store.db()).await?;
     let limit = i64::from(page_size);
     for _ in 0..FEED_PAGES {
+        if stopped(cancel, report) {
+            return Ok(());
+        }
         let changes = drain_lifecycle_changes(store.db(), limit).await?;
         let drained = changes.len();
         for change in changes {

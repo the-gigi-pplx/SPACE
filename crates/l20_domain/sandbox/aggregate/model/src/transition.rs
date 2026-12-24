@@ -58,7 +58,8 @@ pub enum Command {
         deadline: Duration,
     },
     /// Complete the open operation of `kind`, settling the sandbox in the
-    /// kind's target lifecycle; `owner`, when given, must hold it. Unlike
+    /// kind's target lifecycle; `owner` must hold it (`None` settles only an
+    /// unowned operation). Unlike
     /// [`Command::Complete`] this names the operation rather than its epoch,
     /// so an observation that re-stamped the epoch (a node change) doesn't
     /// fence it. Without an owner, a document already settled in the target
@@ -71,7 +72,8 @@ pub enum Command {
     /// End the lease on the open operation `owner` holds, leaving it open
     /// with its deadline at now so the next claim takes it over.
     Release { owner: Uuid },
-    /// Give up the open operation of `kind` (held by `owner`, when given):
+    /// Give up the open operation of `kind` held by `owner` (`None` for an
+    /// unowned one):
     /// the sandbox goes back to the lifecycle the kind opens from
     /// ([`OperationKind::reverts_to`]).
     Revert {
@@ -372,7 +374,7 @@ fn claim(
     }
 }
 
-/// Complete the open operation of `kind` that `owner` (when given) holds.
+/// Complete the open operation of `kind` that `owner` holds.
 fn settle(
     doc: &SandboxDocument,
     kind: OperationKind,
@@ -399,19 +401,15 @@ fn settle(
 }
 
 /// The open operation, when it is of `kind` (any kind when `None`) and
-/// `owner` (when given) holds it.
+/// `owner` holds it: an owned operation only for its owner, and an unowned
+/// one only for a command without an owner.
 fn held(
     doc: &SandboxDocument,
     kind: Option<OperationKind>,
     owner: Option<Uuid>,
 ) -> Result<&OpenOperation, Refusal> {
     match &doc.operation {
-        Some(op)
-            if kind.is_none_or(|kind| op.kind == kind)
-                && owner.is_none_or(|owner| op.owner == Some(owner)) =>
-        {
-            Ok(op)
-        }
+        Some(op) if kind.is_none_or(|kind| op.kind == kind) && op.owner == owner => Ok(op),
         open => Err(Refusal::NotHeld {
             kind,
             open: open.as_ref().map(|op| op.kind),
