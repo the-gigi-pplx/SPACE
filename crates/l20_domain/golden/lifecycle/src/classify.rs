@@ -218,17 +218,28 @@ fn facts_show(state: GoldenState, transitional: SandboxLifecycle, facts: &Facts)
     row_ok && node_agrees(state, &facts.observed) == Agreement::Agrees
 }
 
+/// Whether the operation's own finalization landed: the row already holds
+/// `target` and the node agrees. A transitional row isn't enough: the
+/// operation's last steps (a suspend's committed snapshot, say) are only
+/// evidenced by the owner's final row write, so converging from a
+/// transitional row would skip them.
+fn landed(target: GoldenState, facts: &Facts) -> bool {
+    matches!(facts.stored, StoredFact::Live(stored) if target.lifecycle() == Some(stored))
+        && node_agrees(target, &facts.observed) == Agreement::Agrees
+}
+
 /// The repair for an operation past its deadline, decided by its graph.
 ///
-/// - The target landed: converge to it. A delete's target has no row, and
-///   only the delete's owner finalizes one, so a delete never converges here.
+/// - The target landed (the row and the node both show it): converge, which
+///   finalizes the lease. A delete's target has no row, and only the delete's
+///   owner finalizes one, so a delete never converges here.
 /// - The origin still stands and the graph's opening step compensates: roll
 ///   back to it.
 /// - Otherwise: quarantine.
 pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
     let spec = open.kind.spec();
     let epoch = open.epoch;
-    if spec.target != GoldenState::Absent && facts_show(spec.target, spec.transitional, facts) {
+    if spec.target != GoldenState::Absent && landed(spec.target, facts) {
         return Repair::Converge {
             epoch,
             to: spec.target,

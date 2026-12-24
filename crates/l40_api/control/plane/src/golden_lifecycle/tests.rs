@@ -319,6 +319,12 @@ async fn the_reconciler_converges_or_quarantines_by_the_facts() -> TestResult {
             panic!("opens");
         };
         assert!(lease::write_lifecycle_fenced(&db, id, epoch, L::Started, L::Suspending).await?);
+        if id == landed {
+            // The owner finalized the row, then died before closing.
+            assert!(
+                lease::write_lifecycle_fenced(&db, id, epoch, L::Suspending, L::Suspended).await?
+            );
+        }
     }
     tokio::time::sleep(Duration::from_millis(20)).await;
 
@@ -356,5 +362,59 @@ async fn the_reconciler_converges_or_quarantines_by_the_facts() -> TestResult {
             reason: "expired suspend: facts show neither target nor origin".into()
         }
     );
+    Ok(())
+}
+
+/// The repair re-reads the facts after its takeover: a scan that saw the
+/// origin, followed by the old owner moving the row on, must not roll back
+/// (or close) on the stale picture.
+#[tokio::test]
+async fn a_repair_decides_from_facts_read_after_its_takeover() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    observe(pool, id, "started").await?;
+    assert!(matches!(
+        lease::acquire(&db, id, OperationKind::Suspend, "api", Duration::ZERO).await?,
+        Acquired::Opened { .. }
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let scan = lease::expired(&db, 10).await?;
+    let (_, facts) = scan
+        .facts
+        .into_iter()
+        .find(|(f, _)| *f == id)
+        .expect("expired");
+    let open = facts.lease.and_then(|l| l.open).expect("open");
+
+    // The old owner's in-operation writes aren't fenced: it moves on after
+    // the scan, and the node follows.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'suspending' WHERE id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_observed_states SET status = 'suspending' WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+
+    let applied =
+        super::reconciler::repair_expired(&db, Duration::from_secs(60), "reconciler", id, open)
+            .await?;
+    assert_eq!(
+        applied,
+        Some("quarantine"),
+        "decided on the fresh, half-way facts"
+    );
+    let (epoch, outcome, hold) = lease_row(pool, id).await?;
+    assert_eq!((epoch, outcome.as_deref()), (2, Some("quarantined")));
+    assert!(hold.is_some());
     Ok(())
 }

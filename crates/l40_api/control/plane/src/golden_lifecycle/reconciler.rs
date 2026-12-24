@@ -10,9 +10,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use pplx_space_golden_lifecycle::classify::{
-    Cell, Facts, Repair, StoredFact, classify, decide_expired,
-};
+use pplx_space_golden_lifecycle::classify::{Cell, Repair, StoredFact, classify, decide_expired};
 use pplx_space_golden_lifecycle::lease::{Epoch, OpenOperation, Outcome};
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_model::SandboxId;
@@ -30,6 +28,9 @@ pub struct TickReport {
     pub repairs: BTreeMap<&'static str, usize>,
     /// Expired operations another actor moved first.
     pub lost_takeovers: usize,
+    /// Rows this release couldn't read, skipped (the larger of the two
+    /// scans' counts).
+    pub unreadable: usize,
 }
 
 /// Runs ticks every `config.reconcile_interval` until `shutdown`.
@@ -48,6 +49,7 @@ pub async fn run(db: Db, config: Config, owner: String, shutdown: CancellationTo
                 problem = report.cells.get("problem").copied().unwrap_or(0),
                 repairs = ?report.repairs,
                 lost_takeovers = report.lost_takeovers,
+                unreadable = report.unreadable,
                 "golden lifecycle: census"
             ),
             Err(error) => tracing::warn!(%error, "golden lifecycle: tick failed"),
@@ -62,9 +64,9 @@ pub async fn run(db: Db, config: Config, owner: String, shutdown: CancellationTo
 /// One census and one pass over the expired operations.
 pub async fn tick(db: &Db, config: &Config, owner: &str) -> Result<TickReport, LeaseError> {
     let mut report = TickReport::default();
-    let (now, census) = lease::census(db, config.scan_limit).await?;
-    for (sandbox_id, facts) in &census {
-        let cell = classify(facts, now, config.bounds);
+    let census = lease::census(db, config.scan_limit).await?;
+    for (sandbox_id, facts) in &census.facts {
+        let cell = classify(facts, census.now, config.bounds);
         *report.cells.entry(cell.label()).or_default() += 1;
         if let Cell::Problem(problem) = &cell {
             tracing::debug!(
@@ -73,12 +75,18 @@ pub async fn tick(db: &Db, config: &Config, owner: &str) -> Result<TickReport, L
             );
         }
     }
-    let (_, expired) = lease::expired(db, config.scan_limit).await?;
-    for (sandbox_id, facts) in expired {
+    let expired = lease::expired(db, config.scan_limit).await?;
+    // A row this release can't read (a newer release's operation) is left
+    // for that release or an operator; the rest are still repaired.
+    for (sandbox_id, error) in census.unreadable.iter().chain(&expired.unreadable) {
+        tracing::warn!(%sandbox_id, %error, "golden lifecycle: unreadable row skipped");
+    }
+    report.unreadable = census.unreadable.len().max(expired.unreadable.len());
+    for (sandbox_id, facts) in expired.facts {
         let Some(open) = facts.lease.as_ref().and_then(|l| l.open.clone()) else {
             continue;
         };
-        match repair_expired(db, config.op_deadline, owner, sandbox_id, &facts, open).await? {
+        match repair_expired(db, config.op_deadline, owner, sandbox_id, open).await? {
             Some(label) => *report.repairs.entry(label).or_default() += 1,
             None => report.lost_takeovers += 1,
         }
@@ -88,12 +96,16 @@ pub async fn tick(db: &Db, config: &Config, owner: &str) -> Result<TickReport, L
 
 /// Takes the expired operation over and applies its one repair. `None`: the
 /// takeover lost, so another actor owns the sandbox now.
-async fn repair_expired(
+///
+/// The repair is decided from facts re-read after the takeover, not from the
+/// scan, which may be many repairs old. Every finalizing write is
+/// conditional on the row still holding what the repair read: the fenced
+/// lifecycle write on its `from`, and the close on the repaired state.
+pub(crate) async fn repair_expired(
     db: &Db,
     deadline: Duration,
     owner: &str,
     sandbox_id: SandboxId,
-    facts: &Facts,
     open: OpenOperation,
 ) -> Result<Option<&'static str>, LeaseError> {
     let superseded = open.epoch;
@@ -105,7 +117,11 @@ async fn repair_expired(
         %sandbox_id, op, superseded = superseded.get(), epoch = epoch.get(),
         previous_owner = %open.owner, "golden lifecycle: took over expired operation"
     );
-    let repair = decide_expired(&OpenOperation { epoch, ..open }, facts);
+    let Some(facts) = lease::facts_of(db, sandbox_id).await? else {
+        // The row went away; its lease cascaded with it.
+        return Ok(None);
+    };
+    let repair = decide_expired(&OpenOperation { epoch, ..open }, &facts);
     let applied = match repair {
         Repair::Converge { to, .. } | Repair::RollBack { to, .. } => {
             let outcome = if matches!(repair, Repair::Converge { .. }) {
@@ -113,23 +129,23 @@ async fn repair_expired(
             } else {
                 Outcome::RolledBack
             };
-            let wrote = match (&facts.stored, to.lifecycle()) {
-                (StoredFact::Live(from), Some(to)) if *from == to => true,
+            let finalized = match (&facts.stored, to.lifecycle()) {
                 (StoredFact::Live(from), Some(to)) => {
-                    lease::write_lifecycle_fenced(db, sandbox_id, epoch, *from, to).await?
+                    let in_place = *from == to
+                        || lease::write_lifecycle_fenced(db, sandbox_id, epoch, *from, to).await?;
+                    in_place && lease::close_at(db, sandbox_id, epoch, outcome, to).await?
                 }
                 _ => false,
             };
-            if wrote {
-                close_or_warn(db, sandbox_id, epoch, outcome).await?;
+            if finalized {
                 tracing::info!(
                     %sandbox_id, op, epoch = epoch.get(), repair = repair.label(),
                     to = to.as_str(), "golden lifecycle: repaired"
                 );
                 repair.label()
             } else {
-                // The row moved after the scan read it: hold it for an operator
-                // rather than guess.
+                // The row moved after the repair read it: hold it for an
+                // operator rather than guess.
                 quarantine(db, sandbox_id, epoch, op, "row moved during repair").await?
             }
         }
@@ -161,16 +177,4 @@ async fn quarantine(
         tracing::warn!(%sandbox_id, op, epoch = epoch.get(), %reason, "golden lifecycle: quarantined");
     }
     Ok("quarantine")
-}
-
-async fn close_or_warn(
-    db: &Db,
-    sandbox_id: SandboxId,
-    epoch: Epoch,
-    outcome: Outcome,
-) -> Result<(), LeaseError> {
-    if !lease::close(db, sandbox_id, epoch, outcome).await? {
-        tracing::warn!(%sandbox_id, epoch = epoch.get(), "golden lifecycle: repair close fenced out");
-    }
-    Ok(())
 }

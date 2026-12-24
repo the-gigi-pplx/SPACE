@@ -77,17 +77,29 @@ The reconciler's repair writes to `sandboxes.lifecycle` go through
 requires the reconciler's epoch, so a second reconciler (another API
 replica) that lost the takeover can't land a write either.
 
-For an expired operation, the classifier compares the facts against the
+For an expired operation, the reconciler takes it over first (bumping the
+epoch), then re-reads that sandbox's facts and compares them against the
 operation's graph:
 
-- the row and the node both show the target (or the row shows the
-  transitional state and the node shows the target or has nothing): converge
-  to the target;
+- the row already holds the target and the node agrees (the owner finalized
+  but never closed the lease): converge, which closes the lease. A
+  transitional row isn't enough: only the owner's final write evidences the
+  operation's last steps, such as a suspend's committed snapshot;
 - the row and the node still show the origin, so nothing irreversible
   happened: roll back to the origin;
-- anything else (the node half-way, row and node disagreeing): quarantine,
-  which sets `hold_reason`, after which every operation is refused until an
-  operator clears it.
+- anything else (the node half-way, a transitional row with no proof of the
+  last steps, row and node disagreeing): quarantine, which sets
+  `hold_reason`, after which every operation is refused until an operator
+  clears it.
+
+Each finalizing write is conditional on what the repair read: the lifecycle
+write on its `from` state (and the epoch), and the close (`close_at`) on the
+row still holding the repaired state, checked and locked in the same
+statement. If the row moved, the repair quarantines instead.
+
+A scan row this release can't read (an operation kind or state from a newer
+release) is skipped and counted, and the rest of the scan is still
+classified and repaired.
 
 ## What's proven
 
@@ -121,7 +133,10 @@ Postgres tests (testcontainers) for the store:
 - a quarantine refuses every operation until it's cleared;
 - missing and deleted sandboxes open nothing, and leases cascade with
   their sandbox;
-- the census and expired scans feed the classifier the right facts;
+- the census and expired scans feed the classifier the right facts, and
+  keep an unreadable row apart instead of failing the scan;
+- `close_at` finalizes only under the current epoch and only while the row
+  holds the given state;
 - a differential test drives random sequences of acquire, close, take
   over, quarantine and clear-hold from several actors against both the real
   table and the reference model and requires them to agree step by step.
@@ -131,7 +146,9 @@ API tests (testcontainers):
 - the flag defaults off and parses `shadow` and `enforce`, rejecting other
   values;
 - every lifecycle action maps to one operation, and a wake resolves to the
-  start, resume or restore its stored state allows;
+  start, resume or restore its stored state allows (a wake on a `restoring`
+  row goes through the restore lease, so it can't bypass a busy lease or a
+  hold);
 - `off` never writes a lease;
 - in `enforce`, a second operation while one is in flight gets `409` and
   never runs; in `shadow` it runs and the refusal is logged;
@@ -139,8 +156,12 @@ API tests (testcontainers):
   deadline, the reconciler takes it over and rolls it back at epoch 2, the
   API's late completion at epoch 1 changes nothing, and the next operation
   opens at epoch 3;
-- an expired suspend whose row and node landed converges to `suspended`;
-  one whose node is half-way is quarantined and refuses the next operation.
+- an expired suspend whose owner finalized the row converges (the lease
+  closes as `converged`); one whose node is half-way is quarantined and
+  refuses the next operation;
+- a repair decides from facts read after its takeover: when the old owner
+  moves the row on after the scan, the repair quarantines instead of
+  rolling back on the stale picture.
 
 ## How to run
 
@@ -166,12 +187,20 @@ Stage 1 (code and tests), on the build box:
 | Suite | Tests | Result |
 |---|---|---|
 | `pplx-space-golden-lifecycle` (domain, incl. 111,780-case sweep) | 18 | pass |
-| `pplx-space-sandbox-store` lease tests (Postgres) | 8 | pass |
-| `pplx-space-control-plane` `golden_lifecycle` tests (Postgres) | 7 | pass |
-| Full suites of the three touched crates plus the DB fixtures, flag off | 1580 | pass, no regressions |
+| `pplx-space-sandbox-store` lease tests (Postgres) | 10 | pass |
+| `pplx-space-control-plane` `golden_lifecycle` tests (Postgres) | 8 | pass |
+| Full suites of the three touched crates plus the DB fixtures, flag off | 1582 | pass, no regressions |
 
 `cargo fmt --check`, `cargo arch`, squawk and the partial-index guard pass on
-the new migration.
+the new migration, and clippy with `-D warnings` finds nothing in the new
+code.
+
+A Codex review of the branch found four issues, all fixed with a test each:
+converging a suspend from a transitional row without evidence of its
+snapshot; wakes on `restoring` rows bypassing the gate; repairs deciding
+from facts read before the takeover; and one unreadable row failing a whole
+scan. A fifth, that the reconciler belongs in the cluster controller rather
+than every API replica, is a limitation below.
 
 Stage 2 (the KinD stack) is recorded below once it runs.
 
@@ -193,6 +222,9 @@ Stage 2 (the KinD stack) is recorded below once it runs.
 - The migration and the code that uses it land on one branch (as two
   commits), where the repo's own rules want separate PRs. That's fine for a
   fork prototype, not for a real rollout.
-- Several API replicas each run a reconciler. That's safe (a takeover is a
+- Every API replica runs a reconciler. That's safe (a takeover is a
   conditional write, and the loser counts a lost takeover and moves on) but
-  wasteful at scale.
+  each replica repeats the same scans. A real version belongs in the
+  cluster controller, which owns cluster-wide background work.
+- The census reads one bounded page (`scan_limit`, most recently changed
+  first); a fleet-wide census would page by ID.

@@ -290,6 +290,43 @@ pub async fn take_over(
     Ok(epoch.map(Epoch::new))
 }
 
+/// Closes the open operation with `outcome` only under `epoch` and only
+/// while the sandbox's row holds `lifecycle`, in one statement that locks the
+/// row it checks. A repair closes this way so it never finalizes a lease on a
+/// row that moved after the repair read it. `false`: stale epoch, nothing
+/// open, or the row moved; nothing changed.
+pub async fn close_at(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    outcome: Outcome,
+    lifecycle: SandboxLifecycle,
+) -> Result<bool, LeaseError> {
+    let closed = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases l
+            SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = $3, last_outcome_at = now(), updated_at = now()
+          WHERE l.sandbox_id = $1
+            AND l.epoch = $2
+            AND l.op_kind IS NOT NULL
+            AND EXISTS (
+                SELECT 1
+                  FROM sandboxes s
+                 WHERE s.id = l.sandbox_id
+                   AND s.lifecycle = $4
+                   FOR SHARE
+            )"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
+    .bind(outcome.as_str())
+    .bind(lifecycle)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(closed.rows_affected() == 1)
+}
+
 /// Moves `sandboxes.lifecycle` from `from` to `to`, only while `epoch` holds
 /// the open operation. The lease row is read `FOR SHARE`, so a concurrent
 /// takeover waits for this write to commit, and a takeover that committed
@@ -393,13 +430,39 @@ impl FactsRow {
     }
 }
 
+/// One scan's result: the database's `now()` to classify at, the facts of
+/// every row it could read, and the rows it couldn't (a value this release
+/// doesn't know, written by a newer one), kept apart so one unreadable row
+/// doesn't stop the rest from being classified and repaired.
+#[derive(Debug)]
+pub struct Scan {
+    pub now: OffsetDateTime,
+    pub facts: Vec<(SandboxId, Facts)>,
+    pub unreadable: Vec<(SandboxId, LeaseError)>,
+}
+
+async fn scan(executor: impl Executor<'_> + Copy, rows: Vec<FactsRow>) -> Result<Scan, LeaseError> {
+    let now = db_now(executor).await?;
+    let mut facts = Vec::with_capacity(rows.len());
+    let mut unreadable = Vec::new();
+    for row in rows {
+        let id = row.id;
+        match row.into_facts() {
+            Ok(read) => facts.push(read),
+            Err(error) => unreadable.push((id, error)),
+        }
+    }
+    Ok(Scan {
+        now,
+        facts,
+        unreadable,
+    })
+}
+
 /// The classifier's facts for up to `limit` sandboxes, most recently changed
-/// first, with the database's `now()` to classify them at. The prototype's
-/// census reads a bounded page; a fleet-wide census would page by ID.
-pub async fn census(
-    executor: impl Executor<'_> + Copy,
-    limit: i64,
-) -> Result<(OffsetDateTime, Vec<(SandboxId, Facts)>), LeaseError> {
+/// first. The prototype's census reads a bounded page; a fleet-wide census
+/// would page by ID.
+pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
@@ -413,20 +476,12 @@ pub async fn census(
     .bind(limit)
     .fetch_all(executor.into_sqlx())
     .await?;
-    let now = db_now(executor).await?;
-    let facts = rows
-        .into_iter()
-        .map(FactsRow::into_facts)
-        .collect::<Result<_, _>>()?;
-    Ok((now, facts))
+    scan(executor, rows).await
 }
 
 /// The facts of up to `limit` sandboxes whose open operation is past its
-/// deadline, oldest deadline first, with the database's `now()`.
-pub async fn expired(
-    executor: impl Executor<'_> + Copy,
-    limit: i64,
-) -> Result<(OffsetDateTime, Vec<(SandboxId, Facts)>), LeaseError> {
+/// deadline, oldest deadline first.
+pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
@@ -441,12 +496,29 @@ pub async fn expired(
     .bind(limit)
     .fetch_all(executor.into_sqlx())
     .await?;
-    let now = db_now(executor).await?;
-    let facts = rows
-        .into_iter()
-        .map(FactsRow::into_facts)
-        .collect::<Result<_, _>>()?;
-    Ok((now, facts))
+    scan(executor, rows).await
+}
+
+/// One sandbox's current facts, for a repair to re-read after its takeover
+/// instead of trusting a scan that may be many repairs old. `None`: no row.
+pub async fn facts_of(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<Facts>, LeaseError> {
+    let row: Option<FactsRow> = sqlx::query_as(sql!(
+        "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
+                l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
+                l.hold_reason
+           FROM sandboxes s
+           LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
+           LEFT JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
+          WHERE s.id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    row.map(|row| row.into_facts().map(|(_, facts)| facts))
+        .transpose()
 }
 
 async fn db_now(executor: impl Executor<'_>) -> Result<OffsetDateTime, LeaseError> {

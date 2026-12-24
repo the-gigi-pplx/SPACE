@@ -7,7 +7,7 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{self as fix, SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_golden_lifecycle::classify::{
-    Bounds, Cell, Converging, ProblemKind, Repair, classify,
+    Bounds, Cell, Converging, ProblemKind, Repair, StoredFact, classify,
 };
 use pplx_space_golden_lifecycle::graph::{GoldenState, OperationKind};
 use pplx_space_golden_lifecycle::lease::{Epoch, LeaseModel, LeaseRefusal, Outcome};
@@ -17,8 +17,8 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::{
-    Acquired, acquire, census, clear_hold, close, expired, quarantine, read, take_over,
-    write_lifecycle_fenced,
+    Acquired, acquire, census, clear_hold, close, close_at, expired, facts_of, quarantine, read,
+    take_over, write_lifecycle_fenced,
 };
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -287,16 +287,60 @@ async fn census_and_expired_scan_feed_the_classifier() -> TestResult {
     assert!(
         opened(&acquire(pool, converging, OperationKind::Pause, "api", MINUTE).await?).is_some()
     );
+    // The owner wrote the target but never closed the lease.
+    let finalized = insert_sandbox(pool, "started").await?;
+    let finalized_epoch = opened(
+        &acquire(
+            pool,
+            finalized,
+            OperationKind::Suspend,
+            "api",
+            Duration::ZERO,
+        )
+        .await?,
+    )
+    .expect("opens");
+    assert!(
+        write_lifecycle_fenced(pool, finalized, finalized_epoch, L::Started, L::Suspending).await?
+    );
+    assert!(
+        write_lifecycle_fenced(
+            pool,
+            finalized,
+            finalized_epoch,
+            L::Suspending,
+            L::Suspended
+        )
+        .await?
+    );
+    // The owner stopped half way: the row still says suspending.
     let stuck = insert_sandbox(pool, "started").await?;
     let epoch = opened(&acquire(pool, stuck, OperationKind::Suspend, "api", Duration::ZERO).await?)
         .expect("opens");
     assert!(write_lifecycle_fenced(pool, stuck, epoch, L::Started, L::Suspending).await?);
+    // A newer release opened an operation this one doesn't know.
+    let foreign = insert_sandbox(pool, "started").await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_lifecycle_leases (
+             sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline
+         )
+         VALUES ($1, 1, 'hibernate', 'api', 'started', now(), now())"
+    ))
+    .bind(foreign)
+    .execute(pool)
+    .await?;
     let_deadline_pass().await;
 
-    let (now, facts) = census(pool, 100).await?;
+    let seen = census(pool, 100).await?;
+    let unreadable: Vec<_> = seen.unreadable.iter().map(|(id, _)| *id).collect();
+    assert_eq!(unreadable, vec![foreign], "kept apart, not fatal");
     let cell_of = |id: SandboxId| {
-        let (_, facts) = facts.iter().find(|(f, _)| *f == id).expect("in census");
-        classify(facts, now, Bounds::default())
+        let (_, facts) = seen
+            .facts
+            .iter()
+            .find(|(f, _)| *f == id)
+            .expect("in census");
+        classify(facts, seen.now, Bounds::default())
     };
     assert_eq!(cell_of(golden), Cell::Golden(GoldenState::Started));
     assert!(matches!(
@@ -306,25 +350,57 @@ async fn census_and_expired_scan_feed_the_classifier() -> TestResult {
             ..
         })
     ));
-    // No node reports the sandbox and the row says suspending: the suspend
-    // landed, so the repair converges it under the epoch a takeover bumps.
-    match cell_of(stuck) {
+    let repair_of = |id: SandboxId| match cell_of(id) {
         Cell::Problem(problem) => {
             assert!(matches!(problem.kind, ProblemKind::OperationExpired { .. }));
-            assert_eq!(
-                problem.repair,
-                Repair::Converge {
-                    epoch,
-                    to: GoldenState::Suspended
-                }
-            );
+            problem.repair
         }
         other => panic!("expected a problem, got {other:?}"),
-    }
+    };
+    // The row and the node (none reports it) show the target: converge,
+    // under the epoch a takeover bumps.
+    assert_eq!(
+        repair_of(finalized),
+        Repair::Converge {
+            epoch: finalized_epoch,
+            to: GoldenState::Suspended
+        }
+    );
+    // A transitional row isn't evidence that the snapshot committed.
+    assert_eq!(repair_of(stuck), Repair::Quarantine { epoch });
 
-    let (_, expired_facts) = expired(pool, 100).await?;
-    let ids: Vec<_> = expired_facts.iter().map(|(id, _)| *id).collect();
-    assert_eq!(ids, vec![stuck]);
+    let late = expired(pool, 100).await?;
+    let ids: Vec<_> = late.facts.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert!(ids.contains(&finalized) && ids.contains(&stuck), "{ids:?}");
+    let unreadable: Vec<_> = late.unreadable.iter().map(|(id, _)| *id).collect();
+    assert_eq!(unreadable, vec![foreign]);
+
+    let fresh = facts_of(pool, stuck).await?.expect("row");
+    assert_eq!(fresh.stored, StoredFact::Live(L::Suspending));
+    assert!(facts_of(pool, SandboxId::new()).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn close_at_finalizes_only_while_the_row_holds_the_state() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "started").await?;
+    let epoch =
+        opened(&acquire(pool, id, OperationKind::Suspend, "api", MINUTE).await?).expect("opens");
+    assert!(
+        !close_at(pool, id, epoch, Outcome::RolledBack, L::Suspending).await?,
+        "the row says started"
+    );
+    assert!(
+        !close_at(pool, id, epoch.next(), Outcome::RolledBack, L::Started).await?,
+        "stale epoch"
+    );
+    assert!(close_at(pool, id, epoch, Outcome::RolledBack, L::Started).await?);
+    assert_eq!(read(pool, id).await?.expect("lease").open, None);
     Ok(())
 }
 

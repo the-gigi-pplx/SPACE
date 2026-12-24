@@ -359,15 +359,19 @@ fn target_and_origin_evidence_never_both_hold() {
     for kind in OperationKind::ALL {
         let spec = kind.spec();
         for origin in spec.origins {
-            for stored in [spec.transitional, origin.lifecycle().expect("row")] {
+            let rows = [spec.transitional, origin.lifecycle().expect("row")]
+                .into_iter()
+                .chain(spec.target.lifecycle());
+            for stored in rows {
                 for observed in observed_facts() {
                     let target_ok = spec.target != GoldenState::Absent
                         && node_agrees(spec.target, &observed) == Agreement::Agrees;
                     let origin_ok = node_agrees(*origin, &observed) == Agreement::Agrees;
-                    let target_row =
-                        stored == spec.transitional || spec.target.lifecycle() == Some(stored);
+                    let target_row = spec.target.lifecycle() == Some(stored);
+                    let origin_row =
+                        stored == spec.transitional || origin.lifecycle() == Some(stored);
                     assert!(
-                        !(target_ok && target_row && origin_ok),
+                        !(target_ok && target_row && origin_ok && origin_row),
                         "{kind} from {origin}: {stored} / {observed:?}"
                     );
                 }
@@ -474,13 +478,19 @@ fn expired_suspend_converges_rolls_back_or_quarantines_by_facts() {
     use ObservedFact::{Absent, Reported};
     use SandboxLifecycle as L;
     let e = Epoch::new(3);
-    // The node released the VM; the row still says suspending.
+    // The owner finalized the row but never closed the lease.
     assert_eq!(
-        expired(OperationKind::Suspend, L::Started, L::Suspending, Absent),
+        expired(OperationKind::Suspend, L::Started, L::Suspended, Absent),
         Repair::Converge {
             epoch: e,
             to: GoldenState::Suspended
         }
+    );
+    // The node released the VM but the row still says suspending: nothing
+    // shows the snapshot committed, so an operator decides.
+    assert_eq!(
+        expired(OperationKind::Suspend, L::Started, L::Suspending, Absent),
+        Repair::Quarantine { epoch: e }
     );
     // The node still runs it: nothing irreversible happened.
     assert_eq!(

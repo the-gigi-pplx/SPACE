@@ -128,8 +128,8 @@ impl Config {
 
 /// The operation `action` opens on a sandbox stored as `lifecycle`, if it's a
 /// lifecycle operation. A wake (explicit, implicit, or a start) resolves to
-/// the start, resume or restore its lifecycle allows, and to none on a
-/// sandbox that's already started.
+/// the start, resume or restore its lifecycle allows (a restoring row's to
+/// the restore), and to none on a sandbox that's already started.
 pub fn operation_for(
     action: SandboxAction,
     lifecycle: Option<SandboxLifecycle>,
@@ -140,8 +140,14 @@ pub fn operation_for(
         SandboxAction::Resume => Some(OperationKind::Resume),
         SandboxAction::Pause => Some(OperationKind::Pause),
         SandboxAction::Stop | SandboxAction::Kill => Some(OperationKind::Stop),
+        // A wake on a restoring row is a restore retry or reclaim (the
+        // controller treats `restoring` as restore-eligible), so it goes
+        // through the restore lease like any other restore.
         SandboxAction::Start | SandboxAction::Wake | SandboxAction::ImplicitWake(_) => {
-            lifecycle.and_then(OperationKind::for_wake)
+            match lifecycle {
+                Some(SandboxLifecycle::Restoring) => Some(OperationKind::Restore),
+                other => other.and_then(OperationKind::for_wake),
+            }
         }
         SandboxAction::Checkpoint
         | SandboxAction::EnableSnapshots
