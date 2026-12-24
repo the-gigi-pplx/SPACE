@@ -134,6 +134,15 @@ on the cluster controller (and optionally
 `SPACE_SANDBOX_AGGREGATE_SHADOW_TICK_SECS`), then watch for
 `sandbox aggregate shadow tick` log lines and read `sandbox_documents`.
 
+Enforce mode for the suspend and user restore slice: set
+`SPACE_SANDBOX_AGGREGATE_ENFORCE=true` on every API and controller
+process (on KinD: `space-api`, `space-cluster-controller`,
+`space-internal-api` and `space-admin-api`), and keep the shadow follower on, since it drains the change feed and settles
+documents a legacy writer moved. Turning it off again needs no migration:
+the trigger keeps fencing, the follower keeps the documents caught up, and
+turning it back on catches each document up from its row at its first
+enforced step.
+
 ## Results
 
 ### Stage 1: code and tests
@@ -328,13 +337,226 @@ live table.
 The bench was torn down afterwards (`teardown.sh`, then
 `docker builder prune`).
 
+### The enforce slice
+
+`SPACE_SANDBOX_AGGREGATE_ENFORCE` (off by default) turns one vertical slice
+into document-first writes: Kubernetes suspend (claim, artifact commit,
+pod retirement) and user restore (lease claim, completion, release). With
+the flag on, each step of the slice runs as:
+
+1. `aggregate_enforce::plan` reads the document, then the row. It catches
+   the document up to whatever a legacy writer did (`Command::Observe`),
+   then applies the slice's command in memory.
+2. The caller writes the row the plan decided. That's the projection, and
+   its `WHERE` keeps only the business preconditions (an execution that's
+   still running, a snapshot that isn't on disk) plus the restore lease
+   token, for mixed mode.
+3. `aggregate_enforce::commit` re-reads the row and compare-and-sets the
+   document at the version the plan read. That's the step's only exclusion.
+
+On that path the legacy decisions are bypassed: the suspend claim's
+two-lifecycle CAS loop, `claim_user_restore_checked_with_policy`, the owned
+restore completion and the lifecycle half of the pod-retirement finalizer.
+The `sandboxes_aggregate_change` trigger fences everything outside the
+slice. A lifecycle or restore-lease-token change that isn't marked
+`space.sandbox_aggregate_writer = enforce` bumps the document's version and
+drops a schema-1 operation's owner, so an enforced step that read before it
+loses its compare-and-set.
+
+The enforced suspend finalizer still takes the sandbox row lock first. It
+also retires the `sandbox_k8s_executions` row, which sits outside the
+one-table aggregate, and the lock order across the two tables has to match
+the legacy finalizer's. That's a real limit of an aggregate that covers only
+`sandboxes`.
+
+#### The change feed
+
+The shadow follower's blind spot was a transition that starts and finishes
+between two scans. The same trigger now appends one row per lifecycle
+change to `sandbox_lifecycle_changes` (an outbox, not `NOTIFY`, so nothing
+is lost while the follower is down or between leaders), but only while the
+follower has heartbeated `sandbox_lifecycle_feed_consumer` in the last 5
+minutes. With no live consumer it appends nothing. The follower drains the
+feed at the start of each tick, classifies each edge and deletes what it
+read. It heartbeats every 60 seconds and on every scan page, so a long
+scan doesn't switch the feed off.
+
+On one 144-operation bench run (12 cycles of pause, resume, suspend,
+restore, stop and start over 2 sandboxes, enforce off), the scan saw 55
+edges and the feed recorded 196 changes:
+
+| Edge kind | Scan | Feed |
+| --- | --- | --- |
+| Direct | 15 | 98 |
+| Skipped | 24 | 96 |
+| Missed | 16 | 2 |
+| Repair or illegal | 0 | 0 |
+
+The feed's 96 skipped edges are 24 each of pause, resume, stop and start,
+all single legacy `UPDATE`s that jump over the transient lifecycle in one
+statement. The scan can't tell that apart from a transient it slept
+through; the feed can. Two edges stay `missed` in the feed too, which means
+one legacy statement moved a row across a settled lifecycle.
+
+#### Lines of code for the slice
+
+Counted against `27f06a4bad`, the commit before the slice, production code
+only (tests, docs and build files excluded):
+
+| Part | Added | Removed |
+| --- | --- | --- |
+| Enforce core (`aggregate_enforce.rs`) | 384 | 0 |
+| Model: `transition.rs`, `document.rs` | 195 | 0 |
+| Store: `suspend.rs`, `restore_lease.rs` | 348 | 2 |
+| Substrate core and the Kubernetes suspend and restore stores | 214 | 21 |
+| Aggregate store `lib.rs`, sandbox store `lib.rs` | 16 | 2 |
+| Change feed: `feed.rs`, follower, edge graph, migration (up and down) | 339 | 7 |
+| Total | 1,496 | 32 |
+
+Tests added 917 lines. Bypassed on the enforce path, left in place for
+mode off: about 280 lines (the suspend claim 35, the checked restore claim
+90, the owned restore completion 32, the legacy pod-retirement body 82,
+and the Kubernetes claim loop and legacy branches 41). The legacy
+finalizer statements (`finalize_with_committed_artifact`,
+`lock_committed_artifact`, `release_user_restore_lease`) are reused as
+projections, not bypassed.
+
+At a cutover that deletes the bypassed code, the slice comes to about
++1,180 lines net with the feed, or about +850 without it. The migration, which also
+holds the fence trigger, is counted with the feed. Much of the rest is
+mixed-mode fencing (the first-document row lock, the release retry, the
+lease token guards) that only matters while legacy writers remain. The slice's own enforced functions are small: the restore claim 95
+lines, completion 64, release 43 and the Kubernetes pod-retirement finish 91.
+
+#### On the KinD stack
+
+On a six-node KinD stack built from this branch (`654e44299`), December 23,
+2026, 10:25 to 11:21 PM Pacific, with enforce on in `space-api` and
+`space-cluster-controller` (and later `space-internal-api` and
+`space-admin-api`):
+
+| Replay (`scripts/tests/smoke-kind-typed.sh`) | Enforce on |
+| --- | --- |
+| `local.ecw_reconnect_after_suspend_rollback` | pass, 36 s |
+| `local.concurrent_restore_converges_to_one_execution` | pass, 45 s, one execution, no `409` |
+| `local.interrupted_streamed_restore_retries_with_new_scope` | pass, 45 s |
+
+Under enforce, a concurrent restore that loses gets the same "not claimed"
+answer a held legacy lease gives (the document refuses it as busy), so
+the losers take the path they take against a held lease, and the scenario
+ends with one execution.
+
+The streamed-restore replay failed on the first try, then failed again in
+an A/B rerun with enforce off. The cause was the bench, not the code: the
+Docker disk filled, the nodes' btrfs `/space/cache` loop images hit
+`ENOSPC` and remounted read-only, and every sandbox create then timed out
+with `pod_never_ready`. Freeing space didn't recover them.
+`docker restart` of the worker node containers did, because
+`space-cache.service` reformats the cache on node start. After that the
+replay passed.
+
+Each census after a replay showed no document with an open operation, no
+document whose lifecycle differed from its row and an empty feed.
+
+#### Rollback and mixed versions
+
+`rollback.sh` (one sandbox, 20 operations, all passed) covers:
+
+1. Two rounds of a suspend started under enforce with the flag flipped off
+   right after, then a restore started under off with the flag flipped on.
+   A rollout takes about 25 seconds and a step about 4, so these steps
+   finish on the old pods. They prove the mode switch itself is safe, not
+   a step split across it.
+2. Steady-state suspend and start under each mode.
+3. Split mode, the real mixed-version window: two suspend and start
+   cycles with the API on and the controller off, then two with the
+   reverse, so a step is claimed under one mode and finished under the
+   other.
+4. A suspend started while two controller replica sets are live during a
+   rollout to on, and another during the rollback to off.
+
+The run ended with 2 documents, both settled and matching their rows, and
+an empty feed.
+
+One gap showed up. In KinD the suspend has two finalizers that race: the
+controller's pod-retirement finish (in the slice) and the internal API's
+ingest of the node's published state
+(`ingest::finalize_suspended_with_captures`, a batched legacy write). A
+temporary trigger on the bench's database recorded the writer of each
+lifecycle `UPDATE`. In the suspend it recorded end to end, the ingest
+wrote `suspended` 2 seconds after the enforced claim, before the pod
+deletion returned, and the same document lag shows in the other probe
+suspends and in about half of the rollback run's suspend snapshots. The
+trigger fences it, and the enforced finish then finds the row already
+settled. The plan catches the document up in memory but writes nothing,
+since nothing was decided, so the document stays `suspending` until the
+follower settles it from the feed one tick later (about 2 seconds). The
+row and the document never disagree about who may write next, but for that
+step the document isn't yet the source of truth. Closing it means routing
+the ingest's suspend finalize through `plan`/`commit` per row, or having
+`commit` write a caught-up document even when nothing was decided.
+
+#### Latency and database load
+
+The same harness and stack shape as the golden-lifecycle prototype's
+baseline (12 cycles × 2 sandboxes, 144 operations, 0.2-second polling):
+
+| Step, p50/p99 (s) | Baseline (`a229e69e8f`) | This branch, enforce off | This branch, enforce on |
+| --- | --- | --- | --- |
+| pause | 0.24/0.24 | 0.24/0.25 | 0.24/0.24 |
+| resume | 0.24/0.24 | 0.24/0.25 | 0.24/0.25 |
+| suspend | 3.40/4.44 | 3.18/4.19 | 3.18/4.14 |
+| restore | 1.08/1.08 | 1.08/1.73 | 1.08/1.09 |
+| stop | 0.87/0.87 | 0.87/0.87 | 0.87/0.87 |
+| start | 3.18/3.19 | 2.66/3.18 | 2.34/3.34 |
+| Failed operations | 0 | 0 | 0 |
+| Bench wall time | 210 s | 199 s | 197 s |
+
+`pg_stat_database` deltas over the bench window (the baseline ran on a
+different stack, so off against on on the same stack is the cleaner
+comparison):
+
+| Delta | Baseline | Enforce off | Enforce on |
+| --- | --- | --- | --- |
+| Transactions | 20,125 | 20,287 | 20,136 |
+| Tuples updated | 2,623 | 2,960 | 2,980 |
+| Tuples inserted | 825 | 1,013 | 1,027 |
+| Tuples deleted | not recorded | 191 | 194 |
+| Idle 60 s transactions | 3,069 | 3,432 | 3,266 |
+
+Enforce costs nothing measurable over shadow mode. The extra load against
+the baseline (about 340 updates, 190 inserts and 190 deletes per 144
+operations) comes from the trigger's version bump on every legacy
+lifecycle write and from the feed's rows, which are written and drained in
+both modes. The follower's p99 tick took 12 ms in the enforce-off run.
+
+#### Codex passes on the slice
+
+Three `codex review --base a229e69e8f` passes ran on the slice, each
+followed by a fix commit and a clean clippy and test gate (91 targeted
+tests in the last gate):
+
+1. Pass 11 found mixed-version gaps: a legacy write between the plan's two
+   reads, a sandbox with no document for the trigger to fence, a legacy
+   lease takeover or renewal the document didn't see, and an artifact
+   replacement the trigger doesn't watch (`e7eebe72e7`).
+2. Pass 12 found that the first document for a sandbox wasn't fenced
+   against a concurrent legacy write, that the trigger could strip fields
+   from a newer schema's document, a case-sensitive lifecycle compare and
+   a release that gave up on its first race (`fcc42381ad`).
+3. Pass 13 found that an ownerless settle or revert could finish another
+   owner's lease, a feed that could switch itself off during a long scan,
+   a tick that drained the feed after losing leadership and a lost partial
+   report (`654e44299`).
+
 ## Simplification scorecard
 
-Measured at base `a229e69e8f` against this branch's head. Today the branch
-only adds code, behind a flag: it deletes nothing, and the legacy writers
-still decide every lifecycle. The deletion projection below is what an
-enforce phase that retires the legacy path could remove. It isn't something
-this branch does.
+Measured at base `a229e69e8f` against the shadow phase (`27f06a4bad`).
+The shadow phase only adds code, behind a flag, and the legacy writers
+still decide every lifecycle. The enforce slice above bypasses about 280
+lines on its path but deletes none, so mode off keeps working. The deletion
+projection below is what an enforce phase that retires the legacy path
+could remove. It isn't something this branch does.
 
 ### Net lines of code
 
