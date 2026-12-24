@@ -8,9 +8,14 @@
 //!
 //! One enforced step, in the caller's transaction:
 //!
-//! 1. [`plan`] reads the row and the document, unlocked, and decides in
+//! 1. [`plan`] reads the document, then the row, unlocked, and decides in
 //!    memory: it catches the document up to a row a legacy writer moved
-//!    ([`Command::Observe`]), then applies the slice's command;
+//!    ([`Command::Observe`]), then applies the slice's command. Reading the
+//!    document first means a legacy write that lands between the two reads
+//!    has already bumped the version the plan holds, so step 3 fails. A
+//!    sandbox with no document yet has nothing for the trigger to bump, so
+//!    for it alone the row read takes the row lock (`FOR NO KEY UPDATE`)
+//!    until the first document commits;
 //! 2. the caller writes the row the plan decided (its projection), with only
 //!    the slice's business preconditions in the `WHERE` (an execution that
 //!    is still running, a snapshot that isn't on disk); the `UPDATE` takes
@@ -138,6 +143,7 @@ pub struct Plan {
     pub document: Versioned,
     base: Base,
     writes: Vec<SandboxDocument>,
+    decided: bool,
 }
 
 impl Plan {
@@ -150,6 +156,12 @@ impl Plan {
     /// (a settle retried after it landed) leaves the row alone too.
     pub fn writes(&self) -> bool {
         !self.writes.is_empty()
+    }
+
+    /// Whether the slice's command itself writes, as opposed to only the
+    /// catch-up to a row a legacy writer moved (or the first document).
+    pub fn decided(&self) -> bool {
+        self.decided
     }
 
     /// The owner of the operation the step leaves open, if any.
@@ -193,26 +205,55 @@ pub async fn plan(
     sandbox_id: SandboxId,
     command: &Command,
 ) -> Result<Plan, EnforceError> {
+    plan_with(tx, sandbox_id, |_| command.clone()).await
+}
+
+/// [`plan`] for a command that depends on the document: `command` gets the
+/// document as caught up to the row, before the command applies.
+///
+/// # Errors
+///
+/// As [`plan`].
+pub async fn plan_with(
+    tx: &mut Tx<'_>,
+    sandbox_id: SandboxId,
+    command: impl FnOnce(&Versioned) -> Command,
+) -> Result<Plan, EnforceError> {
     sqlx::query(sql!("SELECT set_config($1, 'enforce', TRUE)"))
         .bind(WRITER_SETTING)
         .execute(Executor::into_sqlx(&mut *tx))
         .await
         .map_err(DbError::from)?;
-    let row: Option<RowTuple> = sqlx::query_as(sql!(
-        "SELECT lifecycle, active_node_id, lifecycle_changed_at, now()
-           FROM sandboxes
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .fetch_optional(Executor::into_sqlx(&mut *tx))
-    .await
-    .map_err(DbError::from)?;
+    // The document before the row: see the module docs.
+    let read = document_by_id(&mut *tx, sandbox_id).await?;
+    let row: Option<RowTuple> = if read.is_some() {
+        sqlx::query_as(sql!(
+            "SELECT lifecycle, active_node_id, lifecycle_changed_at, now()
+               FROM sandboxes
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id.as_uuid())
+        .fetch_optional(Executor::into_sqlx(&mut *tx))
+        .await
+        .map_err(DbError::from)?
+    } else {
+        sqlx::query_as(sql!(
+            "SELECT lifecycle, active_node_id, lifecycle_changed_at, now()
+               FROM sandboxes
+              WHERE id = $1
+                FOR NO KEY UPDATE"
+        ))
+        .bind(sandbox_id.as_uuid())
+        .fetch_optional(Executor::into_sqlx(&mut *tx))
+        .await
+        .map_err(DbError::from)?
+    };
     let Some((lifecycle, node, changed_at, now)) = row else {
         return Err(EnforceError::Missing(sandbox_id));
     };
     let from = stored(sandbox_id, lifecycle)?;
     let node = node.map(NodeId::from_uuid);
-    let (base, mut current, mut writes) = match document_by_id(&mut *tx, sandbox_id).await? {
+    let (base, mut current, mut writes) = match read {
         Some(read) => (Base::At(read.version), read, Vec::new()),
         None => {
             let document = SandboxDocument::observed(from, node, changed_at);
@@ -228,15 +269,25 @@ pub async fn plan(
         node,
         changed_at,
     };
-    for command in [&catch_up, command] {
-        if let Outcome::Write { document, .. } = apply(&current, command, now)? {
+    if let Outcome::Write { document, .. } = apply(&current, &catch_up, now)? {
+        current = Versioned {
+            version: current.version.next(),
+            document: document.clone(),
+        };
+        writes.push(document);
+    }
+    let command = command(&current);
+    let decided = match apply(&current, &command, now)? {
+        Outcome::Write { document, .. } => {
             current = Versioned {
                 version: current.version.next(),
                 document: document.clone(),
             };
             writes.push(document);
+            true
         }
-    }
+        Outcome::Unchanged => false,
+    };
     Ok(Plan {
         sandbox_id,
         from,
@@ -246,6 +297,7 @@ pub async fn plan(
         document: current,
         base,
         writes,
+        decided,
     })
 }
 

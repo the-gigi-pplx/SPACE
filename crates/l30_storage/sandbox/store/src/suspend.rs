@@ -294,38 +294,6 @@ pub async fn claim_enforced(
     Ok(true)
 }
 
-/// **Inference**, enforce mode: whether the row's current local artifact is
-/// `artifact_id` of `artifact_kind`, from a suspend. The unlocked check
-/// [`lock_committed_artifact`] makes under its lock, without the lifecycle
-/// filter: the document decides the lifecycle.
-///
-/// # Errors
-///
-/// The database's error.
-pub async fn committed_artifact_matches(
-    tx: &mut Tx<'_>,
-    sandbox_id: SandboxId,
-    artifact_id: LocalArtifactId,
-    artifact_kind: ArtifactKind,
-) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT EXISTS (
-             SELECT 1
-               FROM sandboxes
-              WHERE id = $1
-                AND current_local_artifact_id = $2
-                AND current_local_artifact_kind = $3
-                AND current_local_artifact_origin = $4
-         )"
-    ))
-    .bind(sandbox_id)
-    .bind(artifact_id.as_uuid())
-    .bind(artifact_kind.as_str())
-    .bind(ArtifactOrigin::Suspend.as_str())
-    .fetch_one(Executor::into_sqlx(&mut *tx))
-    .await?)
-}
-
 /// Enforce mode: plan settling the open Suspend operation. The plan writes
 /// nothing when the document already settled it (`suspended`, nothing
 /// open); the caller then has nothing to finalize.

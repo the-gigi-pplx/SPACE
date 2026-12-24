@@ -29,7 +29,9 @@ use std::time::Duration;
 
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{Db, DbError, Executor};
-use pplx_space_sandbox_aggregate_model::{Actor, Command, OperationKind, StoredLifecycle};
+use pplx_space_sandbox_aggregate_model::{
+    Actor, Command, OperationKind, StoredLifecycle, Versioned,
+};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 
 use pplx_space_sandbox_portability::{
@@ -40,7 +42,7 @@ use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
-use crate::aggregate_enforce::{self, EnforceError};
+use crate::aggregate_enforce::{self, EnforceError, Plan};
 
 pub(crate) mod claim_handle {
     use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
@@ -1272,8 +1274,14 @@ pub async fn claim_user_restore_enforced(
 /// **Operation step**, enforce mode: the document decides
 /// [`complete_owned_user_restore`]. Settles the Restore operation
 /// `restore_lease_token` holds and projects `started` and `on_node` while
-/// the row has a routable execution behind it. Returns whether the restore
-/// completed; a refused or lost settle writes nothing.
+/// the row is still `restoring` under that token with a routable execution
+/// behind it. Returns whether the restore completed; a refused or lost
+/// settle writes nothing.
+///
+/// A claim the document didn't issue (a legacy writer's, such as the
+/// markerless or unsent-restore takeovers, which the trigger leaves without
+/// an owner) settles the unowned operation, and the row's token guard
+/// decides whether `restore_lease_token` holds it.
 ///
 /// # Errors
 ///
@@ -1284,24 +1292,33 @@ pub async fn complete_owned_user_restore_enforced(
     restore_lease_token: Uuid,
 ) -> Result<bool, EnforceError> {
     let mut tx = db.begin().await?;
-    let settle = Command::Settle {
+    let settle = |doc: &Versioned| Command::Settle {
         kind: OperationKind::Restore,
-        owner: Some(restore_lease_token),
+        owner: match &doc.document.operation {
+            Some(op) if op.owner.is_none() => None,
+            _ => Some(restore_lease_token),
+        },
         node: None,
     };
-    let plan = match aggregate_enforce::plan(&mut tx, sandbox_id, &settle).await {
+    let plan = match aggregate_enforce::plan_with(&mut tx, sandbox_id, settle).await {
         Err(EnforceError::Refused(_)) => return Ok(false),
         plan => plan?,
     };
-    let routable = routable_execution_or_non_k8s("sandboxes", "$2");
+    if !plan.decided() {
+        return Ok(false);
+    }
+    let routable = routable_execution_or_non_k8s("sandboxes", "$3");
     let query = format!(
         "UPDATE sandboxes
             SET lifecycle = 'started', placement = 'on_node'
           WHERE id = $1
+            AND lifecycle = 'restoring'
+            AND restore_lease_token = $2
             AND {routable}"
     );
     let completed = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
+        .bind(restore_lease_token)
         .bind(SubstrateKind::Kubernetes)
         .execute(Executor::into_sqlx(&mut tx))
         .await
@@ -1321,8 +1338,11 @@ pub async fn complete_owned_user_restore_enforced(
 
 /// **Operation step**, enforce mode: the document decides
 /// [`release_user_restore_lease`]. Ends the lease on the operation
-/// `restore_lease_token` holds and expires the row's lease under the same
-/// token. A lease the document no longer gives that token writes nothing.
+/// `restore_lease_token` holds, and always expires the row's lease under the
+/// same token: a legacy renewal extends the row's lease past the document's
+/// deadline, and a claim the document didn't issue has no owner in it, so
+/// the token-guarded row write runs even when the document has nothing to
+/// release.
 ///
 /// # Errors
 ///
@@ -1337,17 +1357,20 @@ pub async fn release_user_restore_lease_enforced(
         owner: restore_lease_token,
     };
     let plan = match aggregate_enforce::plan(&mut tx, sandbox_id, &release).await {
-        Err(EnforceError::Refused(_)) => return Ok(()),
-        plan => plan?,
+        Err(EnforceError::Refused(_)) => None,
+        plan => Some(plan?).filter(Plan::decided),
     };
-    if !plan.writes() {
-        return Ok(());
-    }
     release_user_restore_lease(&mut tx, sandbox_id, restore_lease_token).await?;
-    match aggregate_enforce::commit(&mut tx, plan).await {
-        Err(EnforceError::Raced(_)) => return Ok(()),
-        committed => committed?,
-    };
+    if let Some(plan) = plan {
+        match aggregate_enforce::commit(&mut tx, plan).await {
+            // The document moved: release the row's lease alone. A race
+            // fails the first document write, so nothing of the plan's lands.
+            Err(EnforceError::Raced(_)) => {}
+            committed => {
+                committed?;
+            }
+        }
+    }
     tx.commit().await?;
     Ok(())
 }

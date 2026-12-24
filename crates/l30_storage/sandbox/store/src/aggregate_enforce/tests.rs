@@ -134,7 +134,7 @@ async fn an_enforced_suspend_claims_and_finalizes_through_the_document() -> Test
     let artifact = LocalArtifactId::new();
     let mut tx = handle.begin().await?;
     let settle = suspend::settle_plan(&mut tx, id).await?;
-    assert!(settle.writes());
+    assert!(settle.decided());
     suspend::finalize_enforced(&mut tx, settle, artifact, ArtifactKind::Full).await?;
     tx.commit().await?;
     assert_eq!(row_lifecycle(pool, id).await?, "suspended");
@@ -146,8 +146,12 @@ async fn an_enforced_suspend_claims_and_finalizes_through_the_document() -> Test
     // A retried settle finds it done.
     let mut tx = handle.begin().await?;
     let retry = suspend::settle_plan(&mut tx, id).await?;
-    assert!(!retry.writes());
-    assert!(suspend::committed_artifact_matches(&mut tx, id, artifact, ArtifactKind::Full).await?);
+    assert!(!retry.decided());
+    assert!(
+        suspend::lock_committed_artifact(&mut tx, id, artifact, ArtifactKind::Full)
+            .await?
+            .is_some()
+    );
     tx.rollback().await?;
     Ok(())
 }
@@ -209,20 +213,28 @@ async fn a_legacy_write_fences_the_document() -> TestResult {
     let before = document(pool, id).await?;
 
     // A legacy takeover replaces the lease token and leaves the lifecycle.
+    let legacy = Uuid::now_v7();
     sqlx::query(sql!(
         "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
     ))
     .bind(id.as_uuid())
-    .bind(Uuid::now_v7())
+    .bind(legacy)
     .execute(pool)
     .await?;
     let fenced = document(pool, id).await?;
     assert_eq!(fenced.version, before.version.next());
     assert_eq!(fenced.document.operation.expect("still open").owner, None);
 
+    // The replaced owner can't complete. The legacy claim's holder, whom
+    // the document doesn't know, completes under the row's token guard.
     running_execution(pool, id, &pod()).await?;
     assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
     assert_eq!(row_lifecycle(pool, id).await?, "restoring");
+    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, legacy).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "started");
+    let done = document(pool, id).await?;
+    assert_eq!(done.document.lifecycle, live(L::Started));
+    assert_eq!(done.document.operation, None);
     Ok(())
 }
 
@@ -306,5 +318,105 @@ async fn the_feed_records_changes_only_while_its_consumer_heartbeats() -> TestRe
     .await?;
     set_lifecycle(pool, id, "failed").await?;
     assert!(drain_lifecycle_changes(pool, 100).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_release_expires_a_lease_renewed_past_the_document_deadline() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "suspended").await?;
+    let owner = Uuid::now_v7();
+    restore_lease::claim_user_restore_enforced(&handle, id, 1, owner, 30, None)
+        .await?
+        .expect("claimed");
+    // A legacy renewal extends the row's lease alone; the trigger doesn't
+    // see it, and the document's deadline passes.
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET restore_lease_expires_at = now() + INTERVAL '10 minutes'
+          WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(pool)
+    .await?;
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+
+    restore_lease::release_user_restore_lease_enforced(&handle, id, owner).await?;
+    let live_lease: bool = sqlx::query_scalar(sql!(
+        "SELECT restore_lease_expires_at > now() FROM sandboxes WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    assert!(!live_lease, "the row's lease outlived its release");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_plan_without_a_document_holds_the_row_until_it_commits() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    let begin = Command::Begin {
+        kind: OperationKind::Suspend,
+        actor: pplx_space_sandbox_aggregate_model::Actor::Reconciler,
+        deadline: None,
+    };
+    let mut tx = handle.begin().await?;
+    let planned = plan(&mut tx, id, &begin).await?;
+    assert!(planned.decided());
+
+    // No document means nothing for the trigger to fence, so a legacy
+    // writer waits for the first document instead.
+    let mut legacy = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL lock_timeout = '200ms'"))
+        .execute(&mut *legacy)
+        .await?;
+    let blocked = sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'paused' WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(&mut *legacy)
+    .await
+    .unwrap_err();
+    assert!(blocked.to_string().contains("lock timeout"), "{blocked}");
+    legacy.rollback().await?;
+
+    assert!(project_lifecycle(&mut tx, &planned).await?);
+    commit(&mut tx, planned).await?;
+    tx.commit().await?;
+    assert_eq!(
+        document(pool, id).await?.document.lifecycle,
+        live(L::Suspending)
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_catch_up_alone_is_not_a_decided_settle() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    let pod_uid = pod();
+    running_execution(pool, id, &pod_uid).await?;
+    assert!(suspend::claim_enforced(&handle, id, generation(), &pod_uid).await?);
+    // A legacy finalizer settles the suspend without the document.
+    set_lifecycle(pool, id, "suspended").await?;
+
+    let mut tx = handle.begin().await?;
+    let retry = suspend::settle_plan(&mut tx, id).await?;
+    assert!(retry.writes(), "the document catches up");
+    assert!(!retry.decided(), "and the settle has nothing left to do");
+    tx.rollback().await?;
     Ok(())
 }

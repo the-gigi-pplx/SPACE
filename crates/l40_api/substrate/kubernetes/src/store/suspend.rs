@@ -111,9 +111,12 @@ impl K8sStore {
     }
 
     /// [`Self::finish_suspended_execution`] in enforce mode: the document,
-    /// not the sandbox row lock, decides whether the suspend is pending
-    /// finalization or already settled. The artifact check runs unlocked;
-    /// the execution lock and the successor check stay.
+    /// not the row's lifecycle, decides whether the suspend is pending
+    /// finalization or already settled. The sandbox row lock stays, taken
+    /// first as the legacy finalizer takes it: this transaction also locks
+    /// and retires the execution row, outside the aggregate, and the lock
+    /// order across the two tables must match the legacy path's, and the
+    /// lock fences an artifact replacement the trigger doesn't watch.
     async fn finish_suspended_execution_enforced(
         &self,
         sandbox_id: SandboxId,
@@ -126,15 +129,15 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start suspended pod transaction")?;
-        let artifact_matches = suspend::committed_artifact_matches(
+        let locked = suspend::lock_committed_artifact(
             &mut tx,
             sandbox_id,
             published_artifact.id,
             published_artifact.kind,
         )
         .await
-        .db_context("failed to read suspend artifact for pod retirement")?;
-        if !artifact_matches {
+        .db_context("failed to lock suspend artifact for pod retirement")?;
+        if locked.is_none() {
             return Err(SubstrateError::Unavailable {
                 message: "sandbox changed before suspended pod retirement".to_string(),
             });
@@ -157,8 +160,8 @@ impl K8sStore {
         let plan = suspend::settle_plan(&mut tx, sandbox_id)
             .await
             .map_err(|e| enforce_error(SETTLE_SUSPEND, e))?;
-        let pending_finalization = plan.writes() && execution_active;
-        let already_finalized = !plan.writes()
+        let pending_finalization = plan.decided() && execution_active;
+        let already_finalized = !plan.decided()
             && !execution_active
             && !pplx_space_sandbox_store::k8s_executions::successor_exists(
                 &mut tx,
