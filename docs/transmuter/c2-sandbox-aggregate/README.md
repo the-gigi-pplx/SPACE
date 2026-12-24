@@ -411,9 +411,10 @@ only (tests, docs and build files excluded):
 | Substrate core and the Kubernetes suspend and restore stores | 214 | 21 |
 | Aggregate store `lib.rs`, sandbox store `lib.rs` | 16 | 2 |
 | Change feed: `feed.rs`, follower, edge graph, migration (up and down) | 339 | 7 |
-| Total | 1,496 | 32 |
+| Ingest suspend finalize: `suspend.rs`, `aggregate_enforce.rs`, internal API `published_state.rs` | 128 | 3 |
+| Total | 1,624 | 35 |
 
-Tests added 917 lines. Bypassed on the enforce path, left in place for
+Tests added 1,060 lines. Bypassed on the enforce path, left in place for
 mode off: about 280 lines (the suspend claim 35, the checked restore claim
 90, the owned restore completion 32, the legacy pod-retirement body 82,
 and the Kubernetes claim loop and legacy branches 41). The legacy
@@ -422,7 +423,7 @@ finalizer statements (`finalize_with_committed_artifact`,
 projections, not bypassed.
 
 At a cutover that deletes the bypassed code, the slice comes to about
-+1,180 lines net with the feed, or about +850 without it. The migration, which also
++1,310 lines net with the feed, or about +980 without it. The migration, which also
 holds the fence trigger, is counted with the feed. Much of the rest is
 mixed-mode fencing (the first-document row lock, the release retry, the
 lease token guards) that only matters while legacy writers remain. The slice's own enforced functions are small: the restore claim 95
@@ -478,23 +479,64 @@ document whose lifecycle differed from its row and an empty feed.
 The run ended with 2 documents, both settled and matching their rows, and
 an empty feed.
 
-One gap showed up. In KinD the suspend has two finalizers that race: the
-controller's pod-retirement finish (in the slice) and the internal API's
-ingest of the node's published state
+One gap showed up, and `c1f5a60448` closes it. In KinD the suspend has two
+finalizers that race: the controller's pod-retirement finish (in the
+slice) and the internal API's ingest of the node's published state
 (`ingest::finalize_suspended_with_captures`, a batched legacy write). A
 temporary trigger on the bench's database recorded the writer of each
 lifecycle `UPDATE`. In the suspend it recorded end to end, the ingest
 wrote `suspended` 2 seconds after the enforced claim, before the pod
-deletion returned, and the same document lag shows in the other probe
+deletion returned, and the same document lag showed in the other probe
 suspends and in about half of the rollback run's suspend snapshots. The
-trigger fences it, and the enforced finish then finds the row already
-settled. The plan catches the document up in memory but writes nothing,
-since nothing was decided, so the document stays `suspending` until the
-follower settles it from the feed one tick later (about 2 seconds). The
-row and the document never disagree about who may write next, but for that
-step the document isn't yet the source of truth. Closing it means routing
-the ingest's suspend finalize through `plan`/`commit` per row, or having
-`commit` write a caught-up document even when nothing was decided.
+trigger fenced it, and the enforced finish then found the row already
+settled. The plan caught the document up in memory but wrote nothing,
+since nothing was decided, so the document stayed `suspending` until the
+follower settled it from the feed one tick later (about 2 seconds). The
+row and the document never disagreed about who may write next, but for
+that step the document wasn't the source of truth.
+
+With enforce on, the ingest now finalizes through the document
+(`suspend::finalize_observed_enforced`). Each candidate gets a plan
+under the ingest's row locks: settle the open unowned Suspend the
+enforced claim opened, or else mirror the report as `suspended`, which
+closes whatever else is open, as the follower would. The batched
+statement runs as the projection, and each finalized row's document
+commits in the same transaction, re-planned up to three times on a race.
+A candidate whose document refuses or doesn't decode (a newer schema)
+sends the whole batch down the legacy write, which the trigger fences.
+The ingest clears the transaction's enforce mark when it's done, so the
+publish transaction's later writes stay fenced legacy writes. Four new
+Postgres tests cover it. One reproduces the ordering: an enforced claim,
+then the ingest's finalize, then the controller's settle, which finds
+nothing left to write. One shows the legacy ingest leaving the document
+to the follower. The other two cover the mirror with no open operation
+and the newer-schema fallback.
+
+On a fresh KinD stack at `c1f5a60448`, December 23 to 24, 2026, 11:43 PM
+to 12:15 AM Pacific, with enforce on in all four deployments:
+
+| Check | Result |
+| --- | --- |
+| `local.interrupted_streamed_restore_retries_with_new_scope` | pass, 56 s |
+| `local.ecw_reconnect_after_suspend_rollback` | pass, 37 s |
+| `rollback.sh` (same rounds as above) | 20 operations, all passed; every suspend snapshot shows the document `suspended` with the row |
+| Lockstep probe, 6 suspend and start cycles, 0.2-second samples | the document reached `suspended` in the same sample as the row in 6 of 6 |
+| Internal API finalize errors | 0 |
+| Census after the runs | no document whose lifecycle differs from its row, an empty feed |
+
+The first streamed-restore attempt failed on the bench again: the Docker
+disk filled (99% when checked after the failure, 43% before the build),
+the suspend's backup never became durable, and the controller's 300-second wait gave up. The ingest's
+finalize never ran for that sandbox, which the census leaves `suspending`
+on both the row and the document. Pruning the build cache and restarting
+the worker node containers recovered the stack, and the rerun above
+passed.
+
+The probe and the rollback run also show a separate lag on the restore
+side. Right after a start returns, the document read `restoring` while the
+row read `started` in 1 of 6 probe cycles and 2 of 10 rollback starts. Every
+operation in both runs still succeeded. This run didn't trace which writer
+finishes those restores, and this change doesn't touch them.
 
 #### Latency and database load
 
@@ -532,9 +574,9 @@ both modes. The follower's p99 tick took 12 ms in the enforce-off run.
 
 #### Codex passes on the slice
 
-Three `codex review --base a229e69e8f` passes ran on the slice, each
-followed by a fix commit and a clean clippy and test gate (91 targeted
-tests in the last gate):
+Four `codex review --base a229e69e8f` passes ran on the slice. The first
+three were each followed by a fix commit and a clean clippy and test gate
+(91 targeted tests in the third pass's gate):
 
 1. Pass 11 found mixed-version gaps: a legacy write between the plan's two
    reads, a sandbox with no document for the trigger to fence, a legacy
@@ -548,6 +590,13 @@ tests in the last gate):
    owner's lease, a feed that could switch itself off during a long scan,
    a tick that drained the feed after losing leadership and a lost partial
    report (`654e44299`).
+4. Pass 14, at `c1f5a60448`, found nothing in the ingest change. It
+   raised four edge cases in earlier slice code, left open: Rust's
+   `trim()` and SQL's `TRIM` disagree on a tab-padded lifecycle at the
+   restore disk-pin guard, the trigger compares the schema as JSONB (so
+   `1.0` passes) before stripping an owner, the feed heartbeat isn't
+   polled while a tick awaits, and the document prune can chase new
+   documents without a high-water mark.
 
 ## Simplification scorecard
 
