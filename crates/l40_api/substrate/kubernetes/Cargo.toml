@@ -62,6 +62,7 @@ pplx-space-env-vars = { workspace = true }
 pplx-space-events = { workspace = true }
 pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
+pplx-space-fencing-token = { workspace = true }
 pplx-space-grpc-metrics = { workspace = true }
 pplx-space-grpc-server = { workspace = true }
 pplx-space-guest-process = { workspace = true }

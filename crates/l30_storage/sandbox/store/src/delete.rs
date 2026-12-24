@@ -7,6 +7,12 @@
 //! `pplx-space-sandbox-teardown`'s, and its queued refs
 //! `pplx-space-cluster-trigger-queue`'s; teardown's verbs delete all of them in
 //! the same transaction.
+//!
+//! Inside a golden-lifecycle operation ([`lifecycle_lease::fenced`]) the
+//! intent and its compensation are fenced by the operation's lease epoch: a
+//! stale epoch fails the intent with
+//! [`lifecycle_lease::FENCE_REFUSED_SQLSTATE`] and makes the compensation
+//! match nothing.
 
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_node_model::SubstrateKind;
@@ -18,6 +24,8 @@ use pplx_space_sandbox_teardown::{
 };
 use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
+
+use crate::lifecycle_lease;
 
 use crate::StoredSandboxLifecycle;
 
@@ -51,6 +59,7 @@ pub async fn mark_deleting<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), D
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes
          SET lifecycle = 'deleting',
@@ -145,10 +154,12 @@ pub async fn restore_lifecycle_from_deleting(
                  FROM sandbox_runtime_upgrade_dispatches d
                 WHERE d.sandbox_id = sandboxes.id
                   AND d.settled_at IS NULL
-           ) IS NULL"
+           ) IS NULL
+           AND sandbox_lifecycle_fence_holds($1, $3)"
     ))
     .bind(sandbox_id)
     .bind(lifecycle.as_str())
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(executor.into_sqlx())
     .await?
     .rows_affected();

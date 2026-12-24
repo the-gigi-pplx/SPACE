@@ -636,6 +636,19 @@ impl<'a> WorkerApiInternalClient<'a> {
     }
 }
 
+/// Carry the fencing token the caller runs under (a golden-lifecycle lease
+/// epoch, see `pplx_space_fencing_token`) so the node can refuse a call from a
+/// superseded operation. Outside a fenced scope nothing is added, and a node
+/// that doesn't know the key ignores it.
+fn insert_fencing_token(metadata: &mut tonic::metadata::MetadataMap) {
+    let Some(token) = pplx_space_fencing_token::current() else {
+        return;
+    };
+    if let Ok(value) = tonic::metadata::MetadataValue::try_from(token.to_string()) {
+        metadata.insert(pplx_space_fencing_token::GRPC_METADATA_KEY, value);
+    }
+}
+
 /// Attach the per-surface bearer to a node-api request for the retrying client.
 ///
 /// Reads the projected ServiceAccount token for `kind` (falling back to the
@@ -651,6 +664,7 @@ fn node_request_with_metadata<T>(
 ) -> Result<tonic::Request<T>, tonic::Status> {
     let mut request = tonic::Request::new(message);
     *request.metadata_mut() = metadata;
+    insert_fencing_token(request.metadata_mut());
     insert_space_bearer_token(request.metadata_mut(), kind).map_err(|error| {
         tonic::Status::unavailable(format!(
             "failed to attach {} bearer token: {error}",

@@ -348,8 +348,11 @@ where
     // Heap-pin `execution` before embedding it into the driver state machines so
     // large operation futures (`ForkSandbox`, `CreateSandbox`, `RestoreSandbox`)
     // never blow Tokio's 2 MiB worker stack in unoptimized builds.
-    let execution = Box::pin(pplx_space_substrate::retry_deferral::scope(
-        deferral, execution,
+    // The operation's ID names its claimant: a lifecycle lease a retry of
+    // this operation reopens after a failed attempt keeps its epoch.
+    let execution = Box::pin(pplx_space_fencing_token::claimant_scope(
+        Some(operation.id.to_string()),
+        pplx_space_substrate::retry_deferral::scope(deferral, execution),
     ));
     Box::pin(drive_claimed_operation(
         store,

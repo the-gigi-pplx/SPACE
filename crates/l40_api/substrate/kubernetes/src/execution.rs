@@ -1531,23 +1531,31 @@ impl KubernetesSubstrate {
                     let intent = intent.clone();
                     let wake_trace = pplx_space_substrate::wake_trace::current();
                     // The run is detached, so it re-enters the owner's retry
-                    // deferral explicitly, as it does the wake trace.
+                    // deferral and lifecycle fencing token explicitly, as it
+                    // does the wake trace.
                     let retry_deferral = pplx_space_substrate::retry_deferral::current();
+                    let fencing_token = pplx_space_fencing_token::current();
                     pplx_space_substrate::wake_trace::scope(
                         wake_trace,
-                        pplx_space_substrate::retry_deferral::scope(retry_deferral, async move {
-                            let mut run_live = run_live;
-                            run_live.disarm();
-                            substrate
-                                .wake_execution_uncoalesced(
-                                    &run_sandbox,
-                                    timeout,
-                                    metric_identity,
-                                    &intent,
-                                    handling,
-                                )
-                                .await
-                        }),
+                        pplx_space_fencing_token::scope(
+                            fencing_token,
+                            pplx_space_substrate::retry_deferral::scope(
+                                retry_deferral,
+                                async move {
+                                    let mut run_live = run_live;
+                                    run_live.disarm();
+                                    substrate
+                                        .wake_execution_uncoalesced(
+                                            &run_sandbox,
+                                            timeout,
+                                            metric_identity,
+                                            &intent,
+                                            handling,
+                                        )
+                                        .await
+                                },
+                            ),
+                        ),
                     )
                 })
                 .await;
@@ -1855,7 +1863,11 @@ impl KubernetesSubstrate {
         let sandbox_id = prepared.sandbox.id;
         let leader_span = tracing::info_span!("substrate.wake.leader", sandbox_id = %sandbox_id);
         let wake_trace = pplx_space_substrate::wake_trace::current();
-        let leader = self.task_tracker.spawn(
+        // The leader is detached: it re-enters the caller's lifecycle fencing
+        // token, so its completion writes and node calls stay fenced.
+        let fencing_token = pplx_space_fencing_token::current();
+        let leader = self.task_tracker.spawn(pplx_space_fencing_token::scope(
+            fencing_token,
             pplx_space_substrate::wake_trace::scope(wake_trace, async move {
                 // Boxed: `drive_prepared_wake` is the largest future on this
                 // path, so only a pointer to it moves with the task.
@@ -1901,7 +1913,7 @@ impl KubernetesSubstrate {
                 result
             })
             .instrument(leader_span),
-        );
+        ));
         leader.await.map_err(|error| SubstrateError::Failed {
             message: format!("sandbox wake task stopped unexpectedly: {error}"),
         })?

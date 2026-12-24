@@ -36,6 +36,10 @@
 //! in `restoring`, as `insert_unplaced` does. The exception keeps a memory
 //! drop's seal (`crate::memory_drop`), which only a Kubernetes row carries,
 //! under a token no claim here wrote, so no guard here matches it.
+//!
+//! The restore lease's claim, end and completion are also fenced by the
+//! golden-lifecycle lease epoch the caller runs under
+//! ([`crate::lifecycle_lease::fenced`]); a stale epoch matches nothing.
 
 use std::sync::LazyLock;
 
@@ -47,6 +51,8 @@ use pplx_space_sandbox_portability::restore_revert_forfeits_source_window;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
+
+use crate::lifecycle_lease;
 
 use crate::restore_lease::{RestoreClaimError, RestoreClaimHandle};
 
@@ -100,6 +106,7 @@ pub async fn claim_restore_lease_checked(
                          WHERE d.sandbox_id = sandboxes.id
                            AND d.settled_at IS NULL
                     ) IS NULL
+                    AND sandbox_lifecycle_fence_holds($1, $4)
                   FOR UPDATE
              )
              UPDATE sandboxes s
@@ -113,6 +120,7 @@ pub async fn claim_restore_lease_checked(
     .bind(sandbox_id)
     .bind(lease_seconds)
     .bind(token)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(tx.as_sqlx())
     .await
     .map_err(DbError::from)?;
@@ -180,7 +188,7 @@ async fn end_restore_lease(
         let forfeits = restore_revert_forfeits_source_window("sandboxes");
         sql!(
             format!(
-                "UPDATE sandboxes SET lifecycle = CASE WHEN $3 OR {forfeits} THEN lifecycle ELSE 'suspended' END, restore_lease_expires_at = CASE WHEN $3 AND $4 THEN NOW() WHEN $3 THEN restore_lease_expires_at ELSE NULL END, restore_lease_token = CASE WHEN $3 THEN restore_lease_token ELSE NULL END WHERE id = $1 AND restore_lease_token = $2 AND lifecycle = 'restoring'"
+                "UPDATE sandboxes SET lifecycle = CASE WHEN $3 OR {forfeits} THEN lifecycle ELSE 'suspended' END, restore_lease_expires_at = CASE WHEN $3 AND $4 THEN NOW() WHEN $3 THEN restore_lease_expires_at ELSE NULL END, restore_lease_token = CASE WHEN $3 THEN restore_lease_token ELSE NULL END WHERE id = $1 AND restore_lease_token = $2 AND lifecycle = 'restoring' AND sandbox_lifecycle_fence_holds($1, $5)"
             )
             .as_str()
         )
@@ -188,6 +196,7 @@ async fn end_restore_lease(
     let q = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()));
     let q = q.bind(sandbox_id).bind(token).bind(restore_retry);
     Ok(q.bind(expire_retry)
+        .bind(lifecycle_lease::fence_epoch(sandbox_id))
         .execute(executor.into_sqlx())
         .await?
         .rows_affected()
@@ -236,10 +245,12 @@ pub async fn complete_restore_lease(
                 SET lifecycle = 'started',
                     placement = 'on_node'
               WHERE id = $1
-                AND restore_lease_token = $2"
+                AND restore_lease_token = $2
+                AND sandbox_lifecycle_fence_holds($1, $3)"
     ))
     .bind(sandbox_id)
     .bind(token)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(executor.into_sqlx())
     .await?;
     Ok(completed.rows_affected() == 1)

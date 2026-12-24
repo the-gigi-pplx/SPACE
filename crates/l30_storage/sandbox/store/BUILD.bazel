@@ -124,6 +124,7 @@ space_rust_library(
     ],
     aliases = {
         "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l10_foundation/fencing/token:lib": "pplx_space_fencing_token",
         "//crates/l10_foundation/k8s/ids:lib": "pplx_space_k8s_ids",
         "//crates/l10_foundation/semver:lib": "pplx_space_semver",
         "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
@@ -157,6 +158,7 @@ space_rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/durations:lib",
+        "//crates/l10_foundation/fencing/token:lib",
         "//crates/l10_foundation/k8s/ids:lib",
         "//crates/l10_foundation/sql/locator:lib",
         "//crates/l20_domain/accounts:lib",
@@ -388,6 +390,7 @@ space_rust_test(
     ],
     aliases = {
         "//crates/l10_foundation/durations:lib": "pplx_space_durations",
+        "//crates/l10_foundation/fencing/token:lib": "pplx_space_fencing_token",
         "//crates/l10_foundation/k8s/ids:lib": "pplx_space_k8s_ids",
         "//crates/l10_foundation/semver:lib": "pplx_space_semver",
         "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
@@ -425,6 +428,7 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/durations:lib",
+        "//crates/l10_foundation/fencing/token:lib",
         "//crates/l10_foundation/k8s/ids:lib",
         "//crates/l10_foundation/sql/locator:lib",
         "//crates/l20_domain/accounts:lib",

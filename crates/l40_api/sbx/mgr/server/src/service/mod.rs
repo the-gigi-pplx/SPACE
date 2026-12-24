@@ -275,6 +275,8 @@ pub struct SandboxManagerService {
     network_policy_reconcile_queue: NetworkPolicyReconcileQueue,
     network_policy_reconciler_started: Arc<AtomicBool>,
     cleanup_locks: CleanupLockMap,
+    /// The golden-lifecycle epoch floor per sandbox ([`lifecycle_epoch`]).
+    lifecycle_epochs: Arc<lifecycle_epoch::EpochFloors>,
     cluster_deleted_eviction_quiescence: Duration,
     /// Shared attempt capacity for foreground cleanup and durable retries.
     /// Excess work remains in SQLite until a slot is available.
@@ -1797,6 +1799,7 @@ impl SandboxManagerService {
             network_policy_reconcile_queue,
             network_policy_reconciler_started: Arc::new(AtomicBool::new(false)),
             cleanup_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            lifecycle_epochs: Arc::default(),
             cluster_deleted_eviction_quiescence: eviction::cluster_deleted_eviction_quiescence(
                 std::env::var("SPACE_SBX_CLUSTER_DELETED_QUIESCENCE_SECS")
                     .ok()
@@ -2138,6 +2141,7 @@ mod external_addresses;
 mod grpc_auto_lifecycle_delete_receipts;
 mod grpc_core;
 mod grpc_lifecycle;
+mod lifecycle_epoch;
 mod ssh_route;
 /// Answers one gRPC request with a handler, for test stubs served as a
 /// `tower::Service`.

@@ -1211,7 +1211,7 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
         pod.as_uuid(),
         node.as_uuid(),
     );
-    let p1_args = format!("'{u_p1}', 60, '{tok}', 30, NULL");
+    let p1_args = format!("'{u_p1}', 60, '{tok}', 30, NULL, NULL");
     cap.clear_cached_statements().await?;
     let mut tx0 = cap.begin().await?;
     assert!(
@@ -1253,10 +1253,10 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("evacuation_restores::pending(false)"; 16.0; ""; tx => !er::pending(&mut *tx, false).await?.is_empty());
     check!("evacuation_restores::restore_eligible(snap)"; 1.0; &format!("'{u_ev}'"); tx => er::restore_eligible(&mut *tx, evac, Life::Started).await? == Some(true));
     check!("evacuation_restores::restore_eligible(disk)"; 1.0; &format!("'{u_ed}'"); tx => er::restore_eligible(&mut *tx, evac_d, Life::Stopped).await? == Some(true));
-    check!("action_stamp::stamp_action_lifecycle(Start)"; 1.0; &format!("'started', '{u_p2}', ARRAY['restoring']::text[]"); tx => stamp::stamp_action_lifecycle(&mut *tx, p2, ActionStamp::Start(StartSubstrate::ClaimsRestoring)).await?);
-    check!("action_stamp::stamp_action_lifecycle(Resume)"; 1.0; &format!("'started', '{u_pa}', ARRAY['paused']::text[]"); tx => stamp::stamp_action_lifecycle(&mut *tx, paused_id, ActionStamp::Resume).await?);
-    check!("action_stamp::stamp_started_after_start"; 1.0; &format!("'{u_p2}', ARRAY['restoring']::text[]"); tx => stamp::stamp_started_after_start(&mut *tx, p2, StartSubstrate::ClaimsRestoring).await?);
-    check!("direct::claim_restore_lease_checked"; 1.0; &format!("'{u_dir}', 60, '{tok}'"); tx => direct::claim_restore_lease_checked(&mut tx, dir, 60, tok).await?.is_some());
+    check!("action_stamp::stamp_action_lifecycle(Start)"; 1.0; &format!("'started', '{u_p2}', ARRAY['restoring']::text[], NULL"); tx => stamp::stamp_action_lifecycle(&mut *tx, p2, ActionStamp::Start(StartSubstrate::ClaimsRestoring)).await?);
+    check!("action_stamp::stamp_action_lifecycle(Resume)"; 1.0; &format!("'started', '{u_pa}', ARRAY['paused']::text[], NULL"); tx => stamp::stamp_action_lifecycle(&mut *tx, paused_id, ActionStamp::Resume).await?);
+    check!("action_stamp::stamp_started_after_start"; 1.0; &format!("'{u_p2}', ARRAY['restoring']::text[], NULL"); tx => stamp::stamp_started_after_start(&mut *tx, p2, StartSubstrate::ClaimsRestoring).await?);
+    check!("direct::claim_restore_lease_checked"; 1.0; &format!("'{u_dir}', 60, '{tok}', NULL"); tx => direct::claim_restore_lease_checked(&mut tx, dir, 60, tok).await?.is_some());
     check!("direct::adopt_live_execution"; 1.0; &format!("'{u_dir}', '{u_nd}', 'restoring', TRUE, TRUE, 'space'"); tx => direct::adopt_live_execution(&mut *tx, dir, node, Life::Restoring, true, true).await?);
     check!("take_over_unsent_user_restore"; 1.0; &format!("'{u_fun}'"); tx => rdf::take_over_unsent_user_restore(&mut *tx, f_un, 60, tok).await?.is_some());
     check!("take_over_reverted_user_restore"; 1.0; &format!("'{u_frev}', '{tok}', 60.0"); tx => rdf::take_over_reverted_user_restore(&mut *tx, f_rev, 60, tok, 60).await?.is_some());
@@ -1264,8 +1264,8 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("pod_tracking::recover_markerless"; 1.0; &format!("'{u_pod}'"); tx => { pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, pod).await?; true });
     let del_id = seed_sbx(pool, Sub::Kubernetes, "deleting", Some(node)).await?;
     let u_del = del_id.as_uuid();
-    check!("wake::complete_wake"; 1.0; &format!("'{u_p2}', TRUE"); tx => wake::complete_wake(&mut *tx, p2, true).await?);
-    check!("wake::complete_redriven_wake"; 1.0; &format!("'{u_p2}', '{K8S}'"); tx => wake::complete_redriven_wake(&mut *tx, p2).await?);
-    check!("delete::restore_lifecycle_from_deleting"; 1.0; &format!("'{u_del}', 'restoring'"); tx => delete::restore_lifecycle_from_deleting(&mut *tx, del_id, Life::Restoring).await?);
+    check!("wake::complete_wake"; 1.0; &format!("'{u_p2}', TRUE, NULL"); tx => wake::complete_wake(&mut *tx, p2, true).await?);
+    check!("wake::complete_redriven_wake"; 1.0; &format!("'{u_p2}', '{K8S}', NULL"); tx => wake::complete_redriven_wake(&mut *tx, p2).await?);
+    check!("delete::restore_lifecycle_from_deleting"; 1.0; &format!("'{u_del}', 'restoring', NULL"); tx => delete::restore_lifecycle_from_deleting(&mut *tx, del_id, Life::Restoring).await?);
     Ok(())
 }

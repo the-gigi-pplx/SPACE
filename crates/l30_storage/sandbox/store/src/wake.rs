@@ -11,6 +11,10 @@
 //! beside them, and the read that tells a lost completion CAS apart from one
 //! a suspend superseded. Every function runs on the executor its caller
 //! passes, so it composes into the caller's transaction when there is one.
+//!
+//! The wake completions are fenced by the golden-lifecycle lease epoch the
+//! caller runs under ([`lifecycle_lease::fenced`]): a stale epoch makes them
+//! match nothing, which reads as the lost CAS it already is.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
@@ -21,6 +25,7 @@ use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
+use crate::lifecycle_lease;
 use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
 
 /// Flip a woken sandbox to `started`/`on_node`. Returns whether the row
@@ -94,10 +99,12 @@ pub async fn complete_wake(
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
             ) IS NULL
+            AND sandbox_lifecycle_fence_holds($1, $3)
         RETURNING TRUE"
     ))
     .bind(sandbox_id)
     .bind(enforce_published_suspend_fence)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(tx.as_sqlx())
     .await?;
     tx.finish().await?;
@@ -132,7 +139,8 @@ fn fenced_completion_cas() -> String {
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            ) IS NULL"
+            ) IS NULL
+            AND sandbox_lifecycle_fence_holds($1, $3)"
     )
 }
 
@@ -151,6 +159,7 @@ pub async fn complete_redriven_wake(
     let claimed = sqlx::query(sqlx::AssertSqlSafe(sql!(fenced_completion_cas())))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
+        .bind(lifecycle_lease::fence_epoch(sandbox_id))
         .execute(executor.into_sqlx())
         .await?;
     Ok(claimed.rows_affected() > 0)

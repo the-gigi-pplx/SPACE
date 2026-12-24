@@ -126,12 +126,17 @@
 //! is a delete or a drain evacuation that fails, its compensation puts back
 //! the lifecycle it read before this action finished (the `deleting` and
 //! `suspending` bullets).
+//!
+//! Inside a golden-lifecycle operation ([`lifecycle_lease::fenced`]) a stamp
+//! is also refused, the same zero-row way, once the operation's lease epoch
+//! is stale: a takeover or a newer operation owns the row.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 
+use crate::lifecycle_lease;
 use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
 
 /// How a start's substrate handles a `suspended` row, as far as its stamp
@@ -245,8 +250,10 @@ pub async fn stamp_action_lifecycle(
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            ) IS NULL"
+            ) IS NULL
+            AND sandbox_lifecycle_fence_holds($2, $4)"
     );
+    let fence = lifecycle_lease::fence_epoch(id);
     // Stamps that exclude `restoring` (`Resume`, `Pause`, `Suspend`) are
     // rejected via PostgreSQL EPQ once a concurrent runtime-upgrade producer
     // commits `lifecycle = 'restoring'`, so they need no extra prelock round
@@ -259,7 +266,8 @@ pub async fn stamp_action_lifecycle(
                 sqlx::query(query)
                     .bind(stamp.lifecycle().as_str())
                     .bind(id)
-                    .bind(stamp.admitted_values()),
+                    .bind(stamp.admitted_values())
+                    .bind(fence),
             )
             .await?;
         return Ok(result.rows_affected() > 0);
@@ -284,6 +292,7 @@ pub async fn stamp_action_lifecycle(
         .bind(stamp.lifecycle().as_str())
         .bind(id)
         .bind(stamp.admitted_values())
+        .bind(fence)
         .execute(tx.as_sqlx())
         .await?;
     tx.finish().await?;
@@ -341,10 +350,12 @@ pub async fn stamp_started_after_start(
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            ) IS NULL"
+            ) IS NULL
+            AND sandbox_lifecycle_fence_holds($1, $3)"
     ))
     .bind(id)
     .bind(ActionStamp::Start(substrate).admitted_values())
+    .bind(lifecycle_lease::fence_epoch(id))
     .execute(tx.as_sqlx())
     .await?;
     tx.finish().await?;
@@ -382,11 +393,13 @@ pub async fn stamp_pooled_post_wake(
                 active_node_id = $1,
                 placement_changed_at = NOW()
           WHERE id = $2
-            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])"
+            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
+            AND sandbox_lifecycle_fence_holds($2, $4)"
     ))
     .bind(active_node_id)
     .bind(id)
     .bind(ActionStamp::Resume.admitted_values())
+    .bind(lifecycle_lease::fence_epoch(id))
     .execute(executor.into_sqlx())
     .await?;
     Ok(result.rows_affected() > 0)

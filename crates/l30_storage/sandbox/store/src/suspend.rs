@@ -13,6 +13,12 @@
 //! claimed warm-pool slot delete. Every write runs on the executor its
 //! caller passes, so it composes into the caller's transaction when there
 //! is one; the lock runs on the caller's open transaction.
+//!
+//! Each lifecycle write is fenced by the golden-lifecycle lease epoch the
+//! caller runs under ([`lifecycle_lease::fenced`]): a stale epoch makes a
+//! claim or record match nothing and a finalize fail with
+//! [`lifecycle_lease::FENCE_REFUSED_SQLSTATE`]. Outside a fenced operation
+//! the writes are unchanged.
 
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
@@ -20,6 +26,8 @@ use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
+
+use crate::lifecycle_lease;
 
 /// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends,
 /// while it is `suspending` or `suspended` with `artifact_id` of
@@ -81,12 +89,14 @@ pub async fn claim(
                     AND e.generation = $2
                     AND e.active
                     AND e.pod_uid = $3
-                    AND e.state = 'running'"
+                    AND e.state = 'running'
+                    AND sandbox_lifecycle_fence_holds($1, $5)"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(generation.get())
     .bind(pod_uid.as_str())
     .bind(previous.as_str())
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(executor.into_sqlx())
     .await?;
     Ok(claimed.rows_affected() == 1)
@@ -116,11 +126,13 @@ where
                     current_local_artifact_kind = $3,
                     current_local_artifact_origin = 'suspend'
               WHERE id = $1
-                AND lifecycle = 'suspending'"
+                AND lifecycle = 'suspending'
+                AND sandbox_lifecycle_fence_holds($1, $4)"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(artifact_id.as_uuid())
     .bind(artifact_kind.as_str())
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(tx.into_sqlx())
     .await?;
     Ok(updated.rows_affected() == 1)
@@ -144,6 +156,7 @@ pub async fn finalize_with_committed_artifact<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     sqlx::query(sql!(
         "WITH candidate AS MATERIALIZED (
                  SELECT id
@@ -213,6 +226,7 @@ pub async fn finalize_missing_pod_from_current_snapshot<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes s SET lifecycle = 'suspended',
                     placement = 'unplaced',

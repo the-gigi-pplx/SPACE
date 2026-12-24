@@ -9,7 +9,14 @@
 //!   reconciler logs its census and repairs expired operations, but a refused
 //!   lease only logs: the operation runs as it does today.
 //! - `enforce`: a refused lease (another operation open, an operator hold)
-//!   fails the request with `409 Conflict` before the operation starts.
+//!   fails the request with `409 Conflict` before the operation starts, and
+//!   the operation runs fenced at its epoch: once a takeover or a newer
+//!   operation bumps the epoch, its in-operation lifecycle writes match
+//!   nothing (`lifecycle_lease::fenced`), and the node RPCs it makes carry the
+//!   epoch for the worker to refuse.
+//!
+//! In both modes an engine retry of a public operation whose attempt failed
+//! reopens the lease at the same epoch: the operation ID is the lease's key.
 
 use std::future::Future;
 use std::time::Duration;
@@ -192,11 +199,14 @@ impl Gate {
     /// Runs `operation` under the lease for `kind`, or runs it unguarded when
     /// the prototype is off or `kind` is `None`.
     ///
-    /// The lease opens with one conditional write that bumps the epoch; the
-    /// operation's result closes it under that epoch. If the reconciler took
-    /// the operation over meanwhile, the close is stale and matches nothing:
-    /// the late result is logged and dropped from the lease, and the
-    /// reconciler's repair stands.
+    /// The lease opens with one conditional write that bumps the epoch (or,
+    /// for a retry of the public operation whose attempt failed, keeps it);
+    /// the operation's result closes it under that epoch. If the reconciler
+    /// took the operation over meanwhile, the close is stale and matches
+    /// nothing: the late result is logged and dropped from the lease, and the
+    /// reconciler's repair stands. In enforce the operation also runs fenced
+    /// at the epoch, so its own lifecycle writes after a takeover are refused
+    /// too, not just its close.
     pub async fn guard<T, F>(
         &self,
         db: &Db,
@@ -215,15 +225,31 @@ impl Gate {
             Mode::Shadow => false,
             Mode::Enforce => true,
         };
-        let acquired =
-            lease::acquire(db, sandbox_id, kind, &self.owner, self.config.op_deadline).await;
+        let key = pplx_space_fencing_token::claimant();
+        let acquired = lease::acquire(
+            db,
+            sandbox_id,
+            kind,
+            &self.owner,
+            key.as_deref(),
+            self.config.op_deadline,
+        )
+        .await;
         let refusal = match acquired {
-            Ok(Acquired::Opened { epoch, origin }) => {
+            Ok(Acquired::Opened {
+                epoch,
+                origin,
+                reused,
+            }) => {
                 tracing::info!(
-                    %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %origin,
+                    %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %origin, reused,
                     "golden lifecycle: lease opened"
                 );
-                let result = operation.await;
+                let result = if enforce {
+                    lease::fenced(sandbox_id, epoch, operation).await
+                } else {
+                    operation.await
+                };
                 let outcome = if result.is_ok() {
                     Outcome::Completed
                 } else {

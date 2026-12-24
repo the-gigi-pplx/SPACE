@@ -245,6 +245,7 @@ async fn shadow_logs_a_refusal_and_runs_the_operation_anyway() -> TestResult {
             id,
             OperationKind::Suspend,
             "other",
+            None,
             Duration::from_secs(60)
         )
         .await?,
@@ -316,12 +317,14 @@ async fn the_reconciler_fences_a_late_api_completion() -> TestResult {
             id,
             OperationKind::Suspend,
             "api",
+            None,
             Duration::from_secs(60)
         )
         .await?,
         Acquired::Opened {
             epoch: Epoch::new(3),
-            origin: L::Started
+            origin: L::Started,
+            reused: false,
         }
     );
     Ok(())
@@ -339,7 +342,7 @@ async fn the_reconciler_converges_or_quarantines_by_the_facts() -> TestResult {
     observe(pool, half_way, "suspending").await?;
     for id in [landed, half_way] {
         let Acquired::Opened { epoch, .. } =
-            lease::acquire(&db, id, OperationKind::Suspend, "api", Duration::ZERO).await?
+            lease::acquire(&db, id, OperationKind::Suspend, "api", None, Duration::ZERO).await?
         else {
             panic!("opens");
         };
@@ -380,6 +383,7 @@ async fn the_reconciler_converges_or_quarantines_by_the_facts() -> TestResult {
             half_way,
             OperationKind::Restore,
             "api",
+            None,
             Duration::from_secs(60)
         )
         .await?,
@@ -403,7 +407,7 @@ async fn a_repair_decides_from_facts_read_after_its_takeover() -> TestResult {
     let id = insert_sandbox(pool, "started").await?;
     observe(pool, id, "started").await?;
     assert!(matches!(
-        lease::acquire(&db, id, OperationKind::Suspend, "api", Duration::ZERO).await?,
+        lease::acquire(&db, id, OperationKind::Suspend, "api", None, Duration::ZERO).await?,
         Acquired::Opened { .. }
     ));
     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -441,5 +445,170 @@ async fn a_repair_decides_from_facts_read_after_its_takeover() -> TestResult {
     let (epoch, outcome, hold) = lease_row(pool, id).await?;
     assert_eq!((epoch, outcome.as_deref()), (2, Some("quarantined")));
     assert!(hold.is_some());
+    Ok(())
+}
+
+/// `held_open`, then the resume's own completion stamp, as the API's resume
+/// writes it once the node answers. Returns whether the stamp wrote.
+async fn held_then_stamped(
+    db: Db,
+    id: SandboxId,
+    ran: Arc<AtomicBool>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> Result<bool, ControllerError> {
+    held_open(ran, release).await?;
+    pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(&db, id, None)
+        .await
+        .map_err(|error| ControllerError::internal(error.to_string()))
+}
+
+async fn lifecycle_of(pool: &PgPool, id: SandboxId) -> TestResult<String> {
+    Ok(
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// The stale-writer gap the close alone left open: after the reconciler
+/// takes a resume over and rolls it back, the superseded resume's own
+/// lifecycle write (not just its close) is refused, and the rollback stands.
+#[tokio::test]
+async fn enforce_refuses_a_late_actors_in_operation_write() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "paused").await?;
+    observe(pool, id, "paused").await?;
+    let gate = gate(Mode::Enforce, Duration::ZERO);
+
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let ran = Arc::new(AtomicBool::new(false));
+    let api = {
+        let (gate, db, ran) = (gate.clone(), db.clone(), ran.clone());
+        tokio::spawn(async move {
+            let op = held_then_stamped(db.clone(), id, ran, hold);
+            gate.guard(&db, id, Some(OperationKind::Resume), op).await
+        })
+    };
+    while !ran.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let config = Config {
+        op_deadline: Duration::from_secs(60),
+        ..gate.config().clone()
+    };
+    let report = tick(&db, &config, "reconciler").await?;
+    assert_eq!(report.repairs.get("roll_back"), Some(&1), "{report:?}");
+
+    let _ = release.send(());
+    assert!(!api.await??, "the late resume's stamp matched nothing");
+    assert_eq!(
+        lifecycle_of(pool, id).await?,
+        "paused",
+        "the rollback stands"
+    );
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (2, Some("rolled_back".into()), None)
+    );
+    Ok(())
+}
+
+/// The fence only refuses a stale epoch: the operation that holds the lease
+/// writes as it always did, and in shadow nothing is fenced, so the same late
+/// write lands (the gap `enforce` closes).
+#[tokio::test]
+async fn the_fence_passes_the_current_epoch_and_is_off_in_shadow() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+
+    let current = insert_sandbox(pool, "paused").await?;
+    let stamped = gate(Mode::Enforce, Duration::from_secs(60))
+        .guard(&db, current, Some(OperationKind::Resume), async {
+            pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(&db, current, None)
+                .await
+                .map_err(|error| ControllerError::internal(error.to_string()))
+        })
+        .await?;
+    assert!(stamped, "the lease holder's write lands");
+    assert_eq!(lifecycle_of(pool, current).await?, "started");
+
+    let late = insert_sandbox(pool, "paused").await?;
+    observe(pool, late, "paused").await?;
+    let shadow = gate(Mode::Shadow, Duration::ZERO);
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let ran = Arc::new(AtomicBool::new(false));
+    let api = {
+        let (gate, db, ran) = (shadow.clone(), db.clone(), ran.clone());
+        tokio::spawn(async move {
+            let op = held_then_stamped(db.clone(), late, ran, hold);
+            gate.guard(&db, late, Some(OperationKind::Resume), op).await
+        })
+    };
+    while !ran.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let config = Config {
+        op_deadline: Duration::from_secs(60),
+        ..shadow.config().clone()
+    };
+    tick(&db, &config, "reconciler").await?;
+    let _ = release.send(());
+    assert!(api.await??, "shadow doesn't fence");
+    assert_eq!(lifecycle_of(pool, late).await?, "started");
+    Ok(())
+}
+
+/// An engine retry of the same public operation after a failed attempt
+/// reopens the lease at the same epoch; another operation, or a retry after
+/// anything but a failure, bumps it.
+#[tokio::test]
+async fn a_retry_of_a_failed_operation_keeps_its_epoch() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let gate = gate(Mode::Enforce, Duration::from_secs(60));
+    let attempt = |key: &'static str, ok: bool| {
+        let (gate, db) = (gate.clone(), db.clone());
+        pplx_space_fencing_token::claimant_scope(Some(key.to_owned()), async move {
+            gate.guard(&db, id, Some(OperationKind::Suspend), async move {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(ControllerError::service_unavailable("node busy"))
+                }
+            })
+            .await
+        })
+    };
+    assert!(attempt("op-1", false).await.is_err());
+    assert!(attempt("op-1", false).await.is_err());
+    assert_eq!(lease_row(pool, id).await?.0, 1, "two attempts, one epoch");
+    attempt("op-1", true).await?;
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (1, Some("completed".into()), None)
+    );
+    attempt("op-1", true).await?;
+    assert_eq!(
+        lease_row(pool, id).await?.0,
+        2,
+        "a retry after success bumps"
+    );
+    assert!(attempt("op-1", false).await.is_err());
+    assert!(attempt("op-2", false).await.is_err());
+    assert_eq!(lease_row(pool, id).await?.0, 4, "another operation bumps");
     Ok(())
 }

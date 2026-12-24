@@ -15,6 +15,12 @@
 //! A `false` or `None` from a fenced verb means the caller's epoch is stale:
 //! another actor owns the operation now, and the caller must stop.
 //!
+//! The operation's own lifecycle writes are fenced too. The gate runs the
+//! operation inside [`fenced`], and each in-operation write passes
+//! [`fence_epoch`] to the `sandbox_lifecycle_fence_holds` predicate, so a
+//! write the superseded actor makes after a takeover matches no row. Outside
+//! [`fenced`] the epoch is `None` and every write applies as it always has.
+//!
 //! Deadlines are on the database clock (`now()`), the same clock the takeover
 //! compares against, so actors on different hosts agree on expiry.
 
@@ -54,10 +60,14 @@ impl From<sqlx::Error> for LeaseError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acquired {
     /// The operation is open under `epoch`; `origin` is the lifecycle it
-    /// opened from.
+    /// opened from. `reused`: a retry of the operation that opened `epoch`,
+    /// after its attempt failed, reopened at the same epoch. It's read from
+    /// the statement's snapshot, so a concurrent opener can make it wrong;
+    /// it's for logs, not decisions.
     Opened {
         epoch: Epoch,
         origin: SandboxLifecycle,
+        reused: bool,
     },
     /// Another operation is open.
     Busy { kind: OperationKind, epoch: Epoch },
@@ -133,6 +143,13 @@ fn secs(duration: Duration) -> f64 {
 /// opens from a lifecycle this release knows; any other is
 /// [`LeaseError::Unreadable`], with nothing committed.
 ///
+/// `key` names the operation (a public operation's ID). A retry of the
+/// operation that opened the current epoch, after its attempt closed
+/// `failed`, reopens at that epoch instead of bumping it: it's the same
+/// actor's claim, and a bump per attempt would churn the epoch for nothing.
+/// Any other opener, a `None` key, and every outcome but `failed` (a
+/// takeover's included) bump it.
+///
 /// The decision is that one statement. When it matches nothing, a second read
 /// says why; it can trail the decision, so a winner that closed in between
 /// reads as [`Acquired::Contended`].
@@ -141,44 +158,58 @@ pub async fn acquire(
     sandbox_id: SandboxId,
     kind: OperationKind,
     owner: &str,
+    key: Option<&str>,
     deadline: Duration,
 ) -> Result<Acquired, LeaseError> {
-    let opened: Option<(i64, String)> = sqlx::query_as(sql!(
+    let opened: Option<(i64, String, bool)> = sqlx::query_as(sql!(
         "INSERT INTO sandbox_lifecycle_leases AS l (
              sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
-             updated_at
+             op_key, updated_at
          )
-         SELECT s.id, 1, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4), now()
+         SELECT s.id, 1, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4),
+                $6, now()
            FROM sandboxes s
           WHERE s.id = $1
             AND s.lifecycle <> 'deleted'
             AND s.lifecycle = ANY($5)
          ON CONFLICT (sandbox_id) DO UPDATE
-             SET epoch = l.epoch + 1,
+             SET epoch = CASE
+                     WHEN EXCLUDED.op_key IS NOT NULL
+                      AND l.op_key = EXCLUDED.op_key
+                      AND l.last_outcome = 'failed'
+                     THEN l.epoch
+                     ELSE l.epoch + 1
+                 END,
                  op_kind = EXCLUDED.op_kind,
                  op_owner = EXCLUDED.op_owner,
                  op_origin = EXCLUDED.op_origin,
                  op_opened_at = EXCLUDED.op_opened_at,
                  op_deadline = EXCLUDED.op_deadline,
+                 op_key = EXCLUDED.op_key,
                  updated_at = now()
            WHERE l.op_kind IS NULL
              AND l.hold_reason IS NULL
-         RETURNING epoch, op_origin"
+         RETURNING epoch, op_origin,
+                   epoch IS NOT DISTINCT FROM (
+                       SELECT p.epoch FROM sandbox_lifecycle_leases p WHERE p.sandbox_id = $1
+                   )"
     ))
     .bind(sandbox_id)
     .bind(kind.as_str())
     .bind(owner)
     .bind(secs(deadline))
     .bind(known_lifecycles())
+    .bind(key)
     .fetch_optional(executor.into_sqlx())
     .await?;
-    if let Some((epoch, origin)) = opened {
+    if let Some((epoch, origin, reused)) = opened {
         let origin = origin
             .parse()
             .map_err(|_| unreadable(sandbox_id, "op_origin", &origin))?;
         return Ok(Acquired::Opened {
             epoch: Epoch::new(epoch),
             origin,
+            reused,
         });
     }
     let Some(lease) = read(executor, sandbox_id).await? else {
@@ -279,8 +310,9 @@ pub async fn clear_hold(
 }
 
 /// Takes over the open operation, only while it's past its deadline and still
-/// at `expected`: bumps the epoch, keeps the kind and origin, and gives
-/// `owner` until `now() + deadline`. `None`: someone else moved first, or the
+/// at `expected`: bumps the epoch, keeps the kind and origin, drops the key
+/// (the new epoch is the taker's, so no retry of the original operation may
+/// reuse it), and gives `owner` until `now() + deadline`. `None`: someone else moved first, or the
 /// operation hasn't expired.
 pub async fn take_over(
     executor: impl Executor<'_>,
@@ -293,6 +325,7 @@ pub async fn take_over(
         "UPDATE sandbox_lifecycle_leases
             SET epoch = epoch + 1,
                 op_owner = $3,
+                op_key = NULL,
                 op_deadline = now() + make_interval(secs => $4),
                 updated_at = now()
           WHERE sandbox_id = $1
@@ -567,6 +600,61 @@ async fn db_now(executor: impl Executor<'_>) -> Result<OffsetDateTime, LeaseErro
     Ok(sqlx::query_scalar(sql!("SELECT now()"))
         .fetch_one(executor.into_sqlx())
         .await?)
+}
+
+/// Runs `operation` fenced at `epoch` on `sandbox_id`: every in-operation
+/// lifecycle write it makes, however deep, passes `epoch` to the
+/// `sandbox_lifecycle_fence_holds` predicate (see [`fence_epoch`]). It's a
+/// task-local, so detached work the operation spawns re-enters it with
+/// `pplx_space_fencing_token::current` and `scope`.
+pub fn fenced<T>(
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    operation: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = T> {
+    let token = u64::try_from(epoch.get())
+        .ok()
+        .map(|value| pplx_space_fencing_token::Token::new(sandbox_id.as_uuid(), value));
+    pplx_space_fencing_token::scope(token, operation)
+}
+
+/// The SQLSTATE `sandbox_lifecycle_fence_assert` raises for a stale epoch.
+pub const FENCE_REFUSED_SQLSTATE: &str = "LF001";
+
+/// Whether `error` is [`assert_fence`] (or a statement calling
+/// `sandbox_lifecycle_fence_assert`) refusing a stale epoch.
+pub fn is_fence_refusal(error: &DbError) -> bool {
+    error.sqlstate() == Some(FENCE_REFUSED_SQLSTATE)
+}
+
+/// Fails with [`FENCE_REFUSED_SQLSTATE`] when this task is [`fenced`] at an
+/// epoch `sandbox_id`'s lease has moved past, for a write that has no row
+/// count to refuse through. Run it on the write's open transaction, before
+/// the write; the lease row stays locked `FOR SHARE` until that transaction
+/// ends, so a takeover can't commit in between. Outside [`fenced`] it issues
+/// no statement.
+pub async fn assert_fence(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    let Some(epoch) = fence_epoch(sandbox_id) else {
+        return Ok(());
+    };
+    sqlx::query(sql!("SELECT sandbox_lifecycle_fence_assert($1, $2)"))
+        .bind(sandbox_id)
+        .bind(epoch)
+        .execute(executor.into_sqlx())
+        .await?;
+    Ok(())
+}
+
+/// The epoch an in-operation lifecycle write to `sandbox_id` binds for
+/// `sandbox_lifecycle_fence_holds`: the one [`fenced`] set for this sandbox,
+/// or `None` (always holds) outside it. A value past `i64::MAX` can't be a
+/// lease's epoch, so it binds as one that matches no lease and fails closed.
+pub fn fence_epoch(sandbox_id: SandboxId) -> Option<i64> {
+    pplx_space_fencing_token::current_for(sandbox_id.as_uuid())
+        .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
 }
 
 #[cfg(test)]

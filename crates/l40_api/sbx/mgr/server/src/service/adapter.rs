@@ -70,11 +70,15 @@ impl SandboxManager for SandboxManagerService {
         request: Request<StartRequest>,
     ) -> Result<Response<StartResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        self.lifecycle_epochs
+            .admit("Start", &request.get_ref().sandbox_id, request.metadata())?;
         SandboxManagerService::start(self, request).await
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        self.lifecycle_epochs
+            .admit("Stop", &request.get_ref().sandbox_id, request.metadata())?;
         SandboxManagerService::stop(self, request).await
     }
 
@@ -83,7 +87,12 @@ impl SandboxManager for SandboxManagerService {
         request: Request<DeleteRequest>,
     ) -> Result<Response<DeleteResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        SandboxManagerService::delete(self, request).await
+        let sandbox_id = request.get_ref().sandbox_id.clone();
+        self.lifecycle_epochs
+            .admit("Delete", &sandbox_id, request.metadata())?;
+        let response = SandboxManagerService::delete(self, request).await?;
+        self.lifecycle_epochs.forget(&sandbox_id);
+        Ok(response)
     }
 
     async fn list_auto_lifecycle_delete_receipts(
@@ -151,6 +160,8 @@ impl SandboxManager for SandboxManagerService {
         request: Request<PauseRequest>,
     ) -> Result<Response<PauseResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        self.lifecycle_epochs
+            .admit("Pause", &request.get_ref().sandbox_id, request.metadata())?;
         SandboxManagerService::pause(self, request).await
     }
 
@@ -159,11 +170,15 @@ impl SandboxManager for SandboxManagerService {
         request: Request<ResumeRequest>,
     ) -> Result<Response<ResumeResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        self.lifecycle_epochs
+            .admit("Resume", &request.get_ref().sandbox_id, request.metadata())?;
         SandboxManagerService::resume(self, request).await
     }
 
     async fn wake(&self, request: Request<WakeRequest>) -> Result<Response<WakeResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        self.lifecycle_epochs
+            .admit("Wake", &request.get_ref().sandbox_id, request.metadata())?;
         SandboxManagerService::wake(self, request).await
     }
 
@@ -214,6 +229,11 @@ impl SandboxManager for SandboxManagerService {
         request: Request<SuspendRequest>,
     ) -> Result<Response<SuspendResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        self.lifecycle_epochs.admit(
+            "Suspend",
+            &request.get_ref().sandbox_id,
+            request.metadata(),
+        )?;
         SandboxManagerService::suspend(self, request).await
     }
 
@@ -221,6 +241,11 @@ impl SandboxManager for SandboxManagerService {
         &self,
         request: Request<PrepareTeardownSuspendRequest>,
     ) -> Result<Response<PrepareTeardownSuspendResponse>, Status> {
+        self.lifecycle_epochs.admit(
+            "PrepareTeardownSuspend",
+            &request.get_ref().sandbox_id,
+            request.metadata(),
+        )?;
         SandboxManagerService::prepare_teardown_suspend(self, request).await
     }
 
@@ -265,6 +290,8 @@ impl SandboxManager for SandboxManagerService {
 
     async fn kill(&self, request: Request<KillRequest>) -> Result<Response<KillResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
+        self.lifecycle_epochs
+            .admit("Kill", &request.get_ref().sandbox_id, request.metadata())?;
         SandboxManagerService::kill(self, request).await
     }
 

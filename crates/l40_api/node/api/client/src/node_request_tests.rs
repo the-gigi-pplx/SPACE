@@ -95,3 +95,20 @@ fn node_request_fails_loud_without_token() {
         assert_eq!(status.code(), tonic::Code::Unavailable);
     };
 }
+
+#[tokio::test]
+async fn a_fenced_caller_carries_its_token_and_an_unfenced_one_carries_none() {
+    use pplx_space_fencing_token::{GRPC_METADATA_KEY, Token, scope};
+    let mut unfenced = tonic::metadata::MetadataMap::new();
+    insert_fencing_token(&mut unfenced);
+    assert!(unfenced.get(GRPC_METADATA_KEY).is_none());
+
+    let token = Token::parse("00000000-0000-0000-0000-000000000007:3").expect("token");
+    let mut fenced = tonic::metadata::MetadataMap::new();
+    scope(Some(token), async { insert_fencing_token(&mut fenced) }).await;
+    let carried = fenced
+        .get(GRPC_METADATA_KEY)
+        .and_then(|value| value.to_str().ok())
+        .and_then(Token::parse);
+    assert_eq!(carried, Some(token));
+}

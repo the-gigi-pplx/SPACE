@@ -23,6 +23,14 @@
 //! revert, and what it decides from the locks, the evidence and the gate
 //! reads. A claim, completion or guarded lock that matches no
 //! row is an outcome, not an error.
+//!
+//! The user restore's claim, completion and reverts are fenced by the
+//! golden-lifecycle lease epoch the caller runs under
+//! ([`crate::lifecycle_lease::fenced`]): a stale epoch makes the claim and the
+//! completion match nothing and a revert fail with
+//! [`crate::lifecycle_lease::FENCE_REFUSED_SQLSTATE`]. Evacuation and markerless
+//! claims are drain and sweeper writes, outside any lifecycle operation, and
+//! aren't fenced.
 
 use std::sync::LazyLock;
 
@@ -37,6 +45,8 @@ use pplx_space_sandbox_portability::{
 use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
+
+use crate::lifecycle_lease;
 
 pub(crate) mod claim_handle {
     use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
@@ -456,6 +466,7 @@ pub async fn claim_user_restore_checked_with_policy(
                            WHERE d.sandbox_id = sandboxes.id
                              AND d.settled_at IS NULL
                         ) IS NULL
+                        AND sandbox_lifecycle_fence_holds($1, $6)
                       FOR UPDATE
                  ),
                  updated AS (
@@ -475,6 +486,7 @@ pub async fn claim_user_restore_checked_with_policy(
     .bind(Some(restore_lease_token))
     .bind(execution_ownership_ttl_secs)
     .bind(evacuation_target.map(SandboxLifecycle::as_str))
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(tx.as_sqlx())
     .await
     .map_err(DbError::from)?;
@@ -626,12 +638,14 @@ pub async fn complete_owned_user_restore(
               WHERE id = $1
                 AND lifecycle = 'restoring'
                 AND restore_lease_token = $2
-                AND {routable}"
+                AND {routable}
+                AND sandbox_lifecycle_fence_holds($1, $4)"
     );
     let completed = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
         .bind(restore_lease_token)
         .bind(SubstrateKind::Kubernetes)
+        .bind(lifecycle_lease::fence_epoch(sandbox_id))
         .execute(executor.into_sqlx())
         .await?
         .rows_affected();
@@ -725,6 +739,7 @@ pub async fn revert_restore_claim_retiring_placement_preserving_window<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     let q = sql!(
         "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END, restore_lease_expires_at = NULL, restore_lease_token = NULL WHERE id = $1"
     );
@@ -741,6 +756,7 @@ pub async fn revert_restore_claim_clearing_placement_clock_preserving_window<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     let q = sql!(
         "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END, restore_lease_expires_at = NULL, restore_lease_token = NULL WHERE id = $1"
     );
@@ -758,6 +774,7 @@ pub async fn revert_restore_claim_lifecycle_preserving_window<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     let q = sql!(
         "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, restore_lease_expires_at = CASE WHEN $2 AND restore_lease_token IS NOT NULL THEN NOW() ELSE NULL END, restore_lease_token = CASE WHEN $2 AND restore_lease_token IS NOT NULL THEN $3::uuid ELSE NULL END WHERE id = $1 RETURNING restore_lease_token"
     );
