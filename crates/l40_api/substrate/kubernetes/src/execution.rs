@@ -23,7 +23,7 @@ use pplx_space_work_coalescer::{
 use std::{
     future::Future,
     pin::Pin,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicI64, Ordering},
 };
 
 pub(super) use restore_policy::{ensure_wake_recovery_lifecycle, should_join_started_recovery};
@@ -2046,6 +2046,11 @@ impl KubernetesSubstrate {
         // restore. The caller then joins that re-drive below rather than
         // failing.
         let restore_taken_over = AtomicBool::new(false);
+        // The generation of the execution this restore activated, whether it
+        // owns the activation attempt, joined one or found it completed:
+        // the owner's completion names it, so a superseded execution's
+        // can't complete the restore. 0 until the fence is read.
+        let activated_generation = AtomicI64::new(0);
         let mut applied = None;
         let wait = async {
             let restore_plan = if target_state == SandboxLifecycle::Stopped {
@@ -2430,6 +2435,7 @@ impl KubernetesSubstrate {
             }
             .map(|attempt_id| (attempt_id, fence.execution.generation));
             let active_execution = fence.execution;
+            activated_generation.store(active_execution.generation, Ordering::Release);
             if let Some(trace) = pplx_space_substrate::wake_trace::current() {
                 if restore_plan.is_none() {
                     trace.no_restore();
@@ -2884,9 +2890,8 @@ impl KubernetesSubstrate {
                 .complete_owned_user_restore(
                     sandbox_id,
                     restore_lease_token,
-                    result.as_ref().ok().and_then(|(_, activation)| {
-                        activation.as_ref().map(|(_, generation)| *generation)
-                    }),
+                    Some(activated_generation.load(Ordering::Acquire))
+                        .filter(|generation| *generation > 0),
                 )
                 .await
             {

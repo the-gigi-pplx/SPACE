@@ -14,6 +14,7 @@
 
 use pplx_space_postgres_pool::{DbError, Executor, Tx};
 use pplx_space_sandbox_aggregate_model::Command;
+use pplx_space_sandbox_aggregate_store::{DocumentDecodeError, DocumentStoreError};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 
@@ -77,7 +78,16 @@ pub async fn mint(tx: &mut Tx<'_>, sandbox_id: SandboxId) -> Result<Minted, Enfo
     .await
     {
         Ok(plan) => plan,
-        Err(EnforceError::Refused(_) | EnforceError::Unreadable { .. }) => {
+        // A newer build's document is held, never rewritten: the store
+        // refuses to decode it.
+        Err(
+            EnforceError::Refused(_)
+            | EnforceError::Unreadable { .. }
+            | EnforceError::Document(DocumentStoreError::Decode {
+                source: DocumentDecodeError::UnknownSchema { .. },
+                ..
+            }),
+        ) => {
             super::unmark(tx).await?;
             return Ok(legacy);
         }

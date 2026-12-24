@@ -681,6 +681,93 @@ three were each followed by a fix commit and a clean clippy and test gate
    finish, which duplicates the legacy finalizer's locks and retirement
    instead of sharing one flow.
 
+#### One clock for execution generations
+
+Enforce mode numbers a new Kubernetes execution on the document's clock:
+its `ExecutionGeneration` is the epoch of the operation that creates it,
+instead of one past the highest `sandbox_k8s_executions` row. The rule
+(`SandboxDocument::next_execution_generation`) is:
+
+- A sandbox's first execution is 1. That's the create's epoch (a
+  document's first write is version 1), so the rules that read generation
+  1 as "first" are unchanged: a fresh on-demand pod, and the node's
+  generation-fenced teardown. A warm-pool reservation's retired generation
+  1 still moves the first real execution to 2.
+- Any later execution takes `max(anchor, MAX(generation) + 1,
+  document.execution_generation + 1)`, where the anchor is the open
+  operation's epoch. With nothing open (a started sandbox's recovery), the
+  anchor is the version of the write that records the execution.
+
+The document records the generation as `execution_generation` (a new
+optional field, so documents an older build wrote read as having none) in
+the same transaction as the execution row's insert,
+`aggregate_enforce::execution::{mint, record}` from
+`K8sStore::insert_active_execution_claim_in`. The minter locks the
+document row after the caller's `sandboxes` lock, the order the trigger
+takes them in, and the transaction is unmarked again before its later
+lifecycle writes. A sandbox with no document, or one the aggregate can't
+write (a tombstone, a newer schema's document, which it leaves untouched),
+falls back to `MAX + 1`.
+
+A restore completion names the execution it activated
+(`Command::Settle { execution }`), whether its activation attempt owned,
+joined or found the fence completed. If the document has recorded a newer
+one since, the settle is refused with `Refusal::StaleGeneration`. The
+completion also takes the `sandboxes` row lock first and requires the
+named execution to still be the active row, which covers an old build
+replacing it under the same lease without the document seeing. So a
+superseded execution's writer completes nothing even with the restore's
+epoch and lease. A completion naming a newer generation than the
+document's (one an old build claimed) catches the record up.
+
+Mixed versions and rollback: old and new minters both take the
+`sandboxes` row lock and read the table's maximum, so they serialize and
+neither goes below the other. An old build after an epoch of 57 mints 58,
+and the next enforced claim goes past 58. Rolling back to an old build
+continues `MAX + 1` from the gapped maximum. Gaps are expected: every
+document write bumps the version, including the follower's observations.
+Nothing does arithmetic on a Kubernetes execution generation except the two
+allocators. Everything else compares (`<`, `>`, equality), the node's
+SQLite columns and the protos are 64-bit, and a pod name fits the 63
+character label limit for any `i64`.
+
+One thing doesn't fit the clock exactly: a second claim inside one
+operation (a reset claim) can't reuse the epoch, so it takes the next
+generation up. A recorded execution is also a write inside its operation,
+so it fences an epoch-named `Complete` or `Fail`. Every operation in the
+enforce slice finishes with the owner-checked `Settle`, and `Complete` and
+`Fail` are only used in the model's tests.
+
+Direct isn't in the slice. `route_provenance::advance_generations` would
+take the same rule, `GREATEST(epoch, last + 1)`.
+
+Size: 333 production lines added and 19 removed (215 and 16 of them code
+rather than comments or blank lines), and 606 test lines. Tests:
+
+- Model: the first execution is 1; a new execution takes the creating
+  epoch, with gaps, across start, restore and restart; a recovery with
+  nothing open takes its own write; generations never go back across legacy
+  and enforced minters; a stale generation and epoch pair is refused; a
+  newer named generation catches the record up; a tombstone records
+  nothing; a property over every reachable document that a recorded
+  generation is above everything before it and nothing else in the
+  document moves; and the field's serde round trip.
+- Database (`aggregate_enforce/execution/tests.rs`): legacy, then
+  enforced with no document, then enforced under a restore at a low epoch
+  (the rows win), then at a high epoch (exactly the epoch), then legacy
+  (epoch + 1), then enforced again (epoch + 2); and a restore completion
+  naming a superseded execution is refused and writes nothing, while the
+  current one completes and records its generation; a completion naming
+  an execution an old build replaced under the same lease is refused and
+  the replacement's completes; and a newer schema's document falls back to
+  `MAX + 1` and stays byte-for-byte as it was.
+
+Codex pass 17 (`codex review --commit 856de27d8b`) raised three P1s, all
+fixed in the follow-up commit: the newer-schema fallback didn't catch the
+store's decode error, a joined or already-completed activation passed no
+generation to the completion, and a legacy replacement under the same
+lease passed the document's check.
+
 ## Simplification scorecard
 
 Measured at base `a229e69e8f` against the shadow phase (`27f06a4bad`).

@@ -203,3 +203,69 @@ async fn a_restore_completion_naming_a_superseded_execution_is_refused() -> Test
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_completion_after_a_legacy_replacement_is_refused() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "suspended").await?;
+    let owner = Uuid::now_v7();
+    restore_lease::claim_user_restore_enforced(&handle, id, 60, owner, 30, None)
+        .await?
+        .expect("claimed");
+    let enforced = claim_execution(&handle, id, Minter::Enforced).await?;
+    // An old build replaces it under the same lease; the document doesn't
+    // see the new execution.
+    let replaced = claim_execution(&handle, id, Minter::Legacy).await?;
+    assert_eq!(replaced, enforced + 1);
+    assert_eq!(recorded(pool, id).await?, Some(enforced.unsigned_abs()));
+    run_active(pool, id).await?;
+
+    // The replaced execution's completion passes the document's check, but
+    // its execution is no longer the active one.
+    assert!(
+        !restore_lease::complete_owned_user_restore_enforced(&handle, id, owner, Some(enforced))
+            .await?
+    );
+    assert_eq!(row_lifecycle(pool, id).await?, "restoring");
+    // The replacement's completes, and the document catches up to it.
+    assert!(
+        restore_lease::complete_owned_user_restore_enforced(&handle, id, owner, Some(replaced))
+            .await?
+    );
+    assert_eq!(row_lifecycle(pool, id).await?, "started");
+    assert_eq!(recorded(pool, id).await?, Some(replaced.unsigned_abs()));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_newer_schemas_document_falls_back_to_the_legacy_minter_untouched() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    assert_eq!(claim_execution(&handle, id, Minter::Legacy).await?, 1);
+    let newer = serde_json::json!({ "schema": 2, "execution_generation": 40 });
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_documents (sandbox_id, version, doc) VALUES ($1, 7, $2)"
+    ))
+    .bind(id.as_uuid())
+    .bind(&newer)
+    .execute(pool)
+    .await?;
+
+    assert_eq!(claim_execution(&handle, id, Minter::Enforced).await?, 2);
+    let (version, doc): (i64, serde_json::Value) = sqlx::query_as(sql!(
+        "SELECT version, doc FROM sandbox_documents WHERE sandbox_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!((version, doc), (7, newer));
+    Ok(())
+}

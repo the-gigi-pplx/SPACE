@@ -1293,8 +1293,10 @@ pub async fn claim_user_restore_enforced(
 ///
 /// `execution` is the generation of the execution the restore activated,
 /// when the caller knows it: the document refuses the settle when it has
-/// recorded a newer execution since (the restore's was superseded), so a
-/// stale generation and epoch pair completes nothing.
+/// recorded a newer execution since (the restore's was superseded), and the
+/// row's write requires it to still be the active execution (a legacy
+/// minter can replace it without the document seeing), so a stale
+/// generation and epoch pair completes nothing.
 ///
 /// # Errors
 ///
@@ -1305,7 +1307,6 @@ pub async fn complete_owned_user_restore_enforced(
     restore_lease_token: Uuid,
     execution: Option<i64>,
 ) -> Result<bool, EnforceError> {
-    let execution = execution.and_then(|generation| u64::try_from(generation).ok());
     for _ in 1..COMPLETE_ATTEMPTS {
         if let Some(completed) =
             complete_once(db, sandbox_id, restore_lease_token, execution).await?
@@ -1331,9 +1332,22 @@ async fn complete_once(
     db: &Db,
     sandbox_id: SandboxId,
     restore_lease_token: Uuid,
-    execution: Option<u64>,
+    execution: Option<i64>,
 ) -> Result<Option<bool>, EnforceError> {
     let mut tx = db.begin().await?;
+    if execution.is_some() {
+        // The row lock first, so the active-execution check below reads
+        // after any legacy minter holding it (it mints and inserts under
+        // `FOR UPDATE`) commits. Row then document, the trigger's order.
+        sqlx::query(sql!(
+            "SELECT 1 FROM sandboxes WHERE id = $1 FOR NO KEY UPDATE"
+        ))
+        .bind(sandbox_id)
+        .execute(Executor::into_sqlx(&mut tx))
+        .await
+        .map_err(DbError::from)?;
+    }
+    let named = execution.and_then(|generation| u64::try_from(generation).ok());
     let settle = |doc: &Versioned| Command::Settle {
         kind: OperationKind::Restore,
         owner: match &doc.document.operation {
@@ -1341,7 +1355,7 @@ async fn complete_once(
             _ => Some(restore_lease_token),
         },
         node: None,
-        execution,
+        execution: named,
     };
     let plan = match aggregate_enforce::plan_with(&mut tx, sandbox_id, settle).await {
         Err(EnforceError::Refused(_)) => return Ok(Some(false)),
@@ -1357,12 +1371,18 @@ async fn complete_once(
           WHERE id = $1
             AND lifecycle = 'restoring'
             AND restore_lease_token = $2
-            AND {routable}"
+            AND {routable}
+            AND ($4::BIGINT IS NULL OR EXISTS (
+                SELECT 1 FROM sandbox_k8s_executions execution
+                 WHERE execution.sandbox_id = $1
+                   AND execution.active
+                   AND execution.generation = $4))"
     );
     let completed = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
         .bind(restore_lease_token)
         .bind(SubstrateKind::Kubernetes)
+        .bind(execution)
         .execute(Executor::into_sqlx(&mut tx))
         .await
         .map_err(DbError::from)?
