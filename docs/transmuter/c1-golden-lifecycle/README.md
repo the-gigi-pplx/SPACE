@@ -368,6 +368,9 @@ warning the base already carries, and the smoke package's Python tests pass
 (866, 1 skipped). A Codex review of the fencing commit found six gaps: the
 interceptor on connected clients, scopes on three detached paths, delete's
 fence, and the retry key's epoch binding. All six are fixed, with tests.
+At the join fix (`505d44fda4`), `pplx-space-control-plane` passes in full
+(1,265 tests, including the four join tests), and clippy with `-D warnings`
+and `cargo fmt --check` are clean.
 
 #### Scenarios
 
@@ -379,7 +382,7 @@ that already exists for the same behavior with the gate off, turns
 | Scenario | Race it replays | Lease claims | Result |
 |---|---|---|---|
 | `local.golden_lifecycle_reconnect_after_suspend_rollback` | An idle suspend whose acknowledgement is lost, then one that fails before it registers a capture, each rolled back on the worker, with a reconnect after each (`local.ecw_reconnect_after_suspend_rollback`) | Every reconnect resumes the same guest, and the lease settles with nothing open, expired or held | pass (54s): both reconnects resumed the same guest, and the lease ended at epoch 2, `completed` |
-| `local.golden_lifecycle_concurrent_restore_converges` | Twenty connects to a suspended sandbox across two or more API replicas, then twenty after its pod is deleted (`local.concurrent_restore_converges_to_one_execution`) | Each race makes exactly one new execution, and the lease settles at a later epoch | First run failed: one execution and one pod, but 19 of 20 callers got `409` (see below). Rerun with the join fix: pending |
+| `local.golden_lifecycle_concurrent_restore_converges` | Twenty connects to a suspended sandbox across two or more API replicas, then twenty after its pod is deleted (`local.concurrent_restore_converges_to_one_execution`) | Each race makes exactly one new execution, and the lease settles at a later epoch | First run failed: one execution and one pod, but 19 of 20 callers got `409` (see below). With the join fix: pass (53s). All 20 callers got `200` in both races, and each race made one execution (generations 2 and 3) and one lease epoch (2 and 3) |
 | `local.golden_lifecycle_interrupted_cross_node_restore` | A restore onto another node with sandbox-manager killed mid-download, as a drain's evacuation can leave one (`local.interrupted_streamed_restore_retries_with_new_scope`) | The retry gets the lease and lands on the destination with data intact, and nothing is left past its deadline or held | pass (67s): the kill left a partial, unpublished instance under the first scope. The retry took a new scope, landed on the destination with the payload digest intact, and closed the restore at epoch 2 (the suspend was epoch 1) |
 | `local.golden_lifecycle_mode_rollback` | The flag moving `enforce`, `off`, `shadow`, `enforce` with an operation left open (a dead actor's lease) | Described below | pass (6.7 min) |
 
@@ -408,6 +411,10 @@ tests cover the join:
 and restore), `a_joined_wake_that_fails_hands_the_lease_to_the_joiner`,
 `a_joiner_doesnt_run_past_a_newer_operation` and
 `a_join_gives_up_at_the_deadline_and_other_kinds_never_join`.
+
+All four scenarios ran again at `505d44fda4`, the join fix, on a fresh
+stack, and all four passed: reconnect in 54s, concurrent restore in 53s,
+cross-node restore in 64s and the mode rollback in 6.9 minutes.
 
 #### Mixed versions and rollback
 
@@ -475,7 +482,9 @@ start moves it. Start is bimodal on every stack, with samples clustered at
 sample: 7 of 24 baseline starts, 11 off and 13 enforce took under 2.4s,
 and the means are 2.88s, 2.72s and 2.63s. The other p50s match within the
 poll interval. The gate and the fence add no visible latency at this
-resolution.
+resolution. The bench runs one operation per sandbox at a time, so it never
+takes the busy path, and the join fix (after `60abe2d5c5`) doesn't change
+these numbers.
 
 DB load per operation, from `pg_stat_database` and `pg_stat_user_tables`
 around the bench. The first three rows subtract a 60s idle window measured
@@ -512,8 +521,8 @@ sandbox's lease ended at epoch 2, one for each operation.
 ## Simplification scorecard
 
 Measured at base `a229e69e8f` against the hardened head. The first stage 2 scorecard
-was taken at `920891bd49`, and the hardening adds the fence, the worker floor and
-the KinD scenarios on top. The branch is still additive behind a flag that
+was taken at `920891bd49`, and the hardening adds the fence, the worker floor,
+the same-wake join and the KinD scenarios on top. The branch is still additive behind a flag that
 defaults to off: it deletes nothing, and it adds a table, a lock mechanism
 and a set of concepts on top of everything main already has. The deletion
 projection below is what retiring the legacy path could remove once the
@@ -527,20 +536,21 @@ The first scorecard counted 8 lock mechanisms and 5 tables with a looser definit
 
 | Category | Added | Removed | Net |
 | --- | ---: | ---: | ---: |
-| Prod (Rust, non-test files) | 2,947 | 64 | +2,883 |
-| Test (Rust, sibling `tests.rs`) | 2,363 | 8 | +2,355 |
+| Prod (Rust, non-test files) | 3,089 | 64 | +3,025 |
+| Test (Rust, sibling `tests.rs` and `*_tests.rs`) | 2,601 | 8 | +2,593 |
 | Migration | 148 | 0 | +148 |
 | Build (`BUILD.bazel`, `Cargo.toml`, `Cargo.lock`) | 208 | 0 | +208 |
-| Smoke scenarios and harness (Python) | 613 | 0 | +613 |
+| Smoke scenarios and harness (Python) | 622 | 0 | +622 |
 | Smoke tests (Python) | 138 | 0 | +138 |
-| Docs | 557 | 0 | +557 |
-| Total | 6,974 | 72 | +6,902 |
+| Docs | 647 | 0 | +647 |
+| Total | 7,453 | 72 | +7,381 |
 
-The first scorecard stood at +2,396 prod and +1,670 test. The hardening adds about 490 prod
-lines: the fencing-token crate, the fence on 20 store write sites in 7 files, the
-node API interceptor and the worker floor. The 64 removed prod lines are the
-call sites in `lifecycle_delegates.rs` that the gate wraps, plus the store
-statements whose `WHERE` gained the fence.
+The first scorecard stood at +2,396 prod and +1,670 test. The hardening adds
+about 630 prod lines: the fencing-token crate, the fence on 20 store write
+sites in 7 files, the node API interceptor, the worker floor and the
+same-wake join. The 64 removed prod lines are the call sites in
+`lifecycle_delegates.rs` that the gate wraps, plus the store statements
+whose `WHERE` gained the fence.
 
 ### Deletion projection
 
@@ -564,7 +574,7 @@ Totals:
 - Confident: 0 LOC.
 - Likely: about 276 LOC (items 1 and 2).
 - Speculative: about 2,171 LOC (items 3, 4 and 5).
-- Likely and speculative together: about 2,447 LOC, compared with the +2,883 prod LOC the branch adds after the hardening. Even the speculative ceiling doesn't break even on LOC, and fencing the writes outside the gate would add more. So the case for the design rests on concepts and invariants, not on line count.
+- Likely and speculative together: about 2,447 LOC, compared with the +3,025 prod LOC the branch adds after the hardening. Even the speculative ceiling doesn't break even on LOC, and fencing the writes outside the gate would add more. So the case for the design rests on concepts and invariants, not on line count.
 
 ### Concept count
 
