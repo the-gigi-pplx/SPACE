@@ -99,6 +99,11 @@ Postgres rows:
   stalls the cluster-controller inside an issuance, so a kill lands while it
   holds the item's lease. It changes no value, but the lock marks the rows.
   No API pauses an issuance.
+- An open operation, with a deadline of at most 600 s, on a scenario-owned
+  sandbox's `sandbox_lifecycle_leases` row (`hold_lifecycle_lease`): the
+  lease an actor leaves when it dies mid-operation, for the
+  golden-lifecycle prototype's scenarios. No API leaves an operation open.
+  The gate's reconciler repairs it once the deadline passes.
 
 Node database files:
 

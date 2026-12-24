@@ -151,6 +151,13 @@ from space_smoke.drain_v2 import (
     validate_fake_provider_id,
     validate_restore_source_pin,
 )
+from space_smoke.golden_lifecycle import (
+    ENV_KEYS as GOLDEN_LIFECYCLE_ENV_KEYS,
+    HOLD_OWNER as GOLDEN_LIFECYCLE_HOLD_OWNER,
+    MODES as GOLDEN_LIFECYCLE_MODES,
+    LeaseCensus,
+    LifecycleLease,
+)
 from space_smoke.environment_placement_gate import (
     GATE_ENV as ENVIRONMENT_PLACEMENT_GATE_ENV,
     POLICY_CACHE_SETTLE_SECONDS,
@@ -1467,6 +1474,42 @@ SANDBOX_LIFECYCLE_SQL = """
 SELECT 'row:' || lifecycle
   FROM sandboxes
  WHERE id = '{sandbox_id}'::uuid;
+"""
+# The golden-lifecycle prototype's lease rows (`space_smoke/golden_lifecycle.py`).
+LIFECYCLE_LEASE_SQL = """
+SELECT 'row:' || epoch || '|' || coalesce(op_kind, '') || '|' || coalesce(op_owner, '')
+       || '|' || coalesce(last_outcome, '') || '|' || coalesce(hold_reason, '')
+       || '|' || coalesce(extract(epoch FROM op_deadline - now())::text, '')
+  FROM sandbox_lifecycle_leases
+ WHERE sandbox_id = '{sandbox_id}'::uuid;
+"""
+LIFECYCLE_LEASE_CENSUS_SQL = """
+SELECT 'row:' || count(*) || '|' || count(*) FILTER (WHERE op_kind IS NOT NULL)
+       || '|' || count(*) FILTER (WHERE op_deadline < now())
+       || '|' || count(*) FILTER (WHERE hold_reason IS NOT NULL)
+  FROM sandbox_lifecycle_leases;
+"""
+# An open operation on a scenario-owned sandbox's lease, as an actor that
+# died with it open leaves it: a new row at epoch 1, or the next epoch on a
+# row with no open operation. A row with one open matches nothing.
+HOLD_LIFECYCLE_LEASE_SQL = """
+INSERT INTO sandbox_lifecycle_leases AS l (
+    sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline, updated_at
+)
+SELECT id, 1, '{op_kind}', '{owner}', '{origin}', now(), now() + interval '{seconds} seconds', now()
+  FROM sandboxes
+ WHERE id = '{sandbox_id}'::uuid
+ON CONFLICT (sandbox_id) DO UPDATE
+   SET epoch = l.epoch + 1,
+       op_kind = EXCLUDED.op_kind,
+       op_owner = EXCLUDED.op_owner,
+       op_origin = EXCLUDED.op_origin,
+       op_opened_at = EXCLUDED.op_opened_at,
+       op_deadline = EXCLUDED.op_deadline,
+       op_key = NULL,
+       updated_at = now()
+ WHERE l.op_kind IS NULL AND l.hold_reason IS NULL
+RETURNING 'row:' || l.epoch;
 """
 SANDBOX_ACTIVATING_CLIENT_SQL = """
 SELECT 'row:' || coalesce(activating_client_id, '')
@@ -5226,6 +5269,86 @@ class KindHarness:
 
     def restore_node_group_env(self, standing: Mapping[str, str | None]) -> None:
         self._apply_node_group_env(standing, controller_first=False, check_values=False)
+
+    # --- golden lifecycle ------------------------------------------------------
+    #
+    # The prototype's lease gate on the public API and the cluster controller
+    # (`space_smoke/golden_lifecycle.py`). Captured literals go back verbatim.
+
+    def golden_lifecycle_env(self) -> dict[str, str | None]:
+        """`api:<key>` / `controller:<key>` literals for the gate's mode, deadline and reconcile interval."""
+
+        env: dict[str, str | None] = {}
+        for target, name in (("api", self._public_api_deployment()), ("controller", self._controller_deployment())):
+            for key, value in self._deployment_env_literals(name, GOLDEN_LIFECYCLE_ENV_KEYS).items():
+                env[f"{target}:{key}"] = value
+        return env
+
+    def set_golden_lifecycle_env(self, values: Mapping[str, str | None]) -> None:
+        """Write the gate's literals; the controller first, so no operation runs ungated while the API enforces."""
+
+        allowed = {f"{target}:{key}" for target in ("api", "controller") for key in GOLDEN_LIFECYCLE_ENV_KEYS}
+        for key, value in values.items():
+            if value is None:
+                continue
+            if key.endswith(":SPACE_GOLDEN_LIFECYCLE"):
+                if value not in GOLDEN_LIFECYCLE_MODES:
+                    raise ValueError(f"refusing golden-lifecycle mode {value!r}")
+            elif not value.isdigit():
+                raise ValueError(f"refusing golden-lifecycle setting {key}={value!r}")
+        self._apply_renderer_env(values, allowed=allowed, controller_first=True, what="golden-lifecycle")
+
+    def lifecycle_lease(self, sandbox_id: str) -> LifecycleLease | None:
+        """The sandbox's lifecycle lease row, `None` when it has none."""
+
+        value = self._psql(
+            LIFECYCLE_LEASE_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read the sandbox's lifecycle lease",
+        ).strip()
+        if not value.startswith("row:"):
+            return None
+        epoch, op_kind, op_owner, outcome, hold, deadline = value.removeprefix("row:").split("|")
+        return LifecycleLease(
+            epoch=int(epoch),
+            op_kind=op_kind or None,
+            op_owner=op_owner or None,
+            last_outcome=outcome or None,
+            hold_reason=hold or None,
+            deadline_in_seconds=float(deadline) if deadline else None,
+        )
+
+    def lifecycle_lease_census(self) -> LeaseCensus:
+        """Lease rows on the stack: all, open, past their deadline, and held."""
+
+        value = self._psql(LIFECYCLE_LEASE_CENSUS_SQL, action="count the lifecycle leases").strip()
+        rows, open_, expired, held = (int(part) for part in value.removeprefix("row:").split("|"))
+        return LeaseCensus(rows=rows, open=open_, expired=expired, held=held)
+
+    def hold_lifecycle_lease(self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int) -> int:
+        """Open an `op_kind` operation from `origin` on the sandbox's lease for `seconds`; its epoch."""
+
+        self._require_isolated_kind("a lifecycle lease hold")
+        if op_kind not in {"start", "suspend", "restore", "resume", "pause", "stop"}:
+            raise ValueError(f"refusing lifecycle operation {op_kind!r}")
+        if origin not in {"created", "started", "paused", "suspended", "stopped"}:
+            raise ValueError(f"refusing lifecycle origin {origin!r}")
+        if not 1 <= seconds <= 600:
+            raise ValueError(f"refusing a {seconds}s hold")
+        value = self._psql(
+            HOLD_LIFECYCLE_LEASE_SQL.format(
+                sandbox_id=_sql_uuid(sandbox_id),
+                op_kind=op_kind,
+                origin=origin,
+                owner=GOLDEN_LIFECYCLE_HOLD_OWNER,
+                seconds=int(seconds),
+            ),
+            action="hold the sandbox's lifecycle lease",
+        ).strip()
+        # RETURNING prints its row before the command tag.
+        value = value.splitlines()[0].strip() if value else ""
+        if not value.startswith("row:"):
+            raise SmokeConfigurationError(f"the lease of {sandbox_id} already has an open operation or a hold")
+        return int(value.removeprefix("row:"))
 
     # --- environment placement gate -----------------------------------------
     #

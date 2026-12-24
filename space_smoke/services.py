@@ -242,6 +242,7 @@ class SmokeServices:
             fixture._execution_environment_control = cast(Any, kind)
             fixture._campaign_control = cast(Any, kind)
             fixture._environment_placement_gate_control = cast(Any, kind)
+            fixture._golden_lifecycle_control = cast(Any, kind)
             fixture._firewall_rules_control = cast(Any, kind)
             if isinstance(ecw, EcwSdk):
                 fixture._ecw_creator = ecw
@@ -535,6 +536,7 @@ class SmokeServices:
             fixture._execution_environment = admission
             fixture._execution_environment_control = cast(Any, kind)
             fixture._environment_placement_gate_control = cast(Any, kind)
+            fixture._golden_lifecycle_control = cast(Any, kind)
             fixture._warm_pool_observer = cast(Any, kind)
             fixture._warm_pool_candidate = warm_pool_candidate
             if isinstance(kind, KindHarness) and isinstance(ecw, EcwSdk):

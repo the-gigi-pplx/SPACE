@@ -132,6 +132,7 @@ from space_smoke.environment_placement_gate import (
     EnvironmentPlacementGate,
     EnvironmentPlacementGateControl,
 )
+from space_smoke.golden_lifecycle import GoldenLifecycle, GoldenLifecycleControl
 from space_smoke.execution_environment import (
     BoundSeed,
     ExecutionEnvironmentAdmission,
@@ -3041,6 +3042,19 @@ class KindAdmin(ScenarioFixture):
                 self, self._environment_placement_gate_control, self._context.scope
             )
         return self._environment_placement_gate
+
+    _golden_lifecycle_control: GoldenLifecycleControl | None = None
+    _golden_lifecycle: GoldenLifecycle | None = None
+
+    @property
+    def golden_lifecycle(self) -> GoldenLifecycle:
+        """The golden-lifecycle prototype's lease gate for this scenario, and its lease reads."""
+
+        if self._golden_lifecycle_control is None:
+            raise SmokeConfigurationError("golden lifecycle control is only available on the kind backend")
+        if self._golden_lifecycle is None:
+            self._golden_lifecycle = GoldenLifecycle(self, self._golden_lifecycle_control)
+        return self._golden_lifecycle
 
     _ecw_creator: EcwSdk | None = None
 
