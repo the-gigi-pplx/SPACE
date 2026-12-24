@@ -609,13 +609,23 @@ async fn in_operation_writes_refuse_a_stale_epoch() -> TestResult {
             .expect_err("stale");
         assert!(is_fence_refusal(&refused), "{refused}");
         drop(tx);
+        let mut tx = pool.begin().await?;
+        let refused = delete::delete_with_dependents(&mut *tx, id)
+            .await
+            .expect_err("stale");
+        assert!(is_fence_refusal(&refused), "{refused}");
+        drop(tx);
         TestResult::Ok(())
     })
     .await?;
     assert_eq!(
         lifecycle_of(pool, id).await?,
         "paused",
-        "nothing the late actor wrote landed"
+        "nothing the late actor wrote landed, and the row and its lease survive"
+    );
+    assert_eq!(
+        read(pool, id).await?.map(|lease| lease.epoch),
+        Some(reconciler)
     );
 
     fenced(id, reconciler, async {
@@ -727,5 +737,80 @@ async fn a_failed_operations_retry_reuses_its_epoch() -> TestResult {
     assert!(close(pool, id, taker, Outcome::Failed).await?);
     assert_eq!(open(Some("op-3"), MINUTE).await?.0, taker.next());
     assert_eq!(epoch_of(pool, id).await?, taker.next().get());
+    Ok(())
+}
+
+/// The previous release's acquire, verbatim: it bumps the epoch and doesn't
+/// know about `op_key`, so it leaves the last key behind during a rolling
+/// deploy.
+const PREVIOUS_RELEASE_ACQUIRE_SQL: &str = "INSERT INTO sandbox_lifecycle_leases AS l (
+         sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
+         updated_at
+     )
+     SELECT s.id, 1, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4), now()
+       FROM sandboxes s
+      WHERE s.id = $1
+        AND s.lifecycle <> 'deleted'
+        AND s.lifecycle = ANY($5)
+     ON CONFLICT (sandbox_id) DO UPDATE
+         SET epoch = l.epoch + 1,
+             op_kind = EXCLUDED.op_kind,
+             op_owner = EXCLUDED.op_owner,
+             op_origin = EXCLUDED.op_origin,
+             op_opened_at = EXCLUDED.op_opened_at,
+             op_deadline = EXCLUDED.op_deadline,
+             updated_at = now()
+       WHERE l.op_kind IS NULL
+         AND l.hold_reason IS NULL
+     RETURNING epoch, op_origin";
+
+#[tokio::test]
+async fn a_retry_never_reuses_an_epoch_an_older_release_opened() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "started").await?;
+    let Acquired::Opened { epoch: first, .. } = acquire(
+        pool,
+        id,
+        OperationKind::Suspend,
+        "api",
+        Some("op-a"),
+        MINUTE,
+    )
+    .await?
+    else {
+        panic!("opens");
+    };
+    assert!(close(pool, id, first, Outcome::Failed).await?);
+
+    // An older replica opens and fails operation B, leaving op-a's key.
+    let (older, _): (i64, String) =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql!(PREVIOUS_RELEASE_ACQUIRE_SQL)))
+            .bind(id)
+            .bind(OperationKind::Suspend.as_str())
+            .bind("older-api")
+            .bind(60.0_f64)
+            .bind(vec!["started".to_owned()])
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(older, first.next().get());
+    assert!(close(pool, id, Epoch::new(older), Outcome::Failed).await?);
+
+    // op-a's retry must not take over B's epoch.
+    let Acquired::Opened { epoch, reused, .. } = acquire(
+        pool,
+        id,
+        OperationKind::Suspend,
+        "api",
+        Some("op-a"),
+        MINUTE,
+    )
+    .await?
+    else {
+        panic!("opens");
+    };
+    assert_eq!((epoch, reused), (Epoch::new(older).next(), false));
     Ok(())
 }

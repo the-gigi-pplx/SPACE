@@ -199,6 +199,9 @@ pub async fn delete_with_dependents<C>(tx: &mut C, sandbox_id: SandboxId) -> Res
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    // A delete operation finalizing under a superseded lease epoch must not
+    // erase the row, and with it the newer lease, after a takeover.
+    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
     observed_states::delete(&mut *tx, sandbox_id).await?;
     delete_reconcile_state_for_elements(&mut *tx, &cleanup_refs).await?;

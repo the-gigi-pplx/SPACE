@@ -57,3 +57,48 @@ fn a_native_client_describes_its_connection_only_after_a_long_hold() {
         "the connection ended while it was held"
     );
 }
+
+#[test]
+fn the_channel_interceptor_carries_the_callers_fencing_token() {
+    use pplx_space_fencing_token::{GRPC_METADATA_KEY, Token, scope};
+    use tonic::service::Interceptor;
+
+    if !pplx_space_test_env::enter_test_process(&[
+        ("SPACE_NODE_API_TOKEN_PATH", None),
+        (
+            "SPACE_INTERNAL_TOKEN",
+            Some(std::ffi::OsStr::new("static-tok")),
+        ),
+    ]) {
+        return;
+    }
+    let mut interceptor = NodeApiInterceptor {
+        bearer: SpaceBearerInterceptor::new(SpaceBearerToken::NodeApi),
+    };
+    let unfenced = interceptor.call(tonic::Request::new(())).expect("bearer");
+    assert!(unfenced.metadata().get(GRPC_METADATA_KEY).is_none());
+    assert!(unfenced.metadata().get("authorization").is_some());
+
+    let token = Token::parse("00000000-0000-0000-0000-000000000007:3").expect("token");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("runtime");
+    let fenced = runtime
+        .block_on(scope(Some(token), async {
+            interceptor.call(tonic::Request::new(()))
+        }))
+        .expect("bearer");
+    let carried = fenced
+        .metadata()
+        .get(GRPC_METADATA_KEY)
+        .and_then(|value| value.to_str().ok())
+        .and_then(Token::parse);
+    assert_eq!(carried, Some(token));
+    assert_eq!(
+        fenced
+            .metadata()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer static-tok")
+    );
+}

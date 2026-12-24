@@ -10769,6 +10769,7 @@ dependencies = [
  "pplx-space-direct-store",
  "pplx-space-execution-catalog",
  "pplx-space-execution-spec",
+ "pplx-space-fencing-token",
  "pplx-space-k8s-ids",
  "pplx-space-net-common",
  "pplx-space-node-api-sim",

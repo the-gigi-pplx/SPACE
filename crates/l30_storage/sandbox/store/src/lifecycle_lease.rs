@@ -147,6 +147,9 @@ fn secs(duration: Duration) -> f64 {
 /// operation that opened the current epoch, after its attempt closed
 /// `failed`, reopens at that epoch instead of bumping it: it's the same
 /// actor's claim, and a bump per attempt would churn the epoch for nothing.
+/// The key is bound to the epoch it opened (`op_key_epoch`), so a release
+/// that bumps the epoch without writing the key, as the previous one does
+/// during a rolling deploy, can't hand a later retry an epoch it didn't open.
 /// Any other opener, a `None` key, and every outcome but `failed` (a
 /// takeover's included) bump it.
 ///
@@ -164,10 +167,10 @@ pub async fn acquire(
     let opened: Option<(i64, String, bool)> = sqlx::query_as(sql!(
         "INSERT INTO sandbox_lifecycle_leases AS l (
              sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
-             op_key, updated_at
+             op_key, op_key_epoch, updated_at
          )
          SELECT s.id, 1, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4),
-                $6, now()
+                $6, 1, now()
            FROM sandboxes s
           WHERE s.id = $1
             AND s.lifecycle <> 'deleted'
@@ -176,6 +179,15 @@ pub async fn acquire(
              SET epoch = CASE
                      WHEN EXCLUDED.op_key IS NOT NULL
                       AND l.op_key = EXCLUDED.op_key
+                      AND l.op_key_epoch = l.epoch
+                      AND l.last_outcome = 'failed'
+                     THEN l.epoch
+                     ELSE l.epoch + 1
+                 END,
+                 op_key_epoch = CASE
+                     WHEN EXCLUDED.op_key IS NOT NULL
+                      AND l.op_key = EXCLUDED.op_key
+                      AND l.op_key_epoch = l.epoch
                       AND l.last_outcome = 'failed'
                      THEN l.epoch
                      ELSE l.epoch + 1

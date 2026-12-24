@@ -143,8 +143,13 @@ impl WakeCompletionGuard {
     /// Arm with the redrive to spawn on cancellation. Called once the wake
     /// is about to be dispatched to the substrate — the point after which
     /// the node will finish the restore regardless of the caller's fate.
+    ///
+    /// The redrive runs on a task of its own after the caller is gone, so it
+    /// keeps the golden-lifecycle fencing token the caller armed it under:
+    /// a redrive that outlives a lease takeover can't complete the wake.
     pub(super) fn arm(&mut self, completion: BoxFuture<'static, ()>) {
-        self.completion = Some(completion);
+        let fence = pplx_space_fencing_token::current();
+        self.completion = Some(Box::pin(pplx_space_fencing_token::scope(fence, completion)));
     }
 
     /// Disarm on an explicit exit (substrate error, completion CAS done):

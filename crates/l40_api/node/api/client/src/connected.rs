@@ -35,8 +35,7 @@ pub enum NodeApiCallError {
     Transport(TransportError),
 }
 
-pub(super) type RuntimeTransport =
-    GrpcClientTrace<InterceptedService<Channel, SpaceBearerInterceptor>>;
+pub(super) type RuntimeTransport = GrpcClientTrace<InterceptedService<Channel, NodeApiInterceptor>>;
 
 /// Runtime RPCs and capability checks share the resolved worker connection.
 #[derive(Clone, Debug)]
@@ -205,10 +204,10 @@ impl std::ops::DerefMut for RuntimeClient {
 }
 
 pub type RuntimeInternalClient =
-    WorkerApiInternalClient<GrpcClientTrace<InterceptedService<Channel, SpaceBearerInterceptor>>>;
+    WorkerApiInternalClient<GrpcClientTrace<InterceptedService<Channel, NodeApiInterceptor>>>;
 
 pub type BuilderClient =
-    BuilderApiClient<GrpcClientTrace<InterceptedService<Channel, SpaceBearerInterceptor>>>;
+    BuilderApiClient<GrpcClientTrace<InterceptedService<Channel, NodeApiInterceptor>>>;
 
 pub(super) const NODE_API_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -263,11 +262,32 @@ pub fn retrying_worker_node_api(
 pub fn node_api_channel(
     channel: Channel,
     kind: SpaceBearerToken,
-) -> GrpcClientTrace<InterceptedService<Channel, SpaceBearerInterceptor>> {
+) -> GrpcClientTrace<InterceptedService<Channel, NodeApiInterceptor>> {
     wrap_grpc_client_channel(InterceptedService::new(
         channel,
-        SpaceBearerInterceptor::new(kind),
+        NodeApiInterceptor {
+            bearer: SpaceBearerInterceptor::new(kind),
+        },
     ))
+}
+
+/// The channel-attached node-api clients' interceptor: the per-surface bearer,
+/// plus the golden-lifecycle fencing token of the operation the call runs
+/// under, if any, so a worker can refuse a superseded actor's lifecycle RPC
+/// the way the retrying client's requests already allow.
+#[derive(Clone)]
+pub struct NodeApiInterceptor {
+    bearer: SpaceBearerInterceptor,
+}
+
+impl tonic::service::Interceptor for NodeApiInterceptor {
+    fn call(
+        &mut self,
+        mut request: tonic::Request<()>,
+    ) -> Result<tonic::Request<()>, tonic::Status> {
+        crate::insert_fencing_token(request.metadata_mut());
+        self.bearer.call(request)
+    }
 }
 
 /// Apply the node-api internal transport to `endpoint` for the TCP connect
@@ -365,11 +385,9 @@ pub async fn connect_worker_internal(
         )
         .await
         .map_err(|err| NodeApiCallError::Unavailable(format!("node-api not reachable: {err}")))?;
-    Ok(WorkerApiInternalClient::new(wrap_grpc_client_channel(
-        InterceptedService::new(
-            channel,
-            SpaceBearerInterceptor::new(SpaceBearerToken::NodeApiInternal),
-        ),
+    Ok(WorkerApiInternalClient::new(node_api_channel(
+        channel,
+        SpaceBearerToken::NodeApiInternal,
     )))
 }
 
@@ -388,8 +406,9 @@ pub async fn connect_builder(
         .connect_with_retry("builder-node-api", "builder-node-api", retry_policy)
         .await
         .map_err(|err| NodeApiCallError::Unavailable(format!("node-api not reachable: {err}")))?;
-    Ok(BuilderApiClient::new(wrap_grpc_client_channel(
-        InterceptedService::new(channel, SpaceBearerInterceptor::new(BUILDER_BEARER_TOKEN)),
+    Ok(BuilderApiClient::new(node_api_channel(
+        channel,
+        BUILDER_BEARER_TOKEN,
     )))
 }
 

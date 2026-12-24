@@ -58,7 +58,14 @@ COMMENT ON FUNCTION public.sandbox_lifecycle_fence_assert(UUID, BIGINT) IS
 -- same operation after its attempt failed reopens at the same epoch instead
 -- of bumping it, so engine retries don't churn the epoch; any other opener,
 -- and every takeover, still bumps it.
+-- The key is bound to the epoch it opened: a release without this column
+-- bumps the epoch and leaves op_key behind, and the mismatch keeps a later
+-- retry of the old key from reusing an epoch it didn't open.
 ALTER TABLE sandbox_lifecycle_leases ADD COLUMN op_key TEXT;
+ALTER TABLE sandbox_lifecycle_leases ADD COLUMN op_key_epoch BIGINT;
 
 COMMENT ON COLUMN sandbox_lifecycle_leases.op_key IS
     'The operation that opened the current epoch (a public operation ID), kept after it closes; NULL for an opener with no key';
+
+COMMENT ON COLUMN sandbox_lifecycle_leases.op_key_epoch IS
+    'The epoch op_key opened; a retry reuses the epoch only while it is still this one';

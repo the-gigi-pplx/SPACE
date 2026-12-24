@@ -12,8 +12,11 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = Result<T, SubstrateError>> + Send + 'static,
 {
+    // The tracked task outlives its waiter, so it re-enters the caller's
+    // golden-lifecycle fencing scope: its lifecycle writes carry the epoch.
+    let fence = pplx_space_fencing_token::current();
     task_tracker
-        .spawn(continuation.in_current_span())
+        .spawn(pplx_space_fencing_token::scope(fence, continuation).in_current_span())
         .await
         .map_err(|error| SubstrateError::Failed {
             message: format!("sandbox suspend task stopped unexpectedly: {error}"),

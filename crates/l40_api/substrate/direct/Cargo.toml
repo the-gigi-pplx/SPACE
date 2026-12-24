@@ -30,6 +30,7 @@ pplx-space-credmgr-client = { workspace = true }
 pplx-space-direct-store = { workspace = true }
 pplx-space-execution-catalog = { workspace = true }
 pplx-space-execution-spec = { workspace = true }
+pplx-space-fencing-token = { workspace = true }
 pplx-space-k8s-ids = { workspace = true }
 pplx-space-net-common = { workspace = true }
 pplx-space-node-model = { workspace = true }
