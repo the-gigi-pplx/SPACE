@@ -32,7 +32,8 @@ use pplx_space_sandbox_aggregate_store::{
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
 use pplx_space_sandbox_store::aggregate_shadow_source::{
-    ShadowSourceRow, existing_sandbox_ids, shadow_source_page, shadow_source_row,
+    ShadowSourceRow, existing_sandbox_ids, shadow_source_high_water, shadow_source_page,
+    shadow_source_row,
 };
 use time::OffsetDateTime;
 use tokio::time::MissedTickBehavior;
@@ -87,6 +88,9 @@ pub(crate) struct TickReport {
     /// Rows re-read before a write because the paged read predates the
     /// document read.
     pub(crate) rereads: u64,
+    /// Rows removed between the page read and the existence read; not
+    /// mirrored or counted.
+    pub(crate) vanished: u64,
     /// Documents deleted because their `sandboxes` row is gone.
     pub(crate) pruned: u64,
     /// The tick stopped early on shutdown or lost leadership.
@@ -96,6 +100,9 @@ pub(crate) struct TickReport {
     pub(crate) undecodable: u64,
     /// Documents that still differ from their row after the tick.
     pub(crate) mismatched: u64,
+    /// Rows whose mirror lost every compare-and-set retry this tick; their
+    /// document isn't known to match and isn't in the census.
+    pub(crate) unresolved: u64,
     /// Lifecycle changes mirrored, by how the aggregate explains them.
     pub(crate) edges: BTreeMap<(StoredLifecycle, StoredLifecycle, EdgeKind), u64>,
     /// Documents by golden-state cell.
@@ -133,10 +140,12 @@ impl TickReport {
             unchanged = self.unchanged,
             conflicts = self.conflicts,
             rereads = self.rereads,
+            vanished = self.vanished,
             pruned = self.pruned,
             cancelled = self.cancelled,
             undecodable = self.undecodable,
             mismatched = self.mismatched,
+            unresolved = self.unresolved,
             edges_direct = self.edges_of(EdgeKind::Direct),
             edges_skipped = self.edges_of(EdgeKind::Skipped),
             edges_repair = self.edges_of(EdgeKind::Repair),
@@ -182,6 +191,11 @@ pub(crate) async fn run(config: Config, db: Db, shutdown_token: CancellationToke
 /// Mirror every `sandboxes` row into its document once, then prune up to a
 /// page of documents whose row is gone. Stops between rows once `cancel`
 /// fires, so a former leader stops writing promptly.
+///
+/// The scan stops at the highest id read when the tick starts. Ids are
+/// time-ordered, so sandboxes created during the scan sort after it and
+/// wait for the next tick; sustained creation can't keep a tick from
+/// finishing.
 pub(crate) async fn tick(
     store: &PgDocumentStore,
     page_size: u32,
@@ -190,31 +204,64 @@ pub(crate) async fn tick(
 ) -> Result<TickReport, DocumentStoreError> {
     let mut report = TickReport::default();
     let mut after = None;
-    loop {
-        let rows = shadow_source_page(store.db(), after, page_size).await?;
+    let high_water = shadow_source_high_water(store.db()).await?;
+    while let Some(upper) = high_water {
+        let mut rows = shadow_source_page(store.db(), after, page_size).await?;
+        let full = rows.len() >= usize::try_from(page_size).unwrap_or(usize::MAX);
+        rows.retain(|row| row.id <= upper);
         let Some(last) = rows.last() else {
             break;
         };
+        let reached = last.id >= upper;
         after = Some(last.id);
-        let ids: Vec<SandboxId> = rows.iter().map(|row| row.id).collect();
-        let mut documents: HashMap<SandboxId, StoredDocument> = documents_by_ids(store.db(), &ids)
-            .await?
-            .into_iter()
-            .collect();
-        for row in &rows {
-            if cancel.is_cancelled() {
-                report.cancelled = true;
-                return Ok(report);
-            }
-            report.rows += 1;
-            mirror(store, row, documents.remove(&row.id), now(), &mut report).await?;
+        if mirror_page(store, &rows, cancel, now(), &mut report).await? {
+            return Ok(report);
         }
-        if rows.len() < usize::try_from(page_size).unwrap_or(usize::MAX) {
+        if reached || !full {
             break;
         }
     }
     prune(store, page_size, cancel, &mut report).await?;
     Ok(report)
+}
+
+/// Mirror one page of rows. Reads the page's documents, then which of
+/// those rows still exist: a row removed after the page read whose
+/// document still matches would otherwise be counted without any write
+/// re-reading it, and then pruned. Rows with no document are re-read by
+/// the create path. Returns `true` when `cancel` stopped it.
+pub(crate) async fn mirror_page(
+    store: &PgDocumentStore,
+    rows: &[ShadowSourceRow],
+    cancel: &CancellationToken,
+    now: OffsetDateTime,
+    report: &mut TickReport,
+) -> Result<bool, DocumentStoreError> {
+    let ids: Vec<SandboxId> = rows.iter().map(|row| row.id).collect();
+    let mut documents: HashMap<SandboxId, StoredDocument> = documents_by_ids(store.db(), &ids)
+        .await?
+        .into_iter()
+        .collect();
+    let mirrored: Vec<SandboxId> = documents.keys().copied().collect();
+    let existing: HashSet<SandboxId> = existing_sandbox_ids(store.db(), &mirrored)
+        .await?
+        .into_iter()
+        .collect();
+    for row in rows {
+        if cancel.is_cancelled() {
+            report.cancelled = true;
+            return Ok(true);
+        }
+        report.rows += 1;
+        let stored = documents.remove(&row.id);
+        if stored.is_some() && !existing.contains(&row.id) {
+            // Gone since the page read; pruning removes the document.
+            report.vanished += 1;
+            continue;
+        }
+        mirror(store, row, stored, now, report).await?;
+    }
+    Ok(false)
 }
 
 /// Delete up to `limit` documents whose `sandboxes` row is gone (tombstone
@@ -228,7 +275,11 @@ async fn prune(
 ) -> Result<(), DocumentStoreError> {
     let mut after = None;
     let budget = u64::from(limit);
-    while report.pruned < budget && !cancel.is_cancelled() {
+    while report.pruned < budget {
+        if cancel.is_cancelled() {
+            report.cancelled = true;
+            return Ok(());
+        }
         let ids = document_ids_page(store.db(), after, limit).await?;
         let Some(&last) = ids.last() else {
             break;
@@ -245,6 +296,11 @@ async fn prune(
             .take(usize::try_from(budget - report.pruned).unwrap_or(usize::MAX))
             .collect();
         if !gone.is_empty() {
+            // Leadership may have ended during the reads above.
+            if cancel.is_cancelled() {
+                report.cancelled = true;
+                break;
+            }
             report.pruned += delete_documents(store.db(), &gone).await?;
         }
         if ids.len() < usize::try_from(limit).unwrap_or(usize::MAX) {
@@ -314,16 +370,31 @@ pub(crate) async fn mirror(
             return Ok(());
         }
         None => {
-            // The first version has no earlier document to order after.
-            let first =
-                SandboxDocument::observed(lifecycle, row.active_node_id, row.lifecycle_changed_at);
-            match store.create(row.id, &first).await? {
-                CreateOutcome::Created => {
+            // The first version has no earlier document to order after, but
+            // the row may have gone since the page read (and its document
+            // with it, pruned by another follower): re-read it so a vanished
+            // sandbox isn't resurrected.
+            report.rereads += 1;
+            let Some(fresh) = shadow_source_row(store.db(), row.id).await? else {
+                return Ok(());
+            };
+            let Some((lifecycle, _)) = observation(&fresh) else {
+                report.unparsed += 1;
+                return Ok(());
+            };
+            let first = SandboxDocument::observed(
+                lifecycle,
+                fresh.active_node_id,
+                fresh.lifecycle_changed_at,
+            );
+            match held(store.create(row.id, &first).await, report)? {
+                None => return Ok(()),
+                Some(CreateOutcome::Created) => {
                     report.created += 1;
                     count(report, &first, lifecycle, now);
                     return Ok(());
                 }
-                CreateOutcome::Exists(current) => current,
+                Some(CreateOutcome::Exists(current)) => current,
             }
         }
     };
@@ -397,7 +468,7 @@ async fn retry(
     report: &mut TickReport,
 ) -> Result<(), DocumentStoreError> {
     for _ in 0..RETRIES {
-        let Some(current) = store.load(id).await? else {
+        let Some(Some(current)) = held(store.load(id).await, report)? else {
             return Ok(());
         };
         match attempt(store, id, current, now, report).await? {
@@ -410,7 +481,28 @@ async fn retry(
         }
     }
     tracing::warn!(sandbox_id = %id, retries = RETRIES, "shadow mirror gave up for this tick");
+    report.unresolved += 1;
     Ok(())
+}
+
+/// A document another writer stored in a schema this code can't read (a
+/// newer follower's, during a mixed-version rollout) is held and counted,
+/// as on the bulk read, rather than failing the tick. Database errors still
+/// fail it.
+fn held<T>(
+    result: Result<T, DocumentStoreError>,
+    report: &mut TickReport,
+) -> Result<Option<T>, DocumentStoreError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(DocumentStoreError::Decode { sandbox_id, source }) => {
+            tracing::warn!(%sandbox_id, error = %source, "holding a sandbox document this code can't read");
+            report.undecodable += 1;
+            *report.census.entry(source.as_str()).or_default() += 1;
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn record_edge(

@@ -9,7 +9,9 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::{existing_sandbox_ids, shadow_source_page, shadow_source_row};
+use super::{
+    existing_sandbox_ids, shadow_source_high_water, shadow_source_page, shadow_source_row,
+};
 use crate::{SandboxCreate, SandboxMetadata, StoredSandboxLifecycle, insert_unplaced};
 
 async fn create(pool: &PgPool) -> TestResult<SandboxId> {
@@ -49,11 +51,13 @@ async fn pages_every_row_in_id_order_with_its_stored_lifecycle() -> TestResult {
         return Ok(());
     };
     let pool = &db.pool;
+    assert_eq!(shadow_source_high_water(pool).await?, None);
     let mut ids = Vec::new();
     for _ in 0..3 {
         ids.push(create(pool).await?);
     }
     ids.sort();
+    assert_eq!(shadow_source_high_water(pool).await?, Some(ids[2]));
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle = 'deleted' WHERE id = $1"
     ))

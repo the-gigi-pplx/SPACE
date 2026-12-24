@@ -135,7 +135,7 @@ on the cluster controller (and optionally
 
 ### Stage 1: code and tests
 
-61 tests, all passing:
+67 tests, all passing:
 
 - Domain model, 42: transition rules per command; exhaustive exploration of
   every document reachable from a create within 8 writes, checking that an
@@ -151,27 +151,32 @@ on the cluster controller (and optionally
   missed, not illegal; observations refused by `drive`; an earlier stamp on
   an unchanged transient lifecycle treated as re-entry; an operation fenced
   by a raw rewrite of its document.
-- Postgres store, 7: round trip and create-once, stale writer rejected with
+- Postgres store, 9: round trip and create-once, stale writer rejected with
   the current version, 12 concurrent compare-and-sets with exactly one
   commit, 8 concurrent actors with exactly one winner, a superseded operation
-  that can't complete, a newer schema held rather than overwritten or
-  pruned, and id paging plus delete for pruning.
-- Sandbox store read verb, 2: paging in id order, and re-reading one row
-  plus reporting which ids still exist.
-- Shadow follower, 10: off unless flagged; a tick that mirrors rows,
+  that can't complete, a newer schema (or a missing or non-numeric one)
+  (`1.0` included) held rather than overwritten or pruned, id paging plus
+  delete for pruning, a rewrite that keeps a top-level field a newer writer
+  added, and JSON the reader can't parse failing only its own row.
+- Sandbox store read verb, 2: paging in id order bounded by the high-water
+  id, and re-reading one row plus reporting which ids still exist.
+- Shadow follower, 14: off unless flagged; a tick that mirrors rows,
   classifies them and labels later legacy edges (a skipped transient, a
   direct completion, an illegal resurrection of a tombstone); two concurrent
   followers that write each change exactly once; a stale row read that
   isn't applied over a newer mirror; a stale node read that doesn't restore
   the old node; a change stamped earlier than the mirror that's still
-  followed; a row removed after its page read left out of the census;
+  followed; a row removed after its page read left out of the census,
+  whether or not its document needed a write;
   re-entry restarting the deadline; documents of removed rows pruned; a
-  cancelled tick writing nothing.
+  cancelled tick writing nothing; a row removed before its first mirror not
+  resurrected; a newer schema created after the page read held without
+  failing the tick; a cancelled prune deleting nothing.
 
 The workspace's `cargo fmt`, `cargo clippy -D warnings` and archcheck pass on
 the changed packages.
 
-Four `codex review` passes against the base shaped the follower:
+Seven `codex review` passes against the base shaped the follower:
 
 - The first pass found two P1 and five P2 issues: stale observations from a
   concurrent follower could regress a document; a node-only observation
@@ -195,6 +200,29 @@ Four `codex review` passes against the base shaped the follower:
   schema; and a row that vanished mid-tick was still counted. Completions
   now check the version read, re-entry compares stamps for inequality,
   pruning holds unknown schemas, and vanished rows are skipped.
+- The fifth pass found four P2 issues: a tick's scan had no upper bound, so
+  sustained creation could keep it from finishing; the create path didn't
+  re-read the row, so a vanished sandbox could be resurrected; a newer
+  schema written after the page read failed the whole tick; and pruning
+  compared schemas with JSONB ordering. Each tick now stops at the
+  high-water id it read first, the first mirror re-reads the row, decode
+  failures on the create and retry paths are held per document, and
+  pruning deletes only the exact schema this code reads.
+- The sixth pass found two P2 issues and one P3: an unchanged document whose
+  row vanished after the page read was still counted; pruning's JSONB
+  equality took `1.0` for schema 1, which the reader refuses; and the race
+  example left its document behind on failure. Each page now reads which
+  of its mirrored rows still exist after reading their documents, pruning
+  compares the schema as the text the reader decodes, and the example
+  removes its document on every path.
+- The seventh pass found four P2 issues: a rewrite dropped top-level fields
+  a newer writer added under the same schema; JSON the driver couldn't
+  parse failed a whole page; pruning didn't recheck leadership before its
+  delete; and a mirror that lost every retry went unreported. Rewrites now
+  merge over the stored document (`doc || $new`; every known field is
+  always encoded, so only unknown keys carry over; nested unknown fields
+  aren't kept), documents are read as text and parsed per row, the prune
+  rechecks cancellation before deleting, and the tick reports `unresolved`.
 
 ### Stage 2: on the KinD stack
 

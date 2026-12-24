@@ -97,6 +97,23 @@ pub async fn shadow_source_row(
     Ok(row.map(source_row))
 }
 
+/// The highest sandbox id at the time of the read, or `None` when there are
+/// no rows. A follower bounds its scan by it, so rows created during the
+/// scan (ids are time-ordered) wait for the next one.
+///
+/// # Errors
+///
+/// The database's error.
+pub async fn shadow_source_high_water(
+    executor: impl Executor<'_>,
+) -> Result<Option<SandboxId>, DbError> {
+    let id: Option<Uuid> =
+        sqlx::query_scalar(sql!("SELECT id FROM sandboxes ORDER BY id DESC LIMIT 1"))
+            .fetch_optional(executor.into_sqlx())
+            .await?;
+    Ok(id.map(SandboxId::from_uuid))
+}
+
 /// Which of `ids` still have a `sandboxes` row, in id order. A row, once
 /// removed, never comes back: ids aren't reused.
 ///

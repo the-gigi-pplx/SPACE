@@ -1,6 +1,7 @@
 //! Each test races real Postgres writers on one row: the version is the only
 //! thing that orders them.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use pplx_space_accounts::NodeId;
@@ -298,9 +299,29 @@ async fn a_newer_schema_is_held_not_guessed_at() -> TestResult {
     // The version still reads, so a newer writer's row is never overwritten
     // by mistake: a compare-and-set needs the version and a document.
     assert_eq!(document_version(&db, id).await?, DocumentVersion::new(3));
-    // Pruning holds it too.
-    assert_eq!(delete_documents(&db, &[id]).await?, 0);
+    // Pruning holds it too, and every other schema the reader refuses.
+    let mut held = vec![id];
+    for doc in [
+        r#"{"schema": 0}"#,
+        r#"{"schema": 1.0}"#,
+        r#"{"schema": null}"#,
+        r#"{"schema": "1"}"#,
+        r#"{"lifecycle": "deleted"}"#,
+    ] {
+        let other = SandboxId::new();
+        sqlx::query(sql!(
+            "INSERT INTO sandbox_documents (sandbox_id, version, doc)
+             VALUES ($1, 1, $2::jsonb)"
+        ))
+        .bind(other.as_uuid())
+        .bind(doc)
+        .execute(&guard.pool)
+        .await?;
+        held.push(other);
+    }
+    assert_eq!(delete_documents(&db, &held).await?, 0);
     assert_eq!(document_version(&db, id).await?, DocumentVersion::new(3));
+    assert_eq!(documents_by_ids(&db, &held).await?.len(), held.len());
     Ok(())
 }
 
@@ -320,5 +341,71 @@ async fn document_ids_page_in_order_and_delete_removes_them() -> TestResult {
     assert_eq!(delete_documents(store.db(), &ids[..1]).await?, 1);
     assert_eq!(store.load(ids[0]).await?, None);
     assert_eq!(document_ids_page(store.db(), None, 5).await?, ids[1..]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_rewrite_keeps_fields_a_newer_writer_added() -> TestResult {
+    let (guard, db) = db(2).await?;
+    let store = PgDocumentStore::new(db);
+    let id = started(&store).await?;
+    // A newer writer, same schema, adds an optional top-level field.
+    sqlx::query(sql!(
+        "UPDATE sandbox_documents SET doc = doc || '{\"future\": 7}' WHERE sandbox_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(&guard.pool)
+    .await?;
+    let read = store.load(id).await?.expect("decodes, ignoring the field");
+    let written = drive(
+        &store,
+        id,
+        &begin(OperationKind::Suspend, Actor::User),
+        now(),
+        4,
+    )
+    .await?;
+    assert!(
+        matches!(written, DriveOutcome::Written { .. }),
+        "{written:?}"
+    );
+    let (future, lifecycle): (Option<i64>, Option<String>) = sqlx::query_as(sql!(
+        "SELECT (doc ->> 'future')::bigint, doc ->> 'lifecycle'
+           FROM sandbox_documents WHERE sandbox_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(&guard.pool)
+    .await?;
+    assert_eq!(future, Some(7));
+    assert_eq!(lifecycle.as_deref(), Some("suspending"));
+    assert_ne!(store.load(id).await?, Some(read));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn json_this_code_cannot_parse_fails_only_its_row() -> TestResult {
+    let (guard, db) = db(2).await?;
+    let store = PgDocumentStore::new(db.clone());
+    let fine = started(&store).await?;
+    let odd = SandboxId::new();
+    // Valid JSONB, but past what serde_json parses as a number.
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_documents (sandbox_id, version, doc)
+         VALUES ($1, 1, '{\"schema\": 2, \"n\": 1e400}')"
+    ))
+    .bind(odd.as_uuid())
+    .execute(&guard.pool)
+    .await?;
+    let rows: HashMap<SandboxId, StoredDocument> = documents_by_ids(&db, &[fine, odd])
+        .await?
+        .into_iter()
+        .collect();
+    assert!(rows[&fine].is_ok(), "{rows:?}");
+    assert!(
+        matches!(rows[&odd], Err(DocumentDecodeError::Malformed(_))),
+        "{rows:?}"
+    );
+    let err = document_by_id(&db, odd).await.expect_err("undecodable");
+    assert!(matches!(err, DocumentStoreError::Decode { .. }), "{err:?}");
     Ok(())
 }

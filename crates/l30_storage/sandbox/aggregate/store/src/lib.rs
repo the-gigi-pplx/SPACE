@@ -71,11 +71,16 @@ impl DocumentDecodeError {
 /// decode.
 pub type StoredDocument = Result<Versioned, DocumentDecodeError>;
 
-fn decode(version: i64, doc: JsonValue) -> StoredDocument {
+/// Decode one stored row. The document arrives as the text Postgres prints
+/// (`doc::text`), not as a driver-decoded JSON value, so JSON this code
+/// can't parse (a number past `f64`, nesting past serde's limit) fails this
+/// row alone rather than the whole read.
+fn decode(version: i64, doc: &str) -> StoredDocument {
     let version = u64::try_from(version)
         .ok()
         .and_then(DocumentVersion::new)
         .ok_or(DocumentDecodeError::Version(version))?;
+    let doc: JsonValue = serde_json::from_str(doc).map_err(DocumentDecodeError::Malformed)?;
     let schema = doc.get("schema").and_then(JsonValue::as_u64);
     if schema != Some(u64::from(SandboxDocument::SCHEMA)) {
         return Err(DocumentDecodeError::UnknownSchema { schema });
@@ -130,15 +135,15 @@ pub async fn document_by_id(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<Versioned>, DocumentStoreError> {
-    let row: Option<(i64, JsonValue)> = sqlx::query_as(sql!(
-        "SELECT version, doc FROM sandbox_documents WHERE sandbox_id = $1"
+    let row: Option<(i64, String)> = sqlx::query_as(sql!(
+        "SELECT version, doc::text FROM sandbox_documents WHERE sandbox_id = $1"
     ))
     .bind(sandbox_id.as_uuid())
     .fetch_optional(executor.into_sqlx())
     .await
     .map_err(DbError::from)?;
     row.map(|(version, doc)| {
-        decode(version, doc).map_err(|source| DocumentStoreError::Decode { sandbox_id, source })
+        decode(version, &doc).map_err(|source| DocumentStoreError::Decode { sandbox_id, source })
     })
     .transpose()
 }
@@ -175,8 +180,8 @@ pub async fn documents_by_ids(
     sandbox_ids: &[SandboxId],
 ) -> Result<Vec<(SandboxId, StoredDocument)>, DocumentStoreError> {
     let ids: Vec<Uuid> = sandbox_ids.iter().map(|id| id.as_uuid()).collect();
-    let rows: Vec<(Uuid, i64, JsonValue)> = sqlx::query_as(sql!(
-        "SELECT sandbox_id, version, doc FROM sandbox_documents WHERE sandbox_id = ANY($1)"
+    let rows: Vec<(Uuid, i64, String)> = sqlx::query_as(sql!(
+        "SELECT sandbox_id, version, doc::text FROM sandbox_documents WHERE sandbox_id = ANY($1)"
     ))
     .bind(ids)
     .fetch_all(executor.into_sqlx())
@@ -184,7 +189,7 @@ pub async fn documents_by_ids(
     .map_err(DbError::from)?;
     Ok(rows
         .into_iter()
-        .map(|(id, version, doc)| (SandboxId::from_uuid(id), decode(version, doc)))
+        .map(|(id, version, doc)| (SandboxId::from_uuid(id), decode(version, &doc)))
         .collect())
 }
 
@@ -228,7 +233,10 @@ pub async fn document_ids_page(
 }
 
 /// Replace the sandbox's document with `document` at `expected` plus one,
-/// if its stored version is still `expected`. Returns the new version, or
+/// if its stored version is still `expected`. Top-level keys this code
+/// doesn't know (a newer writer's optional field, same schema) are kept:
+/// every known field is always encoded, so the merge only carries the
+/// unknown ones over. Returns the new version, or
 /// `None` when the stored version is another one or there is no row; then
 /// nothing was written.
 ///
@@ -244,7 +252,7 @@ pub async fn compare_and_set_document(
     let doc = encode(document)?;
     let written: Option<i64> = sqlx::query_scalar(sql!(
         "UPDATE sandbox_documents
-            SET version = version + 1, doc = $3, updated_at = now()
+            SET version = version + 1, doc = doc || $3, updated_at = now()
           WHERE sandbox_id = $1 AND version = $2
          RETURNING version"
     ))
@@ -271,14 +279,19 @@ pub async fn delete_documents(
     sandbox_ids: &[SandboxId],
 ) -> Result<u64, DocumentStoreError> {
     let ids: Vec<Uuid> = sandbox_ids.iter().map(|id| id.as_uuid()).collect();
-    // A schema this code can't read is held, as everywhere else: a newer
-    // follower may still need it during a mixed-version rollout.
+    // Only the schema this code reads is deleted. Anything else (a newer
+    // schema, a missing or non-numeric one, `1.0`) is held, as the reader
+    // holds it: a newer follower may still need it during a mixed-version
+    // rollout. The reader decodes the text Postgres prints, so the
+    // predicate compares that text, not JSONB numeric equality (`1.0 = 1`).
     Ok(sqlx::query(sql!(
         "DELETE FROM sandbox_documents
-         WHERE sandbox_id = ANY($1) AND doc -> 'schema' <= to_jsonb($2::integer)"
+         WHERE sandbox_id = ANY($1)
+           AND jsonb_typeof(doc -> 'schema') = 'number'
+           AND doc ->> 'schema' = $2"
     ))
     .bind(ids)
-    .bind(i32::try_from(SandboxDocument::SCHEMA).unwrap_or(i32::MAX))
+    .bind(SandboxDocument::SCHEMA.to_string())
     .execute(executor.into_sqlx())
     .await
     .map_err(DbError::from)?

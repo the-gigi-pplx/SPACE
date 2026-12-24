@@ -38,6 +38,9 @@ fn begin(kind: OperationKind) -> Command {
 async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     let url = std::env::var("DATABASE_URL")?;
     let actors: usize = std::env::args().nth(1).map_or(Ok(16), |n| n.parse())?;
+    if actors == 0 {
+        return Err("ACTORS must be at least 1".into());
+    }
     let pool = sqlx::postgres::PgPoolOptions::new()
         .max_connections(u32::try_from(actors)?.saturating_add(2))
         .connect(&url)
@@ -54,13 +57,32 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         return Err("fresh sandbox id already had a document".into());
     }
     println!("created sandbox_id={id} version=1 lifecycle=started");
-    let mut ok = true;
+    // The synthetic document goes whatever the race comes to.
+    let raced = race(&store, id, actors).await;
+    let removed = delete_documents(store.db(), &[id]).await;
+    let ok = raced?;
+    removed?;
+    println!("result={}", if ok { "pass" } else { "FAIL" });
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
 
+/// Run the race and the stale completion on `id`'s document. `Ok(false)`
+/// when a fencing property fails.
+async fn race(
+    store: &Arc<PgDocumentStore>,
+    id: SandboxId,
+    actors: usize,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut ok = true;
     // Concurrent actors: each opens an operation from `started`.
     let barrier = Arc::new(Barrier::new(actors));
     let mut tasks = Vec::new();
     for actor in 0..actors {
-        let (store, barrier) = (Arc::clone(&store), Arc::clone(&barrier));
+        let (store, barrier) = (Arc::clone(store), Arc::clone(&barrier));
         let kind = if actor % 2 == 0 {
             OperationKind::Suspend
         } else {
@@ -113,7 +135,7 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
     );
     ok &= winners.len() == 1 && busy == actors - 1;
     let Some(&(kind, epoch)) = winners.first() else {
-        return Ok(ExitCode::FAILURE);
+        return Ok(false);
     };
     println!("winner kind={kind} epoch={epoch}");
 
@@ -156,11 +178,5 @@ async fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
         classify(&last.document, OffsetDateTime::now_utc())
     );
     ok &= open == Some(OperationKind::Delete);
-    delete_documents(store.db(), &[id]).await?;
-    println!("result={}", if ok { "pass" } else { "FAIL" });
-    Ok(if ok {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(ok)
 }

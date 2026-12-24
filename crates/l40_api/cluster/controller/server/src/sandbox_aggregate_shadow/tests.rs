@@ -331,3 +331,114 @@ async fn a_cancelled_tick_writes_nothing() -> TestResult {
     assert_eq!(store.load(id).await?, None);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_row_removed_before_its_first_mirror_is_not_resurrected() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    // A follower pages the row, then the row goes (and with it, after
+    // another follower's prune, any document) before it creates one.
+    let paged = shadow_source_row(pool, id).await?.expect("the row");
+    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+        .bind(id.as_uuid())
+        .execute(pool)
+        .await?;
+    let mut report = TickReport::default();
+    mirror(&store, &paged, None, OffsetDateTime::now_utc(), &mut report).await?;
+    assert_eq!((report.rereads, report.created), (1, 0), "{report:?}");
+    assert!(report.census.is_empty(), "{report:?}");
+    assert_eq!(store.load(id).await?, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_newer_schema_written_after_the_page_read_is_held() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let other = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    // The page read found no document; a newer follower then created one
+    // in a schema this code can't read.
+    let paged = shadow_source_row(pool, id).await?.expect("the row");
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_documents (sandbox_id, version, doc)
+         VALUES ($1, 1, '{\"schema\": 2}')"
+    ))
+    .bind(id.as_uuid())
+    .execute(pool)
+    .await?;
+    let mut report = TickReport::default();
+    mirror(&store, &paged, None, OffsetDateTime::now_utc(), &mut report).await?;
+    assert_eq!((report.undecodable, report.created), (1, 0), "{report:?}");
+    // A whole tick holds it too, and still mirrors the other row.
+    let ticked = tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    assert_eq!((ticked.undecodable, ticked.created), (1, 1), "{ticked:?}");
+    assert!(store.load(other).await?.is_some());
+    let version: i64 = sqlx::query_scalar(sql!(
+        "SELECT version FROM sandbox_documents WHERE sandbox_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(version, 1);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unchanged_row_removed_after_its_page_read_is_not_counted() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let gone = seed(pool, L::Started.into()).await?;
+    let kept = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    // The page still matches both documents, so neither row needs a write
+    // (and the re-read a write does); one row goes after the page read.
+    let page = shadow_source_page(pool, None, 10).await?;
+    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+        .bind(gone.as_uuid())
+        .execute(pool)
+        .await?;
+    let mut report = TickReport::default();
+    let stopped = mirror_page(
+        &store,
+        &page,
+        &live_token(),
+        OffsetDateTime::now_utc(),
+        &mut report,
+    )
+    .await?;
+    assert!(!stopped);
+    assert_eq!(
+        (report.rows, report.vanished, report.unchanged),
+        (2, 1, 1),
+        "{report:?}"
+    );
+    assert_eq!(census(&report, "golden"), 1, "{report:?}");
+    assert!(store.load(kept).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_prune_deletes_nothing() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+        .bind(id.as_uuid())
+        .execute(pool)
+        .await?;
+    let token = CancellationToken::new();
+    token.cancel();
+    let mut report = TickReport::default();
+    prune(&store, 10, &token, &mut report).await?;
+    assert!(report.cancelled);
+    assert_eq!(report.pruned, 0);
+    assert!(store.load(id).await?.is_some());
+    Ok(())
+}
