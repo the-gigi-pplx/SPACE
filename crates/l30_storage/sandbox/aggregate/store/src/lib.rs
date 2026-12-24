@@ -236,7 +236,9 @@ pub async fn document_ids_page(
 /// if its stored version is still `expected`. Top-level keys this code
 /// doesn't know (a newer writer's optional field, same schema) are kept:
 /// every known field is always encoded, so the merge only carries the
-/// unknown ones over. Returns the new version, or
+/// unknown ones over. The merge is shallow, so a field added inside a
+/// nested object (the operation, say) needs a schema bump, which this code
+/// holds rather than rewrites; see [`SandboxDocument::SCHEMA`]. Returns the new version, or
 /// `None` when the stored version is another one or there is no row; then
 /// nothing was written.
 ///

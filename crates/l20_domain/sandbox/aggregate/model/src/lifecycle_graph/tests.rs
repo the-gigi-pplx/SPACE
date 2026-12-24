@@ -25,9 +25,20 @@ fn operations_open_complete_and_fail_directly() {
         classify_edge(live(L::Deleting), StoredLifecycle::Deleted),
         EdgeKind::Direct
     );
+}
+
+#[test]
+fn no_operation_quarantines_so_quarantine_is_a_repair() {
+    for from in [L::Paused, L::Started, L::Suspending, L::Failed] {
+        assert_eq!(
+            classify_edge(live(from), live(L::Quarantined)),
+            EdgeKind::Repair,
+            "{from:?}"
+        );
+    }
     assert_eq!(
-        classify_edge(live(L::Paused), live(L::Quarantined)),
-        EdgeKind::Direct
+        classify_edge(StoredLifecycle::Deleted, live(L::Quarantined)),
+        EdgeKind::Illegal
     );
 }
 

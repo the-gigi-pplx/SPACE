@@ -14,13 +14,14 @@ use crate::document::{OperationKind, StoredLifecycle};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum EdgeKind {
     /// One document transition makes it: opening an operation, completing
-    /// or failing one, or quarantining.
+    /// or failing one.
     Direct,
     /// Two transitions make it through a transient lifecycle the observer
     /// didn't see, such as `started -> stopped` through `stopping`.
     Skipped,
-    /// A repair the aggregate allows only to a reconciler: out of an
-    /// operator hold, or a settled lifecycle a crash left behind.
+    /// A repair the aggregate allows only to a reconciler: into or out of
+    /// an operator hold (`quarantined`, which no operation produces), or a
+    /// settled lifecycle a crash left behind.
     Repair,
     /// A chain of transitions (repairs included) makes it through a settled
     /// lifecycle the observer didn't see, such as `starting -> stopping` through
@@ -49,9 +50,6 @@ pub fn is_direct(from: StoredLifecycle, to: StoredLifecycle) -> bool {
     if from == to {
         return true;
     }
-    if to == StoredLifecycle::Live(SandboxLifecycle::Quarantined) {
-        return from != StoredLifecycle::Deleted;
-    }
     let opens = OperationKind::all()
         .iter()
         .any(|kind| kind.opens_from(from) && to == StoredLifecycle::Live(kind.transient()));
@@ -69,13 +67,17 @@ pub fn is_direct(from: StoredLifecycle, to: StoredLifecycle) -> bool {
 }
 
 /// Whether a reconciler's repair moves the lifecycle from `from` to `to`:
-/// releasing an operator hold to a settled lifecycle, or failing or
-/// suspending a settled sandbox whose runtime is gone.
+/// placing or releasing an operator hold, or failing or suspending a
+/// settled sandbox whose runtime is gone. No operation quarantines, so
+/// every move into `quarantined` is a repair, reported as unexplained.
 pub fn is_repair(from: StoredLifecycle, to: StoredLifecycle) -> bool {
     use SandboxLifecycle as L;
     let (StoredLifecycle::Live(from), StoredLifecycle::Live(to)) = (from, to) else {
         return false;
     };
+    if to == L::Quarantined {
+        return from != L::Quarantined;
+    }
     match from {
         L::Failed | L::Quarantined => matches!(to, L::Suspended | L::Stopped | L::Started),
         L::Started | L::Paused => matches!(to, L::Failed | L::Suspended | L::Stopped),

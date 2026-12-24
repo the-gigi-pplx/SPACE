@@ -135,9 +135,9 @@ on the cluster controller (and optionally
 
 ### Stage 1: code and tests
 
-67 tests, all passing:
+69 tests, all passing:
 
-- Domain model, 42: transition rules per command; exhaustive exploration of
+- Domain model, 43: transition rules per command; exhaustive exploration of
   every document reachable from a create within 8 writes, checking that an
   operation is open exactly while the lifecycle is transient, that only the
   open epoch completes or fails, and that observations converge to what they
@@ -150,7 +150,8 @@ on the cluster controller (and optionally
   operation; edges through an unseen settled state or a repair labeled
   missed, not illegal; observations refused by `drive`; an earlier stamp on
   an unchanged transient lifecycle treated as re-entry; an operation fenced
-  by a raw rewrite of its document.
+  by a raw rewrite of its document; every move into `quarantined` labeled
+  a repair, since no operation produces it.
 - Postgres store, 9: round trip and create-once, stale writer rejected with
   the current version, 12 concurrent compare-and-sets with exactly one
   commit, 8 concurrent actors with exactly one winner, a superseded operation
@@ -160,7 +161,7 @@ on the cluster controller (and optionally
   added, and JSON the reader can't parse failing only its own row.
 - Sandbox store read verb, 2: paging in id order bounded by the high-water
   id, and re-reading one row plus reporting which ids still exist.
-- Shadow follower, 14: off unless flagged; a tick that mirrors rows,
+- Shadow follower, 15: off unless flagged; a tick that mirrors rows,
   classifies them and labels later legacy edges (a skipped transient, a
   direct completion, an illegal resurrection of a tombstone); two concurrent
   followers that write each change exactly once; a stale row read that
@@ -171,12 +172,13 @@ on the cluster controller (and optionally
   re-entry restarting the deadline; documents of removed rows pruned; a
   cancelled tick writing nothing; a row removed before its first mirror not
   resurrected; a newer schema created after the page read held without
-  failing the tick; a cancelled prune deleting nothing.
+  failing the tick; a cancelled prune deleting nothing; a lost create race
+  re-reading the row.
 
 The workspace's `cargo fmt`, `cargo clippy -D warnings` and archcheck pass on
 the changed packages.
 
-Seven `codex review` passes against the base shaped the follower:
+Eight `codex review` passes against the base shaped the follower:
 
 - The first pass found two P1 and five P2 issues: stale observations from a
   concurrent follower could regress a document; a node-only observation
@@ -223,6 +225,13 @@ Seven `codex review` passes against the base shaped the follower:
   always encoded, so only unknown keys carry over; nested unknown fields
   aren't kept), documents are read as text and parsed per row, the prune
   rechecks cancellation before deleting, and the tick reports `unresolved`.
+- The eighth pass found three P2 issues: a follower that lost the create
+  race compared the document with its page read instead of re-reading;
+  the shallow merge can't keep a field added inside the operation; and
+  quarantine was labeled a direct edge though no operation produces it. A
+  lost create now re-reads the row, the schema's compatibility rule says
+  nested additions bump the schema (which older code holds), and moves
+  into `quarantined` are repairs.
 
 ### Stage 2: on the KinD stack
 

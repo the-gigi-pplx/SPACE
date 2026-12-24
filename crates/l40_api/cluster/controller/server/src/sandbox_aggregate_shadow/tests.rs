@@ -442,3 +442,22 @@ async fn a_cancelled_prune_deletes_nothing() -> TestResult {
     assert!(store.load(id).await?.is_some());
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn losing_the_create_race_rereads_the_row() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    // Both followers page `started`; one creates the document...
+    let paged = shadow_source_row(pool, id).await?.expect("the row");
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    // ...and a legacy writer moves the row before the other's create loses.
+    set_lifecycle(pool, id, "stopping").await?;
+    let mut report = TickReport::default();
+    mirror(&store, &paged, None, OffsetDateTime::now_utc(), &mut report).await?;
+    assert_eq!((report.created, report.mirrored), (0, 1), "{report:?}");
+    let doc = store.load(id).await?.expect("mirrored");
+    assert_eq!(doc.document.lifecycle, StoredLifecycle::Live(L::Stopping));
+    Ok(())
+}

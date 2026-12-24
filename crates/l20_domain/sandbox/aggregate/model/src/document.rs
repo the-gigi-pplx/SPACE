@@ -392,6 +392,11 @@ pub struct SandboxDocument {
 
 impl SandboxDocument {
     /// The schema this code reads and writes.
+    ///
+    /// Compatibility rule: a new optional top-level field may ship under the
+    /// same schema (older writers keep it; the store merges top-level keys).
+    /// Any other change, a field inside a nested object included, bumps the
+    /// schema, and older code holds documents in the new schema untouched.
     pub const SCHEMA: u32 = 1;
 }
 

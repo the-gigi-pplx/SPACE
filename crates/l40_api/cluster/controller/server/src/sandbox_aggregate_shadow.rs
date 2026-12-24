@@ -362,8 +362,11 @@ pub(crate) async fn mirror(
         report.unparsed += 1;
         return Ok(());
     };
-    let current = match stored {
-        Some(Ok(current)) => current,
+    // `raced`: another follower created the document after this one's read
+    // of the row, so the row is re-read after that document, as after a
+    // lost compare-and-set, instead of trusting the page.
+    let (current, raced) = match stored {
+        Some(Ok(current)) => (current, false),
         Some(Err(error)) => {
             report.undecodable += 1;
             *report.census.entry(error.as_str()).or_default() += 1;
@@ -394,12 +397,12 @@ pub(crate) async fn mirror(
                     count(report, &first, lifecycle, now);
                     return Ok(());
                 }
-                Some(CreateOutcome::Exists(current)) => current,
+                Some(CreateOutcome::Exists(current)) => (current, true),
             }
         }
     };
     let done = match apply(&current, &observe, now) {
-        Ok(Outcome::Unchanged) => {
+        Ok(Outcome::Unchanged) if !raced => {
             report.unchanged += 1;
             Attempt::Done(current.document, lifecycle)
         }
