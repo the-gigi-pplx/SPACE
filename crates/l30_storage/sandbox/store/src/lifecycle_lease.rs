@@ -150,6 +150,7 @@ pub async fn acquire(
            FROM sandboxes s
           WHERE s.id = $1
             AND s.lifecycle <> 'deleted'
+            AND s.lifecycle = ANY($5)
          ON CONFLICT (sandbox_id) DO UPDATE
              SET epoch = l.epoch + 1,
                  op_kind = EXCLUDED.op_kind,
@@ -166,6 +167,7 @@ pub async fn acquire(
     .bind(kind.as_str())
     .bind(owner)
     .bind(secs(deadline))
+    .bind(known_lifecycles())
     .fetch_optional(executor.into_sqlx())
     .await?;
     if let Some((epoch, origin)) = opened {
@@ -285,6 +287,7 @@ pub async fn take_over(
     .bind(expected.get())
     .bind(owner)
     .bind(secs(deadline))
+    .bind(known_lifecycles())
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(epoch.map(Epoch::new))
@@ -480,7 +483,9 @@ pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Sc
 }
 
 /// The facts of up to `limit` sandboxes whose open operation is past its
-/// deadline, oldest deadline first.
+/// deadline, oldest deadline first. Only operations this release can read
+/// (kind and origin it knows) are scanned, so a page of a newer release's
+/// leases can't starve the repairs behind it.
 pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
@@ -490,10 +495,14 @@ pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<S
            JOIN sandboxes s ON s.id = l.sandbox_id
            LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
           WHERE l.op_deadline < now()
+            AND l.op_kind = ANY($2)
+            AND l.op_origin = ANY($3)
           ORDER BY l.op_deadline, l.sandbox_id
           LIMIT $1"
     ))
     .bind(limit)
+    .bind(known_operations())
+    .bind(known_lifecycles())
     .fetch_all(executor.into_sqlx())
     .await?;
     scan(executor, rows).await
@@ -519,6 +528,22 @@ pub async fn facts_of(
     .await?;
     row.map(|row| row.into_facts().map(|(_, facts)| facts))
         .transpose()
+}
+
+/// Every lifecycle this release knows. `acquire` only opens from one of these,
+/// so it never commits a lease whose origin it can't read back.
+fn known_lifecycles() -> Vec<String> {
+    SandboxLifecycle::all()
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn known_operations() -> Vec<&'static str> {
+    OperationKind::ALL
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect()
 }
 
 async fn db_now(executor: impl Executor<'_>) -> Result<OffsetDateTime, LeaseError> {

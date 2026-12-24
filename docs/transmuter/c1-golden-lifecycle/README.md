@@ -39,7 +39,7 @@ conditional write, can carry all of these at once, so that
 |---|---|---|
 | Domain (pure) | `crates/l20_domain/golden/lifecycle` | Golden states, each operation as a graph of sub-operations with origins, transitional and target states (`graph`); the lease vocabulary and a reference model of it (`lease`); the classifier and its repair table (`classify`). No I/O. |
 | Schema | `db/postgres/20261224014306_sandbox_lifecycle_leases.*.sql` | One additive table, `sandbox_lifecycle_leases`: the epoch, the open operation (all-or-none columns), the last outcome and an operator hold. Cascades with its sandbox. |
-| Store | `crates/l30_storage/sandbox/store/src/lifecycle_lease.rs` | `acquire` (one upsert that bumps the epoch and opens the operation, or reports busy/held/not found), `close`, `quarantine`, `take_over`, `clear_hold`, `write_lifecycle_fenced` (a `sandboxes.lifecycle` CAS that only lands while the epoch is current), and the reconciler's `census` and `expired` scans. |
+| Store | `crates/l30_storage/sandbox/store/src/lifecycle_lease.rs` | `acquire` (one upsert that bumps the epoch and opens the operation, or reports busy/held/not found), `close`, `close_at` (a close that only lands while the row rests at a given state), `quarantine`, `take_over`, `clear_hold`, `write_lifecycle_fenced` (a `sandboxes.lifecycle` CAS that only lands while the epoch is current; the fencing primitive an owner's in-operation writes would use), and the reconciler's `census` and `expired` scans. |
 | API | `crates/l40_api/control/plane/src/golden_lifecycle.rs` | The config flag, the action → operation mapping, and `Gate::guard`, which wraps each lifecycle delegate (actions, connect-time wake, delete). |
 | Reconciler | `crates/l40_api/control/plane/src/golden_lifecycle/reconciler.rs` | A periodic task in the API: classifies every leased sandbox, logs the census, and takes over each expired operation to converge it, roll it back or quarantine it. |
 
@@ -72,34 +72,42 @@ took the operation over in between, the epoch moved, the close matches no
 row, and the API logs `stale epoch, completion rejected`; the reconciler's
 repair stands.
 
-The reconciler's repair writes to `sandboxes.lifecycle` go through
-`write_lifecycle_fenced`, a CAS that joins the lease row `FOR SHARE` and
-requires the reconciler's epoch, so a second reconciler (another API
-replica) that lost the takeover can't land a write either.
+The fenced lifecycle write, `write_lifecycle_fenced`, is a CAS on
+`sandboxes.lifecycle` that joins the lease row `FOR SHARE` and requires the
+writer's epoch, so an actor that lost a takeover can't land one. The tests
+use it as the owner's write; the reconciler itself never writes the
+sandbox row.
 
 For an expired operation, the reconciler takes it over first (bumping the
 epoch), then re-reads that sandbox's facts and compares them against the
 operation's graph:
 
-- the row already holds the target and the node agrees (the owner finalized
-  but never closed the lease): converge, which closes the lease. A
-  transitional row isn't enough: only the owner's final write evidences the
-  operation's last steps, such as a suspend's committed snapshot;
-- the row and the node still show the origin, so nothing irreversible
-  happened: roll back to the origin;
-- anything else (the node half-way, a transitional row with no proof of the
-  last steps, row and node disagreeing): quarantine, which sets
+- the row rests at the target and the node agrees (the owner finalized but
+  never closed the lease): converge, which closes the lease as `converged`;
+- the row and the node still rest at the origin (nothing happened, or the
+  owner's own compensation already ran): roll back, which closes it as
+  `rolled_back`;
+- anything else, including every transitional row: quarantine, which sets
   `hold_reason`, after which every operation is refused until an operator
   clears it.
 
-Each finalizing write is conditional on what the repair read: the lifecycle
-write on its `from` state (and the epoch), and the close (`close_at`) on the
-row still holding the repaired state, checked and locked in the same
-statement. If the row moved, the repair quarantines instead.
+A transitional row is never repair evidence, in either direction. Moving it
+forward would skip steps only the owner's final write evidences (a
+suspend's committed snapshot); moving it back could undo durable side
+effects the row doesn't show (a suspend's artifact committed while the row
+still says `suspending`, a direct restore's source window). The existing
+sweepers and compensations own those rows.
 
-A scan row this release can't read (an operation kind or state from a newer
-release) is skipped and counted, and the rest of the scan is still
-classified and repaired.
+Converge and roll back are a single `close_at`: it closes under the
+reconciler's epoch only while the row still rests at the state the repair
+read, checked and locked in the same statement. If the row moved, the repair
+quarantines instead.
+
+What a newer release wrote stays out of the way. `acquire` only opens from
+a lifecycle this release knows, so it never commits a lease whose origin it
+can't read back. The `expired` scan filters on known kinds and origins in
+SQL, so a page of foreign leases can't starve the repairs behind it. The
+census keeps reporting such rows as unreadable instead of failing.
 
 ## What's proven
 
@@ -114,8 +122,10 @@ Unit and property tests in the domain crate:
   open operation, hold and clock position (111,780 cases) checks that golden
   cells have no open operation, no hold and an agreeing node; an open
   operation converges until its deadline and is a problem after; every
-  expired operation has exactly one repair and it carries the epoch;
-  evidence for the target and for the origin never both hold; unknown facts
+  expired operation has exactly one repair and it carries the epoch; a
+  converge or roll back only ever comes from a row already resting at its
+  state, so every transitional row quarantines; evidence for the target and
+  for the origin never both hold; unknown facts
   never produce a convergent repair; a hold wins over every other fact; node
   lag converges within its bound and diverges after;
 - the lease reference model, under random interleavings of several actors,
@@ -131,10 +141,12 @@ Postgres tests (testcontainers) for the store:
   lifecycle write match nothing;
 - a fenced write holds off a concurrent takeover until it commits;
 - a quarantine refuses every operation until it's cleared;
-- missing and deleted sandboxes open nothing, and leases cascade with
-  their sandbox;
-- the census and expired scans feed the classifier the right facts, and
-  keep an unreadable row apart instead of failing the scan;
+- missing, deleted and unknown-lifecycle sandboxes open nothing, and leases
+  cascade with their sandbox;
+- the census and expired scans feed the classifier the right facts; the
+  census keeps an unreadable row apart instead of failing, and the expired
+  scan skips it even when it's the oldest, so a one-row page still holds a
+  repairable lease;
 - `close_at` finalizes only under the current epoch and only while the row
   holds the given state;
 - a differential test drives random sequences of acquire, close, take
@@ -153,7 +165,8 @@ API tests (testcontainers):
 - in `enforce`, a second operation while one is in flight gets `409` and
   never runs; in `shadow` it runs and the refusal is logged;
 - the stale-writer case end to end: an in-flight suspend outlives its
-  deadline, the reconciler takes it over and rolls it back at epoch 2, the
+  deadline with the row still `started`, the reconciler takes it over and
+  rolls it back at epoch 2, the
   API's late completion at epoch 1 changes nothing, and the next operation
   opens at epoch 3;
 - an expired suspend whose owner finalized the row converges (the lease
@@ -195,12 +208,26 @@ Stage 1 (code and tests), on the build box:
 the new migration, and clippy with `-D warnings` finds nothing in the new
 code.
 
-A Codex review of the branch found four issues, all fixed with a test each:
-converging a suspend from a transitional row without evidence of its
-snapshot; wakes on `restoring` rows bypassing the gate; repairs deciding
-from facts read before the takeover; and one unreadable row failing a whole
-scan. A fifth, that the reconciler belongs in the cluster controller rather
-than every API replica, is a limitation below.
+Two Codex review passes ran over the branch.
+
+The first found four issues, all fixed with a test each: converging a
+suspend from a transitional row without evidence of its snapshot; wakes on
+`restoring` rows bypassing the gate; repairs deciding from facts read before
+the takeover; and one unreadable row failing a whole scan. A fifth, that the
+reconciler belongs in the cluster controller rather than every API replica,
+is a limitation below.
+
+The second found six:
+
+- Rolling a `suspending` row back could undo a committed artifact, and
+  rolling a `restoring` row back bypasses the direct restore's source-window
+  guard. Fixed by never writing the sandbox row from the reconciler: a
+  transitional row quarantines.
+- `acquire` committed a lease before parsing its origin, and unreadable
+  expired leases could fill the scan's page. Fixed in SQL, each with a test.
+- A wake or start on a `started` row (implicit recovery) stays ungated, and
+  the census's full-table sort isn't index-backed. Both are limitations
+  below.
 
 Stage 2 (the KinD stack) is recorded below once it runs.
 
@@ -213,9 +240,16 @@ Stage 2 (the KinD stack) is recorded below once it runs.
   `enforce` shrinks the window (nothing else opens while the operation is
   open) but doesn't close it. Threading the epoch into those writes is the
   next step and the bulk of a real change.
-- The reconciler only writes `sandboxes.lifecycle`. It doesn't drive the node
-  (it never resends a suspend or a stop), so converge and roll back only
-  apply when the node already agrees; everything else quarantines.
+- The reconciler never writes `sandboxes.lifecycle` and never drives the
+  node (it never resends a suspend or a stop). It only finalizes leases
+  whose row and node already rest at a golden state, and quarantines the
+  rest; the existing sweepers and compensations, or an operator, own
+  transitional rows.
+- A wake or start on a `started` row maps to no operation and stays
+  ungated: gating it would serialize every implicit wake, and the
+  existing recovery path (`claim_or_join_started_recovery`) does its own
+  claim. A real version would make recovery an operation of its own. One
+  consequence: a quarantined `started` sandbox can still launch recovery.
 - An operation whose request is cancelled mid-flight leaves its lease open
   until the deadline; the reconciler then repairs it like any other expired
   operation.
@@ -227,4 +261,5 @@ Stage 2 (the KinD stack) is recorded below once it runs.
   each replica repeats the same scans. A real version belongs in the
   cluster controller, which owns cluster-wide background work.
 - The census reads one bounded page (`scan_limit`, most recently changed
-  first); a fleet-wide census would page by ID.
+  first), but that sort covers the whole `sandboxes` table and no index
+  backs it. A fleet-wide census would page by ID, or need a matching index.

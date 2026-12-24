@@ -98,9 +98,9 @@ pub async fn tick(db: &Db, config: &Config, owner: &str) -> Result<TickReport, L
 /// takeover lost, so another actor owns the sandbox now.
 ///
 /// The repair is decided from facts re-read after the takeover, not from the
-/// scan, which may be many repairs old. Every finalizing write is
-/// conditional on the row still holding what the repair read: the fenced
-/// lifecycle write on its `from`, and the close on the repaired state.
+/// scan, which may be many repairs old. It never writes the sandbox row: a
+/// converge or roll back only closes the lease, and only while the row still
+/// rests at the state the repair read (`close_at`).
 pub(crate) async fn repair_expired(
     db: &Db,
     deadline: Duration,
@@ -130,10 +130,8 @@ pub(crate) async fn repair_expired(
                 Outcome::RolledBack
             };
             let finalized = match (&facts.stored, to.lifecycle()) {
-                (StoredFact::Live(from), Some(to)) => {
-                    let in_place = *from == to
-                        || lease::write_lifecycle_fenced(db, sandbox_id, epoch, *from, to).await?;
-                    in_place && lease::close_at(db, sandbox_id, epoch, outcome, to).await?
+                (StoredFact::Live(stored), Some(to)) if *stored == to => {
+                    lease::close_at(db, sandbox_id, epoch, outcome, to).await?
                 }
                 _ => false,
             };

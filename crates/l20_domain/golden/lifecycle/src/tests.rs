@@ -337,6 +337,13 @@ fn every_expired_operation_has_exactly_one_epoch_carrying_repair() {
         };
         let open = open_of(facts).expect("expired operation has an open record");
         let spec = kind.spec();
+        if let Repair::Converge { to, .. } | Repair::RollBack { to, .. } = problem.repair {
+            assert_eq!(
+                Some(&facts.stored),
+                to.lifecycle().map(StoredFact::Live).as_ref(),
+                "a repair only finalizes a row already at rest: {facts:?}"
+            );
+        }
         match problem.repair {
             Repair::Converge { epoch: e, to } => {
                 assert_eq!((e, to), (epoch, spec.target));
@@ -368,8 +375,7 @@ fn target_and_origin_evidence_never_both_hold() {
                         && node_agrees(spec.target, &observed) == Agreement::Agrees;
                     let origin_ok = node_agrees(*origin, &observed) == Agreement::Agrees;
                     let target_row = spec.target.lifecycle() == Some(stored);
-                    let origin_row =
-                        stored == spec.transitional || origin.lifecycle() == Some(stored);
+                    let origin_row = origin.lifecycle() == Some(stored);
                     assert!(
                         !(target_ok && target_row && origin_ok && origin_row),
                         "{kind} from {origin}: {stored} / {observed:?}"
@@ -474,7 +480,7 @@ fn expired(
 }
 
 #[test]
-fn expired_suspend_converges_rolls_back_or_quarantines_by_facts() {
+fn expired_operations_finalize_only_from_rest_and_quarantine_transitional_rows() {
     use ObservedFact::{Absent, Reported};
     use SandboxLifecycle as L;
     let e = Epoch::new(3);
@@ -492,7 +498,21 @@ fn expired_suspend_converges_rolls_back_or_quarantines_by_facts() {
         expired(OperationKind::Suspend, L::Started, L::Suspending, Absent),
         Repair::Quarantine { epoch: e }
     );
-    // The node still runs it: nothing irreversible happened.
+    // Nothing happened: the row and the node still rest at the origin.
+    assert_eq!(
+        expired(
+            OperationKind::Suspend,
+            L::Started,
+            L::Started,
+            Reported(L::Started)
+        ),
+        Repair::RollBack {
+            epoch: e,
+            to: GoldenState::Started
+        }
+    );
+    // The node still runs it but the row says suspending: the artifact may
+    // already be committed, so moving the row back isn't safe.
     assert_eq!(
         expired(
             OperationKind::Suspend,
@@ -500,10 +520,7 @@ fn expired_suspend_converges_rolls_back_or_quarantines_by_facts() {
             L::Suspending,
             Reported(L::Started)
         ),
-        Repair::RollBack {
-            epoch: e,
-            to: GoldenState::Started
-        }
+        Repair::Quarantine { epoch: e }
     );
     // The node is half way.
     assert_eq!(
@@ -515,13 +532,17 @@ fn expired_suspend_converges_rolls_back_or_quarantines_by_facts() {
         ),
         Repair::Quarantine { epoch: e }
     );
-    // A delete whose node is gone still needs its owner to finalize the row.
+    // A delete never converges here: only its owner finalizes the row.
     assert_eq!(
-        expired(OperationKind::Delete, L::Stopped, L::Deleting, Absent),
+        expired(OperationKind::Delete, L::Stopped, L::Stopped, Absent),
         Repair::RollBack {
             epoch: e,
             to: GoldenState::Stopped
         }
+    );
+    assert_eq!(
+        expired(OperationKind::Delete, L::Stopped, L::Deleting, Absent),
+        Repair::Quarantine { epoch: e }
     );
     assert_eq!(
         expired(OperationKind::Delete, L::Started, L::Deleting, Absent),

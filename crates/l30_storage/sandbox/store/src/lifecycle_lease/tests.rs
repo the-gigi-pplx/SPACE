@@ -246,7 +246,7 @@ async fn quarantine_holds_every_operation_until_cleared() -> TestResult {
 }
 
 #[tokio::test]
-async fn missing_and_deleted_sandboxes_open_nothing_and_leases_cascade() -> TestResult {
+async fn missing_deleted_and_unknown_sandboxes_open_nothing_and_leases_cascade() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -260,6 +260,14 @@ async fn missing_and_deleted_sandboxes_open_nothing_and_leases_cascade() -> Test
         acquire(pool, tombstone, OperationKind::Start, "api", MINUTE).await?,
         Acquired::NotFound
     );
+    // A newer release's lifecycle: no lease is committed whose origin this
+    // release can't read back.
+    let newer = insert_sandbox(pool, "hibernated").await?;
+    assert_eq!(
+        acquire(pool, newer, OperationKind::Start, "api", MINUTE).await?,
+        Acquired::NotFound
+    );
+    assert_eq!(read(pool, newer).await?, None, "nothing committed");
 
     let id = insert_sandbox(pool, "stopped").await?;
     assert!(opened(&acquire(pool, id, OperationKind::Delete, "api", MINUTE).await?).is_some());
@@ -318,13 +326,14 @@ async fn census_and_expired_scan_feed_the_classifier() -> TestResult {
     let epoch = opened(&acquire(pool, stuck, OperationKind::Suspend, "api", Duration::ZERO).await?)
         .expect("opens");
     assert!(write_lifecycle_fenced(pool, stuck, epoch, L::Started, L::Suspending).await?);
-    // A newer release opened an operation this one doesn't know.
+    // A newer release opened an operation this one doesn't know, and it's
+    // the oldest expired lease.
     let foreign = insert_sandbox(pool, "started").await?;
     sqlx::query(sql!(
         "INSERT INTO sandbox_lifecycle_leases (
              sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline
          )
-         VALUES ($1, 1, 'hibernate', 'api', 'started', now(), now())"
+         VALUES ($1, 1, 'hibernate', 'api', 'started', now(), now() - interval '1 hour')"
     ))
     .bind(foreign)
     .execute(pool)
@@ -373,8 +382,12 @@ async fn census_and_expired_scan_feed_the_classifier() -> TestResult {
     let ids: Vec<_> = late.facts.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids.len(), 2, "{ids:?}");
     assert!(ids.contains(&finalized) && ids.contains(&stuck), "{ids:?}");
-    let unreadable: Vec<_> = late.unreadable.iter().map(|(id, _)| *id).collect();
-    assert_eq!(unreadable, vec![foreign]);
+    // The scan skips what this release can't read, so a page full of a
+    // newer release's leases can't starve the repairs behind it; the census
+    // still reports them.
+    assert!(late.unreadable.is_empty(), "{:?}", late.unreadable);
+    let first = expired(pool, 1).await?;
+    assert_eq!(first.facts.len(), 1, "the page holds a readable row");
 
     let fresh = facts_of(pool, stuck).await?.expect("row");
     assert_eq!(fresh.stored, StoredFact::Live(L::Suspending));

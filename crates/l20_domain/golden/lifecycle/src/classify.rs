@@ -145,12 +145,10 @@ pub enum ProblemKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Repair {
     /// Take the expired operation over from `epoch`, then close it as
-    /// converged, writing the row to `to` if it still holds the
-    /// transitional lifecycle.
+    /// converged while the row still holds `to`.
     Converge { epoch: Epoch, to: GoldenState },
     /// Take the expired operation over from `epoch`, then close it as never
-    /// applied, writing the row back to `to` if it holds the transitional
-    /// lifecycle.
+    /// applied while the row still holds `to`.
     RollBack { epoch: Epoch, to: GoldenState },
     /// Take the expired operation over from `epoch`, then close it and set a
     /// hold for an operator.
@@ -207,39 +205,35 @@ fn after(at: OffsetDateTime, bound: Duration) -> OffsetDateTime {
     at.saturating_add(bound)
 }
 
-/// Whether the facts show `state` landed: the row holds `state` or the
-/// operation's transitional lifecycle (the row write may trail the node),
-/// and the node agrees.
-fn facts_show(state: GoldenState, transitional: SandboxLifecycle, facts: &Facts) -> bool {
-    let StoredFact::Live(stored) = facts.stored else {
-        return false;
-    };
-    let row_ok = stored == transitional || state.lifecycle() == Some(stored);
-    row_ok && node_agrees(state, &facts.observed) == Agreement::Agrees
-}
-
-/// Whether the operation's own finalization landed: the row already holds
-/// `target` and the node agrees. A transitional row isn't enough: the
-/// operation's last steps (a suspend's committed snapshot, say) are only
-/// evidenced by the owner's final row write, so converging from a
-/// transitional row would skip them.
-fn landed(target: GoldenState, facts: &Facts) -> bool {
-    matches!(facts.stored, StoredFact::Live(stored) if target.lifecycle() == Some(stored))
-        && node_agrees(target, &facts.observed) == Agreement::Agrees
+/// Whether the row already holds the golden `state` and the node agrees.
+///
+/// A transitional row is never enough, in either direction. Moving it
+/// forward would skip the operation's last steps (a suspend's committed
+/// snapshot is only evidenced by the owner's final write), and moving it back
+/// can undo durable side effects the row doesn't show (a suspend's artifact
+/// committed while the row still says `suspending`, a restore's source
+/// window). Only the operation's owner, or its existing compensation, knows
+/// those, so a transitional row quarantines.
+fn rests_at(state: GoldenState, facts: &Facts) -> bool {
+    matches!(facts.stored, StoredFact::Live(stored) if state.lifecycle() == Some(stored))
+        && node_agrees(state, &facts.observed) == Agreement::Agrees
 }
 
 /// The repair for an operation past its deadline, decided by its graph.
 ///
-/// - The target landed (the row and the node both show it): converge, which
-///   finalizes the lease. A delete's target has no row, and only the delete's
+/// Neither repair writes the sandbox row; both only finalize the lease.
+///
+/// - The row and the node rest at the target (the owner finished but never
+///   closed): converge. A delete's target has no row, and only the delete's
 ///   owner finalizes one, so a delete never converges here.
-/// - The origin still stands and the graph's opening step compensates: roll
-///   back to it.
-/// - Otherwise: quarantine.
+/// - They still rest at the origin (nothing happened, or the owner's own
+///   compensation already ran) and the graph's opening step compensates: roll
+///   back.
+/// - Otherwise, including every transitional row: quarantine.
 pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
     let spec = open.kind.spec();
     let epoch = open.epoch;
-    if spec.target != GoldenState::Absent && landed(spec.target, facts) {
+    if spec.target != GoldenState::Absent && rests_at(spec.target, facts) {
         return Repair::Converge {
             epoch,
             to: spec.target,
@@ -247,7 +241,7 @@ pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
     }
     if let Some(origin) = GoldenState::from_lifecycle(open.origin)
         && spec.rolls_back()
-        && facts_show(origin, spec.transitional, facts)
+        && rests_at(origin, facts)
     {
         return Repair::RollBack { epoch, to: origin };
     }
