@@ -10,9 +10,10 @@
 //!
 //! The version is also the fencing epoch. An operation opened by the write
 //! that produced version `n` carries epoch `n`; completing it is a write that
-//! names that epoch. Once anything else has written the document (another
-//! operation superseded it, or an observation moved the lifecycle), the
-//! completion is refused by [`transition::apply`] even when it retries on the
+//! names that epoch. Any later write that keeps the operation open (an
+//! observation) re-stamps it with that write's version, and one that closes
+//! or supersedes it drops it, so once anything else has written the document
+//! the completion is refused by [`transition::apply`] even when it retries on the
 //! fresh version, so there is no separate lease token to keep in step.
 //!
 //! [`classify`] derives the golden-state cell from the document alone:
@@ -33,8 +34,8 @@ mod test_util;
 
 pub use classify::{Classification, ProblemCell, classify};
 pub use document::{
-    Actor, DesiredState, DocumentVersion, OpenOperation, OperationKind, SandboxDocument,
-    StoredLifecycle, Versioned,
+    Actor, DesiredState, DocumentVersion, NodeAfter, OpenOperation, OperationKind, SandboxDocument,
+    StoredLifecycle, Versioned, to_document_precision,
 };
 pub use lifecycle_graph::EdgeKind;
 pub use store::{

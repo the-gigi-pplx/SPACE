@@ -6,7 +6,8 @@ use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_aggregate_model::{SandboxDocumentStore, StoredLifecycle};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
-use pplx_space_sandbox_test_fixtures::{Lifecycle, SandboxSeed, seed_sandbox};
+use pplx_space_sandbox_store::aggregate_shadow_source::shadow_source_row;
+use pplx_space_sandbox_test_fixtures::{DbTime, Lifecycle, SandboxSeed, seed_sandbox};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -55,6 +56,10 @@ async fn set_lifecycle(pool: &PgPool, id: SandboxId, lifecycle: &str) -> TestRes
     Ok(())
 }
 
+fn live_token() -> CancellationToken {
+    CancellationToken::new()
+}
+
 fn census(report: &TickReport, cell: &str) -> u64 {
     report.census.get(cell).copied().unwrap_or(0)
 }
@@ -69,7 +74,7 @@ async fn a_tick_mirrors_rows_and_classifies_the_documents() -> TestResult {
     seed(pool, Lifecycle::Text("hibernated".into())).await?;
     let store = PgDocumentStore::new(Db::from(pool.clone()));
 
-    let first = tick(&store, 2, OffsetDateTime::now_utc).await?;
+    let first = tick(&store, 2, &live_token(), OffsetDateTime::now_utc).await?;
     assert_eq!(first.rows, 4);
     assert_eq!(first.unparsed, 1);
     assert_eq!(first.created, 3);
@@ -82,7 +87,7 @@ async fn a_tick_mirrors_rows_and_classifies_the_documents() -> TestResult {
     assert_eq!(op.kind.transient(), L::Suspending);
     assert_eq!(op.epoch, doc.version);
 
-    let again = tick(&store, 2, OffsetDateTime::now_utc).await?;
+    let again = tick(&store, 2, &live_token(), OffsetDateTime::now_utc).await?;
     assert_eq!((again.created, again.mirrored, again.unchanged), (0, 0, 3));
 
     // Legacy writers move the rows: one skips a transient the follower
@@ -90,7 +95,7 @@ async fn a_tick_mirrors_rows_and_classifies_the_documents() -> TestResult {
     set_lifecycle(pool, started, "stopped").await?;
     set_lifecycle(pool, suspending, "suspended").await?;
     set_lifecycle(pool, deleted, "started").await?;
-    let moved = tick(&store, 2, OffsetDateTime::now_utc).await?;
+    let moved = tick(&store, 2, &live_token(), OffsetDateTime::now_utc).await?;
     assert_eq!(moved.mirrored, 3, "{moved:?}");
     assert_eq!(moved.mismatched, 0);
     let live = StoredLifecycle::Live;
@@ -131,13 +136,14 @@ async fn concurrent_followers_mirror_each_change_once() -> TestResult {
         ids.push(seed(pool, L::Started.into()).await?);
     }
     let store = PgDocumentStore::new(Db::from(pool.clone()));
-    tick(&store, 500, OffsetDateTime::now_utc).await?;
+    tick(&store, 500, &live_token(), OffsetDateTime::now_utc).await?;
     for id in &ids {
         set_lifecycle(pool, *id, "suspending").await?;
     }
+    let token = live_token();
     let (a, b) = tokio::join!(
-        tick(&store, 5, OffsetDateTime::now_utc),
-        tick(&store, 7, OffsetDateTime::now_utc)
+        tick(&store, 5, &token, OffsetDateTime::now_utc),
+        tick(&store, 7, &token, OffsetDateTime::now_utc)
     );
     let (a, b) = (a?, b?);
     // The version fences the two followers: each change is written exactly
@@ -149,5 +155,94 @@ async fn concurrent_followers_mirror_each_change_once() -> TestResult {
         assert_eq!(doc.version.get(), 2, "one mirror write per change");
         assert_eq!(doc.document.lifecycle, StoredLifecycle::Live(L::Suspending));
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_row_read_before_a_newer_mirror_is_not_applied() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    // A follower reads the row as `started`...
+    let stale = shadow_source_row(pool, id).await?.expect("the row");
+    // ...a legacy writer stops it and another follower mirrors that...
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    set_lifecycle(pool, id, "stopped").await?;
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    let mirrored = store.load(id).await?.expect("mirrored");
+    // ...then the first follower applies what it read.
+    let mut report = TickReport::default();
+    mirror(
+        &store,
+        &stale,
+        Some(Ok(mirrored.clone())),
+        OffsetDateTime::now_utc(),
+        &mut report,
+    )
+    .await?;
+    assert_eq!(report.superseded, 1, "{report:?}");
+    assert_eq!(report.mirrored, 0);
+    assert_eq!(store.load(id).await?, Some(mirrored));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reentering_a_transient_lifecycle_restarts_its_deadline() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed_sandbox(
+        pool,
+        SandboxSeed {
+            lifecycle: L::Checkpointing.into(),
+            lifecycle_changed_at: DbTime::Ago(Duration::from_secs(3600)),
+            ..SandboxSeed::default()
+        },
+    )
+    .await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    let first = tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    assert_eq!(census(&first, "operation_overdue"), 1, "{first:?}");
+    // Between ticks the checkpoint finishes and a new one starts.
+    set_lifecycle(pool, id, "started").await?;
+    set_lifecycle(pool, id, "checkpointing").await?;
+    let second = tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    assert_eq!(second.mirrored, 1, "{second:?}");
+    assert_eq!(census(&second, "converging"), 1, "{second:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn documents_of_removed_rows_are_pruned() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let kept = seed(pool, L::Started.into()).await?;
+    let removed = seed(pool, StoredSandboxLifecycle::Deleted.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+        .bind(removed.as_uuid())
+        .execute(pool)
+        .await?;
+    let report = tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    assert_eq!(report.pruned, 1, "{report:?}");
+    assert_eq!(store.load(removed).await?, None);
+    assert!(store.load(kept).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_tick_writes_nothing() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    let token = CancellationToken::new();
+    token.cancel();
+    let report = tick(&store, 10, &token, OffsetDateTime::now_utc).await?;
+    assert!(report.cancelled);
+    assert_eq!((report.rows, report.created), (0, 0));
+    assert_eq!(store.load(id).await?, None);
     Ok(())
 }

@@ -287,12 +287,13 @@ impl OperationKind {
         }
     }
 
-    /// Whether the sandbox runs on a node once the operation completes.
-    pub const fn places(self) -> bool {
-        matches!(
-            self,
-            Self::Start | Self::Resume | Self::Restore | Self::Checkpoint
-        )
+    /// Where completing the operation leaves the sandbox's node.
+    pub const fn node_after(self) -> NodeAfter {
+        match self {
+            Self::Create | Self::Start | Self::Resume | Self::Restore => NodeAfter::Placed,
+            Self::Stop | Self::Pause | Self::Checkpoint => NodeAfter::Kept,
+            Self::Suspend | Self::Delete => NodeAfter::Cleared,
+        }
     }
 
     /// How long an operation of this kind may stay open before the document
@@ -321,6 +322,18 @@ impl OperationKind {
             Self::Delete => "delete",
         }
     }
+}
+
+/// Where a completed operation leaves the sandbox's node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NodeAfter {
+    /// On the node the completion reports, else the one it had.
+    Placed,
+    /// On the node it had: a paused VM, a stopped disk or a checkpointed
+    /// sandbox stays resident.
+    Kept,
+    /// Off any node: a suspended sandbox lives in its snapshot.
+    Cleared,
 }
 
 impl fmt::Display for OperationKind {
@@ -380,6 +393,13 @@ pub struct SandboxDocument {
 impl SandboxDocument {
     /// The schema this code reads and writes.
     pub const SCHEMA: u32 = 1;
+}
+
+/// `at` truncated to the millisecond, the precision a document stores. Every
+/// timestamp the transitions write goes through this, so a document compares
+/// equal to itself after a round trip through the store.
+pub fn to_document_precision(at: OffsetDateTime) -> OffsetDateTime {
+    at - time::Duration::nanoseconds(i64::from(at.nanosecond() % 1_000_000))
 }
 
 /// `OffsetDateTime` as integer milliseconds since the Unix epoch, which

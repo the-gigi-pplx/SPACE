@@ -302,3 +302,22 @@ async fn a_newer_schema_is_held_not_guessed_at() -> TestResult {
     assert_eq!(document_version(&db, id).await?, None);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn document_ids_page_in_order_and_delete_removes_them() -> TestResult {
+    let (_guard, db) = db(2).await?;
+    let store = PgDocumentStore::new(db);
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(started(&store).await?);
+    }
+    ids.sort();
+    let first = document_ids_page(store.db(), None, 2).await?;
+    assert_eq!(first, ids[..2]);
+    let rest = document_ids_page(store.db(), Some(ids[1]), 2).await?;
+    assert_eq!(rest, ids[2..]);
+    assert_eq!(delete_documents(store.db(), &ids[..1]).await?, 1);
+    assert_eq!(store.load(ids[0]).await?, None);
+    assert_eq!(document_ids_page(store.db(), None, 5).await?, ids[1..]);
+    Ok(())
+}

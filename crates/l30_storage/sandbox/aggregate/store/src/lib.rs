@@ -188,6 +188,45 @@ pub async fn documents_by_ids(
         .collect())
 }
 
+/// Up to `limit` document sandbox ids after `after` (from the first when
+/// `None`), in id order: the follower's walk for documents whose sandbox is
+/// gone. Separate statements keep a later page's `sandbox_id > $1` an index
+/// range under a generic plan.
+///
+/// # Errors
+///
+/// The database's error.
+pub async fn document_ids_page(
+    executor: impl Executor<'_>,
+    after: Option<SandboxId>,
+    limit: u32,
+) -> Result<Vec<SandboxId>, DocumentStoreError> {
+    let ids: Vec<Uuid> = match after {
+        None => {
+            sqlx::query_scalar(sql!(
+                "SELECT sandbox_id FROM sandbox_documents ORDER BY sandbox_id LIMIT $1"
+            ))
+            .bind(i64::from(limit))
+            .fetch_all(executor.into_sqlx())
+            .await
+        }
+        Some(after) => {
+            sqlx::query_scalar(sql!(
+                "SELECT sandbox_id FROM sandbox_documents
+                  WHERE sandbox_id > $1
+                  ORDER BY sandbox_id
+                  LIMIT $2"
+            ))
+            .bind(after.as_uuid())
+            .bind(i64::from(limit))
+            .fetch_all(executor.into_sqlx())
+            .await
+        }
+    }
+    .map_err(DbError::from)?;
+    Ok(ids.into_iter().map(SandboxId::from_uuid).collect())
+}
+
 /// Replace the sandbox's document with `document` at `expected` plus one,
 /// if its stored version is still `expected`. Returns the new version, or
 /// `None` when the stored version is another one or there is no row; then

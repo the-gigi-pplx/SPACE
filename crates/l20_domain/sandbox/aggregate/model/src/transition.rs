@@ -14,8 +14,8 @@ use pplx_space_sandbox_model::SandboxLifecycle;
 use time::OffsetDateTime;
 
 use crate::document::{
-    Actor, DesiredState, DocumentVersion, OpenOperation, OperationKind, SandboxDocument,
-    StoredLifecycle, Versioned,
+    Actor, DesiredState, DocumentVersion, NodeAfter, OpenOperation, OperationKind, SandboxDocument,
+    StoredLifecycle, Versioned, to_document_precision,
 };
 use crate::lifecycle_graph::{EdgeKind, classify_edge};
 
@@ -100,12 +100,20 @@ pub enum Refusal {
     },
     #[error("document schema {schema} is newer than this code's")]
     UnknownSchema { schema: u32 },
+    /// The observation was read before the change the document already
+    /// mirrors: its lifecycle timestamp is older than the document's.
+    #[error("observation of {observed} is older than the document's {document}")]
+    SupersededObservation {
+        observed: OffsetDateTime,
+        document: OffsetDateTime,
+    },
 }
 
 impl SandboxDocument {
     /// The document the create path writes first: a Create operation open
     /// at [`DocumentVersion::FIRST`].
     pub fn creating(actor: Actor, now: OffsetDateTime) -> Self {
+        let now = to_document_precision(now);
         let kind = OperationKind::Create;
         Self {
             schema: Self::SCHEMA,
@@ -130,6 +138,7 @@ impl SandboxDocument {
         node: Option<NodeId>,
         changed_at: OffsetDateTime,
     ) -> Self {
+        let changed_at = to_document_precision(changed_at);
         Self {
             schema: Self::SCHEMA,
             desired: desired_for(lifecycle, DesiredState::Created),
@@ -157,6 +166,7 @@ pub fn apply(
         return Err(Refusal::UnknownSchema { schema: doc.schema });
     }
     let next_epoch = current.version.next();
+    let now = to_document_precision(now);
     match *command {
         Command::Begin {
             kind,
@@ -165,10 +175,10 @@ pub fn apply(
         } => begin(doc, kind, actor, deadline, next_epoch, now),
         Command::Complete { epoch, node } => {
             let op = open_at(doc, epoch)?;
-            let node = if op.kind.places() {
-                node.or(doc.node)
-            } else {
-                None
+            let node = match op.kind.node_after() {
+                NodeAfter::Placed => node.or(doc.node),
+                NodeAfter::Kept => doc.node,
+                NodeAfter::Cleared => None,
             };
             Ok(write(SandboxDocument {
                 lifecycle: op.kind.target(),
@@ -191,7 +201,7 @@ pub fn apply(
             lifecycle,
             node,
             changed_at,
-        } => Ok(observe(doc, lifecycle, node, changed_at, next_epoch)),
+        } => observe(doc, lifecycle, node, changed_at, next_epoch),
     }
 }
 
@@ -247,38 +257,49 @@ fn open_at(doc: &SandboxDocument, epoch: DocumentVersion) -> Result<&OpenOperati
     }
 }
 
+/// Mirror what a legacy writer stored. Observations order by the source's
+/// lifecycle timestamp: one older than the document's was read before a
+/// change the document already mirrors, and is refused. A newer timestamp on
+/// an unchanged lifecycle means the sandbox left and re-entered it between
+/// observations, so its operation, if any, is a new one.
 fn observe(
     doc: &SandboxDocument,
     lifecycle: StoredLifecycle,
     node: Option<NodeId>,
     changed_at: OffsetDateTime,
     epoch: DocumentVersion,
-) -> Outcome {
-    if doc.lifecycle == lifecycle && doc.node == node {
-        return Outcome::Unchanged;
+) -> Result<Outcome, Refusal> {
+    let changed_at = to_document_precision(changed_at);
+    if changed_at < doc.lifecycle_changed_at {
+        return Err(Refusal::SupersededObservation {
+            observed: changed_at,
+            document: doc.lifecycle_changed_at,
+        });
     }
     let moved = doc.lifecycle != lifecycle;
+    let reentered = !moved && changed_at > doc.lifecycle_changed_at;
+    if !moved && !reentered && doc.node == node {
+        return Ok(Outcome::Unchanged);
+    }
     let edge = moved.then(|| ObservedEdge {
         from: doc.lifecycle,
         to: lifecycle,
         kind: classify_edge(doc.lifecycle, lifecycle),
     });
-    let kept = (!moved).then_some(doc.operation.as_ref()).flatten();
-    Outcome::Write {
+    let kept = (!moved && !reentered)
+        .then_some(doc.operation.as_ref())
+        .flatten();
+    Ok(Outcome::Write {
         document: SandboxDocument {
             desired: desired_for(lifecycle, doc.desired),
             lifecycle,
             node,
             operation: shadow_operation(lifecycle, kept, epoch, changed_at),
-            lifecycle_changed_at: if moved {
-                changed_at
-            } else {
-                doc.lifecycle_changed_at
-            },
+            lifecycle_changed_at: changed_at,
             ..doc.clone()
         },
         edge,
-    }
+    })
 }
 
 /// The desire a legacy writer's lifecycle implies: a transient lifecycle's
@@ -294,8 +315,9 @@ fn desired_for(lifecycle: StoredLifecycle, before: DesiredState) -> DesiredState
 }
 
 /// The operation a mirrored lifecycle implies: the one already open when the
-/// lifecycle didn't move, a new one at `epoch` for a transient lifecycle the
-/// sandbox just entered, none for a settled lifecycle.
+/// lifecycle didn't move, re-stamped with this write's `epoch` so the write
+/// fences its old holders; a new one at `epoch` for a transient lifecycle
+/// the sandbox just entered; none for a settled lifecycle.
 fn shadow_operation(
     lifecycle: StoredLifecycle,
     kept: Option<&OpenOperation>,
@@ -307,7 +329,10 @@ fn shadow_operation(
     };
     let kind = OperationKind::of_transient(live)?;
     if let Some(kept) = kept.filter(|op| op.kind == kind) {
-        return Some(kept.clone());
+        return Some(OpenOperation {
+            epoch,
+            ..kept.clone()
+        });
     }
     Some(OpenOperation {
         kind,

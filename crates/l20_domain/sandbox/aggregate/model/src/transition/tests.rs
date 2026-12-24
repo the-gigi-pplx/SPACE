@@ -88,7 +88,11 @@ fn a_sandbox_walks_its_lifecycle_as_document_transitions() {
             },
         );
         assert_eq!(doc.document.lifecycle, live(settles_in), "{kind}");
-        assert_eq!(doc.document.node.is_some(), kind.places(), "{kind}");
+        assert_eq!(
+            doc.document.node.is_some(),
+            kind.node_after() != NodeAfter::Cleared,
+            "{kind}"
+        );
         assert_eq!(
             classify(&doc.document, t0()),
             Classification::Golden,
@@ -275,7 +279,9 @@ fn an_observation_mirrors_a_legacy_writer() {
     assert_eq!(op.actor, Actor::Shadow);
     assert_eq!(op.opened_at, later);
 
-    // The node moving while the lifecycle stays keeps the operation.
+    // The node moving while the lifecycle stays (legacy node writes leave
+    // the lifecycle timestamp alone) keeps the operation, re-stamped with
+    // the write's version: the old epoch no longer completes it.
     let moved = Versioned {
         version: DocumentVersion::FIRST.next(),
         document,
@@ -285,15 +291,132 @@ fn an_observation_mirrors_a_legacy_writer() {
         &Command::Observe {
             lifecycle: live(L::Suspending),
             node: None,
-            changed_at: later + Duration::from_secs(1),
+            changed_at: later,
         },
         later,
     ) else {
         panic!("an observed node change writes");
     };
     assert_eq!(edge, None);
-    assert_eq!(document.operation, Some(op));
+    let restamped = moved.version.next();
+    assert_eq!(
+        document.operation,
+        Some(OpenOperation {
+            epoch: restamped,
+            ..op.clone()
+        })
+    );
     assert_eq!(document.lifecycle_changed_at, later);
+    let after = Versioned {
+        version: restamped,
+        document,
+    };
+    let old = Command::Complete {
+        epoch: op.epoch,
+        node: None,
+    };
+    assert_eq!(
+        apply(&after, &old, later),
+        Err(Refusal::StaleEpoch {
+            named: op.epoch,
+            open: Some(restamped),
+        })
+    );
+}
+
+#[test]
+fn an_observation_read_before_the_mirrored_change_is_refused() {
+    let later = t0() + Duration::from_secs(5);
+    let stopped = Versioned {
+        version: DocumentVersion::FIRST.next(),
+        document: SandboxDocument::observed(live(L::Stopped), None, later),
+    };
+    let stale = Command::Observe {
+        lifecycle: live(L::Started),
+        node: None,
+        changed_at: t0(),
+    };
+    assert_eq!(
+        apply(&stopped, &stale, later),
+        Err(Refusal::SupersededObservation {
+            observed: t0(),
+            document: later,
+        })
+    );
+}
+
+#[test]
+fn reentering_a_transient_lifecycle_opens_a_new_operation() {
+    // Checkpointing, then started and checkpointing again between two
+    // observations: the second checkpoint gets its own opening time and
+    // deadline, not the first one's.
+    let node = NodeId::new();
+    let first_seen = Versioned {
+        version: DocumentVersion::FIRST,
+        document: SandboxDocument::observed(live(L::Checkpointing), Some(node), t0()),
+    };
+    let again = t0() + Duration::from_secs(3600);
+    let Ok(Outcome::Write { document, edge }) = apply(
+        &first_seen,
+        &Command::Observe {
+            lifecycle: live(L::Checkpointing),
+            node: Some(node),
+            changed_at: again,
+        },
+        again,
+    ) else {
+        panic!("a re-entry writes");
+    };
+    assert_eq!(edge, None);
+    let op = document.operation.expect("a shadow operation");
+    assert_eq!(op.opened_at, again);
+    assert_eq!(op.epoch, DocumentVersion::FIRST.next());
+    assert_eq!(document.lifecycle_changed_at, again);
+}
+
+#[test]
+fn pause_resume_and_stop_keep_the_resident_node() {
+    let node = NodeId::new();
+    let mut doc = Versioned {
+        version: DocumentVersion::FIRST,
+        document: SandboxDocument::observed(live(L::Started), Some(node), t0()),
+    };
+    for kind in [
+        OperationKind::Pause,
+        OperationKind::Resume,
+        OperationKind::Checkpoint,
+        OperationKind::Stop,
+    ] {
+        doc = step(&doc, &begin(kind));
+        doc = step(
+            &doc,
+            &Command::Complete {
+                epoch: epoch_of(&doc),
+                node: None,
+            },
+        );
+        assert_eq!(doc.document.node, Some(node), "{kind}");
+    }
+    doc = step(&doc, &begin(OperationKind::Start));
+    doc = step(
+        &doc,
+        &Command::Complete {
+            epoch: epoch_of(&doc),
+            node: None,
+        },
+    );
+    doc = step(&doc, &begin(OperationKind::Suspend));
+    doc = step(
+        &doc,
+        &Command::Complete {
+            epoch: epoch_of(&doc),
+            node: Some(node),
+        },
+    );
+    assert_eq!(
+        doc.document.node, None,
+        "a suspended sandbox is off its node"
+    );
 }
 
 #[test]

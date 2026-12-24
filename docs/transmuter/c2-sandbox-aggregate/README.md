@@ -35,7 +35,7 @@ by compare-and-set on its version. Three ideas fall out of that one rule:
 | Postgres store | `crates/l30_storage/sandbox/aggregate/store` | `PgDocumentStore` over `sandbox_documents (sandbox_id, version, doc jsonb, updated_at)`. Every write is `UPDATE ... SET version = version + 1 WHERE sandbox_id = $1 AND version = $2`. Includes the `race` example. |
 | Migration | `db/postgres/20261224014509_sandbox_documents.*.sql` | Additive table. No foreign key to `sandboxes`, on purpose: the key check would take `FOR KEY SHARE` on the parent row and could delay a legacy `SELECT ... FOR UPDATE`. |
 | Read verb | `pplx-space-sandbox-store`, `aggregate_shadow_source` | Pages `sandboxes` by id, returning id, stored lifecycle, active node and `lifecycle_changed_at`. |
-| Shadow follower | `pplx-space-cluster-controller-server`, `sandbox_aggregate_shadow` | Behind `SPACE_SANDBOX_AGGREGATE_SHADOW_ENABLED` (default off), leader only. Each tick mirrors every row into its document through `Command::Observe` and the compare-and-set path, sorts every lifecycle change a legacy writer made by whether the aggregate's operations explain it (direct, skipped transient, repair, illegal), and logs a golden/converging/problem census. |
+| Shadow follower | `pplx-space-cluster-controller-server`, `sandbox_aggregate_shadow` | Behind `SPACE_SANDBOX_AGGREGATE_SHADOW_ENABLED` (default off), leader only. Each tick mirrors every row into its document through `Command::Observe` and the compare-and-set path, sorts every lifecycle change a legacy writer made by whether the aggregate's operations explain it (direct, skipped transient, repair, illegal), and logs a golden/converging/problem census. It prunes documents whose `sandboxes` row is gone, a bounded page per tick, and stops between rows when the controller shuts down. |
 
 ### Commands
 
@@ -48,6 +48,17 @@ by compare-and-set on its version. Three ideas fall out of that one rule:
   at `epoch`. Any other epoch is refused as stale.
 - `Observe { lifecycle, node, changed_at }` mirrors what a legacy writer
   stored. It's how shadow mode follows today's tables without changing them.
+  Observations are ordered by `changed_at` (the row's `lifecycle_changed_at`,
+  stored at millisecond precision): one read before the change the document
+  already mirrors is refused as superseded, and the follower re-reads that
+  row and retries. Re-entering the same transient lifecycle with a newer
+  `changed_at` opens a new mirrored operation with a fresh deadline. An
+  observation that keeps a shadow operation open but changes anything else
+  (such as its node) re-stamps the operation's epoch with the new version.
+
+Each operation kind says what happens to the resident node: create, start,
+resume and restore place it; stop, pause and checkpoint keep it; suspend
+and delete clear it.
 
 ### Classification
 
@@ -111,26 +122,40 @@ on the cluster controller (and optionally
 
 ### Stage 1: code and tests
 
-43 tests, all passing:
+52 tests, all passing:
 
-- Domain model, 33: transition rules per command; exhaustive exploration of
+- Domain model, 36: transition rules per command; exhaustive exploration of
   every document reachable from a create within 8 writes, checking that an
   operation is open exactly while the lifecycle is transient, that only the
   open epoch completes or fails, and that observations converge to what they
   saw; in-memory racing threads and a 2,000-seed interleaving property in
-  which every write is fenced by the version.
-- Postgres store, 6: round trip and create-once, stale writer rejected with
+  which every write is fenced by the version; an out-of-order observation
+  refused as superseded; re-entry into a transient lifecycle; pause, resume
+  and stop keeping the resident node; a node-only observation re-stamping the
+  open epoch so the old epoch is stale.
+- Postgres store, 7: round trip and create-once, stale writer rejected with
   the current version, 12 concurrent compare-and-sets with exactly one
   commit, 8 concurrent actors with exactly one winner, a superseded operation
-  that can't complete, and a newer schema held rather than overwritten.
-- Sandbox store read verb, 1.
-- Shadow follower, 3: off unless flagged; a tick that mirrors rows, classifies
-  them and labels later legacy edges (a skipped transient, a direct
-  completion, an illegal resurrection of a tombstone); and two concurrent
-  followers that write each change exactly once.
+  that can't complete, a newer schema held rather than overwritten, and id
+  paging plus delete for pruning.
+- Sandbox store read verb, 2: paging in id order, and re-reading one row
+  plus reporting which ids still exist.
+- Shadow follower, 7: off unless flagged; a tick that mirrors rows,
+  classifies them and labels later legacy edges (a skipped transient, a
+  direct completion, an illegal resurrection of a tombstone); two concurrent
+  followers that write each change exactly once; a row read before a newer
+  mirror that isn't applied; re-entry restarting the deadline; documents of
+  removed rows pruned; a cancelled tick writing nothing.
 
 The workspace's `cargo fmt`, `cargo clippy -D warnings` and archcheck pass on
 the changed packages.
+
+A `codex review` pass against the base found two P1 and five P2 issues, all
+fixed in the second commit: stale observations from a concurrent follower
+could regress a document; a node-only observation kept the old epoch; re-entry
+into a transient lifecycle wasn't tracked; pause cleared the node; documents
+of removed rows were never pruned; the keyset paging used one statement with
+an optional cursor; and a tick ignored shutdown.
 
 ### Stage 2: on the KinD stack
 

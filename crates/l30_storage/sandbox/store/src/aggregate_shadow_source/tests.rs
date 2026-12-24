@@ -9,7 +9,7 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::shadow_source_page;
+use super::{existing_sandbox_ids, shadow_source_page, shadow_source_row};
 use crate::{SandboxCreate, SandboxMetadata, StoredSandboxLifecycle, insert_unplaced};
 
 async fn create(pool: &PgPool) -> TestResult<SandboxId> {
@@ -84,5 +84,31 @@ async fn pages_every_row_in_id_order_with_its_stored_lifecycle() -> TestResult {
     assert_eq!(rest[0].id, ids[2]);
     rest[0].lifecycle.as_ref().unwrap_err();
     assert!(shadow_source_page(pool, Some(ids[2]), 2).await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rereads_one_row_and_reports_which_ids_remain() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let kept = create(pool).await?;
+    let removed = create(pool).await?;
+    let row = shadow_source_row(pool, kept).await?.expect("the row");
+    assert_eq!(row.id, kept);
+    assert_eq!(
+        row.lifecycle,
+        Ok(StoredSandboxLifecycle::Live(SandboxLifecycle::Creating))
+    );
+    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+        .bind(removed.as_uuid())
+        .execute(pool)
+        .await?;
+    assert_eq!(shadow_source_row(pool, removed).await?, None);
+    assert_eq!(
+        existing_sandbox_ids(pool, &[removed, kept, SandboxId::new()]).await?,
+        vec![kept]
+    );
     Ok(())
 }
