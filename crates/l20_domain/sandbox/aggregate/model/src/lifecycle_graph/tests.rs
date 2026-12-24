@@ -1,0 +1,99 @@
+use pplx_space_sandbox_model::SandboxLifecycle as L;
+
+use super::*;
+use crate::document::StoredLifecycle;
+
+fn live(lifecycle: L) -> StoredLifecycle {
+    StoredLifecycle::Live(lifecycle)
+}
+
+#[test]
+fn operations_open_complete_and_fail_directly() {
+    assert_eq!(
+        classify_edge(live(L::Started), live(L::Stopping)),
+        EdgeKind::Direct
+    );
+    assert_eq!(
+        classify_edge(live(L::Stopping), live(L::Stopped)),
+        EdgeKind::Direct
+    );
+    assert_eq!(
+        classify_edge(live(L::Restoring), live(L::Failed)),
+        EdgeKind::Direct
+    );
+    assert_eq!(
+        classify_edge(live(L::Deleting), StoredLifecycle::Deleted),
+        EdgeKind::Direct
+    );
+    assert_eq!(
+        classify_edge(live(L::Paused), live(L::Quarantined)),
+        EdgeKind::Direct
+    );
+}
+
+#[test]
+fn an_unseen_transient_is_a_skip() {
+    assert_eq!(
+        classify_edge(live(L::Started), live(L::Stopped)),
+        EdgeKind::Skipped
+    );
+    assert_eq!(
+        classify_edge(live(L::Suspended), live(L::Started)),
+        EdgeKind::Skipped
+    );
+    assert_eq!(
+        classify_edge(live(L::Started), StoredLifecycle::Deleted),
+        EdgeKind::Skipped
+    );
+}
+
+#[test]
+fn leaving_a_hold_is_a_repair() {
+    assert_eq!(
+        classify_edge(live(L::Failed), live(L::Suspended)),
+        EdgeKind::Repair
+    );
+    assert_eq!(
+        classify_edge(live(L::Quarantined), live(L::Stopped)),
+        EdgeKind::Repair
+    );
+}
+
+#[test]
+fn moves_no_transition_explains_are_illegal() {
+    assert_eq!(
+        classify_edge(StoredLifecycle::Deleted, live(L::Started)),
+        EdgeKind::Illegal
+    );
+    assert_eq!(
+        classify_edge(live(L::Created), live(L::Paused)),
+        EdgeKind::Illegal
+    );
+    assert_eq!(
+        classify_edge(live(L::Stopped), live(L::Suspended)),
+        EdgeKind::Illegal
+    );
+}
+
+#[test]
+fn every_lifecycle_can_be_deleted() {
+    for from in StoredLifecycle::all().filter(|l| *l != StoredLifecycle::Deleted) {
+        assert!(is_direct(from, live(L::Deleting)), "{from}");
+        assert_ne!(
+            classify_edge(from, StoredLifecycle::Deleted),
+            EdgeKind::Illegal,
+            "{from}"
+        );
+    }
+}
+
+#[test]
+fn the_tombstone_is_terminal() {
+    for to in StoredLifecycle::all().filter(|l| *l != StoredLifecycle::Deleted) {
+        assert_eq!(
+            classify_edge(StoredLifecycle::Deleted, to),
+            EdgeKind::Illegal,
+            "{to}"
+        );
+    }
+}

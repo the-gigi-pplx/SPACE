@@ -127,6 +127,7 @@ use crate::public_operation_backlog;
 use crate::public_operation_dispatcher;
 use crate::public_operation_retention;
 use crate::reconcile_queue_gc;
+use crate::sandbox_aggregate_shadow;
 use crate::snapshot_retention_sweeper;
 use crate::snapshot_storage_sweeper;
 use crate::stuck_container_creating_gc;
@@ -693,6 +694,19 @@ pub async fn run_reconcilers(
         pool.clone(),
         shutdown_token.child_token(),
     )));
+
+    // Sandbox aggregate prototype: mirrors `sandboxes` into
+    // `sandbox_documents` and logs how the aggregate classifies them. Off
+    // unless SPACE_SANDBOX_AGGREGATE_SHADOW_ENABLED is on; it writes only its
+    // own table and nothing reads it, so on or off changes no behavior.
+    let aggregate_shadow = sandbox_aggregate_shadow::Config::from_env();
+    if aggregate_shadow.enabled {
+        handles.push(tokio::spawn(sandbox_aggregate_shadow::run(
+            aggregate_shadow,
+            Db::from(pool.clone()),
+            shutdown_token.child_token(),
+        )));
+    }
 
     match substrate.as_kubernetes() {
         None => {

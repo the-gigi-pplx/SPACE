@@ -1,0 +1,98 @@
+//! Which lifecycle changes the aggregate's operations explain.
+//!
+//! The shadow follower sees legacy writers move `sandboxes.lifecycle` and
+//! asks, for each move, whether some sequence of document transitions could
+//! have made it. The answer sorts the legacy writers' edges into the ones the
+//! aggregate models and the ones a migration would have to give an
+//! operation of their own.
+
+use pplx_space_sandbox_model::SandboxLifecycle;
+
+use crate::document::{OperationKind, StoredLifecycle};
+
+/// How the aggregate explains a lifecycle change `from -> to`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum EdgeKind {
+    /// One document transition makes it: opening an operation, completing
+    /// or failing one, or quarantining.
+    Direct,
+    /// Two transitions make it through a transient lifecycle the observer
+    /// didn't see, such as `started -> stopped` through `stopping`.
+    Skipped,
+    /// A repair the aggregate allows only to a reconciler: out of an
+    /// operator hold, or a settled lifecycle a crash left behind.
+    Repair,
+    /// No transition sequence the aggregate allows makes it.
+    Illegal,
+}
+
+impl EdgeKind {
+    /// The kind's snake_case name, for logs and metric labels.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::Skipped => "skipped",
+            Self::Repair => "repair",
+            Self::Illegal => "illegal",
+        }
+    }
+}
+
+/// Whether one document transition moves the lifecycle from `from` to `to`.
+pub fn is_direct(from: StoredLifecycle, to: StoredLifecycle) -> bool {
+    if from == to {
+        return true;
+    }
+    if to == StoredLifecycle::Live(SandboxLifecycle::Quarantined) {
+        return from != StoredLifecycle::Deleted;
+    }
+    let opens = OperationKind::all()
+        .iter()
+        .any(|kind| kind.opens_from(from) && to == StoredLifecycle::Live(kind.transient()));
+    if opens {
+        return true;
+    }
+    let StoredLifecycle::Live(from_live) = from else {
+        return false;
+    };
+    match OperationKind::of_transient(from_live) {
+        // An open operation completes to its target or fails.
+        Some(kind) => to == kind.target() || to == StoredLifecycle::Live(SandboxLifecycle::Failed),
+        None => false,
+    }
+}
+
+/// Whether a reconciler's repair moves the lifecycle from `from` to `to`:
+/// releasing an operator hold to a settled lifecycle, or failing or
+/// suspending a settled sandbox whose runtime is gone.
+pub fn is_repair(from: StoredLifecycle, to: StoredLifecycle) -> bool {
+    use SandboxLifecycle as L;
+    let (StoredLifecycle::Live(from), StoredLifecycle::Live(to)) = (from, to) else {
+        return false;
+    };
+    match from {
+        L::Failed | L::Quarantined => matches!(to, L::Suspended | L::Stopped | L::Started),
+        L::Started | L::Paused => matches!(to, L::Failed | L::Suspended | L::Stopped),
+        _ => false,
+    }
+}
+
+/// How the aggregate explains the change `from -> to`.
+pub fn classify_edge(from: StoredLifecycle, to: StoredLifecycle) -> EdgeKind {
+    if is_direct(from, to) {
+        return EdgeKind::Direct;
+    }
+    let through_transient = StoredLifecycle::all()
+        .filter(|mid| mid.is_transient())
+        .any(|mid| is_direct(from, mid) && is_direct(mid, to));
+    if through_transient {
+        return EdgeKind::Skipped;
+    }
+    if is_repair(from, to) {
+        return EdgeKind::Repair;
+    }
+    EdgeKind::Illegal
+}
+
+#[cfg(test)]
+mod tests;

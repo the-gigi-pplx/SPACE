@@ -602,6 +602,7 @@ pplx-space-sandbox-admission-store = [
   "pplx-space-control-plane",
   "pplx-space-sandbox-admission",
 ]
+pplx-space-sandbox-aggregate-store = ["pplx-space-cluster-controller-server"]
 pplx-space-sandbox-portability = [
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",

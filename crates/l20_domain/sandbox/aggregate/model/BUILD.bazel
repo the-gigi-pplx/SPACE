@@ -1,0 +1,65 @@
+load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
+
+space_rust_library(
+    name = "lib",
+    srcs = [
+        "src/classify.rs",
+        "src/document.rs",
+        "src/lib.rs",
+        "src/lifecycle_graph.rs",
+        "src/store.rs",
+        "src/transition.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_sandbox_aggregate_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:time-0.3.55",
+    ],
+)
+
+space_rust_test(
+    name = "unit_test",
+    srcs = [
+        "src/classify.rs",
+        "src/classify/tests.rs",
+        "src/document.rs",
+        "src/document/tests.rs",
+        "src/lib.rs",
+        "src/lifecycle_graph.rs",
+        "src/lifecycle_graph/tests.rs",
+        "src/store.rs",
+        "src/store/tests.rs",
+        "src/test_util.rs",
+        "src/transition.rs",
+        "src/transition/tests.rs",
+    ],
+    aliases = {
+        "//crates/l20_domain/accounts:lib": "pplx_space_accounts",
+        "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+    },
+    crate_features = ["default"],
+    crate_name = "pplx_space_sandbox_aggregate_model",
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//crates/l20_domain/accounts:lib",
+        "//crates/l20_domain/sandbox/model:lib",
+        "@crates//:serde-1.0.229",
+        "@crates//:serde_json-1.0.157",
+        "@crates//:thiserror-2.0.20",
+        "@crates//:time-0.3.55",
+        "@crates//:uuid-1.26.1",
+    ],
+)

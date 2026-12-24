@@ -1,0 +1,410 @@
+//! The sandbox document and its parts.
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::Duration;
+
+use pplx_space_accounts::NodeId;
+use pplx_space_sandbox_model::SandboxLifecycle;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use time::OffsetDateTime;
+
+/// A document's version. The first write stores version 1 and every later
+/// write stores the version it read plus one, so a version names exactly one
+/// write. An operation's epoch is the version of the write that opened it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DocumentVersion(u64);
+
+impl DocumentVersion {
+    /// The version a document's first write stores.
+    pub const FIRST: Self = Self(1);
+
+    /// The version `raw` names, or `None` for zero, which no write stores.
+    pub const fn new(raw: u64) -> Option<Self> {
+        if raw == 0 { None } else { Some(Self(raw)) }
+    }
+
+    /// The version as a number.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// The version the next write after this one stores.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl fmt::Display for DocumentVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "v{}", self.0)
+    }
+}
+
+/// A document as read, with the version that write stored.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Versioned {
+    pub version: DocumentVersion,
+    pub document: SandboxDocument,
+}
+
+/// Where a sandbox is: a lifecycle `sandboxes.lifecycle` can hold, including
+/// the `deleted` tombstone. Serialized as the column's string form.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum StoredLifecycle {
+    Live(SandboxLifecycle),
+    Deleted,
+}
+
+impl StoredLifecycle {
+    /// Every value, live lifecycles in declaration order and then the
+    /// tombstone.
+    pub fn all() -> impl Iterator<Item = Self> {
+        SandboxLifecycle::all()
+            .iter()
+            .copied()
+            .map(Self::Live)
+            .chain(std::iter::once(Self::Deleted))
+    }
+
+    /// The column's string form.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Live(lifecycle) => lifecycle.as_str(),
+            Self::Deleted => "deleted",
+        }
+    }
+
+    /// Whether an operation is in progress in this lifecycle.
+    pub const fn is_transient(self) -> bool {
+        match self {
+            Self::Live(lifecycle) => lifecycle.is_transient(),
+            Self::Deleted => false,
+        }
+    }
+
+    /// Whether only an operator or a delete moves a sandbox out of it.
+    pub const fn is_hold(self) -> bool {
+        matches!(
+            self,
+            Self::Live(SandboxLifecycle::Failed | SandboxLifecycle::Quarantined)
+        )
+    }
+}
+
+impl fmt::Display for StoredLifecycle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A string that names no [`StoredLifecycle`].
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+#[error("unknown stored lifecycle '{value}'")]
+pub struct StoredLifecycleParseError {
+    pub value: String,
+}
+
+impl FromStr for StoredLifecycle {
+    type Err = StoredLifecycleParseError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "deleted" {
+            return Ok(Self::Deleted);
+        }
+        SandboxLifecycle::from_str(value)
+            .map(Self::Live)
+            .map_err(|_| StoredLifecycleParseError {
+                value: value.to_owned(),
+            })
+    }
+}
+
+impl Serialize for StoredLifecycle {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredLifecycle {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_str(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// What the sandbox's owner last asked for. A sandbox whose settled
+/// lifecycle matches it, with no operation open, is golden.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesiredState {
+    Created,
+    Started,
+    Paused,
+    Suspended,
+    Stopped,
+    Deleted,
+}
+
+impl DesiredState {
+    /// The settled lifecycle that satisfies this desire.
+    pub const fn lifecycle(self) -> StoredLifecycle {
+        match self {
+            Self::Created => StoredLifecycle::Live(SandboxLifecycle::Created),
+            Self::Started => StoredLifecycle::Live(SandboxLifecycle::Started),
+            Self::Paused => StoredLifecycle::Live(SandboxLifecycle::Paused),
+            Self::Suspended => StoredLifecycle::Live(SandboxLifecycle::Suspended),
+            Self::Stopped => StoredLifecycle::Live(SandboxLifecycle::Stopped),
+            Self::Deleted => StoredLifecycle::Deleted,
+        }
+    }
+
+    /// The desire a settled lifecycle satisfies, or `None` for a transient
+    /// lifecycle or an operator hold, which satisfy none.
+    pub const fn satisfied_by(lifecycle: StoredLifecycle) -> Option<Self> {
+        match lifecycle {
+            StoredLifecycle::Live(SandboxLifecycle::Created) => Some(Self::Created),
+            StoredLifecycle::Live(SandboxLifecycle::Started) => Some(Self::Started),
+            StoredLifecycle::Live(SandboxLifecycle::Paused) => Some(Self::Paused),
+            StoredLifecycle::Live(SandboxLifecycle::Suspended) => Some(Self::Suspended),
+            StoredLifecycle::Live(SandboxLifecycle::Stopped) => Some(Self::Stopped),
+            StoredLifecycle::Deleted => Some(Self::Deleted),
+            StoredLifecycle::Live(_) => None,
+        }
+    }
+}
+
+/// A lifecycle operation: a move from a settled lifecycle, through one
+/// transient lifecycle, to another settled one.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationKind {
+    Create,
+    Start,
+    Stop,
+    Pause,
+    Resume,
+    Suspend,
+    Restore,
+    Checkpoint,
+    Delete,
+}
+
+impl OperationKind {
+    /// Every kind, in declaration order.
+    pub const fn all() -> &'static [Self] {
+        &[
+            Self::Create,
+            Self::Start,
+            Self::Stop,
+            Self::Pause,
+            Self::Resume,
+            Self::Suspend,
+            Self::Restore,
+            Self::Checkpoint,
+            Self::Delete,
+        ]
+    }
+
+    /// The transient lifecycle the sandbox is in while the operation is open.
+    pub const fn transient(self) -> SandboxLifecycle {
+        match self {
+            Self::Create => SandboxLifecycle::Creating,
+            Self::Start => SandboxLifecycle::Starting,
+            Self::Stop => SandboxLifecycle::Stopping,
+            Self::Pause => SandboxLifecycle::Pausing,
+            Self::Resume => SandboxLifecycle::Resuming,
+            Self::Suspend => SandboxLifecycle::Suspending,
+            Self::Restore => SandboxLifecycle::Restoring,
+            Self::Checkpoint => SandboxLifecycle::Checkpointing,
+            Self::Delete => SandboxLifecycle::Deleting,
+        }
+    }
+
+    /// The operation a transient lifecycle belongs to; `None` for a settled
+    /// lifecycle or an operator hold.
+    pub const fn of_transient(lifecycle: SandboxLifecycle) -> Option<Self> {
+        match lifecycle {
+            SandboxLifecycle::Creating => Some(Self::Create),
+            SandboxLifecycle::Starting => Some(Self::Start),
+            SandboxLifecycle::Stopping => Some(Self::Stop),
+            SandboxLifecycle::Pausing => Some(Self::Pause),
+            SandboxLifecycle::Resuming => Some(Self::Resume),
+            SandboxLifecycle::Suspending => Some(Self::Suspend),
+            SandboxLifecycle::Restoring => Some(Self::Restore),
+            SandboxLifecycle::Checkpointing => Some(Self::Checkpoint),
+            SandboxLifecycle::Deleting => Some(Self::Delete),
+            _ => None,
+        }
+    }
+
+    /// The settled lifecycle a completed operation leaves the sandbox in.
+    pub const fn target(self) -> StoredLifecycle {
+        match self {
+            Self::Create => StoredLifecycle::Live(SandboxLifecycle::Created),
+            Self::Start | Self::Resume | Self::Restore | Self::Checkpoint => {
+                StoredLifecycle::Live(SandboxLifecycle::Started)
+            }
+            Self::Stop => StoredLifecycle::Live(SandboxLifecycle::Stopped),
+            Self::Pause => StoredLifecycle::Live(SandboxLifecycle::Paused),
+            Self::Suspend => StoredLifecycle::Live(SandboxLifecycle::Suspended),
+            Self::Delete => StoredLifecycle::Deleted,
+        }
+    }
+
+    /// What opening the operation records as the owner's desire.
+    pub const fn desired(self) -> DesiredState {
+        match self {
+            Self::Create => DesiredState::Created,
+            Self::Start | Self::Resume | Self::Restore | Self::Checkpoint => DesiredState::Started,
+            Self::Stop => DesiredState::Stopped,
+            Self::Pause => DesiredState::Paused,
+            Self::Suspend => DesiredState::Suspended,
+            Self::Delete => DesiredState::Deleted,
+        }
+    }
+
+    /// Whether the operation may open from `from`. Create opens only a new
+    /// document ([`crate::transition::Command::Create`]); Delete opens from
+    /// any live lifecycle, superseding an open operation.
+    pub const fn opens_from(self, from: StoredLifecycle) -> bool {
+        use SandboxLifecycle as L;
+        let StoredLifecycle::Live(from) = from else {
+            return false;
+        };
+        match self {
+            Self::Create => false,
+            Self::Start => matches!(from, L::Created | L::Stopped),
+            Self::Stop => matches!(from, L::Started | L::Paused),
+            Self::Pause => matches!(from, L::Started),
+            Self::Resume => matches!(from, L::Paused),
+            Self::Suspend => matches!(from, L::Started | L::Paused),
+            Self::Restore => matches!(from, L::Suspended),
+            Self::Checkpoint => matches!(from, L::Started),
+            Self::Delete => true,
+        }
+    }
+
+    /// Whether the sandbox runs on a node once the operation completes.
+    pub const fn places(self) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::Resume | Self::Restore | Self::Checkpoint
+        )
+    }
+
+    /// How long an operation of this kind may stay open before the document
+    /// classifies as a problem. Prototype values, not measured ones.
+    pub const fn default_deadline(self) -> Duration {
+        match self {
+            Self::Create | Self::Start => Duration::from_secs(120),
+            Self::Stop | Self::Pause | Self::Resume => Duration::from_secs(60),
+            Self::Suspend | Self::Restore | Self::Checkpoint | Self::Delete => {
+                Duration::from_secs(300)
+            }
+        }
+    }
+
+    /// The kind's snake_case name, as serialized.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Suspend => "suspend",
+            Self::Restore => "restore",
+            Self::Checkpoint => "checkpoint",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+impl fmt::Display for OperationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Who opened an operation, for logs and the census.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Actor {
+    /// The owner, through the public API.
+    User,
+    /// The idle auto-lifecycle reconciler.
+    IdleLifecycle,
+    /// A node drain.
+    Drain,
+    /// A repair reconciler.
+    Reconciler,
+    /// The shadow follower, mirroring a legacy writer it cannot name.
+    Shadow,
+}
+
+/// The one operation that may be moving the sandbox.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenOperation {
+    pub kind: OperationKind,
+    /// The version of the write that opened it. Completing or failing the
+    /// operation names it; a document whose operation carries another epoch
+    /// refuses the write.
+    pub epoch: DocumentVersion,
+    pub actor: Actor,
+    #[serde(with = "unix_millis")]
+    pub opened_at: OffsetDateTime,
+    #[serde(with = "unix_millis")]
+    pub deadline: OffsetDateTime,
+}
+
+/// The sandbox aggregate.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SandboxDocument {
+    /// The document's schema; [`SandboxDocument::SCHEMA`] for documents this
+    /// code writes. A reader that meets a newer schema holds the sandbox
+    /// rather than guessing ([`crate::ProblemCell::UnknownSchema`]).
+    pub schema: u32,
+    pub desired: DesiredState,
+    pub lifecycle: StoredLifecycle,
+    /// The node the sandbox runs on, when it runs on one.
+    pub node: Option<NodeId>,
+    pub operation: Option<OpenOperation>,
+    /// When the lifecycle last changed.
+    #[serde(with = "unix_millis")]
+    pub lifecycle_changed_at: OffsetDateTime,
+}
+
+impl SandboxDocument {
+    /// The schema this code reads and writes.
+    pub const SCHEMA: u32 = 1;
+}
+
+/// `OffsetDateTime` as integer milliseconds since the Unix epoch, which
+/// `jsonb` stores exactly and Postgres can index or compare without parsing.
+pub(crate) mod unix_millis {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::OffsetDateTime;
+
+    pub(crate) fn serialize<S: Serializer>(
+        at: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let millis = at.unix_timestamp_nanos() / 1_000_000;
+        let millis = i64::try_from(millis).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_i64(millis)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        let millis = i64::deserialize(deserializer)?;
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,329 @@
+//! Lifecycle operations as document transitions.
+//!
+//! [`apply`] is the only way a document changes: it takes the document as
+//! read, with its version, and a [`Command`], and returns the document to
+//! write back by compare-and-set on that version, or why the command doesn't
+//! apply. It is pure, so a writer that loses the compare-and-set re-reads and
+//! applies the same command to the fresh document, where it may now be
+//! refused: that re-decision is what fences a stale writer.
+
+use std::time::Duration;
+
+use pplx_space_accounts::NodeId;
+use pplx_space_sandbox_model::SandboxLifecycle;
+use time::OffsetDateTime;
+
+use crate::document::{
+    Actor, DesiredState, DocumentVersion, OpenOperation, OperationKind, SandboxDocument,
+    StoredLifecycle, Versioned,
+};
+use crate::lifecycle_graph::{EdgeKind, classify_edge};
+
+/// A request to change a document.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Command {
+    /// Open an operation. Records the owner's new desire and moves the
+    /// sandbox into the operation's transient lifecycle; the write's version
+    /// becomes the operation's epoch. Delete supersedes an open operation;
+    /// any other kind is refused while one is open.
+    Begin {
+        kind: OperationKind,
+        actor: Actor,
+        /// How long the operation may stay open; the kind's default when
+        /// `None`.
+        deadline: Option<Duration>,
+    },
+    /// Complete the operation opened at `epoch`, settling the sandbox in the
+    /// operation's target lifecycle. `node` is where a placing operation left
+    /// the sandbox; a non-placing operation clears the node.
+    Complete {
+        epoch: DocumentVersion,
+        node: Option<NodeId>,
+    },
+    /// Fail the operation opened at `epoch`: the sandbox moves to `failed`,
+    /// an operator hold.
+    Fail { epoch: DocumentVersion },
+    /// Mirror a lifecycle a legacy writer stored. Always applies to a
+    /// document of this schema; the outcome reports how the aggregate
+    /// explains the change ([`EdgeKind`]).
+    Observe {
+        lifecycle: StoredLifecycle,
+        node: Option<NodeId>,
+        changed_at: OffsetDateTime,
+    },
+}
+
+/// What a command does to a document.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    /// Write `document` back at the read version plus one.
+    Write {
+        document: SandboxDocument,
+        /// For an observation that moved the lifecycle: the change and how
+        /// the aggregate explains it.
+        edge: Option<ObservedEdge>,
+    },
+    /// The document already says what the command would make it say; write
+    /// nothing.
+    Unchanged,
+}
+
+/// A lifecycle change an observation mirrored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ObservedEdge {
+    pub from: StoredLifecycle,
+    pub to: StoredLifecycle,
+    pub kind: EdgeKind,
+}
+
+/// Why a command doesn't apply to the document as read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum Refusal {
+    #[error("the sandbox is deleted")]
+    Tombstoned,
+    #[error("a {open} operation opened at {epoch} is still open")]
+    Busy {
+        open: OperationKind,
+        epoch: DocumentVersion,
+    },
+    #[error("a {kind} operation doesn't open from {lifecycle}")]
+    NotFrom {
+        kind: OperationKind,
+        lifecycle: StoredLifecycle,
+    },
+    /// The writer's epoch no longer names the open operation: something else
+    /// wrote the document after the operation opened.
+    #[error("epoch {named} is stale; the open operation's epoch is {open:?}")]
+    StaleEpoch {
+        named: DocumentVersion,
+        open: Option<DocumentVersion>,
+    },
+    #[error("document schema {schema} is newer than this code's")]
+    UnknownSchema { schema: u32 },
+}
+
+impl SandboxDocument {
+    /// The document the create path writes first: a Create operation open
+    /// at [`DocumentVersion::FIRST`].
+    pub fn creating(actor: Actor, now: OffsetDateTime) -> Self {
+        let kind = OperationKind::Create;
+        Self {
+            schema: Self::SCHEMA,
+            desired: kind.desired(),
+            lifecycle: StoredLifecycle::Live(kind.transient()),
+            node: None,
+            operation: Some(OpenOperation {
+                kind,
+                epoch: DocumentVersion::FIRST,
+                actor,
+                opened_at: now,
+                deadline: now + kind.default_deadline(),
+            }),
+            lifecycle_changed_at: now,
+        }
+    }
+
+    /// The document the shadow follower writes first for a sandbox a legacy
+    /// writer already holds in `lifecycle`.
+    pub fn observed(
+        lifecycle: StoredLifecycle,
+        node: Option<NodeId>,
+        changed_at: OffsetDateTime,
+    ) -> Self {
+        Self {
+            schema: Self::SCHEMA,
+            desired: desired_for(lifecycle, DesiredState::Created),
+            lifecycle,
+            node,
+            operation: shadow_operation(lifecycle, None, DocumentVersion::FIRST, changed_at),
+            lifecycle_changed_at: changed_at,
+        }
+    }
+}
+
+/// Apply `command` to `current`, as of `now`.
+///
+/// # Errors
+///
+/// The [`Refusal`] that says why the command doesn't apply to the document
+/// as read.
+pub fn apply(
+    current: &Versioned,
+    command: &Command,
+    now: OffsetDateTime,
+) -> Result<Outcome, Refusal> {
+    let doc = &current.document;
+    if doc.schema != SandboxDocument::SCHEMA {
+        return Err(Refusal::UnknownSchema { schema: doc.schema });
+    }
+    let next_epoch = current.version.next();
+    match *command {
+        Command::Begin {
+            kind,
+            actor,
+            deadline,
+        } => begin(doc, kind, actor, deadline, next_epoch, now),
+        Command::Complete { epoch, node } => {
+            let op = open_at(doc, epoch)?;
+            let node = if op.kind.places() {
+                node.or(doc.node)
+            } else {
+                None
+            };
+            Ok(write(SandboxDocument {
+                lifecycle: op.kind.target(),
+                node,
+                operation: None,
+                lifecycle_changed_at: now,
+                ..doc.clone()
+            }))
+        }
+        Command::Fail { epoch } => {
+            open_at(doc, epoch)?;
+            Ok(write(SandboxDocument {
+                lifecycle: StoredLifecycle::Live(SandboxLifecycle::Failed),
+                operation: None,
+                lifecycle_changed_at: now,
+                ..doc.clone()
+            }))
+        }
+        Command::Observe {
+            lifecycle,
+            node,
+            changed_at,
+        } => Ok(observe(doc, lifecycle, node, changed_at, next_epoch)),
+    }
+}
+
+fn begin(
+    doc: &SandboxDocument,
+    kind: OperationKind,
+    actor: Actor,
+    deadline: Option<Duration>,
+    epoch: DocumentVersion,
+    now: OffsetDateTime,
+) -> Result<Outcome, Refusal> {
+    if doc.lifecycle == StoredLifecycle::Deleted {
+        return Err(Refusal::Tombstoned);
+    }
+    if let Some(open) = &doc.operation {
+        // Delete supersedes any other operation; the superseded one's epoch
+        // no longer names the open operation, so its completion is refused.
+        if kind != OperationKind::Delete || open.kind == OperationKind::Delete {
+            return Err(Refusal::Busy {
+                open: open.kind,
+                epoch: open.epoch,
+            });
+        }
+    } else if !kind.opens_from(doc.lifecycle) {
+        return Err(Refusal::NotFrom {
+            kind,
+            lifecycle: doc.lifecycle,
+        });
+    }
+    Ok(write(SandboxDocument {
+        desired: kind.desired(),
+        lifecycle: StoredLifecycle::Live(kind.transient()),
+        operation: Some(OpenOperation {
+            kind,
+            epoch,
+            actor,
+            opened_at: now,
+            deadline: now + deadline.unwrap_or_else(|| kind.default_deadline()),
+        }),
+        lifecycle_changed_at: now,
+        ..doc.clone()
+    }))
+}
+
+/// The open operation, when `epoch` names it.
+fn open_at(doc: &SandboxDocument, epoch: DocumentVersion) -> Result<&OpenOperation, Refusal> {
+    match &doc.operation {
+        Some(op) if op.epoch == epoch => Ok(op),
+        open => Err(Refusal::StaleEpoch {
+            named: epoch,
+            open: open.as_ref().map(|op| op.epoch),
+        }),
+    }
+}
+
+fn observe(
+    doc: &SandboxDocument,
+    lifecycle: StoredLifecycle,
+    node: Option<NodeId>,
+    changed_at: OffsetDateTime,
+    epoch: DocumentVersion,
+) -> Outcome {
+    if doc.lifecycle == lifecycle && doc.node == node {
+        return Outcome::Unchanged;
+    }
+    let moved = doc.lifecycle != lifecycle;
+    let edge = moved.then(|| ObservedEdge {
+        from: doc.lifecycle,
+        to: lifecycle,
+        kind: classify_edge(doc.lifecycle, lifecycle),
+    });
+    let kept = (!moved).then_some(doc.operation.as_ref()).flatten();
+    Outcome::Write {
+        document: SandboxDocument {
+            desired: desired_for(lifecycle, doc.desired),
+            lifecycle,
+            node,
+            operation: shadow_operation(lifecycle, kept, epoch, changed_at),
+            lifecycle_changed_at: if moved {
+                changed_at
+            } else {
+                doc.lifecycle_changed_at
+            },
+            ..doc.clone()
+        },
+        edge,
+    }
+}
+
+/// The desire a legacy writer's lifecycle implies: a transient lifecycle's
+/// target, a settled lifecycle itself, and for an operator hold the desire
+/// it had before.
+fn desired_for(lifecycle: StoredLifecycle, before: DesiredState) -> DesiredState {
+    if let StoredLifecycle::Live(live) = lifecycle
+        && let Some(kind) = OperationKind::of_transient(live)
+    {
+        return kind.desired();
+    }
+    DesiredState::satisfied_by(lifecycle).unwrap_or(before)
+}
+
+/// The operation a mirrored lifecycle implies: the one already open when the
+/// lifecycle didn't move, a new one at `epoch` for a transient lifecycle the
+/// sandbox just entered, none for a settled lifecycle.
+fn shadow_operation(
+    lifecycle: StoredLifecycle,
+    kept: Option<&OpenOperation>,
+    epoch: DocumentVersion,
+    changed_at: OffsetDateTime,
+) -> Option<OpenOperation> {
+    let StoredLifecycle::Live(live) = lifecycle else {
+        return None;
+    };
+    let kind = OperationKind::of_transient(live)?;
+    if let Some(kept) = kept.filter(|op| op.kind == kind) {
+        return Some(kept.clone());
+    }
+    Some(OpenOperation {
+        kind,
+        epoch,
+        actor: Actor::Shadow,
+        opened_at: changed_at,
+        deadline: changed_at + kind.default_deadline(),
+    })
+}
+
+fn write(document: SandboxDocument) -> Outcome {
+    Outcome::Write {
+        document,
+        edge: None,
+    }
+}
+
+#[cfg(test)]
+mod tests;

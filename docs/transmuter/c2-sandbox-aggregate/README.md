@@ -1,0 +1,137 @@
+# Prototype: the sandbox as one versioned document
+
+Status: prototype, off by default. Nothing in this prototype makes a decision
+for SPACE: it adds a table, a pure domain model, a storage crate and one
+read-only follower loop in the cluster controller.
+
+## Assumption challenged
+
+Today a sandbox's lifecycle truth is spread across one wide `sandboxes` row
+and its side tables, written by many independent paths. Each path brings its
+own guard: a `WHERE lifecycle = ...` compare-and-set, the restore lease token,
+execution generations, activation fences, migration claims. In
+`pplx-space-sandbox-store` alone, `UPDATE ... SET lifecycle` statements live in
+more than a dozen modules, each separately reasoned.
+
+The prototype challenges the assumption that this has to be so. It treats the
+sandbox as one aggregate: a single versioned document, read and written only
+by compare-and-set on its version. Three ideas fall out of that one rule:
+
+- Document store: a sandbox is a point read and a conditional write, which
+  fits a keyed document store as well as a Postgres row. The domain crate
+  defines the store as a trait; the Postgres backend is one implementation.
+- Lifecycle lease: the document version is the fencing epoch. An operation's
+  epoch is the version its opening write produced. A completion or failure
+  carries that epoch and is refused once anything else has written the
+  document, so no separate lease row, token or expiry column is needed.
+- Golden states: classification is a pure function of one document and the
+  clock, with no facts gathered from other tables.
+
+## What it adds
+
+| Piece | Where | What it does |
+| --- | --- | --- |
+| Domain model | `crates/l20_domain/sandbox/aggregate/model` | `SandboxDocument` (schema 1: desired state, observed lifecycle, node, open operation), `DocumentVersion`, the transition function `apply(document, command, now)`, the lifecycle graph, `classify`, the `SandboxDocumentStore` trait, an in-memory store and the `drive` read-modify-write loop. No I/O. |
+| Postgres store | `crates/l30_storage/sandbox/aggregate/store` | `PgDocumentStore` over `sandbox_documents (sandbox_id, version, doc jsonb, updated_at)`. Every write is `UPDATE ... SET version = version + 1 WHERE sandbox_id = $1 AND version = $2`. Includes the `race` example. |
+| Migration | `db/postgres/20261224014509_sandbox_documents.*.sql` | Additive table. No foreign key to `sandboxes`, on purpose: the key check would take `FOR KEY SHARE` on the parent row and could delay a legacy `SELECT ... FOR UPDATE`. |
+| Read verb | `pplx-space-sandbox-store`, `aggregate_shadow_source` | Pages `sandboxes` by id, returning id, stored lifecycle, active node and `lifecycle_changed_at`. |
+| Shadow follower | `pplx-space-cluster-controller-server`, `sandbox_aggregate_shadow` | Behind `SPACE_SANDBOX_AGGREGATE_SHADOW_ENABLED` (default off), leader only. Each tick mirrors every row into its document through `Command::Observe` and the compare-and-set path, sorts every lifecycle change a legacy writer made by whether the aggregate's operations explain it (direct, skipped transient, repair, illegal), and logs a golden/converging/problem census. |
+
+### Commands
+
+- `Begin { kind, actor, deadline }` opens an operation (create, start, stop,
+  pause, resume, suspend, restore, checkpoint or delete). It records the owner's new
+  desired state and moves the sandbox into the operation's transient
+  lifecycle. The write's version becomes the operation's epoch. Delete
+  supersedes an open operation; any other kind is refused while one is open.
+- `Complete { epoch, node }` and `Fail { epoch }` close the operation opened
+  at `epoch`. Any other epoch is refused as stale.
+- `Observe { lifecycle, node, changed_at }` mirrors what a legacy writer
+  stored. It's how shadow mode follows today's tables without changing them.
+
+### Classification
+
+`classify(document, now)` is total. A document is golden (settled, matches
+desired, nothing open), converging (an operation open within its deadline) or
+in a problem cell: operation overdue, transient lifecycle with no operation,
+desired state not reached with nothing moving it, operator hold (`failed`,
+`quarantined`), or a schema this code can't read (held, never overwritten).
+
+## What it proves
+
+1. Stale writers are rejected by the version alone. A writer that read
+   version N and writes after anyone else gets `Stale { current }` back; real
+   Postgres and the in-memory store behave the same.
+2. Concurrent actors serialize per version. N actors opening an operation on
+   one document produce exactly one winner; every loser re-reads, re-decides
+   and is refused as busy.
+3. The version is a sufficient fencing epoch. A worker that completes an
+   operation after a delete superseded it is refused, even if it re-reads the
+   latest document first, because its epoch no longer names the open
+   operation.
+4. Shadow mode is safe beside the legacy writers. The follower writes only
+   `sandbox_documents`, observing is idempotent (an unchanged row costs no
+   version bump), and two followers racing on the same rows write each change
+   exactly once.
+5. Every lifecycle change in today's tables can be expressed as a document
+   transition, and each one is labeled by how the aggregate explains it. The
+   census of skipped, repair and illegal edges is the evidence for or against
+   the aggregate boundary.
+
+It doesn't prove the dual-write or cutover phases, cross-sandbox invariants
+(node capacity, placement, warm pools) or write latency at production scale.
+
+## How to run
+
+Unit, property and Postgres tests (Postgres comes from the repo's nextest
+setup script, so Docker must be reachable):
+
+```sh
+cargo build -p pplx-space-db-test-fixtures --bin space-nextest-postgres-setup
+cargo nextest run \
+  -p pplx-space-sandbox-aggregate-model \
+  -p pplx-space-sandbox-aggregate-store \
+  -p pplx-space-sandbox-store \
+  -p pplx-space-cluster-controller-server \
+  -E 'package(pplx-space-sandbox-aggregate-model) | package(pplx-space-sandbox-aggregate-store) | test(aggregate_shadow)'
+```
+
+The race example against any migrated database:
+
+```sh
+DATABASE_URL=postgres://... cargo run -p pplx-space-sandbox-aggregate-store --example race -- 16
+```
+
+Shadow mode on a cluster: set `SPACE_SANDBOX_AGGREGATE_SHADOW_ENABLED=true`
+on the cluster controller (and optionally
+`SPACE_SANDBOX_AGGREGATE_SHADOW_TICK_SECS`), then watch for
+`sandbox aggregate shadow tick` log lines and read `sandbox_documents`.
+
+## Results
+
+### Stage 1: code and tests
+
+43 tests, all passing:
+
+- Domain model, 33: transition rules per command; exhaustive exploration of
+  every document reachable from a create within 8 writes, checking that an
+  operation is open exactly while the lifecycle is transient, that only the
+  open epoch completes or fails, and that observations converge to what they
+  saw; in-memory racing threads and a 2,000-seed interleaving property in
+  which every write is fenced by the version.
+- Postgres store, 6: round trip and create-once, stale writer rejected with
+  the current version, 12 concurrent compare-and-sets with exactly one
+  commit, 8 concurrent actors with exactly one winner, a superseded operation
+  that can't complete, and a newer schema held rather than overwritten.
+- Sandbox store read verb, 1.
+- Shadow follower, 3: off unless flagged; a tick that mirrors rows, classifies
+  them and labels later legacy edges (a skipped transient, a direct
+  completion, an illegal resurrection of a tombstone); and two concurrent
+  followers that write each change exactly once.
+
+The workspace's `cargo fmt`, `cargo clippy -D warnings` and archcheck pass on
+the changed packages.
+
+### Stage 2: on the KinD stack
+
+Pending.
