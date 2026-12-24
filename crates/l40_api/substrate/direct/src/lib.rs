@@ -1740,7 +1740,14 @@ impl DirectSubstrate {
         let err = direct_route_generation_reservation_error;
         let mut tx = self.pool.begin().await.map_err(err)?;
         Self::ensure_not_deleting_for_route_reservation(&mut tx, sandbox_id).await?;
-        let reserved = route_provenance::advance_generations(&mut tx, sandbox_id)
+        // Under a golden-lifecycle fencing token the generation is the lease
+        // epoch the activation runs under, and a token the lease has moved
+        // past reserves nothing.
+        let epoch = pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id);
+        pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id)
+            .await
+            .map_err(err)?;
+        let reserved = route_provenance::advance_generations_at_least(&mut tx, sandbox_id, epoch)
             .await
             .map_err(err)?;
         tx.commit().await.map_err(err)?;

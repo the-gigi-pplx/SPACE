@@ -25,8 +25,9 @@ impl K8sStore {
     ///
     /// For a cold create under an ID a warm-pool slot reserved: the slot's
     /// pod was built as this ID's generation 1 (`space-sbx-<id>-g1`) and may
-    /// still exist while the pool collects it. Generation allocation is
-    /// `MAX(generation) + 1` everywhere (create, wake, restore, recovery), so
+    /// still exist while the pool collects it. Generation allocation is at
+    /// least `MAX(generation) + 1` everywhere (create, wake, restore,
+    /// recovery; the golden-lifecycle lease epoch when that's higher), so
     /// one retired row moves this execution and every later one past that
     /// pod's name, route identity, and readiness identity. The row is
     /// inactive, so nothing routes to it. A no-op when the sandbox already

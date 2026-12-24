@@ -11,6 +11,7 @@ use pplx_space_golden_lifecycle::classify::{
 };
 use pplx_space_golden_lifecycle::graph::{GoldenState, OperationKind};
 use pplx_space_golden_lifecycle::lease::{Epoch, LeaseModel, LeaseRefusal, Outcome};
+use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -21,7 +22,8 @@ use super::{
     facts_of, fence_epoch, fenced, is_fence_refusal, quarantine, read, take_over,
     write_lifecycle_fenced,
 };
-use crate::{action_stamp, delete};
+use crate::k8s_executions::{claim, unclaimed_generation};
+use crate::{action_stamp, delete, row_locks};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -812,5 +814,380 @@ async fn a_retry_never_reuses_an_epoch_an_older_release_opened() -> TestResult {
         panic!("opens");
     };
     assert_eq!((epoch, reused), (Epoch::new(older).next(), false));
+    Ok(())
+}
+
+/// Mints and records `id`'s next Kubernetes execution the way a claim does
+/// (the sandbox row locked, the insert next in the same transaction), then
+/// retires it so the next claim mints again. Under [`fenced`], the mint
+/// carries the epoch.
+async fn claim_execution(pool: &PgPool, id: SandboxId) -> Result<i64, DbError> {
+    let mut tx = pool.begin().await?;
+    row_locks::lock_id(&mut *tx, id).await?;
+    let generation = claim::mint_generation(&mut *tx, id).await?;
+    let pod = format!("space-sbx-{}-g{generation}", id.as_uuid().simple());
+    let row = claim::insert_creating_claim(&mut *tx, id, generation, &pod, "space").await?;
+    assert!(row.is_some(), "generation {generation} inserts");
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET active = FALSE, state = 'replaced', terminated_at = now()
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(id)
+    .bind(generation)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(generation)
+}
+
+/// Opens `kind` with the current release's `acquire` and returns its epoch.
+async fn open(pool: &PgPool, id: SandboxId, kind: OperationKind) -> TestResult<Epoch> {
+    let acquired = acquire(pool, id, kind, "api", None, MINUTE).await?;
+    Ok(opened(&acquired).unwrap_or_else(|| panic!("{kind:?} opens: {acquired:?}")))
+}
+
+async fn generations_of(pool: &PgPool, id: SandboxId) -> TestResult<Vec<i64>> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT generation FROM sandbox_k8s_executions
+          WHERE sandbox_id = $1 ORDER BY generation"
+    ))
+    .bind(id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// One clock: an execution's generation is the lease epoch that created it.
+/// A second execution in the same epoch takes the next free generation, and
+/// the next operation's epoch jumps past it, so its execution is its epoch
+/// again. The lock-free hint agrees with the mint.
+#[tokio::test]
+async fn an_executions_generation_is_the_epoch_that_created_it() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "suspended").await?;
+
+    let stop = open(pool, id, OperationKind::Stop).await?;
+    assert!(close(pool, id, stop, Outcome::Failed).await?);
+    let restore = open(pool, id, OperationKind::Restore).await?;
+    assert_eq!(restore, Epoch::new(2));
+    let hint = fenced(id, restore, unclaimed_generation(pool, id)).await?;
+    assert_eq!(hint, Some(2), "the hint mirrors the mint");
+    assert_eq!(fenced(id, restore, claim_execution(pool, id)).await?, 2);
+    // A replacement inside the same operation can't reuse 2.
+    assert_eq!(fenced(id, restore, claim_execution(pool, id)).await?, 3);
+    assert!(close(pool, id, restore, Outcome::Completed).await?);
+
+    let next = open(pool, id, OperationKind::Restore).await?;
+    assert_eq!(next, Epoch::new(4), "jumps past generation 3, not to 3");
+    assert_eq!(fenced(id, next, claim_execution(pool, id)).await?, 4);
+    assert!(close(pool, id, next, Outcome::Completed).await?);
+
+    // An operation that mints nothing still moves the clock, and the gap
+    // stays a gap.
+    let suspend = open(pool, id, OperationKind::Suspend).await?;
+    assert!(close(pool, id, suspend, Outcome::Completed).await?);
+    let wake = open(pool, id, OperationKind::Restore).await?;
+    assert_eq!(
+        fenced(id, wake, claim_execution(pool, id)).await?,
+        wake.get()
+    );
+    assert_eq!(generations_of(pool, id).await?, vec![2, 3, 4, 6]);
+
+    // The direct substrate's reservations count too.
+    let direct = insert_sandbox(pool, "started").await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_direct_route_provenance
+             (sandbox_id, last_route_generation, last_execution_generation)
+         VALUES ($1, 7, 5)"
+    ))
+    .bind(direct)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        open(pool, direct, OperationKind::Stop).await?,
+        Epoch::new(8)
+    );
+    Ok(())
+}
+
+/// Opens a restore with the previous release's acquire, which doesn't jump
+/// the epoch past the generations.
+async fn older_acquire(pool: &PgPool, id: SandboxId) -> TestResult<Epoch> {
+    let (epoch, _): (i64, String) =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql!(PREVIOUS_RELEASE_ACQUIRE_SQL)))
+            .bind(id)
+            .bind(OperationKind::Restore.as_str())
+            .bind("older-api")
+            .bind(60.0_f64)
+            .bind(vec!["started".to_owned()])
+            .fetch_one(pool)
+            .await?;
+    Ok(Epoch::new(epoch))
+}
+
+/// Generations never go backwards across old → new → old flips: unfenced
+/// mints (the flag off or in shadow, the previous release, a rollback) take
+/// `MAX + 1`, the previous release's acquire doesn't jump, and an existing
+/// sandbox whose generations are ahead of its lease opens past them.
+#[tokio::test]
+async fn generations_stay_monotonic_across_old_new_old_flips() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "started").await?;
+
+    // Before the flag: three executions, no lease.
+    for expected in 1..=3 {
+        assert_eq!(claim_execution(pool, id).await?, expected);
+    }
+    // The previous release opens epoch 1 (no jump) and mints unfenced.
+    let old = older_acquire(pool, id).await?;
+    assert_eq!(old, Epoch::new(1));
+    assert_eq!(claim_execution(pool, id).await?, 4);
+    assert!(close(pool, id, old, Outcome::Completed).await?);
+
+    // The new release opens past generation 4, never below it.
+    let new = open(pool, id, OperationKind::Restore).await?;
+    assert_eq!(new, Epoch::new(5));
+    assert_eq!(fenced(id, new, claim_execution(pool, id)).await?, 5);
+    assert!(close(pool, id, new, Outcome::Completed).await?);
+
+    // Rolled back: the previous release bumps by one and mints unfenced.
+    let old = older_acquire(pool, id).await?;
+    assert_eq!(old, Epoch::new(6));
+    assert_eq!(claim_execution(pool, id).await?, 6);
+    assert_eq!(claim_execution(pool, id).await?, 7, "two in one old epoch");
+    assert!(close(pool, id, old, Outcome::Completed).await?);
+
+    // Forward again: the epoch jumps to 8, past the old release's 7.
+    let new = open(pool, id, OperationKind::Restore).await?;
+    assert_eq!(new, Epoch::new(8));
+    assert_eq!(fenced(id, new, claim_execution(pool, id)).await?, 8);
+    assert!(close(pool, id, new, Outcome::Completed).await?);
+    assert_eq!(generations_of(pool, id).await?, (1..=8).collect::<Vec<_>>());
+
+    // An existing sandbox far ahead of its lease: generations up to 9 and a
+    // lease at 4. The first new open jumps to 10 and mints 10.
+    let ahead = insert_sandbox(pool, "started").await?;
+    for _ in 0..9 {
+        claim_execution(pool, ahead).await?;
+    }
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_lifecycle_leases (sandbox_id, epoch) VALUES ($1, 4)"
+    ))
+    .bind(ahead)
+    .execute(pool)
+    .await?;
+    let first = open(pool, ahead, OperationKind::Restore).await?;
+    assert_eq!(first, Epoch::new(10));
+    assert_eq!(
+        fenced(ahead, first, claim_execution(pool, ahead)).await?,
+        10
+    );
+    Ok(())
+}
+
+/// A stale generation-epoch pair is refused: once a takeover moves the
+/// lease, the superseded actor can't mint an execution under its epoch, and
+/// nothing is recorded. The taker's mint is its own epoch.
+#[tokio::test]
+async fn a_late_actors_mint_under_a_stale_epoch_is_refused() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "suspended").await?;
+    let Acquired::Opened { epoch: api, .. } = acquire(
+        pool,
+        id,
+        OperationKind::Restore,
+        "api",
+        None,
+        Duration::ZERO,
+    )
+    .await?
+    else {
+        panic!("opens");
+    };
+    let_deadline_pass().await;
+    let reconciler = take_over(pool, id, api, "reconciler", MINUTE)
+        .await?
+        .expect("takes over the expired restore");
+    assert_eq!(reconciler, api.next());
+
+    let refused = fenced(id, api, claim_execution(pool, id))
+        .await
+        .expect_err("the superseded actor's mint is refused");
+    assert!(is_fence_refusal(&refused), "{refused}");
+    assert_eq!(generations_of(pool, id).await?, Vec::<i64>::new());
+
+    assert_eq!(
+        fenced(id, reconciler, claim_execution(pool, id)).await?,
+        reconciler.get()
+    );
+    // An unfenced caller (off, shadow, a background path) still mints.
+    assert_eq!(claim_execution(pool, id).await?, reconciler.get() + 1);
+    Ok(())
+}
+
+/// A takeover that races a mint still in flight under the superseded epoch
+/// waits for it (the mint holds the lease `FOR SHARE`), then reads the
+/// generations afresh, so its epoch jumps past the generation that mint took
+/// instead of reusing it.
+#[tokio::test]
+async fn a_takeover_jumps_past_a_mint_it_waited_out() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let pool = db.pool.clone();
+    let id = insert_sandbox(&pool, "suspended").await?;
+    let api = opened(
+        &acquire(
+            &pool,
+            id,
+            OperationKind::Restore,
+            "api",
+            None,
+            Duration::ZERO,
+        )
+        .await?,
+    )
+    .expect("opens");
+    assert_eq!(
+        fenced(id, api, claim_execution(&pool, id)).await?,
+        api.get()
+    );
+    let_deadline_pass().await;
+
+    // A second execution in the same epoch, minted but not yet committed.
+    let mut tx = pool.begin().await?;
+    let minter = backend_pid(&mut tx).await?;
+    row_locks::lock_id(&mut *tx, id).await?;
+    let second = fenced(id, api, claim::mint_generation(&mut *tx, id)).await?;
+    assert_eq!(second, api.get() + 1);
+    let pod = format!("space-sbx-{}-g{second}", id.as_uuid().simple());
+    let row = claim::insert_creating_claim(&mut *tx, id, second, &pod, "space").await?;
+    assert!(row.is_some(), "generation {second} inserts");
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET active = FALSE, state = 'replaced', terminated_at = now()
+          WHERE sandbox_id = $1 AND generation = $2"
+    ))
+    .bind(id)
+    .bind(second)
+    .execute(&mut *tx)
+    .await?;
+
+    let takeover = {
+        let pool = pool.clone();
+        tokio::spawn(async move { take_over(&pool, id, api, "reconciler", MINUTE).await })
+    };
+    wait_until_blocked_by(&pool, minter).await?;
+    assert!(!takeover.is_finished(), "the takeover waits for the mint");
+    tx.commit().await?;
+    let reconciler = takeover.await??.expect("takes over the expired restore");
+    assert_eq!(
+        reconciler.get(),
+        second + 1,
+        "the epoch jumps past the generation the superseded mint took"
+    );
+    assert_eq!(
+        fenced(id, reconciler, claim_execution(&pool, id)).await?,
+        reconciler.get()
+    );
+    Ok(())
+}
+
+async fn backend_pid(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> TestResult<i32> {
+    Ok(sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut **tx)
+        .await?)
+}
+
+/// Waits until some other backend is waiting on a lock `holder` holds, so a
+/// race test commits only once its racer is provably parked on that lock.
+async fn wait_until_blocked_by(pool: &PgPool, holder: i32) -> TestResult {
+    for _ in 0..500 {
+        let blocked: bool = sqlx::query_scalar(sql!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                  WHERE $1 = ANY (pg_blocking_pids(pid))
+             )"
+        ))
+        .bind(holder)
+        .fetch_one(pool)
+        .await?;
+        if blocked {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("nothing blocked on backend {holder} within 5s");
+}
+
+/// A first acquire computes its floor before any lease row exists, so it has
+/// nothing to lock. When a racing opener creates the row, mints and closes
+/// before the first acquire reaches its conflict, the bump recomputes the
+/// floor under the conflict lock and clears what the racer minted.
+#[tokio::test]
+async fn a_first_acquire_that_loses_the_insert_jumps_past_the_winners_mints() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let pool = db.pool.clone();
+    let id = insert_sandbox(&pool, "suspended").await?;
+
+    // The racer opens epoch 1 by hand, in a transaction it holds open.
+    let mut tx = pool.begin().await?;
+    let racer = backend_pid(&mut tx).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_lifecycle_leases (
+             sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
+             op_key, op_key_epoch, updated_at
+         ) VALUES ($1, 1, 'restore', 'racer', 'suspended', now(), now() + interval '1 minute',
+                   NULL, 1, now())"
+    ))
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    let late = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            acquire(&pool, id, OperationKind::Restore, "late", None, MINUTE).await
+        })
+    };
+    wait_until_blocked_by(&pool, racer).await?;
+
+    // Two executions under epoch 1, then the racer closes and commits.
+    let racer_epoch = Epoch::new(1);
+    let mut minted = Vec::new();
+    for _ in 0..2 {
+        row_locks::lock_id(&mut *tx, id).await?;
+        let generation = fenced(id, racer_epoch, claim::mint_generation(&mut *tx, id)).await?;
+        let pod = format!("space-sbx-{}-g{generation}", id.as_uuid().simple());
+        let row = claim::insert_creating_claim(&mut *tx, id, generation, &pod, "space").await?;
+        assert!(row.is_some(), "generation {generation} inserts");
+        sqlx::query(sql!(
+            "UPDATE sandbox_k8s_executions
+                SET active = FALSE, state = 'replaced', terminated_at = now()
+              WHERE sandbox_id = $1 AND generation = $2"
+        ))
+        .bind(id)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?;
+        minted.push(generation);
+    }
+    assert_eq!(minted, vec![1, 2]);
+    assert!(close(&mut *tx, id, racer_epoch, Outcome::Completed).await?);
+    tx.commit().await?;
+
+    let late = opened(&late.await??).expect("opens after the racer closed");
+    assert_eq!(late.get(), 3, "the bump clears the racer's mints");
+    assert_eq!(fenced(id, late, claim_execution(&pool, id)).await?, 3);
     Ok(())
 }

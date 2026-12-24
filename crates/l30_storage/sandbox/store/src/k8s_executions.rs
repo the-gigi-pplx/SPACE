@@ -471,7 +471,8 @@ pub async fn predates_current_stop(
 }
 
 /// The generation a new execution claim for `sandbox_id` would take now,
-/// one past the highest it has recorded (`1` for none), or `None` when an
+/// one past the highest it has recorded (`1` for none, and at least the
+/// current fencing token's epoch under one), or `None` when an
 /// active execution exists and a claim would reuse it. Taken without a lock,
 /// it is a hint: a concurrent claim can take that generation first.
 ///
@@ -484,12 +485,13 @@ pub async fn unclaimed_generation(
     Ok(sqlx::query_scalar::<_, Option<i64>>(sql!(
         "SELECT CASE
                         WHEN BOOL_OR(active) THEN NULL
-                        ELSE COALESCE(MAX(generation), 0) + 1
+                        ELSE GREATEST(COALESCE(MAX(generation), 0) + 1, COALESCE($2::BIGINT, 0))
                     END
              FROM sandbox_k8s_executions
              WHERE sandbox_id = $1"
     ))
     .bind(sandbox_id)
+    .bind(crate::lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_one(executor.into_sqlx())
     .await?)
 }

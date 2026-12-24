@@ -189,8 +189,8 @@ pub struct SandboxRestoreState {
 
 impl SandboxRestoreState {
     /// `generation` of the sandbox's active execution, or `None` when there is
-    /// none. Execution generations are per-sandbox monotonic
-    /// (`MAX(generation) + 1`), so a pod strictly below it — or with no active
+    /// none. Execution generations are per-sandbox monotonic (at least
+    /// `MAX(generation) + 1`), so a pod strictly below it — or with no active
     /// execution at all — is unadoptable. A pod at or above it is left alone:
     /// it is the current execution, is still materializing, or sits at a
     /// generation a re-drive could resume and adopt.
@@ -389,8 +389,8 @@ impl SkipClass {
 /// `BeginArtifactBackup`'s generation fence refuses when it checks it (an
 /// artifact's first registration that carries an execution generation) — which
 /// is what makes the delete safe without holding a lock across it (see the
-/// reconciler). Because execution generations are per-sandbox monotonic
-/// (`MAX(generation) + 1`), a pod is unadoptable when its generation is
+/// reconciler). Because execution generations are per-sandbox monotonic (at
+/// least `MAX(generation) + 1`), a pod is unadoptable when its generation is
 /// strictly below the active execution's, or when there is no active execution
 /// at all (a future restore will claim a strictly-higher generation): no
 /// restore ever reuses a retired generation.

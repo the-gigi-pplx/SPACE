@@ -137,11 +137,11 @@ fn secs(duration: Duration) -> f64 {
     duration.as_secs_f64()
 }
 
-/// Opens `kind` on the sandbox: one upsert that creates the lease at epoch 1
-/// or bumps it, only while no operation is open and no hold is set, and
-/// records the stored lifecycle as the origin and `now() + deadline`. It only
-/// opens from a lifecycle this release knows; any other is
-/// [`LeaseError::Unreadable`], with nothing committed.
+/// Opens `kind` on the sandbox: one upsert that creates the lease at its
+/// first epoch or bumps it, only while no operation is open and no hold is
+/// set, and records the stored lifecycle as the origin and
+/// `now() + deadline`. It only opens from a lifecycle this release knows; any
+/// other is [`LeaseError::Unreadable`], with nothing committed.
 ///
 /// `key` names the operation (a public operation's ID). A retry of the
 /// operation that opened the current epoch, after its attempt closed
@@ -152,6 +152,20 @@ fn secs(duration: Duration) -> f64 {
 /// during a rolling deploy, can't hand a later retry an epoch it didn't open.
 /// Any other opener, a `None` key, and every outcome but `failed` (a
 /// takeover's included) bump it.
+///
+/// A new or bumped epoch also jumps past every execution generation the
+/// sandbox has (the Kubernetes and the direct substrate's): generations and
+/// epochs are one clock, and an execution's generation is the epoch that
+/// created it ([`crate::k8s_executions::claim::mint_generation`]). So the
+/// operation's first execution takes exactly its epoch, even after an
+/// unfenced or older minter got ahead, and a generation below the current
+/// epoch was always created by an earlier operation. The floor
+/// (`sandbox_lifecycle_generation_floor`) locks the lease row before it reads
+/// the generations, so a mint still in flight under the current epoch commits
+/// first and the jump clears it too. A bump recomputes it under the conflict
+/// lock rather than trusting the insert's: on a first acquire there's no row
+/// to lock, and a racing opener can create one and mint before this one
+/// reaches the conflict.
 ///
 /// The decision is that one statement. When it matches nothing, a second read
 /// says why; it can trail the decision, so a winner that closed in between
@@ -169,29 +183,30 @@ pub async fn acquire(
              sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
              op_key, op_key_epoch, updated_at
          )
-         SELECT s.id, 1, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4),
-                $6, 1, now()
+         SELECT s.id, n.floor, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4),
+                $6, n.floor, now()
            FROM sandboxes s
+          CROSS JOIN LATERAL (
+              SELECT public.sandbox_lifecycle_generation_floor(s.id) AS floor
+          ) n
           WHERE s.id = $1
             AND s.lifecycle <> 'deleted'
             AND s.lifecycle = ANY($5)
          ON CONFLICT (sandbox_id) DO UPDATE
-             SET epoch = CASE
-                     WHEN EXCLUDED.op_key IS NOT NULL
-                      AND l.op_key = EXCLUDED.op_key
-                      AND l.op_key_epoch = l.epoch
-                      AND l.last_outcome = 'failed'
-                     THEN l.epoch
-                     ELSE l.epoch + 1
-                 END,
-                 op_key_epoch = CASE
-                     WHEN EXCLUDED.op_key IS NOT NULL
-                      AND l.op_key = EXCLUDED.op_key
-                      AND l.op_key_epoch = l.epoch
-                      AND l.last_outcome = 'failed'
-                     THEN l.epoch
-                     ELSE l.epoch + 1
-                 END,
+             SET (epoch, op_key_epoch) = (
+                     SELECT bump.epoch, bump.epoch
+                       FROM (SELECT CASE
+                                        WHEN EXCLUDED.op_key IS NOT NULL
+                                         AND l.op_key = EXCLUDED.op_key
+                                         AND l.op_key_epoch = l.epoch
+                                         AND l.last_outcome = 'failed'
+                                        THEN l.epoch
+                                        ELSE GREATEST(
+                                                 l.epoch + 1,
+                                                 public.sandbox_lifecycle_generation_floor(l.sandbox_id)
+                                             )
+                                    END AS epoch) bump
+                 ),
                  op_kind = EXCLUDED.op_kind,
                  op_owner = EXCLUDED.op_owner,
                  op_origin = EXCLUDED.op_origin,
@@ -322,7 +337,8 @@ pub async fn clear_hold(
 }
 
 /// Takes over the open operation, only while it's past its deadline and still
-/// at `expected`: bumps the epoch, keeps the kind and origin, drops the key
+/// at `expected`: bumps the epoch (past every execution generation, as
+/// [`acquire`] does), keeps the kind and origin, drops the key
 /// (the new epoch is the taker's, so no retry of the original operation may
 /// reuse it), and gives `owner` until `now() + deadline`. `None`: someone else moved first, or the
 /// operation hasn't expired.
@@ -335,7 +351,7 @@ pub async fn take_over(
 ) -> Result<Option<Epoch>, LeaseError> {
     let epoch: Option<i64> = sqlx::query_scalar(sql!(
         "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1,
+            SET epoch = GREATEST(epoch + 1, public.sandbox_lifecycle_generation_floor($1)),
                 op_owner = $3,
                 op_key = NULL,
                 op_deadline = now() + make_interval(secs => $4),

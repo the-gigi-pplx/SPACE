@@ -88,7 +88,8 @@
 //!
 //! ## Why the delete is safe without a lock
 //!
-//! Execution generations are per-sandbox monotonic (`MAX(generation) + 1`), so
+//! Execution generations are per-sandbox monotonic (at least
+//! `MAX(generation) + 1`), so
 //! a pod is *unadoptable* — no current or future restore can adopt it — when
 //! its generation is strictly below the active execution's, or the row has no
 //! active execution (a future restore claims a strictly-higher generation).

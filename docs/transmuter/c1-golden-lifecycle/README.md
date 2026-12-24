@@ -44,6 +44,7 @@ conditional write, can carry all of these at once, so that
 | Reconciler | `crates/l40_api/control/plane/src/golden_lifecycle/reconciler.rs` | A periodic task in the API: classifies every leased sandbox, logs the census, and takes over each expired operation to converge it, roll it back or quarantine it. |
 | Fencing token | `crates/l10_foundation/fencing/token` | A task-local `(sandbox, epoch)` token. An operation runs inside its scope, and the store writes and node RPCs below it read the token and carry it. Detached work re-enters the scope explicitly. |
 | Fence (schema) | `db/postgres/20261224040000_sandbox_lifecycle_fence.*.sql` | `sandbox_lifecycle_fence_holds(sandbox, epoch)`, which a fenced write adds to its `WHERE`, and `sandbox_lifecycle_fence_assert`, which raises `LF001` for writes with no row count to report through. Plus `op_key` and `op_key_epoch`, which let an engine retry reuse its epoch. |
+| One clock (schema) | `db/postgres/20261224230000_sandbox_lifecycle_generation_floor.*.sql` | `sandbox_lifecycle_generation_floor(sandbox)`, the floor a new or bumped epoch takes: one past every execution generation the sandbox has. It locks the lease row before it reads them. |
 | Worker floor | `crates/l40_api/sbx/mgr/server/src/service/lifecycle_epoch.rs`, `crates/l40_api/node/api/client/src/connected.rs` | The node API client puts the token on each lifecycle RPC. sandbox-manager keeps the highest epoch it has admitted per sandbox and refuses a lower one with `FAILED_PRECONDITION`. |
 | KinD scenarios | `space_smoke/golden_lifecycle.py`, `space_smoke/scenarios/local_golden_lifecycle_*.py` | Typed, manual-tier scenarios that flip the flag, read the lease table and replay lifecycle races on the stack. |
 
@@ -518,6 +519,66 @@ operation). Now each retry reopened at its operation's epoch: the
 controller logged 45 `reused: true` opens out of 48 attempts, and each
 sandbox's lease ended at epoch 2, one for each operation.
 
+### One clock: an execution's generation is its creating epoch
+
+Generations and lease epochs used to be two counters. Now they're one
+clock: under `enforce`, a new execution's generation is the lease epoch of
+the operation that created it. It's still monotonic, but with gaps.
+
+- The mint (`k8s_executions::claim::mint_generation`) runs inside the
+  operation's fencing token. It asserts the fence first (SQLSTATE `LF001`
+  when stale), then takes `GREATEST(epoch, MAX(generation) + 1)`. An
+  unfenced mint (`off`, `shadow`, create, the warm pool, an older release)
+  still takes `MAX + 1`. The direct substrate's
+  `route_provenance::advance_generations_at_least` does the same for
+  its shared route and execution counter.
+- A new or bumped epoch (`acquire`, `take_over`) jumps past every generation
+  the sandbox has in either substrate's table:
+  `GREATEST(epoch + 1, sandbox_lifecycle_generation_floor(id))`. The
+  floor function locks the lease row before it reads the generations, so a
+  mint still in flight under the old epoch commits first, and the jump
+  clears it too. A bump recomputes the floor under the conflict lock, which
+  covers a first acquire that lost the insert race.
+- So every operation's first execution is exactly its epoch. A second
+  execution in one epoch (an in-operation replacement, or a retry that
+  reuses its epoch) takes the next free generation, and the next operation
+  resyncs. Every generation an operation creates falls in
+  `[its epoch, the next epoch)`. That's why the existing fence doubles as the
+  stale generation and epoch check, and why there's no `created_epoch`
+  column.
+
+Nothing on main needs contiguous generations. Pod names (`-g<N>`), the
+orphaned restore pod GC, superseded receipts, the snapshot store, and the
+node's SQLite generation fields all compare by order or equality. The warm
+pool's generation 1 and the retired pool generation are unfenced creates,
+and the first acquire jumps past them.
+
+Mixed versions and rollback keep generations monotonic, since every
+minter takes at least `MAX + 1`. An old binary's mint or the previous
+release's acquire (no jump) can only make an epoch and its first generation
+drift apart until the next new acquire. Rolling back to `off` or to the base
+binary goes back to `MAX + 1` from wherever the clock stands. There's no
+backfill: an existing sandbox's first `enforce` acquire jumps to
+`MAX(generation) + 1`.
+
+| Test | What it shows |
+| --- | --- |
+| `an_executions_generation_is_the_epoch_that_created_it` | Generations 2, 3, 4, 6 for epochs 2 (two executions), 4 and 6. The lock-free hint agrees with the mint, and a direct sandbox at generation 7 opens at epoch 8. |
+| `generations_stay_monotonic_across_old_new_old_flips` | The previous release's acquire and the base mint, interleaved with the new ones, give generations 1 through 8 with no reuse. A sandbox with 9 generations and a lease at 4 opens at 10 and mints 10. |
+| `a_late_actors_mint_under_a_stale_epoch_is_refused` | After a takeover, the superseded actor's mint fails with `LF001` and leaves no row. The reconciler mints its own epoch. |
+| `a_takeover_jumps_past_a_mint_it_waited_out` | A takeover parked on a mint in flight takes the epoch past that mint's generation. |
+| `a_first_acquire_that_loses_the_insert_jumps_past_the_winners_mints` | A first acquire that loses the insert to an opener that then mints twice opens past both. |
+| `provenance_advances_to_the_lease_epoch_but_never_backwards` (direct store) | The direct counter takes the epoch, or one past itself when it's already ahead. |
+
+A Codex review found the takeover race (the inlined floor was read before
+the takeover waited on the mint's lock), and a second review found the
+first-acquire case. Both race tests wait until Postgres shows the racer
+blocked before they commit. `pplx-space-sandbox-store` and
+`pplx-space-direct-store` pass in full (312 tests), as do
+`pplx-space-substrate-direct` (159) and `pplx-space-control-plane` (1,265).
+Clippy with `-D warnings` and `cargo fmt --check` are clean on the touched
+crates.
+
 ## Simplification scorecard
 
 Measured at base `a229e69e8f` against the hardened head. The first stage 2 scorecard
@@ -536,14 +597,14 @@ The first scorecard counted 8 lock mechanisms and 5 tables with a looser definit
 
 | Category | Added | Removed | Net |
 | --- | ---: | ---: | ---: |
-| Prod (Rust, non-test files) | 3,089 | 64 | +3,025 |
-| Test (Rust, sibling `tests.rs` and `*_tests.rs`) | 2,601 | 8 | +2,593 |
-| Migration | 148 | 0 | +148 |
+| Prod (Rust, non-test files) | 3,148 | 81 | +3,067 |
+| Test (Rust, sibling `tests.rs` and `*_tests.rs`) | 3,032 | 8 | +3,024 |
+| Migration | 192 | 0 | +192 |
 | Build (`BUILD.bazel`, `Cargo.toml`, `Cargo.lock`) | 208 | 0 | +208 |
 | Smoke scenarios and harness (Python) | 622 | 0 | +622 |
 | Smoke tests (Python) | 138 | 0 | +138 |
-| Docs | 647 | 0 | +647 |
-| Total | 7,453 | 72 | +7,381 |
+| Docs | 712 | 0 | +712 |
+| Total | 8,052 | 89 | +7,963 |
 
 The first scorecard stood at +2,396 prod and +1,670 test. The hardening adds
 about 630 prod lines: the fencing-token crate, the fence on 20 store write
@@ -551,6 +612,9 @@ sites in 7 files, the node API interceptor, the worker floor and the
 same-wake join. The 64 removed prod lines are the call sites in
 `lifecycle_delegates.rs` that the gate wraps, plus the store statements
 whose `WHERE` gained the fence.
+The one clock adds 42 prod lines net (the mint, the acquire and takeover
+floors, and the direct counter's floor), 431 test lines and one
+44-line migration.
 
 ### Deletion projection
 
@@ -603,6 +667,7 @@ locks.
 10. In `enforce`, a superseded actor's in-operation lifecycle write never lands, and a write that passed the fence commits before a takeover. It's enforced by `sandbox_lifecycle_fence_holds` and `_assert` on the gated writes, and checked by `in_operation_writes_refuse_a_stale_epoch`, `a_passed_fence_holds_off_a_takeover_until_commit` and `enforce_refuses_a_late_actors_in_operation_write`.
 11. A worker never runs a lifecycle RPC from an epoch below one it already admitted for that sandbox, checked by `a_call_from_a_superseded_epoch_is_refused`.
 12. An engine retry reuses only the epoch its own operation opened, checked by `a_failed_operations_retry_reuses_its_epoch` and `a_retry_never_reuses_an_epoch_an_older_release_opened`.
+13. In `enforce`, an operation's first execution's generation is its epoch, and generations never go backwards across release and flag flips. It's checked by `an_executions_generation_is_the_epoch_that_created_it`, `generations_stay_monotonic_across_old_new_old_flips`, `a_takeover_jumps_past_a_mint_it_waited_out` and `a_first_acquire_that_loses_the_insert_jumps_past_the_winners_mints`.
 
 ## Limitations
 

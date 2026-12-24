@@ -293,6 +293,43 @@ async fn provenance_initializes_once_and_advances_past_both_generations() -> Tes
     Ok(())
 }
 
+/// One clock (the golden-lifecycle prototype): a reservation under a lease
+/// epoch takes that epoch, and one an earlier reservation is already past
+/// still takes one past the higher generation, never the epoch.
+#[tokio::test(flavor = "current_thread")]
+async fn provenance_advances_to_the_lease_epoch_but_never_backwards() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = sandbox(pool).await?;
+    assert!(route_provenance::initialize(pool, sandbox_id).await?);
+
+    let at_epoch = |route, execution| ReservedGenerations {
+        last_route_generation: route,
+        last_execution_generation: execution,
+    };
+    assert_eq!(
+        route_provenance::advance_generations_at_least(pool, sandbox_id, Some(6)).await?,
+        Some(at_epoch(6, 6)),
+        "a gap from 1 to the epoch"
+    );
+    assert_eq!(
+        route_provenance::advance_generations_at_least(pool, sandbox_id, Some(6)).await?,
+        Some(at_epoch(7, 7)),
+        "a second reservation in the same epoch takes the next generation"
+    );
+    assert_eq!(
+        route_provenance::advance_generations_at_least(pool, sandbox_id, Some(3)).await?,
+        Some(at_epoch(8, 8)),
+        "an epoch below the generations doesn't move them back"
+    );
+    assert_eq!(
+        route_provenance::advance_generations(pool, sandbox_id).await?,
+        Some(at_epoch(9, 9)),
+        "an unfenced reservation is one past"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn provenance_retains_only_higher_generations() -> TestDbResult<()> {
     let db = pg_test_db().await?;

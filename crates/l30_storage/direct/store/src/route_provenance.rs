@@ -161,21 +161,41 @@ pub async fn advance_generations(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<ReservedGenerations>, DbError> {
+    advance_generations_at_least(executor, sandbox_id, None).await
+}
+
+/// [`advance_generations`], but to at least `at_least` when it's given: the
+/// golden-lifecycle lease epoch the activation runs under
+/// (`docs/transmuter/c1-golden-lifecycle`), so the generation it reserves is
+/// that epoch unless an earlier reservation is already past it. Both columns
+/// still only move forward.
+pub async fn advance_generations_at_least(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    at_least: Option<i64>,
+) -> Result<Option<ReservedGenerations>, DbError> {
     Ok(sqlx::query_as::<_, ReservedGenerations>(sql!(
         "UPDATE sandbox_direct_route_provenance
          SET last_route_generation = GREATEST(
-                 sandbox_direct_route_provenance.last_route_generation,
-                 sandbox_direct_route_provenance.last_execution_generation
-             ) + 1,
+                 GREATEST(
+                     sandbox_direct_route_provenance.last_route_generation,
+                     sandbox_direct_route_provenance.last_execution_generation
+                 ) + 1,
+                 COALESCE($2::BIGINT, 0)
+             ),
              last_execution_generation = GREATEST(
-                 sandbox_direct_route_provenance.last_route_generation,
-                 sandbox_direct_route_provenance.last_execution_generation
-             ) + 1,
+                 GREATEST(
+                     sandbox_direct_route_provenance.last_route_generation,
+                     sandbox_direct_route_provenance.last_execution_generation
+                 ) + 1,
+                 COALESCE($2::BIGINT, 0)
+             ),
              updated_at = NOW()
          WHERE sandbox_id = $1
          RETURNING last_route_generation, last_execution_generation"
     ))
     .bind(sandbox_id.as_uuid())
+    .bind(at_least)
     .fetch_optional(executor.into_sqlx())
     .await?)
 }

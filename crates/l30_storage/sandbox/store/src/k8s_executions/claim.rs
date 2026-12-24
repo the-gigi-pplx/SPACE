@@ -48,6 +48,13 @@ pub async fn retire_pool_reserved_generation(
 /// Mint the generation of `sandbox_id`'s next execution: one past the
 /// highest it has recorded, `1` for none.
 ///
+/// Under a golden-lifecycle fencing token for the sandbox (the prototype in
+/// `enforce`, `docs/transmuter/c1-golden-lifecycle`), the generation is the
+/// lease epoch that creates it, `GREATEST(epoch, MAX + 1)`, so it never goes
+/// below a generation an unfenced or older minter took. A token the lease has
+/// moved past is refused first, with
+/// [`crate::lifecycle_lease::FENCE_REFUSED_SQLSTATE`], and nothing is minted.
+///
 /// Correct only under the caller's `FOR UPDATE` lock on the sandbox's
 /// `sandboxes` row, with [`insert_creating_claim`] run next in the same
 /// transaction: the lock keeps a second claim from minting until this one
@@ -59,12 +66,17 @@ pub async fn mint_generation<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<i
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
+    if epoch.is_some() {
+        crate::lifecycle_lease::assert_fence(&mut *conn, sandbox_id).await?;
+    }
     Ok(sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT COALESCE(MAX(generation), 0) + 1
+        "SELECT GREATEST(COALESCE(MAX(generation), 0) + 1, COALESCE($2::BIGINT, 0))
              FROM sandbox_k8s_executions
              WHERE sandbox_id = $1"
     ))
     .bind(sandbox_id)
+    .bind(epoch)
     .fetch_one(conn.into_sqlx())
     .await?)
 }
