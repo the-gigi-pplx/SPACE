@@ -270,31 +270,49 @@ pub async fn compare_and_set_document(
 }
 
 /// Delete the documents of `sandbox_ids` that this code can read, for a
-/// follower pruning documents whose sandbox row is gone. A newer schema is
-/// held. Returns how many it deleted.
+/// follower pruning documents whose sandbox row is gone. Returns how many it
+/// deleted.
+///
+/// A document is deleted only when it decodes as the reader decodes it, and
+/// only at the version that was decoded. Anything else (a newer schema, a
+/// missing or non-numeric one, a schema-1 document with a field this code
+/// can't parse) is held: a newer follower may still need it during a
+/// mixed-version rollout. A document rewritten after the read is held too,
+/// and the next prune decodes it again.
 ///
 /// # Errors
 ///
 /// The database's error.
 pub async fn delete_documents(
-    executor: impl Executor<'_>,
+    db: &Db,
     sandbox_ids: &[SandboxId],
 ) -> Result<u64, DocumentStoreError> {
     let ids: Vec<Uuid> = sandbox_ids.iter().map(|id| id.as_uuid()).collect();
-    // Only the schema this code reads is deleted. Anything else (a newer
-    // schema, a missing or non-numeric one, `1.0`) is held, as the reader
-    // holds it: a newer follower may still need it during a mixed-version
-    // rollout. The reader decodes the text Postgres prints, so the
-    // predicate compares that text, not JSONB numeric equality (`1.0 = 1`).
-    Ok(sqlx::query(sql!(
-        "DELETE FROM sandbox_documents
-         WHERE sandbox_id = ANY($1)
-           AND jsonb_typeof(doc -> 'schema') = 'number'
-           AND doc ->> 'schema' = $2"
+    let rows: Vec<(Uuid, i64, String)> = sqlx::query_as(sql!(
+        "SELECT sandbox_id, version, doc::text
+           FROM sandbox_documents
+          WHERE sandbox_id = ANY($1)"
     ))
     .bind(ids)
-    .bind(SandboxDocument::SCHEMA.to_string())
-    .execute(executor.into_sqlx())
+    .fetch_all(db.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    let (ids, versions): (Vec<Uuid>, Vec<i64>) = rows
+        .into_iter()
+        .filter(|(_, version, doc)| decode(*version, doc).is_ok())
+        .map(|(id, version, _)| (id, version))
+        .unzip();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    Ok(sqlx::query(sql!(
+        "DELETE FROM sandbox_documents d
+          USING unnest($1::uuid[], $2::bigint[]) AS t(sandbox_id, version)
+          WHERE d.sandbox_id = t.sandbox_id AND d.version = t.version"
+    ))
+    .bind(ids)
+    .bind(versions)
+    .execute(db.into_sqlx())
     .await
     .map_err(DbError::from)?
     .rows_affected())

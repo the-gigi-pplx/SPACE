@@ -307,6 +307,9 @@ async fn a_newer_schema_is_held_not_guessed_at() -> TestResult {
         r#"{"schema": null}"#,
         r#"{"schema": "1"}"#,
         r#"{"lifecycle": "deleted"}"#,
+        // Schema 1, but not a document this code can read.
+        r#"{"schema": 1}"#,
+        r#"{"schema": 1, "n": 1e400}"#,
     ] {
         let other = SandboxId::new();
         sqlx::query(sql!(

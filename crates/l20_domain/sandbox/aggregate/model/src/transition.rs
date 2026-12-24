@@ -100,6 +100,9 @@ pub enum Refusal {
     },
     #[error("document schema {schema} is newer than this code's")]
     UnknownSchema { schema: u32 },
+    /// The begin's deadline lies past the last instant a document can hold.
+    #[error("a deadline {deadline:?} from now can't be represented")]
+    DeadlineOutOfRange { deadline: Duration },
 }
 
 impl SandboxDocument {
@@ -224,6 +227,11 @@ fn begin(
             lifecycle: doc.lifecycle,
         });
     }
+    let deadline = deadline.unwrap_or_else(|| kind.default_deadline());
+    let due = time::Duration::try_from(deadline)
+        .ok()
+        .and_then(|d| now.checked_add(d))
+        .ok_or(Refusal::DeadlineOutOfRange { deadline })?;
     Ok(write(SandboxDocument {
         desired: kind.desired(),
         lifecycle: StoredLifecycle::Live(kind.transient()),
@@ -232,9 +240,7 @@ fn begin(
             epoch,
             actor,
             opened_at: now,
-            deadline: to_document_precision(
-                now + deadline.unwrap_or_else(|| kind.default_deadline()),
-            ),
+            deadline: to_document_precision(due),
         }),
         lifecycle_changed_at: now,
         ..doc.clone()

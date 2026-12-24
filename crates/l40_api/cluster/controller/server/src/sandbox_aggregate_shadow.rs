@@ -411,6 +411,11 @@ pub(crate) async fn mirror(
                         .await?
                         .is_empty()
                     {
+                        // Leadership can end during the read; the next
+                        // leader prunes what this one leaves.
+                        if stopped(cancel, report) {
+                            return Ok(());
+                        }
                         delete_documents(store.db(), &[row.id]).await?;
                         report.vanished += 1;
                         return Ok(());

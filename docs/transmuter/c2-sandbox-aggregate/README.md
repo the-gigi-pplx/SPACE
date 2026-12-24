@@ -138,9 +138,9 @@ on the cluster controller (and optionally
 
 ### Stage 1: code and tests
 
-70 tests, all passing:
+71 tests, all passing:
 
-- Domain model, 43: transition rules per command; exhaustive exploration of
+- Domain model, 44: transition rules per command; exhaustive exploration of
   every document reachable from a create within 8 writes, checking that an
   operation is open exactly while the lifecycle is transient, that only the
   open epoch completes or fails, and that observations converge to what they
@@ -154,12 +154,14 @@ on the cluster controller (and optionally
   missed, not illegal; observations refused by `drive`; an earlier stamp on
   an unchanged transient lifecycle treated as re-entry; an operation fenced
   by a raw rewrite of its document; every move into `quarantined` labeled
-  a repair, since no operation produces it.
+  a repair, since no operation produces it; a deadline past what a
+  timestamp can hold refused rather than panicking.
 - Postgres store, 9: round trip and create-once, stale writer rejected with
   the current version, 12 concurrent compare-and-sets with exactly one
   commit, 8 concurrent actors with exactly one winner, a superseded operation
   that can't complete, a newer schema (or a missing or non-numeric one)
-  (`1.0` included) held rather than overwritten or pruned, id paging plus
+  (`1.0` included), or a schema-1 document the reader can't decode, held
+  rather than overwritten or pruned, id paging plus
   delete for pruning, a rewrite that keeps a top-level field a newer writer
   added, and JSON the reader can't parse failing only its own row.
 - Sandbox store read verb, 2: paging in id order bounded by the high-water
@@ -181,7 +183,7 @@ on the cluster controller (and optionally
 The workspace's `cargo fmt`, `cargo clippy -D warnings` and archcheck pass on
 the changed packages.
 
-Nine `codex review` passes against the base shaped the follower:
+Ten `codex review` passes against the base shaped the follower:
 
 - The first pass found two P1 and five P2 issues: stale observations from a
   concurrent follower could regress a document; a node-only observation
@@ -243,6 +245,19 @@ Nine `codex review` passes against the base shaped the follower:
   cancellation, a created document whose row is gone after the insert is
   removed, `vanished` counts every exit, and the example runs against a
   scratch database.
+- The tenth pass found two P2 issues and one P3: the delete after a create
+  whose row vanished didn't recheck leadership; pruning matched the schema
+  number only, so a schema-1 document the reader can't decode could be
+  deleted; and a `Duration::MAX` deadline panicked in the timestamp
+  addition. The delete now rechecks cancellation, pruning decodes each
+  candidate as the reader does and deletes only at the version it decoded,
+  and an unrepresentable deadline is a `DeadlineOutOfRange` refusal.
+
+Each pass found fewer and narrower issues, all in the shadow follower's
+edge cases (leadership handoff, mixed-version rollouts, unreadable rows)
+rather than in the model's transition rules. The review stops at the tenth
+pass with its findings fixed; a later pass may still find edge cases of
+the same kind.
 
 ### Stage 2: on the KinD stack
 

@@ -435,6 +435,28 @@ fn a_custom_deadline_is_stored_at_document_precision() {
 }
 
 #[test]
+fn a_deadline_past_the_representable_range_is_refused() {
+    let stopped = Versioned {
+        version: DocumentVersion::FIRST,
+        document: SandboxDocument::observed(live(L::Stopped), None, t0()),
+    };
+    for deadline in [
+        Duration::MAX,
+        Duration::from_secs(u64::from(u32::MAX) * 1_000),
+    ] {
+        let begin = Command::Begin {
+            kind: OperationKind::Start,
+            actor: Actor::User,
+            deadline: Some(deadline),
+        };
+        assert_eq!(
+            apply(&stopped, &begin, t0()).unwrap_err(),
+            Refusal::DeadlineOutOfRange { deadline }
+        );
+    }
+}
+
+#[test]
 fn reentering_a_transient_lifecycle_opens_a_new_operation() {
     // Checkpointing, then started and checkpointing again between two
     // observations: the second checkpoint gets its own opening time and
