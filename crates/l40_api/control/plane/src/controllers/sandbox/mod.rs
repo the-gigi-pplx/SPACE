@@ -506,6 +506,9 @@ pub struct SandboxController {
     /// [`list_page::MAX_SANDBOX_LIST_PAGE_BYTES`]. Tests shrink it to page
     /// KiB rows, as the walk only compares running sizes against it.
     pub(crate) list_page_max_bytes: i64,
+    /// The golden-lifecycle prototype's lease gate, off unless
+    /// `SPACE_GOLDEN_LIFECYCLE` turns it on.
+    golden_lifecycle: crate::golden_lifecycle::Gate,
 }
 
 impl SandboxController {
@@ -551,7 +554,18 @@ impl SandboxController {
             twin_worker_reader,
             route_ed25519_authority: None,
             list_page_max_bytes: list_page::MAX_SANDBOX_LIST_PAGE_BYTES,
+            golden_lifecycle: crate::golden_lifecycle::Gate::from_env(),
         }
+    }
+
+    pub fn with_golden_lifecycle(mut self, gate: crate::golden_lifecycle::Gate) -> Self {
+        self.golden_lifecycle = gate;
+        self
+    }
+
+    /// The golden-lifecycle lease gate.
+    pub fn golden_lifecycle(&self) -> &crate::golden_lifecycle::Gate {
+        &self.golden_lifecycle
     }
 
     #[cfg(test)]

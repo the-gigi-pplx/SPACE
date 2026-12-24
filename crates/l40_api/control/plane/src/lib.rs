@@ -19,6 +19,7 @@ pub mod e2b;
 pub mod egress_profiles;
 pub use pplx_space_federated_identity_resolver as federated_identity;
 pub mod fork_operation_executor;
+pub mod golden_lifecycle;
 use pplx_space_public_operation_engine::fork_operation_store;
 pub use pplx_space_public_operation_engine::fork_operations;
 pub mod ingress_activation;

@@ -1,0 +1,459 @@
+//! `sandbox_lifecycle_leases`: the golden-lifecycle prototype's one lease per
+//! sandbox (`docs/transmuter/c1-golden-lifecycle`).
+//!
+//! Every verb that changes the lease is one conditional statement:
+//!
+//! - [`acquire`] opens an operation and bumps the epoch, only while none is
+//!   open and no hold is set;
+//! - [`close`] and [`quarantine`] end it, only under its current epoch;
+//! - [`take_over`] supersedes an operation past its deadline, only from the
+//!   epoch the caller read, and bumps the epoch again;
+//! - [`write_lifecycle_fenced`] changes `sandboxes.lifecycle` only while the
+//!   caller's epoch is current, holding the lease row for share so a takeover
+//!   can't commit between the check and the write.
+//!
+//! A `false` or `None` from a fenced verb means the caller's epoch is stale:
+//! another actor owns the operation now, and the caller must stop.
+//!
+//! Deadlines are on the database clock (`now()`), the same clock the takeover
+//! compares against, so actors on different hosts agree on expiry.
+
+use std::time::Duration;
+
+use pplx_space_golden_lifecycle::classify::{Facts, ObservedFact, StoredFact};
+use pplx_space_golden_lifecycle::graph::OperationKind;
+use pplx_space_golden_lifecycle::lease::{Epoch, LeaseView, OpenOperation, Outcome};
+use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sql_locator::sql;
+use sqlx::FromRow;
+use time::OffsetDateTime;
+
+/// A lease verb failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LeaseError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// A stored value no type in this prototype parses: a newer release
+    /// wrote it, or the row was edited by hand.
+    #[error("sandbox {sandbox_id}: unreadable lease column {column}: {value:?}")]
+    Unreadable {
+        sandbox_id: SandboxId,
+        column: &'static str,
+        value: String,
+    },
+}
+
+impl From<sqlx::Error> for LeaseError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Db(error.into())
+    }
+}
+
+/// What [`acquire`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Acquired {
+    /// The operation is open under `epoch`; `origin` is the lifecycle it
+    /// opened from.
+    Opened {
+        epoch: Epoch,
+        origin: SandboxLifecycle,
+    },
+    /// Another operation is open.
+    Busy { kind: OperationKind, epoch: Epoch },
+    /// An operator hold blocks every operation.
+    Held { reason: String },
+    /// No live sandbox has the ID.
+    NotFound,
+    /// The write lost a race whose winner already closed its operation; the
+    /// caller may retry.
+    Contended,
+}
+
+#[derive(Debug, FromRow)]
+struct LeaseRow {
+    epoch: i64,
+    op_kind: Option<String>,
+    op_owner: Option<String>,
+    op_origin: Option<String>,
+    op_opened_at: Option<OffsetDateTime>,
+    op_deadline: Option<OffsetDateTime>,
+    hold_reason: Option<String>,
+}
+
+fn unreadable(sandbox_id: SandboxId, column: &'static str, value: &str) -> LeaseError {
+    LeaseError::Unreadable {
+        sandbox_id,
+        column,
+        value: value.to_owned(),
+    }
+}
+
+impl LeaseRow {
+    fn into_view(self, sandbox_id: SandboxId) -> Result<LeaseView, LeaseError> {
+        let open = match (
+            self.op_kind,
+            self.op_owner,
+            self.op_origin,
+            self.op_opened_at,
+            self.op_deadline,
+        ) {
+            (Some(kind), Some(owner), Some(origin), Some(opened_at), Some(deadline)) => {
+                Some(OpenOperation {
+                    kind: kind
+                        .parse()
+                        .map_err(|_| unreadable(sandbox_id, "op_kind", &kind))?,
+                    epoch: Epoch::new(self.epoch),
+                    owner,
+                    origin: origin
+                        .parse()
+                        .map_err(|_| unreadable(sandbox_id, "op_origin", &origin))?,
+                    opened_at,
+                    deadline,
+                })
+            }
+            // The table's check keeps the columns all set or all NULL.
+            _ => None,
+        };
+        Ok(LeaseView {
+            epoch: Epoch::new(self.epoch),
+            open,
+            hold: self.hold_reason,
+        })
+    }
+}
+
+fn secs(duration: Duration) -> f64 {
+    duration.as_secs_f64()
+}
+
+/// Opens `kind` on the sandbox: one upsert that creates the lease at epoch 1
+/// or bumps it, only while no operation is open and no hold is set, and
+/// records the stored lifecycle as the origin and `now() + deadline`.
+///
+/// The decision is that one statement. When it matches nothing, a second read
+/// says why; it can trail the decision, so a winner that closed in between
+/// reads as [`Acquired::Contended`].
+pub async fn acquire(
+    executor: impl Executor<'_> + Copy,
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+    owner: &str,
+    deadline: Duration,
+) -> Result<Acquired, LeaseError> {
+    let opened: Option<(i64, String)> = sqlx::query_as(sql!(
+        "INSERT INTO sandbox_lifecycle_leases AS l (
+             sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
+             updated_at
+         )
+         SELECT s.id, 1, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4), now()
+           FROM sandboxes s
+          WHERE s.id = $1
+            AND s.lifecycle <> 'deleted'
+         ON CONFLICT (sandbox_id) DO UPDATE
+             SET epoch = l.epoch + 1,
+                 op_kind = EXCLUDED.op_kind,
+                 op_owner = EXCLUDED.op_owner,
+                 op_origin = EXCLUDED.op_origin,
+                 op_opened_at = EXCLUDED.op_opened_at,
+                 op_deadline = EXCLUDED.op_deadline,
+                 updated_at = now()
+           WHERE l.op_kind IS NULL
+             AND l.hold_reason IS NULL
+         RETURNING epoch, op_origin"
+    ))
+    .bind(sandbox_id)
+    .bind(kind.as_str())
+    .bind(owner)
+    .bind(secs(deadline))
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    if let Some((epoch, origin)) = opened {
+        let origin = origin
+            .parse()
+            .map_err(|_| unreadable(sandbox_id, "op_origin", &origin))?;
+        return Ok(Acquired::Opened {
+            epoch: Epoch::new(epoch),
+            origin,
+        });
+    }
+    let Some(lease) = read(executor, sandbox_id).await? else {
+        return Ok(Acquired::NotFound);
+    };
+    Ok(match (lease.hold, lease.open) {
+        (Some(reason), _) => Acquired::Held { reason },
+        (None, Some(open)) => Acquired::Busy {
+            kind: open.kind,
+            epoch: open.epoch,
+        },
+        (None, None) => Acquired::Contended,
+    })
+}
+
+/// Closes the open operation with `outcome`, only under `epoch`. `false`:
+/// the epoch is stale (or nothing is open), and nothing changed.
+pub async fn close(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    outcome: Outcome,
+) -> Result<bool, LeaseError> {
+    let closed = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = $3, last_outcome_at = now(), updated_at = now()
+          WHERE sandbox_id = $1
+            AND epoch = $2
+            AND op_kind IS NOT NULL"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
+    .bind(outcome.as_str())
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(closed.rows_affected() == 1)
+}
+
+/// Closes the open operation as quarantined and sets a hold, only under
+/// `epoch`. `false`: the epoch is stale.
+pub async fn quarantine(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    reason: &str,
+) -> Result<bool, LeaseError> {
+    let held = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = 'quarantined', last_outcome_at = now(),
+                hold_reason = $3, updated_at = now()
+          WHERE sandbox_id = $1
+            AND epoch = $2
+            AND op_kind IS NOT NULL"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
+    .bind(reason)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(held.rows_affected() == 1)
+}
+
+/// Clears an operator hold. `false`: there was none.
+pub async fn clear_hold(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<bool, LeaseError> {
+    let cleared = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET hold_reason = NULL, updated_at = now()
+          WHERE sandbox_id = $1
+            AND hold_reason IS NOT NULL"
+    ))
+    .bind(sandbox_id)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(cleared.rows_affected() == 1)
+}
+
+/// Takes over the open operation, only while it's past its deadline and still
+/// at `expected`: bumps the epoch, keeps the kind and origin, and gives
+/// `owner` until `now() + deadline`. `None`: someone else moved first, or the
+/// operation hasn't expired.
+pub async fn take_over(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    expected: Epoch,
+    owner: &str,
+    deadline: Duration,
+) -> Result<Option<Epoch>, LeaseError> {
+    let epoch: Option<i64> = sqlx::query_scalar(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1,
+                op_owner = $3,
+                op_deadline = now() + make_interval(secs => $4),
+                updated_at = now()
+          WHERE sandbox_id = $1
+            AND epoch = $2
+            AND op_kind IS NOT NULL
+            AND op_deadline < now()
+         RETURNING epoch"
+    ))
+    .bind(sandbox_id)
+    .bind(expected.get())
+    .bind(owner)
+    .bind(secs(deadline))
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(epoch.map(Epoch::new))
+}
+
+/// Moves `sandboxes.lifecycle` from `from` to `to`, only while `epoch` holds
+/// the open operation. The lease row is read `FOR SHARE`, so a concurrent
+/// takeover waits for this write to commit, and a takeover that committed
+/// first makes the fence match nothing. `false`: stale epoch or the row moved.
+pub async fn write_lifecycle_fenced(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    from: SandboxLifecycle,
+    to: SandboxLifecycle,
+) -> Result<bool, LeaseError> {
+    let written = sqlx::query(sql!(
+        "WITH fence AS (
+             SELECT sandbox_id
+               FROM sandbox_lifecycle_leases
+              WHERE sandbox_id = $1
+                AND epoch = $2
+                AND op_kind IS NOT NULL
+                FOR SHARE
+         )
+         UPDATE sandboxes s
+            SET lifecycle = $4
+           FROM fence
+          WHERE s.id = fence.sandbox_id
+            AND s.lifecycle = $3"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
+    .bind(from)
+    .bind(to)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(written.rows_affected() == 1)
+}
+
+/// The sandbox's lease, `None` before its first operation.
+pub async fn read(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<LeaseView>, LeaseError> {
+    let row: Option<LeaseRow> = sqlx::query_as(sql!(
+        "SELECT epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline, hold_reason
+           FROM sandbox_lifecycle_leases
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    row.map(|row| row.into_view(sandbox_id)).transpose()
+}
+
+#[derive(Debug, FromRow)]
+struct FactsRow {
+    id: SandboxId,
+    lifecycle: String,
+    lifecycle_changed_at: OffsetDateTime,
+    observed_status: Option<String>,
+    epoch: Option<i64>,
+    op_kind: Option<String>,
+    op_owner: Option<String>,
+    op_origin: Option<String>,
+    op_opened_at: Option<OffsetDateTime>,
+    op_deadline: Option<OffsetDateTime>,
+    hold_reason: Option<String>,
+}
+
+impl FactsRow {
+    fn into_facts(self) -> Result<(SandboxId, Facts), LeaseError> {
+        let stored = if self.lifecycle == "deleted" {
+            StoredFact::Tombstone
+        } else {
+            match self.lifecycle.parse() {
+                Ok(lifecycle) => StoredFact::Live(lifecycle),
+                Err(_) => StoredFact::Unknown(self.lifecycle),
+            }
+        };
+        let lease = match self.epoch {
+            None => None,
+            Some(epoch) => Some(
+                LeaseRow {
+                    epoch,
+                    op_kind: self.op_kind,
+                    op_owner: self.op_owner,
+                    op_origin: self.op_origin,
+                    op_opened_at: self.op_opened_at,
+                    op_deadline: self.op_deadline,
+                    hold_reason: self.hold_reason,
+                }
+                .into_view(self.id)?,
+            ),
+        };
+        Ok((
+            self.id,
+            Facts {
+                stored,
+                lifecycle_changed_at: self.lifecycle_changed_at,
+                observed: ObservedFact::parse(self.observed_status.as_deref()),
+                lease,
+            },
+        ))
+    }
+}
+
+/// The classifier's facts for up to `limit` sandboxes, most recently changed
+/// first, with the database's `now()` to classify them at. The prototype's
+/// census reads a bounded page; a fleet-wide census would page by ID.
+pub async fn census(
+    executor: impl Executor<'_> + Copy,
+    limit: i64,
+) -> Result<(OffsetDateTime, Vec<(SandboxId, Facts)>), LeaseError> {
+    let rows: Vec<FactsRow> = sqlx::query_as(sql!(
+        "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
+                l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
+                l.hold_reason
+           FROM sandboxes s
+           LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
+           LEFT JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
+          ORDER BY s.lifecycle_changed_at DESC, s.id
+          LIMIT $1"
+    ))
+    .bind(limit)
+    .fetch_all(executor.into_sqlx())
+    .await?;
+    let now = db_now(executor).await?;
+    let facts = rows
+        .into_iter()
+        .map(FactsRow::into_facts)
+        .collect::<Result<_, _>>()?;
+    Ok((now, facts))
+}
+
+/// The facts of up to `limit` sandboxes whose open operation is past its
+/// deadline, oldest deadline first, with the database's `now()`.
+pub async fn expired(
+    executor: impl Executor<'_> + Copy,
+    limit: i64,
+) -> Result<(OffsetDateTime, Vec<(SandboxId, Facts)>), LeaseError> {
+    let rows: Vec<FactsRow> = sqlx::query_as(sql!(
+        "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
+                l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
+                l.hold_reason
+           FROM sandbox_lifecycle_leases l
+           JOIN sandboxes s ON s.id = l.sandbox_id
+           LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
+          WHERE l.op_deadline < now()
+          ORDER BY l.op_deadline, l.sandbox_id
+          LIMIT $1"
+    ))
+    .bind(limit)
+    .fetch_all(executor.into_sqlx())
+    .await?;
+    let now = db_now(executor).await?;
+    let facts = rows
+        .into_iter()
+        .map(FactsRow::into_facts)
+        .collect::<Result<_, _>>()?;
+    Ok((now, facts))
+}
+
+async fn db_now(executor: impl Executor<'_>) -> Result<OffsetDateTime, LeaseError> {
+    Ok(sqlx::query_scalar(sql!("SELECT now()"))
+        .fetch_one(executor.into_sqlx())
+        .await?)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,360 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_golden_lifecycle::graph::OperationKind;
+use pplx_space_golden_lifecycle::lease::Epoch;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_lifecycle::action::SandboxAction;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
+use pplx_space_sandbox_store::lifecycle_lease::{self as lease, Acquired};
+use pplx_space_sql_locator::sql;
+use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
+
+use super::reconciler::tick;
+use super::{Config, ConfigError, Gate, MODE_ENV, Mode, OP_DEADLINE_ENV, operation_for};
+use crate::controllers::ControllerError;
+
+fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+    move |name| {
+        pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| (*value).to_owned())
+    }
+}
+
+#[test]
+fn the_prototype_is_off_unless_the_environment_turns_it_on() {
+    assert_eq!(Config::from_lookup(env(&[])), Ok(Config::default()));
+    assert_eq!(Config::default().mode, Mode::Off);
+    let shadow =
+        Config::from_lookup(env(&[(MODE_ENV, "shadow"), (OP_DEADLINE_ENV, "7")])).expect("valid");
+    assert_eq!(shadow.mode, Mode::Shadow);
+    assert_eq!(shadow.op_deadline, Duration::from_secs(7));
+    assert_eq!(
+        Config::from_lookup(env(&[(MODE_ENV, "enforce")])).map(|c| c.mode),
+        Ok(Mode::Enforce)
+    );
+    assert_eq!(
+        Config::from_lookup(env(&[(MODE_ENV, "on")])),
+        Err(ConfigError::Mode("on".into()))
+    );
+    assert_eq!(
+        Config::from_lookup(env(&[(MODE_ENV, "shadow"), (OP_DEADLINE_ENV, "0")])),
+        Err(ConfigError::Seconds(OP_DEADLINE_ENV, "0".into()))
+    );
+}
+
+#[test]
+fn every_lifecycle_action_maps_to_one_operation() {
+    use SandboxAction as A;
+    assert_eq!(
+        operation_for(A::Suspend, None),
+        Some(OperationKind::Suspend)
+    );
+    assert_eq!(
+        operation_for(A::Restore, None),
+        Some(OperationKind::Restore)
+    );
+    assert_eq!(operation_for(A::Resume, None), Some(OperationKind::Resume));
+    assert_eq!(operation_for(A::Pause, None), Some(OperationKind::Pause));
+    assert_eq!(operation_for(A::Stop, None), Some(OperationKind::Stop));
+    assert_eq!(operation_for(A::Kill, None), Some(OperationKind::Stop));
+    assert_eq!(
+        operation_for(A::Wake, Some(L::Suspended)),
+        Some(OperationKind::Restore)
+    );
+    assert_eq!(
+        operation_for(A::Wake, Some(L::Paused)),
+        Some(OperationKind::Resume)
+    );
+    assert_eq!(
+        operation_for(A::Start, Some(L::Stopped)),
+        Some(OperationKind::Start)
+    );
+    assert_eq!(
+        operation_for(A::Wake, Some(L::Started)),
+        None,
+        "nothing to open"
+    );
+    for action in [A::Stats, A::OpenPort, A::Checkpoint, A::Update, A::Spaced] {
+        assert_eq!(operation_for(action, Some(L::Started)), None, "{action:?}");
+    }
+}
+
+async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    sqlx::query(sql!(
+        "INSERT INTO sandboxes (
+             id, user_id, org_id, managed_by, lifecycle, placement, network_policy_generation
+         )
+         VALUES ($1, $2, $3, 'space', $4, 'on_node', 1)"
+    ))
+    .bind(id)
+    .bind(SEED_USER_ID)
+    .bind(SEED_ORG_ID)
+    .bind(lifecycle)
+    .execute(pool)
+    .await?;
+    Ok(id)
+}
+
+async fn observe(pool: &PgPool, id: SandboxId, status: &str) -> TestResult<()> {
+    let node = pplx_space_accounts::NodeId::new();
+    pplx_space_db_test_fixtures::insert_ready_worker_node(pool, node).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status) VALUES ($1, $2, $3)"
+    ))
+    .bind(id)
+    .bind(node)
+    .bind(status)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn lease_row(
+    pool: &PgPool,
+    id: SandboxId,
+) -> TestResult<(i64, Option<String>, Option<String>)> {
+    Ok(sqlx::query_as(
+        sql!("SELECT epoch, last_outcome, hold_reason FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"),
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
+}
+
+fn gate(mode: Mode, op_deadline: Duration) -> Gate {
+    Gate::new(Config {
+        mode,
+        op_deadline,
+        ..Config::default()
+    })
+}
+
+/// An operation that stays in flight until `release` fires.
+async fn held_open(
+    ran: Arc<AtomicBool>,
+    release: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), ControllerError> {
+    ran.store(true, Ordering::SeqCst);
+    let _ = release.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn off_mode_never_touches_the_lease() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "started").await?;
+    let gate = gate(Mode::Off, Duration::from_secs(60));
+    gate.guard(&db, id, Some(OperationKind::Suspend), async { Ok(()) })
+        .await?;
+    assert_eq!(lease::read(&db, id).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn enforce_refuses_a_concurrent_operation_before_it_runs() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "started").await?;
+    let gate = gate(Mode::Enforce, Duration::from_secs(60));
+
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let first_ran = Arc::new(AtomicBool::new(false));
+    let first = {
+        let (gate, db, ran) = (gate.clone(), db.clone(), first_ran.clone());
+        tokio::spawn(async move {
+            gate.guard(&db, id, Some(OperationKind::Suspend), held_open(ran, hold))
+                .await
+        })
+    };
+    while !first_ran.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let second_ran = Arc::new(AtomicBool::new(false));
+    let ran = second_ran.clone();
+    let refused = gate
+        .guard(&db, id, Some(OperationKind::Stop), async move {
+            ran.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    let error = refused.expect_err("a second operation is refused");
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert!(
+        !second_ran.load(Ordering::SeqCst),
+        "the refused operation never ran"
+    );
+
+    let _ = release.send(());
+    first.await??;
+    assert_eq!(
+        lease_row(&test_db.pool, id).await?,
+        (1, Some("completed".into()), None)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shadow_logs_a_refusal_and_runs_the_operation_anyway() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "started").await?;
+    assert!(matches!(
+        lease::acquire(
+            &db,
+            id,
+            OperationKind::Suspend,
+            "other",
+            Duration::from_secs(60)
+        )
+        .await?,
+        Acquired::Opened { .. }
+    ));
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    gate(Mode::Shadow, Duration::from_secs(60))
+        .guard(&db, id, Some(OperationKind::Stop), async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await?;
+    assert!(ran.load(Ordering::SeqCst));
+    Ok(())
+}
+
+/// The stale-writer case end to end: the API's suspend outlives its
+/// deadline, the reconciler takes it over and rolls it back, and the API's
+/// late completion carries the superseded epoch and is rejected.
+#[tokio::test]
+async fn the_reconciler_fences_a_late_api_completion() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    observe(pool, id, "started").await?;
+    let gate = gate(Mode::Enforce, Duration::ZERO);
+
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let ran = Arc::new(AtomicBool::new(false));
+    let api = {
+        let (gate, db, ran) = (gate.clone(), db.clone(), ran.clone());
+        tokio::spawn(async move {
+            gate.guard(&db, id, Some(OperationKind::Suspend), held_open(ran, hold))
+                .await
+        })
+    };
+    while !ran.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let config = Config {
+        op_deadline: Duration::from_secs(60),
+        ..gate.config().clone()
+    };
+    let report = tick(&db, &config, "reconciler").await?;
+    // The node still runs it and the row says started: nothing
+    // irreversible happened, so the suspend rolls back.
+    assert_eq!(report.repairs.get("roll_back"), Some(&1), "{report:?}");
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (2, Some("rolled_back".into()), None)
+    );
+
+    let _ = release.send(());
+    api.await??;
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (2, Some("rolled_back".into()), None),
+        "the late completion at epoch 1 changed nothing"
+    );
+    assert_eq!(
+        lease::acquire(
+            &db,
+            id,
+            OperationKind::Suspend,
+            "api",
+            Duration::from_secs(60)
+        )
+        .await?,
+        Acquired::Opened {
+            epoch: Epoch::new(3),
+            origin: L::Started
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_reconciler_converges_or_quarantines_by_the_facts() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let landed = insert_sandbox(pool, "started").await?;
+    let half_way = insert_sandbox(pool, "started").await?;
+    observe(pool, half_way, "suspending").await?;
+    for id in [landed, half_way] {
+        let Acquired::Opened { epoch, .. } =
+            lease::acquire(&db, id, OperationKind::Suspend, "api", Duration::ZERO).await?
+        else {
+            panic!("opens");
+        };
+        assert!(lease::write_lifecycle_fenced(&db, id, epoch, L::Started, L::Suspending).await?);
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let config = Config {
+        mode: Mode::Shadow,
+        ..Config::default()
+    };
+    let report = tick(&db, &config, "reconciler").await?;
+    assert_eq!(report.repairs.get("converge"), Some(&1), "{report:?}");
+    assert_eq!(report.repairs.get("quarantine"), Some(&1), "{report:?}");
+
+    let lifecycle: String =
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(landed)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(lifecycle, "suspended");
+    assert_eq!(
+        lease_row(pool, landed).await?.1.as_deref(),
+        Some("converged")
+    );
+    let (_, outcome, hold) = lease_row(pool, half_way).await?;
+    assert_eq!(outcome.as_deref(), Some("quarantined"));
+    assert!(hold.is_some_and(|reason| reason.contains("expired suspend")));
+    assert_eq!(
+        lease::acquire(
+            &db,
+            half_way,
+            OperationKind::Restore,
+            "api",
+            Duration::from_secs(60)
+        )
+        .await?,
+        Acquired::Held {
+            reason: "expired suspend: facts show neither target nor origin".into()
+        }
+    );
+    Ok(())
+}

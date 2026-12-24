@@ -267,6 +267,7 @@ pub mod intent;
 pub mod k8s_executions;
 pub mod k8s_node_attribution;
 mod lifecycle;
+pub mod lifecycle_lease;
 pub mod lost;
 pub mod memory_drop;
 pub mod node_desired_state;

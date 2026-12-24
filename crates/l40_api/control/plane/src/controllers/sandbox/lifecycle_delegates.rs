@@ -10,12 +10,19 @@ use super::lifecycle_controller::LifecycleController;
 use super::updates::{AccessIdleTimeoutOutcome, AutoLifecycleTouchOutcome};
 use crate::controllers::ControllerError;
 use crate::controllers::substrate::{ActivationClient, RuntimeClient};
+use crate::golden_lifecycle::operation_for;
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::models::{Sandbox, SandboxActivationRequest};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_golden_lifecycle::graph::OperationKind;
 use pplx_space_postgres_pool::Db;
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sbx_mgr_client::proto::access_idle_update::Operation as AccessIdleOperation;
+
+/// The stored lifecycle the golden-lifecycle gate maps a wake from.
+fn stored_lifecycle(sandbox: Option<&Sandbox>) -> Option<SandboxLifecycle> {
+    sandbox.and_then(|sandbox| sandbox.lifecycle.parse().ok())
+}
 
 impl SandboxController {
     /// Forwards to `LifecycleController::admit_cluster_cold_create`.
@@ -34,7 +41,10 @@ impl SandboxController {
         id: SandboxId,
         sandbox: Option<&Sandbox>,
     ) -> Result<(), ControllerError> {
-        self.lifecycle.delete(db, id, sandbox).await
+        let delete = self.lifecycle.delete(db, id, sandbox);
+        self.golden_lifecycle
+            .guard(db, id, Some(OperationKind::Delete), delete)
+            .await
     }
 
     /// Forwards to `LifecycleController::delete_control_plane`.
@@ -44,7 +54,10 @@ impl SandboxController {
         id: SandboxId,
         sandbox: Option<&Sandbox>,
     ) -> Result<(), ControllerError> {
-        self.lifecycle.delete_control_plane(db, id, sandbox).await
+        let delete = self.lifecycle.delete_control_plane(db, id, sandbox);
+        self.golden_lifecycle
+            .guard(db, id, Some(OperationKind::Delete), delete)
+            .await
     }
 
     /// Forwards to `LifecycleController::delete_control_plane_with_guard`.
@@ -55,8 +68,11 @@ impl SandboxController {
         sandbox: Option<&Sandbox>,
         idle_guard: Option<IdleDeleteGuard>,
     ) -> Result<(), ControllerError> {
-        self.lifecycle
-            .delete_control_plane_with_guard(db, id, sandbox, idle_guard)
+        let delete = self
+            .lifecycle
+            .delete_control_plane_with_guard(db, id, sandbox, idle_guard);
+        self.golden_lifecycle
+            .guard(db, id, Some(OperationKind::Delete), delete)
             .await
     }
 
@@ -75,16 +91,18 @@ impl SandboxController {
         activation: Option<SandboxActivationRequest>,
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
-        self.lifecycle
-            .action(
-                db,
-                id,
-                sandbox,
-                metric_identity,
-                action,
-                activation,
-                activating_client,
-            )
+        let kind = operation_for(action, stored_lifecycle(sandbox));
+        let run = self.lifecycle.action(
+            db,
+            id,
+            sandbox,
+            metric_identity,
+            action,
+            activation,
+            activating_client,
+        );
+        self.golden_lifecycle
+            .guard(db, id, kind, Box::pin(run))
             .await
     }
 
@@ -104,8 +122,18 @@ impl SandboxController {
         use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
         let lifecycle = &self.lifecycle;
         let args = (None, client);
-        let run =
-            |action| lifecycle.tracked_action(db, sandbox, identity, action, args, Some(started));
+        let gate = &self.golden_lifecycle;
+        let stored = stored_lifecycle(Some(sandbox));
+        let run = |action| {
+            let tracked =
+                lifecycle.tracked_action(db, sandbox, identity, action, args, Some(started));
+            gate.guard(
+                db,
+                sandbox.id,
+                operation_for(action, stored),
+                Box::pin(tracked),
+            )
+        };
         let now = std::time::SystemTime::now();
         let result = match in_place {
             Some(SandboxLifecycleState::Started) => self

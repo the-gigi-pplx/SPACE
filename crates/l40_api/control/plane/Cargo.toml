@@ -135,6 +135,7 @@ pplx-space-data-plane-sessions = { workspace = true }
 pplx-space-direct-coordinator = { workspace = true }
 pplx-space-events = { workspace = true }
 pplx-space-metrics-emit = { workspace = true }
+pplx-space-golden-lifecycle = { workspace = true }
 pplx-space-sandbox-lifecycle = { workspace = true }
 pplx-space-sandbox-metrics = { workspace = true }
 pplx-space-native-files = { workspace = true }

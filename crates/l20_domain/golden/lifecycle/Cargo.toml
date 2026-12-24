@@ -1,0 +1,16 @@
+[package]
+name = "pplx-space-golden-lifecycle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pplx-space-sandbox-model = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }

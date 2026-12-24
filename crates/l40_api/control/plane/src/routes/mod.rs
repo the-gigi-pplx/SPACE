@@ -339,6 +339,15 @@ impl AppState {
                 crate::egress_profiles::fork_additions_enabled_from_env(),
             )
             .with_tls_interception_exemptions(tls_interception_exemptions);
+        let golden_lifecycle = sandbox_controller.golden_lifecycle();
+        if golden_lifecycle.config().mode != crate::golden_lifecycle::Mode::Off {
+            task_tracker.spawn(crate::golden_lifecycle::reconciler::run(
+                pool.clone(),
+                golden_lifecycle.config().clone(),
+                format!("{}/reconciler", golden_lifecycle.owner()),
+                shutdown_token.child_token(),
+            ));
+        }
         let template_controller =
             crate::controllers::template::TemplateController::new(substrate.clone(), pool.clone());
         let client_concurrency =

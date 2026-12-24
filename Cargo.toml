@@ -243,6 +243,7 @@ members = [
     "crates/l40_api/tenant/http",
     "crates/l20_domain/accounts",
     "crates/l20_domain/federated/identity",
+    "crates/l20_domain/golden/lifecycle",
     "crates/l20_domain/guest/config",
     "crates/l20_domain/guest/process",
     "crates/l10_foundation/guest/capability",
@@ -654,6 +655,7 @@ pplx-space-cluster-id = { path = "crates/l20_domain/cluster/id" }
 pplx-space-accounts = { path = "crates/l20_domain/accounts" }
 pplx-space-federated-identity = { path = "crates/l20_domain/federated/identity" }
 pplx-space-federated-identity-resolver = { path = "crates/l40_api/federated/identity/resolver" }
+pplx-space-golden-lifecycle = { path = "crates/l20_domain/golden/lifecycle" }
 pplx-space-guest-config = { path = "crates/l20_domain/guest/config" }
 pplx-space-guest-process = { path = "crates/l20_domain/guest/process" }
 pplx-space-guest-capability = { path = "crates/l10_foundation/guest/capability" }
