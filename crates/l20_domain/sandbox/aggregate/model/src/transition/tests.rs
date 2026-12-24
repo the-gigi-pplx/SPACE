@@ -325,24 +325,58 @@ fn an_observation_mirrors_a_legacy_writer() {
 }
 
 #[test]
-fn an_observation_read_before_the_mirrored_change_is_refused() {
+fn an_observation_with_an_older_timestamp_still_mirrors() {
+    // The legacy trigger stamps a transaction's start, so a later commit can
+    // carry an earlier timestamp. The source read after the document wins.
     let later = t0() + Duration::from_secs(5);
     let stopped = Versioned {
         version: DocumentVersion::FIRST.next(),
         document: SandboxDocument::observed(live(L::Stopped), None, later),
     };
-    let stale = Command::Observe {
+    let earlier = Command::Observe {
         lifecycle: live(L::Started),
         node: None,
         changed_at: t0(),
     };
-    assert_eq!(
-        apply(&stopped, &stale, later),
-        Err(Refusal::SupersededObservation {
-            observed: t0(),
-            document: later,
-        })
-    );
+    let Ok(Outcome::Write { document, .. }) = apply(&stopped, &earlier, later) else {
+        panic!("a moved lifecycle writes whatever its timestamp");
+    };
+    assert_eq!(document.lifecycle, live(L::Started));
+    assert_eq!(document.lifecycle_changed_at, t0());
+}
+
+#[test]
+fn an_older_timestamp_on_an_unchanged_lifecycle_is_no_reentry() {
+    let later = t0() + Duration::from_secs(5);
+    let started = Versioned {
+        version: DocumentVersion::FIRST.next(),
+        document: SandboxDocument::observed(live(L::Started), None, later),
+    };
+    let earlier = Command::Observe {
+        lifecycle: live(L::Started),
+        node: None,
+        changed_at: t0(),
+    };
+    assert_eq!(apply(&started, &earlier, later), Ok(Outcome::Unchanged));
+}
+
+#[test]
+fn a_custom_deadline_is_stored_at_document_precision() {
+    let stopped = Versioned {
+        version: DocumentVersion::FIRST,
+        document: SandboxDocument::observed(live(L::Stopped), None, t0()),
+    };
+    let begin = Command::Begin {
+        kind: OperationKind::Start,
+        actor: Actor::User,
+        deadline: Some(Duration::from_micros(1_500)),
+    };
+    let Ok(Outcome::Write { document, .. }) = apply(&stopped, &begin, t0()) else {
+        panic!("start opens from stopped");
+    };
+    let deadline = document.operation.expect("open").deadline;
+    assert_eq!(deadline, to_document_precision(deadline));
+    assert_eq!(deadline - t0(), time::Duration::milliseconds(1));
 }
 
 #[test]

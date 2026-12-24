@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 
+use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::pg_test_db_with_max_connections;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_aggregate_model::{SandboxDocumentStore, StoredLifecycle};
@@ -158,6 +159,25 @@ async fn concurrent_followers_mirror_each_change_once() -> TestResult {
     Ok(())
 }
 
+/// Hand a follower `row`, read before a newer change another follower has
+/// already mirrored, with the document as it now stands.
+async fn mirror_stale(
+    store: &PgDocumentStore,
+    stale: &ShadowSourceRow,
+) -> TestResult<(TickReport, Versioned)> {
+    let current = store.load(stale.id).await?.expect("mirrored");
+    let mut report = TickReport::default();
+    mirror(
+        store,
+        stale,
+        Some(Ok(current.clone())),
+        OffsetDateTime::now_utc(),
+        &mut report,
+    )
+    .await?;
+    Ok((report, current))
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_row_read_before_a_newer_mirror_is_not_applied() -> TestResult {
     let db = pg_test_db_with_max_connections(2).await?;
@@ -168,23 +188,69 @@ async fn a_row_read_before_a_newer_mirror_is_not_applied() -> TestResult {
     // A follower reads the row as `started`...
     let stale = shadow_source_row(pool, id).await?.expect("the row");
     // ...a legacy writer stops it and another follower mirrors that...
-    tokio::time::sleep(Duration::from_millis(5)).await;
     set_lifecycle(pool, id, "stopped").await?;
     tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
-    let mirrored = store.load(id).await?.expect("mirrored");
-    // ...then the first follower applies what it read.
-    let mut report = TickReport::default();
-    mirror(
-        &store,
-        &stale,
-        Some(Ok(mirrored.clone())),
-        OffsetDateTime::now_utc(),
-        &mut report,
+    // ...then the first follower applies what it read. It re-reads the row
+    // before writing and finds nothing to change.
+    let (report, mirrored) = mirror_stale(&store, &stale).await?;
+    assert_eq!((report.rereads, report.mirrored), (1, 0), "{report:?}");
+    assert_eq!(store.load(id).await?, Some(mirrored));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stale_node_read_does_not_restore_the_old_node() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let node = NodeId::new();
+    let id = seed_sandbox(
+        pool,
+        SandboxSeed {
+            lifecycle: L::Suspended.into(),
+            active_node_id: Some(node),
+            ..SandboxSeed::default()
+        },
     )
     .await?;
-    assert_eq!(report.superseded, 1, "{report:?}");
-    assert_eq!(report.mirrored, 0);
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    let stale = shadow_source_row(pool, id).await?.expect("the row");
+    // A legacy writer unplaces the suspended sandbox without changing its
+    // lifecycle, so `lifecycle_changed_at` doesn't move.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = NULL WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(pool)
+    .await?;
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    let (report, mirrored) = mirror_stale(&store, &stale).await?;
+    assert_eq!(mirrored.document.node, None);
+    assert_eq!(report.mirrored, 0, "{report:?}");
     assert_eq!(store.load(id).await?, Some(mirrored));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_change_stamped_earlier_than_the_mirror_is_still_followed() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    // The trigger stamps a transaction's start, so a transaction that began
+    // before the mirrored change can commit after it with an older stamp.
+    set_lifecycle(pool, id, "stopped").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '1 hour' WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(pool)
+    .await?;
+    let report = tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    assert_eq!((report.mirrored, report.mismatched), (1, 0), "{report:?}");
+    let doc = store.load(id).await?.expect("mirrored");
+    assert_eq!(doc.document.lifecycle, StoredLifecycle::Live(L::Stopped));
     Ok(())
 }
 

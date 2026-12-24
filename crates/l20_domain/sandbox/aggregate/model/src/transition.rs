@@ -100,13 +100,6 @@ pub enum Refusal {
     },
     #[error("document schema {schema} is newer than this code's")]
     UnknownSchema { schema: u32 },
-    /// The observation was read before the change the document already
-    /// mirrors: its lifecycle timestamp is older than the document's.
-    #[error("observation of {observed} is older than the document's {document}")]
-    SupersededObservation {
-        observed: OffsetDateTime,
-        document: OffsetDateTime,
-    },
 }
 
 impl SandboxDocument {
@@ -239,7 +232,9 @@ fn begin(
             epoch,
             actor,
             opened_at: now,
-            deadline: now + deadline.unwrap_or_else(|| kind.default_deadline()),
+            deadline: to_document_precision(
+                now + deadline.unwrap_or_else(|| kind.default_deadline()),
+            ),
         }),
         lifecycle_changed_at: now,
         ..doc.clone()
@@ -257,11 +252,14 @@ fn open_at(doc: &SandboxDocument, epoch: DocumentVersion) -> Result<&OpenOperati
     }
 }
 
-/// Mirror what a legacy writer stored. Observations order by the source's
-/// lifecycle timestamp: one older than the document's was read before a
-/// change the document already mirrors, and is refused. A newer timestamp on
-/// an unchanged lifecycle means the sandbox left and re-entered it between
-/// observations, so its operation, if any, is a new one.
+/// Mirror what a legacy writer stored. The caller orders observations: it
+/// reads the source after the document, so the write that commits last saw
+/// the freshest source (see the shadow follower). The source's lifecycle
+/// timestamp isn't a revision (the legacy trigger stamps the transaction's
+/// start, and node-only changes don't touch it), so it's used only to spot
+/// re-entry: a newer timestamp on an unchanged lifecycle means the sandbox
+/// left and re-entered it between observations, so its operation, if any,
+/// is a new one.
 fn observe(
     doc: &SandboxDocument,
     lifecycle: StoredLifecycle,
@@ -270,12 +268,6 @@ fn observe(
     epoch: DocumentVersion,
 ) -> Result<Outcome, Refusal> {
     let changed_at = to_document_precision(changed_at);
-    if changed_at < doc.lifecycle_changed_at {
-        return Err(Refusal::SupersededObservation {
-            observed: changed_at,
-            document: doc.lifecycle_changed_at,
-        });
-    }
     let moved = doc.lifecycle != lifecycle;
     let reentered = !moved && changed_at > doc.lifecycle_changed_at;
     if !moved && !reentered && doc.node == node {
@@ -295,7 +287,11 @@ fn observe(
             lifecycle,
             node,
             operation: shadow_operation(lifecycle, kept, epoch, changed_at),
-            lifecycle_changed_at: changed_at,
+            lifecycle_changed_at: if moved || reentered {
+                changed_at
+            } else {
+                doc.lifecycle_changed_at
+            },
             ..doc.clone()
         },
         edge,

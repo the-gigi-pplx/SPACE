@@ -60,17 +60,35 @@ fn leaving_a_hold_is_a_repair() {
 }
 
 #[test]
+fn moves_through_an_unseen_settled_lifecycle_are_missed() {
+    // Completed, then a new operation opened, between two observations.
+    assert_eq!(
+        classify_edge(live(L::Starting), live(L::Stopping)),
+        EdgeKind::Missed
+    );
+    assert_eq!(
+        classify_edge(live(L::Created), live(L::Paused)),
+        EdgeKind::Missed
+    );
+    assert_eq!(
+        classify_edge(live(L::Stopped), live(L::Suspended)),
+        EdgeKind::Missed
+    );
+}
+
+#[test]
 fn moves_no_transition_explains_are_illegal() {
     assert_eq!(
         classify_edge(StoredLifecycle::Deleted, live(L::Started)),
         EdgeKind::Illegal
     );
+    // Nothing reopens a create.
     assert_eq!(
-        classify_edge(live(L::Created), live(L::Paused)),
+        classify_edge(live(L::Started), live(L::Creating)),
         EdgeKind::Illegal
     );
     assert_eq!(
-        classify_edge(live(L::Stopped), live(L::Suspended)),
+        classify_edge(live(L::Stopped), live(L::Created)),
         EdgeKind::Illegal
     );
 }

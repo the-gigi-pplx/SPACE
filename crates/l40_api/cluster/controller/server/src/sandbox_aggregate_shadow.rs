@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_aggregate_model::{
-    CasOutcome, Command, CreateOutcome, EdgeKind, Outcome, Refusal, SandboxDocument,
-    SandboxDocumentStore, StoredLifecycle, Versioned, apply, classify,
+    CasOutcome, Command, CreateOutcome, EdgeKind, Outcome, SandboxDocument, SandboxDocumentStore,
+    StoredLifecycle, Versioned, apply, classify,
 };
 use pplx_space_sandbox_aggregate_store::{
     DocumentStoreError, PgDocumentStore, StoredDocument, delete_documents, document_ids_page,
@@ -84,9 +84,9 @@ pub(crate) struct TickReport {
     pub(crate) unchanged: u64,
     /// Compare-and-sets lost to another writer.
     pub(crate) conflicts: u64,
-    /// Rows read before a change their document already mirrors; not
-    /// applied.
-    pub(crate) superseded: u64,
+    /// Rows re-read before a write because the paged read predates the
+    /// document read.
+    pub(crate) rereads: u64,
     /// Documents deleted because their `sandboxes` row is gone.
     pub(crate) pruned: u64,
     /// The tick stopped early on shutdown or lost leadership.
@@ -132,7 +132,7 @@ impl TickReport {
             mirrored = self.mirrored,
             unchanged = self.unchanged,
             conflicts = self.conflicts,
-            superseded = self.superseded,
+            rereads = self.rereads,
             pruned = self.pruned,
             cancelled = self.cancelled,
             undecodable = self.undecodable,
@@ -140,6 +140,7 @@ impl TickReport {
             edges_direct = self.edges_of(EdgeKind::Direct),
             edges_skipped = self.edges_of(EdgeKind::Skipped),
             edges_repair = self.edges_of(EdgeKind::Repair),
+            edges_missed = self.edges_of(EdgeKind::Missed),
             edges_illegal = self.edges_of(EdgeKind::Illegal),
             unexplained = %unexplained,
             census = %census,
@@ -274,12 +275,23 @@ fn observation(row: &ShadowSourceRow) -> Option<(StoredLifecycle, Command)> {
 
 /// What one attempt to mirror a row into a read document came to.
 enum Attempt {
-    /// Settled: the document as it now stands.
-    Done(SandboxDocument),
+    /// Settled: the document as it now stands, and the row lifecycle it was
+    /// compared with.
+    Done(SandboxDocument, StoredLifecycle),
     /// Lost the compare-and-set to another writer.
     Lost,
 }
 
+/// Mirror `row` into its document. `stored` is the document as read with
+/// the row's page.
+///
+/// Writes are fenced by read order, not by the row's timestamps: every
+/// write re-reads the row after the document it replaces was read, and
+/// compare-and-sets on that document's version. A write at version N+1
+/// therefore saw a row read after version N committed, which itself saw a
+/// row read after N-1, so the document only moves forward through the
+/// row's history, node-only changes included. The paged row only decides
+/// whether anything needs writing.
 pub(crate) async fn mirror(
     store: &PgDocumentStore,
     row: &ShadowSourceRow,
@@ -299,6 +311,7 @@ pub(crate) async fn mirror(
             return Ok(());
         }
         None => {
+            // The first version has no earlier document to order after.
             let first =
                 SandboxDocument::observed(lifecycle, row.active_node_id, row.lifecycle_changed_at);
             match store.create(row.id, &first).await? {
@@ -311,25 +324,48 @@ pub(crate) async fn mirror(
             }
         }
     };
-    match attempt(store, row.id, current, &observe, now, report).await? {
-        Attempt::Done(document) => count(report, &document, lifecycle, now),
+    let done = match apply(&current, &observe, now) {
+        Ok(Outcome::Unchanged) => {
+            report.unchanged += 1;
+            Attempt::Done(current.document, lifecycle)
+        }
+        _ => attempt(store, row.id, current, now, report).await?,
+    };
+    match done {
+        Attempt::Done(document, lifecycle) => count(report, &document, lifecycle, now),
         Attempt::Lost => retry(store, row.id, now, report).await?,
     }
     Ok(())
 }
 
+/// Re-read the row, now that `current` has been read, and write what it
+/// says over `current`.
 async fn attempt(
     store: &PgDocumentStore,
     id: SandboxId,
     current: Versioned,
-    observe: &Command,
     now: OffsetDateTime,
     report: &mut TickReport,
 ) -> Result<Attempt, DocumentStoreError> {
-    match apply(&current, observe, now) {
+    report.rereads += 1;
+    let Some(row) = shadow_source_row(store.db(), id).await? else {
+        // The row is gone; pruning removes the document.
+        return Ok(Attempt::Done(
+            current.document.clone(),
+            current.document.lifecycle,
+        ));
+    };
+    let Some((lifecycle, observe)) = observation(&row) else {
+        report.unparsed += 1;
+        return Ok(Attempt::Done(
+            current.document.clone(),
+            current.document.lifecycle,
+        ));
+    };
+    match apply(&current, &observe, now) {
         Ok(Outcome::Unchanged) => {
             report.unchanged += 1;
-            Ok(Attempt::Done(current.document))
+            Ok(Attempt::Done(current.document, lifecycle))
         }
         Ok(Outcome::Write { document, edge }) => {
             match store
@@ -339,7 +375,7 @@ async fn attempt(
                 CasOutcome::Written(_) => {
                     report.mirrored += 1;
                     record_edge(report, id, edge.map(|e| (e.from, e.to, e.kind)));
-                    Ok(Attempt::Done(document))
+                    Ok(Attempt::Done(document, lifecycle))
                 }
                 CasOutcome::Stale { .. } => {
                     report.conflicts += 1;
@@ -347,19 +383,15 @@ async fn attempt(
                 }
             }
         }
-        Err(Refusal::SupersededObservation { .. }) => {
-            report.superseded += 1;
-            Ok(Attempt::Done(current.document))
-        }
         Err(refusal) => {
             tracing::warn!(sandbox_id = %id, %refusal, "shadow observation refused");
-            Ok(Attempt::Done(current.document))
+            Ok(Attempt::Done(current.document, lifecycle))
         }
     }
 }
 
-/// After a lost compare-and-set, re-read both the row and the document and
-/// try again: the observation in hand may be what the winner superseded.
+/// After a lost compare-and-set, re-read the document, then the row, and
+/// try again.
 async fn retry(
     store: &PgDocumentStore,
     id: SandboxId,
@@ -367,17 +399,11 @@ async fn retry(
     report: &mut TickReport,
 ) -> Result<(), DocumentStoreError> {
     for _ in 0..RETRIES {
-        let Some(row) = shadow_source_row(store.db(), id).await? else {
-            return Ok(());
-        };
-        let Some((lifecycle, observe)) = observation(&row) else {
-            report.unparsed += 1;
-            return Ok(());
-        };
         let Some(current) = store.load(id).await? else {
             return Ok(());
         };
-        if let Attempt::Done(document) = attempt(store, id, current, &observe, now, report).await? {
+        if let Attempt::Done(document, lifecycle) = attempt(store, id, current, now, report).await?
+        {
             count(report, &document, lifecycle, now);
             return Ok(());
         }
