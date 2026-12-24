@@ -37,8 +37,8 @@ use pplx_space_sandbox_aggregate_store::feed::{
     LifecycleChange, drain_lifecycle_changes, heartbeat_feed_consumer,
 };
 use pplx_space_sandbox_aggregate_store::{
-    DocumentStoreError, PgDocumentStore, StoredDocument, delete_documents, document_ids_page,
-    documents_by_ids,
+    DocumentStoreError, PgDocumentStore, StoredDocument, delete_documents, document_ids_high_water,
+    document_ids_page, documents_by_ids,
 };
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
@@ -208,20 +208,51 @@ pub(crate) async fn run(config: Config, db: Db, shutdown_token: CancellationToke
         page_size = config.page_size,
         "starting sandbox aggregate shadow follower"
     );
-    let mut interval = tokio::time::interval(config.tick);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    // The heartbeat runs beside the ticks, not between them: a tick that
+    // waits on a row lock or prunes for minutes would otherwise let the
+    // feed's consumer go stale and the trigger stop recording changes.
+    // Both stop when leadership ends.
+    tokio::join!(
+        heartbeat_feed(&store, &shutdown_token),
+        follow(&store, &config, &shutdown_token),
+    );
+    tracing::info!("sandbox aggregate shadow follower stopping");
+}
+
+/// Heartbeat the feed's consumer every [`FEED_HEARTBEAT`] until `stop`.
+async fn heartbeat_feed(store: &PgDocumentStore, stop: &CancellationToken) {
     let mut heartbeat = tokio::time::interval(FEED_HEARTBEAT);
     heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = heartbeat.tick() => {
-                if let Err(error) = heartbeat_feed_consumer(store.db()).await {
-                    tracing::warn!(error = %error, "sandbox aggregate feed heartbeat failed");
+                let beat = heartbeat_feed_consumer(store.db());
+                tokio::select! {
+                    result = beat => {
+                        if let Err(error) = result {
+                            tracing::warn!(
+                                error = %error,
+                                "sandbox aggregate feed heartbeat failed"
+                            );
+                        }
+                    }
+                    _ = stop.cancelled() => return,
                 }
             }
+            _ = stop.cancelled() => return,
+        }
+    }
+}
+
+/// Run a tick every `config.tick` until `stop`.
+async fn follow(store: &PgDocumentStore, config: &Config, stop: &CancellationToken) {
+    let mut interval = tokio::time::interval(config.tick);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
             _ = interval.tick() => {
                 let started = Instant::now();
-                match tick(&store, config.page_size, &shutdown_token, OffsetDateTime::now_utc).await {
+                match tick(store, config.page_size, stop, OffsetDateTime::now_utc).await {
                     Ok(report) => report.log(started.elapsed()),
                     Err(error) => tracing::warn!(
                         error = %error,
@@ -229,10 +260,7 @@ pub(crate) async fn run(config: Config, db: Db, shutdown_token: CancellationToke
                     ),
                 }
             }
-            _ = shutdown_token.cancelled() => {
-                tracing::info!("sandbox aggregate shadow follower stopping");
-                return;
-            }
+            _ = stop.cancelled() => return,
         }
     }
 }
@@ -342,13 +370,18 @@ pub(crate) async fn mirror_page(
 
 /// Delete up to `limit` documents whose `sandboxes` row is gone (tombstone
 /// retention removed it). Sandbox ids aren't reused, so a row found missing
-/// stays missing and the delete can't race a new mirror of it.
+/// stays missing and the delete can't race a new mirror of it. The walk
+/// stops at the highest id with a document when it starts, so documents
+/// mirrored while it runs can't keep it going.
 async fn prune(
     store: &PgDocumentStore,
     limit: u32,
     cancel: &CancellationToken,
     report: &mut TickReport,
 ) -> Result<(), DocumentStoreError> {
+    let Some(upper) = document_ids_high_water(store.db()).await? else {
+        return Ok(());
+    };
     let mut after = None;
     let budget = u64::from(limit);
     while report.pruned < budget {
@@ -356,10 +389,12 @@ async fn prune(
             report.cancelled = true;
             return Ok(());
         }
-        let ids = document_ids_page(store.db(), after, limit).await?;
+        let mut ids = document_ids_page(store.db(), after, limit).await?;
         let Some(&last) = ids.last() else {
             break;
         };
+        let full_page = ids.len() == usize::try_from(limit).unwrap_or(usize::MAX);
+        ids.retain(|id| *id <= upper);
         after = Some(last);
         let existing: HashSet<SandboxId> = existing_sandbox_ids(store.db(), &ids)
             .await?
@@ -379,7 +414,7 @@ async fn prune(
             }
             report.pruned += delete_documents(store.db(), &gone).await?;
         }
-        if ids.len() < usize::try_from(limit).unwrap_or(usize::MAX) {
+        if !full_page || last >= upper {
             break;
         }
     }

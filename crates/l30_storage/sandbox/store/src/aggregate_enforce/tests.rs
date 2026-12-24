@@ -1,12 +1,13 @@
 use std::collections::BTreeMap;
 
-use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, TestDb, try_pg_test_db_with_max_connections,
 };
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_k8s_ids::PodUid;
+use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, Executor};
 use pplx_space_sandbox_aggregate_model::{
     Command, DocumentVersion, OperationKind, Refusal, SandboxDocument, StoredLifecycle, Versioned,
@@ -22,8 +23,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{EnforceError, WRITER_SETTING, commit, plan, project_lifecycle};
-use crate::ingest::{SuspendedCaptureFinalizationCandidate, finalize_suspended_with_captures};
-use crate::{SandboxCreate, SandboxMetadata, insert_unplaced, restore_lease, suspend};
+use crate::ingest::{
+    SuspendedCaptureFinalizationCandidate, converge_published_restoring_to_started,
+    finalize_suspended_with_captures,
+};
+use crate::{
+    SandboxCreate, SandboxMetadata, ingest_enforce, insert_unplaced, restore_lease, suspend,
+};
 
 async fn test_db() -> TestResult<Option<TestDb>> {
     try_pg_test_db_with_max_connections(4).await
@@ -500,6 +506,28 @@ async fn an_enforced_restore_refuses_a_disk_pin_in_any_case() -> TestResult {
             .await?;
     assert!(claimed.is_none(), "a disk-pinned sandbox restored");
     assert_eq!(row_lifecycle(pool, id).await?, " SUSPENDED");
+
+    // A tab, which Rust's `trim` strips and SQL's `TRIM` doesn't: the
+    // guard keys on the plan's reading, so it can't skip the pin.
+    let tabbed = create(pool, "\tsuspended").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET current_local_artifact_id = gen_random_uuid(),
+                current_local_artifact_kind = 'disk',
+                current_local_artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(tabbed.as_uuid())
+    .execute(pool)
+    .await?;
+    let claimed =
+        restore_lease::claim_user_restore_enforced(&handle, tabbed, 60, Uuid::now_v7(), 30, None)
+            .await?;
+    assert!(
+        claimed.is_none(),
+        "a tab-padded disk-pinned sandbox restored"
+    );
+    assert_eq!(row_lifecycle(pool, tabbed).await?, "\tsuspended");
     Ok(())
 }
 
@@ -532,6 +560,202 @@ async fn a_legacy_write_keeps_a_newer_schema_s_fields() -> TestResult {
     .await?;
     assert_eq!(version, 5, "the fence still bumps the version");
     assert_eq!(doc.0, newer, "and leaves a newer release's document alone");
+    Ok(())
+}
+
+/// The document and its version, read raw.
+async fn raw_document(pool: &PgPool, id: SandboxId) -> TestResult<(i64, serde_json::Value)> {
+    let (version, doc): (i64, sqlx::types::Json<serde_json::Value>) = sqlx::query_as(sql!(
+        "SELECT version, doc FROM sandbox_documents WHERE sandbox_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    Ok((version, doc.0))
+}
+
+/// Insert `doc` raw at version 4 for `id`.
+async fn insert_raw_document(pool: &PgPool, id: SandboxId, doc: &serde_json::Value) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_documents (sandbox_id, version, doc) VALUES ($1, 4, $2)"
+    ))
+    .bind(id.as_uuid())
+    .bind(sqlx::types::Json(doc))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_write_keeps_a_document_the_reader_does_not_hold_as_schema_1() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    // `1.0` equals `1` under JSONB equality, but the reader holds it as an
+    // unknown schema: its owner stays.
+    let id = create(pool, "started").await?;
+    let decimal = serde_json::json!({
+        "schema": 1.0,
+        "lifecycle": "started",
+        "operation": { "owner": Uuid::now_v7(), "kind": "suspend" },
+    });
+    insert_raw_document(pool, id, &decimal).await?;
+    set_lifecycle(pool, id, "suspending").await?;
+    let (version, doc) = raw_document(pool, id).await?;
+    assert_eq!(version, 5, "the fence still bumps the version");
+    assert_eq!(doc, decimal, "and leaves the document's owner alone");
+
+    // A malformed schema-1 document with an array operation: stripping the
+    // owner would fail the legacy write, so the fence only bumps it.
+    let id = create(pool, "started").await?;
+    let malformed = serde_json::json!({
+        "schema": 1,
+        "lifecycle": "started",
+        "operation": [{ "owner": Uuid::now_v7() }],
+    });
+    insert_raw_document(pool, id, &malformed).await?;
+    set_lifecycle(pool, id, "suspending").await?;
+    assert_eq!(row_lifecycle(pool, id).await?, "suspending");
+    let (version, doc) = raw_document(pool, id).await?;
+    assert_eq!(version, 5);
+    assert_eq!(doc, malformed);
+    Ok(())
+}
+
+/// A restore claimed through the document on `node`, with the routable
+/// execution the converge needs behind it, as the node reports it started.
+async fn claimed_restore_on_node(
+    pool: &PgPool,
+    handle: &Db,
+    owner: Uuid,
+) -> TestResult<(SandboxId, NodeId, Versioned)> {
+    let node = NodeId::new();
+    insert_ready_worker_node(pool, node).await?;
+    let id = create(pool, "suspended").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET active_node_id = $2, target_node_id = $2, placement = 'on_node'
+          WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .bind(node.as_uuid())
+    .execute(pool)
+    .await?;
+    restore_lease::claim_user_restore_enforced(handle, id, 60, owner, 30, None)
+        .await?
+        .expect("claimed");
+    running_execution(pool, id, &pod()).await?;
+    let claimed = document(pool, id).await?;
+    Ok((id, node, claimed))
+}
+
+/// The internal API's node-state ingest of a `started` report for a
+/// `restoring` row, enforced or not.
+async fn ingest_restored(
+    handle: &Db,
+    id: SandboxId,
+    node: NodeId,
+    enforce: bool,
+) -> TestResult<bool> {
+    let rows = serde_json::json!([{
+        "sandbox_id": id.as_uuid(),
+        "published_lifecycle": "started",
+        "transition_receipt_kind": null,
+    }]);
+    let mut tx = handle.begin().await?;
+    let converged = if enforce {
+        let converged =
+            ingest_enforce::converge_published_restoring_to_started_enforced(&mut tx, node, rows)
+                .await?;
+        let mark: String = sqlx::query_scalar(sql!("SELECT current_setting($1, TRUE)"))
+            .bind(WRITER_SETTING)
+            .fetch_one(Executor::into_sqlx(&mut tx))
+            .await?;
+        assert_eq!(mark, "", "the ingest left its transaction marked enforced");
+        converged
+    } else {
+        converge_published_restoring_to_started(&mut tx, node, rows).await?
+    };
+    tx.commit().await?;
+    Ok(converged.contains(&id))
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ingest_restore_converge_before_the_controller_s_settles_the_document() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let owner = Uuid::now_v7();
+    let (id, node, claimed) = claimed_restore_on_node(pool, &handle, owner).await?;
+
+    // The node reports the sandbox started before the controller completes
+    // its own claim.
+    assert!(ingest_restored(&handle, id, node, true).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "started");
+    let settled = document(pool, id).await?;
+    assert_eq!(settled.document.lifecycle, live(L::Started));
+    assert_eq!(settled.document.operation, None);
+    assert_eq!(
+        settled.version,
+        claimed.version.next(),
+        "one settle, no fence"
+    );
+
+    // The controller's completion then finds nothing to do.
+    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
+    assert_eq!(document(pool, id).await?.version, settled.version);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_ingest_restore_converge_leaves_the_document_restoring() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let (id, node, claimed) = claimed_restore_on_node(pool, &handle, Uuid::now_v7()).await?;
+
+    assert!(ingest_restored(&handle, id, node, false).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "started");
+    let fenced = document(pool, id).await?;
+    assert_eq!(fenced.version, claimed.version.next(), "the trigger fences");
+    assert_eq!(fenced.document.lifecycle, live(L::Restoring));
+    assert_eq!(
+        fenced.document.operation.expect("still open").owner,
+        None,
+        "the fence drops the owner"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_ingest_restore_converge_of_a_legacy_claim_settles_its_restore() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let (id, node, claimed) = claimed_restore_on_node(pool, &handle, Uuid::now_v7()).await?;
+    // A legacy takeover: the document's restore loses its owner.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    let fenced = document(pool, id).await?;
+    assert_eq!(fenced.version, claimed.version.next());
+
+    assert!(ingest_restored(&handle, id, node, true).await?);
+    let settled = document(pool, id).await?;
+    assert_eq!(settled.document.lifecycle, live(L::Started));
+    assert_eq!(settled.document.operation, None);
+    assert_eq!(settled.version, fenced.version.next());
     Ok(())
 }
 

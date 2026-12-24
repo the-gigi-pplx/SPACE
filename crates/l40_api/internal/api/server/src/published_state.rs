@@ -2570,13 +2570,29 @@ async fn converge_restored_sandboxes(
         let restored_rows = serde_json::to_value(restored_rows).map_err(|error| {
             Status::internal(format!("serialize restored publication rows: {error}"))
         })?;
-        pplx_space_sandbox_store::ingest::converge_published_restoring_to_started(
-            &mut *conn,
-            node_id,
-            restored_rows,
-        )
-        .await
-        .map_err(|err| Status::internal(format!("converge restored sandbox lifecycle: {err}")))?
+        // Enforce mode settles each converged sandbox's document in this
+        // transaction, as the suspend finalize does.
+        if pplx_space_sandbox_store::aggregate_enforce::enforced() {
+            pplx_space_sandbox_store::ingest_enforce::converge_published_restoring_to_started_enforced(
+                &mut *conn,
+                node_id,
+                restored_rows,
+            )
+            .await
+            .map_err(|err| {
+                Status::internal(format!("converge restored sandbox lifecycle: {err}"))
+            })?
+        } else {
+            pplx_space_sandbox_store::ingest::converge_published_restoring_to_started(
+                &mut *conn,
+                node_id,
+                restored_rows,
+            )
+            .await
+            .map_err(|err| {
+                Status::internal(format!("converge restored sandbox lifecycle: {err}"))
+            })?
+        }
     };
     Ok(restored_ids)
 }

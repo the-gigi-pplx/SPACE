@@ -265,6 +265,7 @@ pub mod fork_source_lifecycle;
 pub mod guest_config;
 pub mod idle_delete;
 pub mod ingest;
+pub mod ingest_enforce;
 pub mod intent;
 pub mod k8s_executions;
 pub mod k8s_node_attribution;

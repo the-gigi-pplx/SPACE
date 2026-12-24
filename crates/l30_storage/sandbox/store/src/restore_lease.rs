@@ -1216,6 +1216,11 @@ pub async fn claim_user_restore_enforced(
         Err(EnforceError::Refused(_)) => return Ok(None),
         plan => plan?,
     };
+    // The guards key on the lifecycle the plan recognized, not on SQL's own
+    // reading of the stored text, so the two can't disagree about a padded
+    // or cased value. A legacy write that moves the row after the plan read
+    // it bumps the document, and the commit below loses.
+    let from_suspended = plan.from == StoredLifecycle::Live(SandboxLifecycle::Suspended);
     let claimed = sqlx::query(sql!(
         "UPDATE sandboxes s
             SET lifecycle = 'restoring',
@@ -1223,7 +1228,7 @@ pub async fn claim_user_restore_enforced(
                 restore_lease_expires_at = $2,
                 restore_lease_token = $3
           WHERE s.id = $1
-            AND (LOWER(TRIM(s.lifecycle)) = 'suspended' OR s.evacuation_restore_target IS NULL)
+            AND ($5 OR s.evacuation_restore_target IS NULL)
             AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= NOW())
             AND NOT EXISTS (
                 SELECT 1
@@ -1233,10 +1238,7 @@ pub async fn claim_user_restore_enforced(
                    AND e.state IN ('creating', 'created', 'recovering', 'running')
                    AND e.updated_at > NOW() - make_interval(secs => $4)
             )
-            AND NOT (
-                LOWER(TRIM(s.lifecycle)) = 'suspended'
-                AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk'
-            )
+            AND NOT ($5 AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk')
             AND NOT EXISTS (
                 SELECT 1
                   FROM sandbox_runtime_upgrade_dispatches d
@@ -1248,6 +1250,7 @@ pub async fn claim_user_restore_enforced(
     .bind(plan.deadline())
     .bind(restore_lease_token)
     .bind(execution_ownership_ttl_secs)
+    .bind(from_suspended)
     .execute(Executor::into_sqlx(&mut tx))
     .await
     .map_err(DbError::from)?

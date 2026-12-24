@@ -45,11 +45,17 @@ DECLARE
         IS NOT DISTINCT FROM 'enforce';
 BEGIN
     IF NOT is_enforced THEN
-        -- Only a schema this release writes loses its owner: a newer
-        -- release's document keeps its fields, and still loses its version.
+        -- Only a document this release reads loses its owner: schema 1
+        -- written as the integer the reader accepts (JSONB equality would
+        -- also match `1.0`, which the reader holds as unknown), with an
+        -- object operation. Anything else (a newer release's document, a
+        -- malformed one) keeps its fields, and still loses its version;
+        -- `#-` on a non-object operation could fail the legacy write.
         UPDATE sandbox_documents
            SET version = version + 1,
-               doc = CASE WHEN doc->'schema' = '1'::jsonb
+               doc = CASE WHEN jsonb_typeof(doc->'schema') = 'number'
+                               AND doc->>'schema' = '1'
+                               AND jsonb_typeof(doc->'operation') = 'object'
                           THEN doc #- '{operation,owner}'
                           ELSE doc END,
                updated_at = now()

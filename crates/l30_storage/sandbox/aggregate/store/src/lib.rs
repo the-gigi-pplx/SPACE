@@ -245,6 +245,25 @@ pub async fn document_ids_page(
     Ok(ids.into_iter().map(SandboxId::from_uuid).collect())
 }
 
+/// The highest sandbox id with a document, or `None` with none: the end of
+/// a walk over [`document_ids_page`] that shouldn't chase documents added
+/// while it runs.
+///
+/// # Errors
+///
+/// The database's error.
+pub async fn document_ids_high_water(
+    executor: impl Executor<'_>,
+) -> Result<Option<SandboxId>, DocumentStoreError> {
+    let id: Option<Uuid> = sqlx::query_scalar(sql!(
+        "SELECT sandbox_id FROM sandbox_documents ORDER BY sandbox_id DESC LIMIT 1"
+    ))
+    .fetch_optional(executor.into_sqlx())
+    .await
+    .map_err(DbError::from)?;
+    Ok(id.map(SandboxId::from_uuid))
+}
+
 /// Replace the sandbox's document with `document` at `expected` plus one,
 /// if its stored version is still `expected`. Top-level keys this code
 /// doesn't know (a newer writer's optional field, same schema) are kept:
