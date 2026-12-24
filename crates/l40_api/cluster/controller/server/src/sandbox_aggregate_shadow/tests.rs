@@ -171,6 +171,7 @@ async fn mirror_stale(
         store,
         stale,
         Some(Ok(current.clone())),
+        &live_token(),
         OffsetDateTime::now_utc(),
         &mut report,
     )
@@ -346,7 +347,15 @@ async fn a_row_removed_before_its_first_mirror_is_not_resurrected() -> TestResul
         .execute(pool)
         .await?;
     let mut report = TickReport::default();
-    mirror(&store, &paged, None, OffsetDateTime::now_utc(), &mut report).await?;
+    mirror(
+        &store,
+        &paged,
+        None,
+        &live_token(),
+        OffsetDateTime::now_utc(),
+        &mut report,
+    )
+    .await?;
     assert_eq!((report.rereads, report.created), (1, 0), "{report:?}");
     assert!(report.census.is_empty(), "{report:?}");
     assert_eq!(store.load(id).await?, None);
@@ -371,7 +380,15 @@ async fn a_newer_schema_written_after_the_page_read_is_held() -> TestResult {
     .execute(pool)
     .await?;
     let mut report = TickReport::default();
-    mirror(&store, &paged, None, OffsetDateTime::now_utc(), &mut report).await?;
+    mirror(
+        &store,
+        &paged,
+        None,
+        &live_token(),
+        OffsetDateTime::now_utc(),
+        &mut report,
+    )
+    .await?;
     assert_eq!((report.undecodable, report.created), (1, 0), "{report:?}");
     // A whole tick holds it too, and still mirrors the other row.
     let ticked = tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
@@ -455,9 +472,55 @@ async fn losing_the_create_race_rereads_the_row() -> TestResult {
     // ...and a legacy writer moves the row before the other's create loses.
     set_lifecycle(pool, id, "stopping").await?;
     let mut report = TickReport::default();
-    mirror(&store, &paged, None, OffsetDateTime::now_utc(), &mut report).await?;
+    mirror(
+        &store,
+        &paged,
+        None,
+        &live_token(),
+        OffsetDateTime::now_utc(),
+        &mut report,
+    )
+    .await?;
     assert_eq!((report.created, report.mirrored), (0, 1), "{report:?}");
     let doc = store.load(id).await?.expect("mirrored");
     assert_eq!(doc.document.lifecycle, StoredLifecycle::Live(L::Stopping));
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_mirror_cancelled_after_its_reads_writes_nothing() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let fresh = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    let paged = shadow_source_row(pool, fresh).await?.expect("the row");
+    tick(&store, 10, &live_token(), OffsetDateTime::now_utc).await?;
+    sqlx::query(sql!("DELETE FROM sandbox_documents WHERE sandbox_id = $1"))
+        .bind(fresh.as_uuid())
+        .execute(pool)
+        .await?;
+    set_lifecycle(pool, id, "stopping").await?;
+    let changed = shadow_source_row(pool, id).await?.expect("the row");
+    let before = store.load(id).await?.expect("mirrored");
+    // Leadership ends while the follower is between its reads and writes.
+    let token = CancellationToken::new();
+    token.cancel();
+    let mut report = TickReport::default();
+    let now = OffsetDateTime::now_utc();
+    mirror(
+        &store,
+        &changed,
+        Some(Ok(before.clone())),
+        &token,
+        now,
+        &mut report,
+    )
+    .await?;
+    mirror(&store, &paged, None, &token, now, &mut report).await?;
+    assert!(report.cancelled, "{report:?}");
+    assert_eq!((report.mirrored, report.created), (0, 0), "{report:?}");
+    assert_eq!(store.load(id).await?, Some(before));
+    assert_eq!(store.load(fresh).await?, None);
     Ok(())
 }

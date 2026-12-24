@@ -120,7 +120,10 @@ cargo nextest run \
   -E 'package(pplx-space-sandbox-aggregate-model) | package(pplx-space-sandbox-aggregate-store) | test(aggregate_shadow)'
 ```
 
-The race example against any migrated database:
+The race example, against a database no shadow follower runs against (the
+follower prunes documents that have no `sandboxes` row, and the example's
+document has none); a scratch database with only the `sandbox_documents`
+migration applied is enough:
 
 ```sh
 DATABASE_URL=postgres://... cargo run -p pplx-space-sandbox-aggregate-store --example race -- 16
@@ -135,7 +138,7 @@ on the cluster controller (and optionally
 
 ### Stage 1: code and tests
 
-69 tests, all passing:
+70 tests, all passing:
 
 - Domain model, 43: transition rules per command; exhaustive exploration of
   every document reachable from a create within 8 writes, checking that an
@@ -161,7 +164,7 @@ on the cluster controller (and optionally
   added, and JSON the reader can't parse failing only its own row.
 - Sandbox store read verb, 2: paging in id order bounded by the high-water
   id, and re-reading one row plus reporting which ids still exist.
-- Shadow follower, 15: off unless flagged; a tick that mirrors rows,
+- Shadow follower, 16: off unless flagged; a tick that mirrors rows,
   classifies them and labels later legacy edges (a skipped transient, a
   direct completion, an illegal resurrection of a tombstone); two concurrent
   followers that write each change exactly once; a stale row read that
@@ -173,12 +176,12 @@ on the cluster controller (and optionally
   cancelled tick writing nothing; a row removed before its first mirror not
   resurrected; a newer schema created after the page read held without
   failing the tick; a cancelled prune deleting nothing; a lost create race
-  re-reading the row.
+  re-reading the row; a mirror cancelled after its reads writing nothing.
 
 The workspace's `cargo fmt`, `cargo clippy -D warnings` and archcheck pass on
 the changed packages.
 
-Eight `codex review` passes against the base shaped the follower:
+Nine `codex review` passes against the base shaped the follower:
 
 - The first pass found two P1 and five P2 issues: stale observations from a
   concurrent follower could regress a document; a node-only observation
@@ -232,6 +235,14 @@ Eight `codex review` passes against the base shaped the follower:
   lost create now re-reads the row, the schema's compatibility rule says
   nested additions bump the schema (which older code holds), and moves
   into `quarantined` are repairs.
+- The ninth pass found two P2 issues and two P3: a former leader could
+  still write or retry after reads that outlasted leadership; a first
+  mirror delayed past another follower's prune could resurrect a document;
+  vanished rows weren't counted on every exit; and the race example's
+  document is what an active follower prunes. Writes and retries recheck
+  cancellation, a created document whose row is gone after the insert is
+  removed, `vanished` counts every exit, and the example runs against a
+  scratch database.
 
 ### Stage 2: on the KinD stack
 

@@ -88,7 +88,7 @@ pub(crate) struct TickReport {
     /// Rows re-read before a write because the paged read predates the
     /// document read.
     pub(crate) rereads: u64,
-    /// Rows removed between the page read and the existence read; not
+    /// Rows removed after the page read (found gone by a later read); not
     /// mirrored or counted.
     pub(crate) vanished: u64,
     /// Documents deleted because their `sandboxes` row is gone.
@@ -259,7 +259,7 @@ pub(crate) async fn mirror_page(
             report.vanished += 1;
             continue;
         }
-        mirror(store, row, stored, now, report).await?;
+        mirror(store, row, stored, cancel, now, report).await?;
     }
     Ok(false)
 }
@@ -351,10 +351,14 @@ enum Attempt {
 /// row read after N-1, so the document only moves forward through the
 /// row's history, node-only changes included. The paged row only decides
 /// whether anything needs writing.
+///
+/// `cancel` is checked again before every write and retry, since the
+/// reads before them can outlast leadership.
 pub(crate) async fn mirror(
     store: &PgDocumentStore,
     row: &ShadowSourceRow,
     stored: Option<StoredDocument>,
+    cancel: &CancellationToken,
     now: OffsetDateTime,
     report: &mut TickReport,
 ) -> Result<(), DocumentStoreError> {
@@ -379,6 +383,7 @@ pub(crate) async fn mirror(
             // sandbox isn't resurrected.
             report.rereads += 1;
             let Some(fresh) = shadow_source_row(store.db(), row.id).await? else {
+                report.vanished += 1;
                 return Ok(());
             };
             let Some((lifecycle, _)) = observation(&fresh) else {
@@ -390,9 +395,26 @@ pub(crate) async fn mirror(
                 fresh.active_node_id,
                 fresh.lifecycle_changed_at,
             );
+            if stopped(cancel, report) {
+                return Ok(());
+            }
             match held(store.create(row.id, &first).await, report)? {
                 None => return Ok(()),
                 Some(CreateOutcome::Created) => {
+                    // The re-read and the insert are separate statements:
+                    // the row can go between them, and another follower
+                    // prune the document a racing create made, so this
+                    // insert would resurrect it. A row present after the
+                    // insert existed when the document did; a row absent
+                    // never comes back, so the document goes.
+                    if existing_sandbox_ids(store.db(), &[row.id])
+                        .await?
+                        .is_empty()
+                    {
+                        delete_documents(store.db(), &[row.id]).await?;
+                        report.vanished += 1;
+                        return Ok(());
+                    }
                     report.created += 1;
                     count(report, &first, lifecycle, now);
                     return Ok(());
@@ -406,11 +428,11 @@ pub(crate) async fn mirror(
             report.unchanged += 1;
             Attempt::Done(current.document, lifecycle)
         }
-        _ => attempt(store, row.id, current, now, report).await?,
+        _ => attempt(store, row.id, current, cancel, now, report).await?,
     };
     match done {
         Attempt::Done(document, lifecycle) => count(report, &document, lifecycle, now),
-        Attempt::Lost => retry(store, row.id, now, report).await?,
+        Attempt::Lost => retry(store, row.id, cancel, now, report).await?,
         Attempt::Skipped => {}
     }
     Ok(())
@@ -422,12 +444,14 @@ async fn attempt(
     store: &PgDocumentStore,
     id: SandboxId,
     current: Versioned,
+    cancel: &CancellationToken,
     now: OffsetDateTime,
     report: &mut TickReport,
 ) -> Result<Attempt, DocumentStoreError> {
     report.rereads += 1;
     let Some(row) = shadow_source_row(store.db(), id).await? else {
         // The row is gone; pruning removes the document.
+        report.vanished += 1;
         return Ok(Attempt::Skipped);
     };
     let Some((lifecycle, observe)) = observation(&row) else {
@@ -440,6 +464,9 @@ async fn attempt(
             Ok(Attempt::Done(current.document, lifecycle))
         }
         Ok(Outcome::Write { document, edge }) => {
+            if stopped(cancel, report) {
+                return Ok(Attempt::Skipped);
+            }
             match store
                 .compare_and_set(id, current.version, &document)
                 .await?
@@ -467,14 +494,24 @@ async fn attempt(
 async fn retry(
     store: &PgDocumentStore,
     id: SandboxId,
+    cancel: &CancellationToken,
     now: OffsetDateTime,
     report: &mut TickReport,
 ) -> Result<(), DocumentStoreError> {
     for _ in 0..RETRIES {
-        let Some(Some(current)) = held(store.load(id).await, report)? else {
+        if stopped(cancel, report) {
             return Ok(());
+        }
+        let current = match held(store.load(id).await, report)? {
+            Some(Some(current)) => current,
+            // Pruned by another follower: its row is gone.
+            Some(None) => {
+                report.vanished += 1;
+                return Ok(());
+            }
+            None => return Ok(()),
         };
-        match attempt(store, id, current, now, report).await? {
+        match attempt(store, id, current, cancel, now, report).await? {
             Attempt::Done(document, lifecycle) => {
                 count(report, &document, lifecycle, now);
                 return Ok(());
@@ -486,6 +523,14 @@ async fn retry(
     tracing::warn!(sandbox_id = %id, retries = RETRIES, "shadow mirror gave up for this tick");
     report.unresolved += 1;
     Ok(())
+}
+
+/// Whether `cancel` has fired; marks the report cancelled when it has.
+fn stopped(cancel: &CancellationToken, report: &mut TickReport) -> bool {
+    if cancel.is_cancelled() {
+        report.cancelled = true;
+    }
+    report.cancelled
 }
 
 /// A document another writer stored in a schema this code can't read (a

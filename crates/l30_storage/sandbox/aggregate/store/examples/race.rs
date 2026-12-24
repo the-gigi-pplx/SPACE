@@ -5,7 +5,10 @@
 //! ```
 //!
 //! Creates a synthetic document (no `sandboxes` row; `sandbox_documents` has
-//! no foreign key), races ACTORS writers (default 16) that each try to open
+//! no foreign key), so run it against a database no shadow follower runs
+//! against: the follower prunes documents without a row. A scratch database
+//! with only the `sandbox_documents` migration applied is enough. It races
+//! ACTORS writers (default 16) that each try to open
 //! a suspend or stop operation, then has a completer that read the winner's
 //! epoch finish after a delete superseded it. Prints one line per step and
 //! removes the document. Exits non-zero if any fencing property fails.
@@ -148,7 +151,7 @@ async fn race(
     };
     // ...and before it writes, a delete supersedes its operation.
     let deleted = drive(
-        &*store,
+        &**store,
         id,
         &begin(OperationKind::Delete),
         OffsetDateTime::now_utc(),
@@ -159,7 +162,7 @@ async fn race(
     let raw = store.compare_and_set(id, read.version, &decided).await?;
     println!("stale_cas expected={} outcome={raw:?}", read.version);
     ok &= matches!(raw, CasOutcome::Stale { .. });
-    let redriven = drive(&*store, id, &complete, OffsetDateTime::now_utc(), ATTEMPTS).await?;
+    let redriven = drive(&**store, id, &complete, OffsetDateTime::now_utc(), ATTEMPTS).await?;
     println!("stale_completion outcome={redriven:?}");
     ok &= matches!(
         redriven,
