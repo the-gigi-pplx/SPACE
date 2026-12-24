@@ -261,4 +261,185 @@ the same kind.
 
 ### Stage 2: on the KinD stack
 
-Pending.
+Run on a six-node KinD bench built from this branch
+(`infra/space/kind/scripts/up.sh` with `SPACE_KIND_IMAGE_BUILDER=docker`)
+on December 23, 2026, 7:24 to 8:09 PM Pacific. The flag was turned on in
+place on the cluster controller:
+
+```sh
+kubectl --context kind-<bench> -n space set env deployment/space-cluster-controller \
+  SPACE_SANDBOX_AGGREGATE_SHADOW_ENABLED=true SPACE_SANDBOX_AGGREGATE_SHADOW_TICK_SECS=5
+```
+
+The migration ran with the stack's own migrate job. The follower started
+only on the elected leader and ticked every 5 seconds.
+
+Scenarios, all through the public API (`/v1/sandboxes`) unless noted:
+
+1. One sandbox through create, stop, start, pause, resume and suspend.
+   The follower created its document at version 1 and mirrored each
+   settled lifecycle, ending at version 6 `suspended`, matching the row.
+   The bench's resume from `suspended` then failed in the legacy path
+   ("sandbox is not assigned to a node-api", 16 attempts). The row and the
+   document both stayed `suspended`, because the follower only mirrors
+   lifecycles and never sees operation results.
+2. Concurrent actors: eight lifecycle calls (pause, pause, start, stop,
+   start, suspend, stop, stop) fired at one sandbox at once. Six succeeded
+   and two failed in the legacy path. The follower mirrored the end state
+   (`suspended`, document version 4) and labeled the hops it couldn't see
+   as `missed`, with no `illegal` or `repair` edge.
+3. Stale writers on the live `sandbox_documents` table, with `psql` in
+   the Postgres pod running the store's compare-and-set statement: a
+   worker that read version 1 before a legacy stop (which the follower
+   mirrored to version 2) wrote nothing (`UPDATE 0`). Two writers that
+   both read version 2 left the document at 3, and four writers that all
+   read version 3 produced one `UPDATE 1` and three `UPDATE 0` (version
+   4). The follower's next tick found the row and the document agreeing.
+4. Deleting both API sandboxes: each sandbox row went away, and the
+   follower pruned its document on the next tick.
+
+The follower's tick log over the run:
+
+| Measure | Value |
+| --- | --- |
+| Ticks | 541 |
+| Documents created | 3 |
+| Mirror writes | 9 |
+| Documents pruned | 2 |
+| Compare-and-set conflicts | 0 |
+| Vanished, undecodable or unresolved rows | 0 |
+| Edges skipped (a transient finished inside one tick) | 7 |
+| Edges missed (an unseen settled state between ticks) | 2 |
+| Edges labeled repair or illegal | 0 |
+| Slowest tick | 18 ms |
+| Census values seen | `golden=1..3`, `converging=1,golden=2` (a create in flight) |
+
+The legacy transitions on this bench complete in a second or two, so a
+5-second tick sees almost none of the transient lifecycles. Every edge it
+saw was explained, which is the shadow phase's pass condition. A finer
+tick or a change feed would be needed to label direct edges in shadow.
+
+The race example didn't run on the bench: a `kubectl port-forward` to
+the Postgres pod reset each connection from the example's pool. The same
+race (N actors, one winner, then a stale completion fenced) runs against a
+throwaway Postgres in the store's tests, and scenario 3 covers it on the
+live table.
+
+The bench was torn down afterwards (`teardown.sh`, then
+`docker builder prune`).
+
+## Simplification scorecard
+
+Measured at base `a229e69e8f` against this branch's head. Today the branch
+only adds code, behind a flag: it deletes nothing, and the legacy writers
+still decide every lifecycle. The deletion projection below is what an
+enforce phase that retires the legacy path could remove. It isn't something
+this branch does.
+
+### Net lines of code
+
+| Category | Added | Removed | Net |
+| --- | --- | --- | --- |
+| Production code | 2,437 | 0 | +2,437 |
+| Inline `#[cfg(test)]` in production files (`mod tests;` hooks) | 18 | 0 | +18 |
+| Tests (`tests.rs`, `test_util.rs`, the race example) | 2,679 | 0 | +2,679 |
+| Migration | 32 | 0 | +32 |
+| Build (`Cargo.toml`, `Cargo.lock`, `BUILD.bazel`, `ARCHITECTURE.toml`) | 268 | 0 | +268 |
+| Docs | 446 | 0 | +446 |
+
+Prod splits into the aggregate core that an enforce phase would keep, the
+domain model (1,312) and the Postgres store (378), and the
+shadow-only code a cutover would delete: the follower and its wiring
+(610) and the `sandboxes` read verb (137). The race example
+is counted as test code.
+
+### Deletion projection
+
+These are line ranges at `a229e69e8f`, with function sizes that include
+their doc comments. "Confident" means the guard or lock is exactly what
+the prototype's version compare-and-set and operation epoch replace, and
+the function writes only `sandboxes`. "Speculative" means the function
+also writes sibling tables (executions, port exposures, observed state,
+quarantine), or does work the document doesn't model yet (drain,
+placement, snapshot sets), or is a reconciler whose detection half the
+document's deadlines replace but whose compensation half stays.
+
+| Item (at `a229e69e8f`) | LOC | Confidence |
+| --- | --- | --- |
+| `crates/l30_storage/sandbox/store/src/action_stamp.rs:229-393`: three action-stamp lifecycle CASes | 163 | confident |
+| `crates/l30_storage/sandbox/store/src/delete.rs:24-156`: `mark_deleting`, `lock_delete_precondition`, `restore_lifecycle_from_deleting` | 103 | confident |
+| `crates/l30_storage/sandbox/store/src/wake.rs:26-137`: `complete_wake`, `fenced_completion_cas` | 111 | confident |
+| `crates/l30_storage/sandbox/store/src/suspend.rs:24-127,199-230`: suspend lock, claim, record, missing-pod finalize | 134 | confident |
+| `crates/l30_storage/sandbox/store/src/create.rs:444-550,704-809`: `finalize_created`, failed-create claim and restore | 212 | confident |
+| `crates/l30_storage/sandbox/store/src/restore_lease.rs:229-329,400-489,608-639,719-843`: restore claims, completion, three reverts, `lock_restore_claim` | 345 | confident |
+| `crates/l30_storage/sandbox/store/src/direct.rs:70-246`: restore lease claim, end and complete | 108 | confident |
+| `crates/l30_storage/sandbox/store/src/row_locks.rs:26-79,132-150`: the three lifecycle `FOR UPDATE` verbs (17 prod call sites) | 60 | confident |
+| `crates/l40_api/cluster/controller/server/src/transient_lifecycle_census.rs:1-79`: replaced by `classify` | 79 | confident |
+| Confident subtotal | 1,315 | |
+| `crates/l30_storage/sandbox/store/src/drain.rs`: 12 lifecycle functions, 65-1624 | 612 | speculative |
+| `crates/l30_storage/sandbox/store/src/ingest.rs`: 8 functions, 83-1185 (3 also write executions, ports or observed state) | 855 | speculative |
+| `crates/l30_storage/sandbox/store/src/sweeper.rs`: 11 guarded writes and undos, 704-1530 | 351 | speculative |
+| `crates/l30_storage/sandbox/store/src/orphan.rs:151-511`: three orphan transitions (also executions and ports) | 281 | speculative |
+| `crates/l30_storage/sandbox/store/src/lost.rs:121-392`: two lost transitions | 170 | speculative |
+| `crates/l30_storage/sandbox/store/src/pod_tracking.rs:160-401`: two recoveries | 185 | speculative |
+| `crates/l30_storage/sandbox/store/src/quarantine.rs:19-128`, `repair.rs:155-256`: rollback and repairs | 211 | speculative |
+| `crates/l30_storage/sandbox/store/src/restore_dispatch_fence.rs:148-175,360-457` | 126 | speculative |
+| `crates/l30_storage/sandbox/store/src/suspend.rs:129-197`: finalize with artifact (also executions and ports) | 69 | speculative |
+| `crates/l30_storage/sandbox/store/src/memory_drop/restore.rs:42-62` | 21 | speculative |
+| `crates/l40_api/cluster/controller/server/src/transient_lifecycle_sweeper/` (prod parts of `mod.rs:1-225`, `classify.rs`, `failed_cleanup_backoff.rs`, `probe.rs`, `restoring_episode.rs`, `store.rs:1-306`): aged-transient detection becomes a deadline query | 1,183 | speculative |
+| `crates/l40_api/cluster/controller/server/src/failed_restorable_repair/` (prod parts) | 136 | speculative |
+| `crates/l30_storage/sandbox/store/src/fork_source_lifecycle.rs:1-76`: advisory lock that also guards the snapshot set | 76 | speculative |
+| `crates/l30_storage/public/operation/store/src/operations.rs:1718-1734`: `lock_sandbox_key`, per-sandbox operation advisory lock | 17 | speculative |
+| `db/postgres/20261002070625_baseline.up.sql:35-91`: four lifecycle `BEFORE UPDATE` trigger functions | 54 | speculative |
+| Speculative subtotal | 4,347 | |
+| Total | 5,662 | |
+
+`crates/l40_api/control/plane/src/controllers/sandbox/lifecycle.rs:1281-2088`
+(`tracked_action`, 808 lines) issues one `SET lifecycle` among its
+orchestration and isn't counted.
+
+Against that, enforce adds back a command dispatch at each confident call
+site (28 functions, around 10 lines each, roughly 280 lines) and
+keeps the aggregate core (1,690 lines). Against the base, the confident
+items alone come to about +650 lines net. The design becomes a clear
+reduction only if the speculative items hold, about −3,690 net with both.
+
+The baseline has 149 `SET lifecycle =` statements in 64 files. 81 of them
+are in tests and fixtures. The 68 in production code sit in 66 functions
+across 18 files, and the items above cover 67 of those statements.
+
+### Concept count
+
+| Concept | Before (`a229e69e8f`) | After (enforce) |
+| --- | --- | --- |
+| Lifecycle states | 16 live states plus the `deleted` tombstone, with trigger-cleared marker columns beside them (`command_ready_pending`, `evacuation_restore_target`, the restore lease) | The same 17, plus one `operation` slot (9 kinds) that holds what the markers and the lease encode; this branch removes no state |
+| Lock mechanisms for lifecycle serialization | 6: row `FOR UPDATE`/`FOR NO KEY UPDATE` locks, advisory transaction locks (fork source, per-sandbox operation key), guarded-`WHERE` CAS on lifecycle and change timestamps, restore lease columns, write tokens for compensations, trigger-cleared markers | 1: the document version compare-and-set (the operation epoch is the version) |
+| Places a transition can originate | 68 production `SET lifecycle` statements in 66 functions across 18 files, plus 4 triggers that react to them | 1 decision function (`apply`), with 2 write statements (insert and compare-and-set) |
+| Tables a lifecycle transition writes | 6: `sandboxes`, plus `sandbox_k8s_executions`, `sandbox_port_exposures`, `sandbox_observed_states`, `sandbox_quarantine_history` and `sandbox_quarantine_state` in the same statements | 1 for the decision (`sandbox_documents`); the sibling side effects stay where they are, which this prototype doesn't address |
+
+### Invariants now checked mechanically
+
+These are checked by this branch's tests or by the shadow follower at run
+time. The baseline enforces some of them per statement but doesn't check
+them as properties.
+
+1. An operation is open exactly while the lifecycle is transient, checked
+   over every document reachable from a create within 8 writes.
+2. Only the open operation's epoch completes or fails it, and only when
+   that epoch is also the version read, so any later write fences a stale
+   worker.
+3. Every write is fenced by the version: N concurrent writers produce
+   exactly one commit (in-memory threads, a 2,000-seed interleaving
+   property, and real Postgres).
+4. At most one operation is open per sandbox; a second opener is refused
+   as busy.
+5. A stale read can't regress a document, node-only changes included (the
+   read-order fence).
+6. Every lifecycle change a legacy writer makes is labeled direct, skipped,
+   repair, missed or illegal, so unexplained transitions are counted at run
+   time instead of found in incidents.
+7. Every document is classified as golden, converging or a problem against
+   its operation's deadline, the check the transient census and sweeper
+   approximate today.
+8. Documents in a schema this code can't read are never overwritten or
+   pruned.
