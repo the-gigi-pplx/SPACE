@@ -367,9 +367,9 @@ pub struct OpenOperation {
     /// refuses the write.
     pub epoch: DocumentVersion,
     pub actor: Actor,
-    #[serde(with = "unix_millis")]
+    #[serde(with = "unix_micros")]
     pub opened_at: OffsetDateTime,
-    #[serde(with = "unix_millis")]
+    #[serde(with = "unix_micros")]
     pub deadline: OffsetDateTime,
 }
 
@@ -386,7 +386,7 @@ pub struct SandboxDocument {
     pub node: Option<NodeId>,
     pub operation: Option<OpenOperation>,
     /// When the lifecycle last changed.
-    #[serde(with = "unix_millis")]
+    #[serde(with = "unix_micros")]
     pub lifecycle_changed_at: OffsetDateTime,
 }
 
@@ -395,16 +395,18 @@ impl SandboxDocument {
     pub const SCHEMA: u32 = 1;
 }
 
-/// `at` truncated to the millisecond, the precision a document stores. Every
-/// timestamp the transitions write goes through this, so a document compares
-/// equal to itself after a round trip through the store.
+/// `at` truncated to the microsecond, the precision a document stores and
+/// Postgres `timestamptz` keeps. Every timestamp the transitions write goes
+/// through this, so a document compares equal to itself after a round trip
+/// through the store, and two source timestamps Postgres tells apart stay
+/// apart.
 pub fn to_document_precision(at: OffsetDateTime) -> OffsetDateTime {
-    at - time::Duration::nanoseconds(i64::from(at.nanosecond() % 1_000_000))
+    at - time::Duration::nanoseconds(i64::from(at.nanosecond() % 1_000))
 }
 
-/// `OffsetDateTime` as integer milliseconds since the Unix epoch, which
+/// `OffsetDateTime` as integer microseconds since the Unix epoch, which
 /// `jsonb` stores exactly and Postgres can index or compare without parsing.
-pub(crate) mod unix_millis {
+pub(crate) mod unix_micros {
     use serde::{Deserialize, Deserializer, Serializer};
     use time::OffsetDateTime;
 
@@ -412,16 +414,16 @@ pub(crate) mod unix_millis {
         at: &OffsetDateTime,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        let millis = at.unix_timestamp_nanos() / 1_000_000;
-        let millis = i64::try_from(millis).map_err(serde::ser::Error::custom)?;
-        serializer.serialize_i64(millis)
+        let micros = at.unix_timestamp_nanos() / 1_000;
+        let micros = i64::try_from(micros).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_i64(micros)
     }
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<OffsetDateTime, D::Error> {
-        let millis = i64::deserialize(deserializer)?;
-        OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000)
+        let micros = i64::deserialize(deserializer)?;
+        OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000)
             .map_err(serde::de::Error::custom)
     }
 }

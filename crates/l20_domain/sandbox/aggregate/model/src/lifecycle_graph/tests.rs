@@ -74,6 +74,11 @@ fn moves_through_an_unseen_settled_lifecycle_are_missed() {
         classify_edge(live(L::Stopped), live(L::Suspended)),
         EdgeKind::Missed
     );
+    // A repair out of a hold, then a restore.
+    assert_eq!(
+        classify_edge(live(L::Failed), live(L::Restoring)),
+        EdgeKind::Missed
+    );
 }
 
 #[test]

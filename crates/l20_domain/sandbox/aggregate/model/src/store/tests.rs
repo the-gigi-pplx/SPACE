@@ -335,3 +335,15 @@ fn property_interleaved_writers_are_fenced_by_the_version() {
         run_interleaving(seed);
     }
 }
+
+#[test]
+fn observations_are_not_driven() {
+    let (store, id, node) = started();
+    let observe = Command::Observe {
+        lifecycle: StoredLifecycle::Live(L::Stopped),
+        node: Some(node),
+        changed_at: t0(),
+    };
+    let error = ready(drive(&store, id, &observe, t0(), ATTEMPTS)).unwrap_err();
+    assert!(matches!(error, DriveError::Observation), "{error}");
+}

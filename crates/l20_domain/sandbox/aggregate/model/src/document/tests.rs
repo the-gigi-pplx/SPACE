@@ -71,7 +71,7 @@ fn a_document_round_trips_through_json() {
     assert_eq!(encoded["operation"]["actor"], json!("idle_lifecycle"));
     assert_eq!(
         encoded["lifecycle_changed_at"],
-        json!(1_800_000_000_000_i64)
+        json!(1_800_000_000_000_000_i64)
     );
     let decoded: SandboxDocument = serde_json::from_value(encoded).expect("deserializes");
     assert_eq!(decoded, doc);

@@ -22,8 +22,8 @@ pub enum EdgeKind {
     /// A repair the aggregate allows only to a reconciler: out of an
     /// operator hold, or a settled lifecycle a crash left behind.
     Repair,
-    /// A chain of transitions makes it through a settled lifecycle the
-    /// observer didn't see, such as `starting -> stopping` through
+    /// A chain of transitions (repairs included) makes it through a settled
+    /// lifecycle the observer didn't see, such as `starting -> stopping` through
     /// `started`. Polling snapshots can miss settled states as well as
     /// transient ones.
     Missed,
@@ -103,14 +103,14 @@ pub fn classify_edge(from: StoredLifecycle, to: StoredLifecycle) -> EdgeKind {
     EdgeKind::Illegal
 }
 
-/// Whether some chain of document transitions moves the lifecycle from
-/// `from` to `to`.
+/// Whether some chain of document transitions and repairs moves the
+/// lifecycle from `from` to `to`.
 fn reachable(from: StoredLifecycle, to: StoredLifecycle) -> bool {
     let mut seen = vec![from];
     let mut frontier = vec![from];
     while let Some(at) = frontier.pop() {
         for next in StoredLifecycle::all() {
-            if !seen.contains(&next) && is_direct(at, next) {
+            if !seen.contains(&next) && (is_direct(at, next) || is_repair(at, next)) {
                 if next == to {
                     return true;
                 }

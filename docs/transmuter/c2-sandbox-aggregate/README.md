@@ -49,7 +49,7 @@ by compare-and-set on its version. Three ideas fall out of that one rule:
 - `Observe { lifecycle, node, changed_at }` mirrors what a legacy writer
   stored. It's how shadow mode follows today's tables without changing them.
   Re-entering the same transient lifecycle with a newer `changed_at` (the
-  row's `lifecycle_changed_at`, stored at millisecond precision) opens a new
+  row's `lifecycle_changed_at`, kept at Postgres's microsecond precision) opens a new
   mirrored operation with a fresh deadline. An observation that keeps a
   shadow operation open but changes anything else (such as its node)
   re-stamps the operation's epoch with the new version.
@@ -131,9 +131,9 @@ on the cluster controller (and optionally
 
 ### Stage 1: code and tests
 
-57 tests, all passing:
+59 tests, all passing:
 
-- Domain model, 39: transition rules per command; exhaustive exploration of
+- Domain model, 41: transition rules per command; exhaustive exploration of
   every document reachable from a create within 8 writes, checking that an
   operation is open exactly while the lifecycle is transient, that only the
   open epoch completes or fails, and that observations converge to what they
@@ -142,8 +142,9 @@ on the cluster controller (and optionally
   timestamp still mirrored; re-entry into a transient lifecycle; pause,
   resume and stop keeping the resident node; a node-only observation
   re-stamping the open epoch so the old epoch is stale; custom deadlines
-  stored at document precision; edges through an unseen settled state
-  labeled missed, not illegal.
+  stored at document precision; a re-entry a microsecond later opening a new
+  operation; edges through an unseen settled state or a repair labeled
+  missed, not illegal; observations refused by `drive`.
 - Postgres store, 7: round trip and create-once, stale writer rejected with
   the current version, 12 concurrent compare-and-sets with exactly one
   commit, 8 concurrent actors with exactly one winner, a superseded operation
@@ -173,9 +174,14 @@ Two `codex review` passes against the base shaped the follower:
   ignored shutdown.
 - The second pass found that a timestamp fence can't cover node-only
   changes or the trigger's transaction-start stamps, that missed settled
-  states were labeled illegal, and that custom deadlines kept sub-millisecond
-  precision. The read-order fence, the `missed` label and deadline
+  states were labeled illegal, and that custom deadlines weren't stored at
+  document precision. The read-order fence, the `missed` label and deadline
   normalization fix those.
+- The third pass found three P2 issues: the generic `drive` loop would
+  replay a stale observation after a lost compare-and-set; millisecond
+  timestamps hid a legacy delete claim re-stamped a microsecond later; and
+  reachability ignored repairs. `drive` now refuses observations, documents
+  keep microseconds, and repairs count toward `missed`.
 
 ### Stage 2: on the KinD stack
 

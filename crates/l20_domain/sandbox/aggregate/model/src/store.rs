@@ -93,6 +93,11 @@ pub enum DriveError<E: std::error::Error + 'static> {
     Missing(SandboxId),
     #[error("lost {attempts} compare-and-sets in a row")]
     Exhausted { attempts: u32 },
+    /// An observation can't be retried blindly: replayed on a newer
+    /// document it could overwrite a newer observation. Observers re-read
+    /// their source after each load instead, as the shadow follower does.
+    #[error("observations aren't driven; re-read the source after each load")]
+    Observation,
     #[error(transparent)]
     Store(E),
 }
@@ -104,8 +109,9 @@ pub enum DriveError<E: std::error::Error + 'static> {
 /// # Errors
 ///
 /// [`DriveError::Missing`] when the sandbox has no document,
-/// [`DriveError::Exhausted`] after `max_attempts` lost compare-and-sets, and
-/// the store's error.
+/// [`DriveError::Exhausted`] after `max_attempts` lost compare-and-sets,
+/// [`DriveError::Observation`] for a [`Command::Observe`], and the store's
+/// error.
 pub async fn drive<S: SandboxDocumentStore>(
     store: &S,
     id: SandboxId,
@@ -113,6 +119,9 @@ pub async fn drive<S: SandboxDocumentStore>(
     now: OffsetDateTime,
     max_attempts: u32,
 ) -> Result<DriveOutcome, DriveError<S::Error>> {
+    if matches!(command, Command::Observe { .. }) {
+        return Err(DriveError::Observation);
+    }
     let mut conflicts = 0;
     while conflicts < max_attempts {
         let current = store

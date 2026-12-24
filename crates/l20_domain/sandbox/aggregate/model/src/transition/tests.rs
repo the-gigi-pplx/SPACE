@@ -361,6 +361,32 @@ fn an_older_timestamp_on_an_unchanged_lifecycle_is_no_reentry() {
 }
 
 #[test]
+fn a_reentry_a_microsecond_later_is_still_a_new_operation() {
+    // The legacy delete claim can advance its timestamp by one microsecond.
+    let deleting = step(
+        &Versioned {
+            version: DocumentVersion::FIRST,
+            document: SandboxDocument::observed(live(L::Started), None, t0()),
+        },
+        &Command::Observe {
+            lifecycle: live(L::Deleting),
+            node: None,
+            changed_at: t0(),
+        },
+    );
+    let reclaimed = Command::Observe {
+        lifecycle: live(L::Deleting),
+        node: None,
+        changed_at: t0() + Duration::from_micros(1),
+    };
+    let Ok(Outcome::Write { document, .. }) = apply(&deleting, &reclaimed, t0()) else {
+        panic!("a newer claim on the same lifecycle writes");
+    };
+    let op = document.operation.expect("open");
+    assert_eq!(op.epoch, deleting.version.next());
+}
+
+#[test]
 fn a_custom_deadline_is_stored_at_document_precision() {
     let stopped = Versioned {
         version: DocumentVersion::FIRST,
@@ -369,14 +395,14 @@ fn a_custom_deadline_is_stored_at_document_precision() {
     let begin = Command::Begin {
         kind: OperationKind::Start,
         actor: Actor::User,
-        deadline: Some(Duration::from_micros(1_500)),
+        deadline: Some(Duration::from_nanos(1_500)),
     };
     let Ok(Outcome::Write { document, .. }) = apply(&stopped, &begin, t0()) else {
         panic!("start opens from stopped");
     };
     let deadline = document.operation.expect("open").deadline;
     assert_eq!(deadline, to_document_precision(deadline));
-    assert_eq!(deadline - t0(), time::Duration::milliseconds(1));
+    assert_eq!(deadline - t0(), time::Duration::microseconds(1));
 }
 
 #[test]
