@@ -12,6 +12,7 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxLifecycle;
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 use crate::document::{
     Actor, DesiredState, DocumentVersion, NodeAfter, OpenOperation, OperationKind, SandboxDocument,
@@ -43,6 +44,40 @@ pub enum Command {
     /// Fail the operation opened at `epoch`: the sandbox moves to `failed`,
     /// an operator hold.
     Fail { epoch: DocumentVersion },
+    /// Open an operation as a lease `owner` holds until `deadline` from now,
+    /// as [`Command::Begin`] opens one, or take over an open operation of
+    /// the same kind whose deadline has passed or that no owner holds (one
+    /// a legacy writer opened or moved, whose liveness the caller judges
+    /// from the legacy row's own lease). A takeover re-stamps the
+    /// operation with this write's epoch, the new owner and a new deadline,
+    /// so the previous owner's settle, release or revert is refused.
+    Claim {
+        kind: OperationKind,
+        actor: Actor,
+        owner: Uuid,
+        deadline: Duration,
+    },
+    /// Complete the open operation of `kind`, settling the sandbox in the
+    /// kind's target lifecycle; `owner`, when given, must hold it. Unlike
+    /// [`Command::Complete`] this names the operation rather than its epoch,
+    /// so an observation that re-stamped the epoch (a node change) doesn't
+    /// fence it. Without an owner, a document already settled in the target
+    /// with nothing open is unchanged, so a retried settle is idempotent.
+    Settle {
+        kind: OperationKind,
+        owner: Option<Uuid>,
+        node: Option<NodeId>,
+    },
+    /// End the lease on the open operation `owner` holds, leaving it open
+    /// with its deadline at now so the next claim takes it over.
+    Release { owner: Uuid },
+    /// Give up the open operation of `kind` (held by `owner`, when given):
+    /// the sandbox goes back to the lifecycle the kind opens from
+    /// ([`OperationKind::reverts_to`]).
+    Revert {
+        kind: OperationKind,
+        owner: Option<Uuid>,
+    },
     /// Mirror a lifecycle a legacy writer stored. Always applies to a
     /// document of this schema; the outcome reports how the aggregate
     /// explains the change ([`EdgeKind`]).
@@ -100,6 +135,16 @@ pub enum Refusal {
     },
     #[error("document schema {schema} is newer than this code's")]
     UnknownSchema { schema: u32 },
+    /// The open operation isn't one (of `kind`, when named) that the writer
+    /// holds.
+    #[error("no {kind:?} operation the writer holds is open (open: {open:?})")]
+    NotHeld {
+        kind: Option<OperationKind>,
+        open: Option<OperationKind>,
+    },
+    /// A revert of a kind that opens from more than one lifecycle.
+    #[error("a {kind} operation has no single lifecycle to revert to")]
+    NoRevert { kind: OperationKind },
     /// The begin's deadline lies past the last instant a document can hold.
     #[error("a deadline {deadline:?} from now can't be represented")]
     DeadlineOutOfRange { deadline: Duration },
@@ -122,6 +167,7 @@ impl SandboxDocument {
                 actor,
                 opened_at: now,
                 deadline: now + kind.default_deadline(),
+                owner: None,
             }),
             lifecycle_changed_at: now,
         }
@@ -184,6 +230,38 @@ pub fn apply(
                 ..doc.clone()
             }))
         }
+        Command::Claim {
+            kind,
+            actor,
+            owner,
+            deadline,
+        } => claim(doc, kind, actor, owner, deadline, next_epoch, now),
+        Command::Settle { kind, owner, node } => settle(doc, kind, owner, node, now),
+        Command::Release { owner } => {
+            let op = held(doc, None, Some(owner))?;
+            if op.deadline <= now {
+                return Ok(Outcome::Unchanged);
+            }
+            Ok(write(SandboxDocument {
+                operation: Some(OpenOperation {
+                    epoch: next_epoch,
+                    deadline: now,
+                    ..op.clone()
+                }),
+                ..doc.clone()
+            }))
+        }
+        Command::Revert { kind, owner } => {
+            held(doc, Some(kind), owner)?;
+            let back = kind.reverts_to().ok_or(Refusal::NoRevert { kind })?;
+            Ok(write(SandboxDocument {
+                desired: desired_for(back, doc.desired),
+                lifecycle: back,
+                operation: None,
+                lifecycle_changed_at: now,
+                ..doc.clone()
+            }))
+        }
         Command::Fail { epoch } => {
             open_at(current, epoch)?;
             Ok(write(SandboxDocument {
@@ -241,10 +319,104 @@ fn begin(
             actor,
             opened_at: now,
             deadline: to_document_precision(due),
+            owner: None,
         }),
         lifecycle_changed_at: now,
         ..doc.clone()
     }))
+}
+
+/// Open `kind` as a lease, or take over an expired one of the same kind.
+fn claim(
+    doc: &SandboxDocument,
+    kind: OperationKind,
+    actor: Actor,
+    owner: Uuid,
+    deadline: Duration,
+    epoch: DocumentVersion,
+    now: OffsetDateTime,
+) -> Result<Outcome, Refusal> {
+    let due = time::Duration::try_from(deadline)
+        .ok()
+        .and_then(|d| now.checked_add(d))
+        .ok_or(Refusal::DeadlineOutOfRange { deadline })?;
+    let due = to_document_precision(due);
+    match &doc.operation {
+        Some(open) if open.kind == kind && (open.deadline <= now || open.owner.is_none()) => {
+            Ok(write(SandboxDocument {
+                operation: Some(OpenOperation {
+                    epoch,
+                    actor,
+                    deadline: due,
+                    owner: Some(owner),
+                    ..open.clone()
+                }),
+                ..doc.clone()
+            }))
+        }
+        Some(open) => Err(Refusal::Busy {
+            open: open.kind,
+            epoch: open.epoch,
+        }),
+        None => {
+            let Outcome::Write { mut document, edge } =
+                begin(doc, kind, actor, Some(deadline), epoch, now)?
+            else {
+                unreachable!("a begin writes");
+            };
+            if let Some(op) = &mut document.operation {
+                op.owner = Some(owner);
+            }
+            Ok(Outcome::Write { document, edge })
+        }
+    }
+}
+
+/// Complete the open operation of `kind` that `owner` (when given) holds.
+fn settle(
+    doc: &SandboxDocument,
+    kind: OperationKind,
+    owner: Option<Uuid>,
+    node: Option<NodeId>,
+    now: OffsetDateTime,
+) -> Result<Outcome, Refusal> {
+    if doc.operation.is_none() && owner.is_none() && doc.lifecycle == kind.target() {
+        return Ok(Outcome::Unchanged);
+    }
+    held(doc, Some(kind), owner)?;
+    let node = match kind.node_after() {
+        NodeAfter::Placed => node.or(doc.node),
+        NodeAfter::Kept => doc.node,
+        NodeAfter::Cleared => None,
+    };
+    Ok(write(SandboxDocument {
+        lifecycle: kind.target(),
+        node,
+        operation: None,
+        lifecycle_changed_at: now,
+        ..doc.clone()
+    }))
+}
+
+/// The open operation, when it is of `kind` (any kind when `None`) and
+/// `owner` (when given) holds it.
+fn held(
+    doc: &SandboxDocument,
+    kind: Option<OperationKind>,
+    owner: Option<Uuid>,
+) -> Result<&OpenOperation, Refusal> {
+    match &doc.operation {
+        Some(op)
+            if kind.is_none_or(|kind| op.kind == kind)
+                && owner.is_none_or(|owner| op.owner == Some(owner)) =>
+        {
+            Ok(op)
+        }
+        open => Err(Refusal::NotHeld {
+            kind,
+            open: open.as_ref().map(|op| op.kind),
+        }),
+    }
 }
 
 /// The open operation, when `epoch` names it and nothing has written the
@@ -343,6 +515,7 @@ fn shadow_operation(
         actor: Actor::Shadow,
         opened_at: changed_at,
         deadline: changed_at + kind.default_deadline(),
+        owner: None,
     })
 }
 

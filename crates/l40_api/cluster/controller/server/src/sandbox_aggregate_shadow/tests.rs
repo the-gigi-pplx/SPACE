@@ -127,6 +127,43 @@ async fn a_tick_mirrors_rows_and_classifies_the_documents() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn the_feed_sees_transitions_that_finish_between_two_ticks() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    let id = seed(pool, L::Started.into()).await?;
+    let store = PgDocumentStore::new(Db::from(pool.clone()));
+    let first = tick(&store, 500, &live_token(), OffsetDateTime::now_utc).await?;
+    assert_eq!(first.feed_changes, 0, "{first:?}");
+
+    // A suspend that starts and finishes between two ticks.
+    set_lifecycle(pool, id, "suspending").await?;
+    set_lifecycle(pool, id, "suspended").await?;
+    let next = tick(&store, 500, &live_token(), OffsetDateTime::now_utc).await?;
+    let live = StoredLifecycle::Live;
+    // The scan sees one change, which skips the transient.
+    assert_eq!(next.edges.len(), 1, "{next:?}");
+    assert_eq!(
+        next.edges
+            .get(&(live(L::Started), live(L::Suspended), EdgeKind::Skipped)),
+        Some(&1),
+        "{next:?}"
+    );
+    // The feed sees both edges, each one the graph has.
+    assert_eq!((next.feed_changes, next.feed_enforced), (2, 0));
+    for (from, to) in [(L::Started, L::Suspending), (L::Suspending, L::Suspended)] {
+        assert_eq!(
+            next.feed_edges
+                .get(&(live(from), live(to), EdgeKind::Direct)),
+            Some(&1),
+            "{next:?}"
+        );
+    }
+    let again = tick(&store, 500, &live_token(), OffsetDateTime::now_utc).await?;
+    assert_eq!(again.feed_changes, 0, "{again:?}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_followers_mirror_each_change_once() -> TestResult {
     const ROWS: usize = 24;
@@ -153,7 +190,10 @@ async fn concurrent_followers_mirror_each_change_once() -> TestResult {
     assert_eq!(a.mismatched + b.mismatched, 0);
     for id in &ids {
         let doc = store.load(*id).await?.expect("mirrored");
-        assert_eq!(doc.version.get(), 2, "one mirror write per change");
+        // Version 1 is the create. The legacy write's fence (the
+        // `sandboxes_aggregate_change` trigger) bumps it once, and the
+        // followers mirror it once.
+        assert_eq!(doc.version.get(), 3, "one fence and one mirror write per change");
         assert_eq!(doc.document.lifecycle, StoredLifecycle::Live(L::Suspending));
     }
     Ok(())

@@ -61,6 +61,7 @@ fn a_document_round_trips_through_json() {
             actor: Actor::IdleLifecycle,
             opened_at: t0(),
             deadline: t0() + OperationKind::Suspend.default_deadline(),
+            owner: None,
         }),
         lifecycle_changed_at: t0(),
     };
@@ -73,8 +74,21 @@ fn a_document_round_trips_through_json() {
         encoded["lifecycle_changed_at"],
         json!(1_800_000_000_000_000_i64)
     );
+    assert_eq!(encoded["operation"].get("owner"), None);
     let decoded: SandboxDocument = serde_json::from_value(encoded).expect("deserializes");
     assert_eq!(decoded, doc);
+
+    // An owned operation carries its owner; one written before the field
+    // existed decodes without one.
+    let owner = uuid::Uuid::from_u128(9);
+    let mut owned = doc.clone();
+    if let Some(op) = &mut owned.operation {
+        op.owner = Some(owner);
+    }
+    let encoded = serde_json::to_value(&owned).expect("serializes");
+    assert_eq!(encoded["operation"]["owner"], json!(owner.to_string()));
+    let decoded: SandboxDocument = serde_json::from_value(encoded).expect("deserializes");
+    assert_eq!(decoded, owned);
 }
 
 #[test]

@@ -243,6 +243,7 @@ use uuid::Uuid;
 pub mod action_stamp;
 pub mod active_quarantines;
 pub mod admin_occupancy;
+pub mod aggregate_enforce;
 pub mod aggregate_shadow_source;
 pub mod artifact_marker;
 pub mod attribute_runtime;

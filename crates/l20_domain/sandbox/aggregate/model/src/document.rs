@@ -8,6 +8,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxLifecycle;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 /// A document's version. The first write stores version 1 and every later
 /// write stores the version it read plus one, so a version names exactly one
@@ -296,6 +297,19 @@ impl OperationKind {
         }
     }
 
+    /// The settled lifecycle giving up the operation returns the sandbox to,
+    /// for a kind that opens from exactly one; `None` for one that opens
+    /// from several (a revert couldn't tell which) or that has nothing to
+    /// return to.
+    pub const fn reverts_to(self) -> Option<StoredLifecycle> {
+        match self {
+            Self::Restore => Some(StoredLifecycle::Live(SandboxLifecycle::Suspended)),
+            Self::Resume => Some(StoredLifecycle::Live(SandboxLifecycle::Paused)),
+            Self::Pause | Self::Checkpoint => Some(StoredLifecycle::Live(SandboxLifecycle::Started)),
+            Self::Create | Self::Start | Self::Stop | Self::Suspend | Self::Delete => None,
+        }
+    }
+
     /// How long an operation of this kind may stay open before the document
     /// classifies as a problem. Prototype values, not measured ones.
     pub const fn default_deadline(self) -> Duration {
@@ -371,6 +385,12 @@ pub struct OpenOperation {
     pub opened_at: OffsetDateTime,
     #[serde(with = "unix_micros")]
     pub deadline: OffsetDateTime,
+    /// Who holds the operation when it was claimed as a lease
+    /// ([`crate::Command::Claim`]): only that holder may settle, release or
+    /// revert it, and a claim past the deadline takes it over with a new
+    /// holder. `None` for an operation any writer of its kind may settle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Uuid>,
 }
 
 /// The sandbox aggregate.
@@ -397,6 +417,10 @@ impl SandboxDocument {
     /// same schema (older writers keep it; the store merges top-level keys).
     /// Any other change, a field inside a nested object included, bumps the
     /// schema, and older code holds documents in the new schema untouched.
+    /// One exception, while this is a prototype with no older reader
+    /// deployed: the operation's optional `owner`. Older code that rewrites
+    /// the operation drops it, and the owner's settle is then refused, so
+    /// the exception fails closed.
     pub const SCHEMA: u32 = 1;
 }
 

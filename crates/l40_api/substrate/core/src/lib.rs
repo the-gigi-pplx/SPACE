@@ -924,6 +924,36 @@ pub fn restore_claim_error(
     }
 }
 
+/// Classify an enforce-mode step's error
+/// (`pplx_space_sandbox_store::aggregate_enforce`). A database error keeps
+/// its [`substrate_db_error`] disposition; anything else (a document that
+/// refused the step, moved under it, or that this build can't read) is
+/// retryable: the next attempt plans against the document as it is then.
+pub fn enforce_error(
+    what: &str,
+    error: pplx_space_sandbox_store::aggregate_enforce::EnforceError,
+) -> SubstrateError {
+    match error.into_db() {
+        Ok(error) => substrate_db_error(what, &error),
+        Err(error) => SubstrateError::Unavailable {
+            message: format!("{what}: {error}"),
+        },
+    }
+}
+
+/// [`restore_claim_error`] and [`enforce_error`] for an enforce-mode user
+/// restore claim.
+pub fn enforced_claim_error(
+    what: &str,
+    error: pplx_space_sandbox_store::restore_lease::EnforcedClaimError,
+) -> SubstrateError {
+    use pplx_space_sandbox_store::restore_lease::EnforcedClaimError;
+    match error {
+        EnforcedClaimError::Claim(error) => restore_claim_error(what, error),
+        EnforcedClaimError::Enforce(error) => enforce_error(what, error),
+    }
+}
+
 /// Postfix [`substrate_db_error`], so classifying a call site is a one-line
 /// change rather than a closure rewrite.
 ///

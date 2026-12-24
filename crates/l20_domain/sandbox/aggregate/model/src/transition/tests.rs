@@ -719,3 +719,268 @@ fn property_observations_converge_to_what_they_saw() {
         }
     }
 }
+
+/// Apply `command` at `now` and return the written document at the next
+/// version.
+fn step_at(current: &Versioned, command: &Command, now: time::OffsetDateTime) -> Versioned {
+    match apply(current, command, now) {
+        Ok(Outcome::Write { document, .. }) => Versioned {
+            version: current.version.next(),
+            document,
+        },
+        other => panic!("{command:?} on {current:?}: {other:?}"),
+    }
+}
+
+fn settled_in(lifecycle: L) -> Versioned {
+    Versioned {
+        version: DocumentVersion::FIRST,
+        document: SandboxDocument::observed(live(lifecycle), None, t0()),
+    }
+}
+
+fn claim(kind: OperationKind, owner: uuid::Uuid) -> Command {
+    Command::Claim {
+        kind,
+        actor: Actor::User,
+        owner,
+        deadline: Duration::from_secs(60),
+    }
+}
+
+#[test]
+fn a_claim_past_its_deadline_is_taken_over_and_fences_the_old_owner() {
+    let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let claimed = step(&settled_in(L::Suspended), &claim(OperationKind::Restore, a));
+    let op = claimed.document.operation.clone().expect("open");
+    assert_eq!(claimed.document.lifecycle, live(L::Restoring));
+    assert_eq!(
+        (op.kind, op.owner, op.epoch),
+        (OperationKind::Restore, Some(a), claimed.version)
+    );
+    assert_eq!(op.deadline, t0() + Duration::from_secs(60));
+
+    assert_eq!(
+        apply(&claimed, &claim(OperationKind::Restore, b), t0()),
+        Err(Refusal::Busy {
+            open: OperationKind::Restore,
+            epoch: claimed.version
+        })
+    );
+    let later = t0() + Duration::from_secs(61);
+    let taken = step_at(&claimed, &claim(OperationKind::Restore, b), later);
+    let op = taken.document.operation.clone().expect("open");
+    assert_eq!(
+        (op.owner, op.epoch, op.opened_at),
+        (Some(b), taken.version, t0())
+    );
+    assert_eq!(op.deadline, later + Duration::from_secs(60));
+
+    let node = NodeId::new();
+    for stale in [
+        Command::Settle {
+            kind: OperationKind::Restore,
+            owner: Some(a),
+            node: Some(node),
+        },
+        Command::Release { owner: a },
+        Command::Revert {
+            kind: OperationKind::Restore,
+            owner: Some(a),
+        },
+    ] {
+        assert_eq!(
+            apply(&taken, &stale, later),
+            Err(Refusal::NotHeld {
+                kind: match stale {
+                    Command::Release { .. } => None,
+                    _ => Some(OperationKind::Restore),
+                },
+                open: Some(OperationKind::Restore)
+            }),
+            "{stale:?}"
+        );
+    }
+    let done = step_at(
+        &taken,
+        &Command::Settle {
+            kind: OperationKind::Restore,
+            owner: Some(b),
+            node: Some(node),
+        },
+        later,
+    );
+    assert_eq!(done.document.lifecycle, live(L::Started));
+    assert_eq!(
+        (done.document.node, done.document.operation.as_ref()),
+        (Some(node), None)
+    );
+    // An owned settle isn't idempotent: a retry can't tell its own completion
+    // from another owner's.
+    assert!(matches!(
+        apply(
+            &done,
+            &Command::Settle {
+                kind: OperationKind::Restore,
+                owner: Some(b),
+                node: None
+            },
+            later
+        ),
+        Err(Refusal::NotHeld { open: None, .. })
+    ));
+}
+
+#[test]
+fn a_claim_takes_over_an_unowned_operation_before_its_deadline() {
+    let b = uuid::Uuid::from_u128(2);
+    // A legacy writer's restore, mirrored: open, live, and no owner.
+    let observed = step(
+        &settled_in(L::Suspended),
+        &Command::Observe {
+            lifecycle: live(L::Restoring),
+            node: None,
+            changed_at: t0(),
+        },
+    );
+    let op = observed.document.operation.clone().expect("open");
+    assert_eq!(op.owner, None);
+    assert!(op.deadline > t0());
+    let taken = step(&observed, &claim(OperationKind::Restore, b));
+    let op = taken.document.operation.expect("open");
+    assert_eq!((op.owner, op.epoch), (Some(b), taken.version));
+}
+
+#[test]
+fn a_release_lets_the_next_claim_take_over_at_once() {
+    let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let claimed = step(&settled_in(L::Suspended), &claim(OperationKind::Restore, a));
+    assert!(matches!(
+        apply(&claimed, &Command::Release { owner: b }, t0()),
+        Err(Refusal::NotHeld { .. })
+    ));
+    let released = step(&claimed, &Command::Release { owner: a });
+    let op = released.document.operation.clone().expect("still open");
+    assert_eq!(
+        (op.deadline, op.epoch, op.owner),
+        (t0(), released.version, Some(a))
+    );
+    assert_eq!(released.document.lifecycle, live(L::Restoring));
+    assert_eq!(
+        apply(&released, &Command::Release { owner: a }, t0()),
+        Ok(Outcome::Unchanged)
+    );
+    let taken = step(&released, &claim(OperationKind::Restore, b));
+    assert_eq!(taken.document.operation.expect("open").owner, Some(b));
+}
+
+#[test]
+fn an_unowned_settle_survives_a_restamp_and_is_idempotent() {
+    let node = NodeId::new();
+    let started = Versioned {
+        version: DocumentVersion::FIRST,
+        document: SandboxDocument::observed(live(L::Started), Some(node), t0()),
+    };
+    let suspending = step(&started, &begin(OperationKind::Suspend));
+    let restamped = step(
+        &suspending,
+        &Command::Observe {
+            lifecycle: live(L::Suspending),
+            node: None,
+            changed_at: suspending.document.lifecycle_changed_at,
+        },
+    );
+    assert_ne!(epoch_of(&restamped), epoch_of(&suspending));
+    let settle = Command::Settle {
+        kind: OperationKind::Suspend,
+        owner: None,
+        node: Some(node),
+    };
+    let suspended = step(&restamped, &settle);
+    assert_eq!(suspended.document.lifecycle, live(L::Suspended));
+    assert_eq!(
+        (
+            suspended.document.node,
+            suspended.document.operation.clone()
+        ),
+        (None, None)
+    );
+    assert_eq!(apply(&suspended, &settle, t0()), Ok(Outcome::Unchanged));
+    assert_eq!(
+        apply(
+            &suspended,
+            &Command::Settle {
+                kind: OperationKind::Restore,
+                owner: None,
+                node: None
+            },
+            t0()
+        ),
+        Err(Refusal::NotHeld {
+            kind: Some(OperationKind::Restore),
+            open: None
+        })
+    );
+}
+
+#[test]
+fn a_revert_returns_the_sandbox_to_where_the_kind_opens_from() {
+    let a = uuid::Uuid::from_u128(1);
+    let claimed = step(&settled_in(L::Suspended), &claim(OperationKind::Restore, a));
+    let back = step(
+        &claimed,
+        &Command::Revert {
+            kind: OperationKind::Restore,
+            owner: Some(a),
+        },
+    );
+    assert_eq!(back.document.lifecycle, live(L::Suspended));
+    assert_eq!(back.document.desired, DesiredState::Suspended);
+    assert_eq!(back.document.operation, None);
+
+    let suspending = step(&settled_in(L::Started), &begin(OperationKind::Suspend));
+    assert_eq!(
+        apply(
+            &suspending,
+            &Command::Revert {
+                kind: OperationKind::Suspend,
+                owner: None
+            },
+            t0()
+        ),
+        Err(Refusal::NoRevert {
+            kind: OperationKind::Suspend
+        })
+    );
+    for &kind in OperationKind::all() {
+        if let Some(to) = kind.reverts_to() {
+            assert!(kind.opens_from(to), "{kind}");
+            let others = StoredLifecycle::all().filter(|&l| l != to && kind.opens_from(l));
+            assert_eq!(others.count(), 0, "{kind}");
+        }
+    }
+}
+
+#[test]
+fn a_delete_supersedes_a_claimed_lease() {
+    let a = uuid::Uuid::from_u128(1);
+    let claimed = step(&settled_in(L::Suspended), &claim(OperationKind::Restore, a));
+    let deleting = step(&claimed, &begin(OperationKind::Delete));
+    let op = deleting.document.operation.clone().expect("open");
+    assert_eq!((op.kind, op.owner), (OperationKind::Delete, None));
+    assert!(matches!(
+        apply(
+            &deleting,
+            &Command::Settle {
+                kind: OperationKind::Restore,
+                owner: Some(a),
+                node: None
+            },
+            t0()
+        ),
+        Err(Refusal::NotHeld {
+            open: Some(OperationKind::Delete),
+            ..
+        })
+    ));
+}

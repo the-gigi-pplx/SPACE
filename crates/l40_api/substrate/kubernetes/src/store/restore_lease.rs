@@ -3,7 +3,8 @@
 
 use super::restore_dispatch_fence::UnsentRestore;
 use super::*;
-use pplx_space_sandbox_store::restore_lease;
+use pplx_space_sandbox_store::{aggregate_enforce, restore_lease};
+use pplx_space_substrate::{enforce_error, enforced_claim_error};
 
 /// The retryable 503 a restore, wake or start of a `suspended` row gets once
 /// its memory was dropped (`pplx_space_sandbox_store::memory_drop`). Its disk
@@ -476,6 +477,18 @@ impl K8sStore {
                 evacuation_target,
             )
             .await
+            .map_err(|error| restore_claim_error("failed to begin sandbox restore", error))?
+        } else if aggregate_enforce::enforced() {
+            restore_lease::claim_user_restore_enforced(
+                &self.pool,
+                sandbox_id,
+                recovery_lease_ttl_secs(),
+                Uuid::now_v7(),
+                super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
+                policy_check,
+            )
+            .await
+            .map_err(|error| enforced_claim_error("failed to begin sandbox restore", error))?
         } else {
             restore_lease::claim_user_restore_checked_with_policy(
                 &self.pool,
@@ -487,8 +500,8 @@ impl K8sStore {
                 policy_check,
             )
             .await
-        }
-        .map_err(|error| restore_claim_error("failed to begin sandbox restore", error))?;
+            .map_err(|error| restore_claim_error("failed to begin sandbox restore", error))?
+        };
         // An owner that died before sending its Wake, or rolled its claim back
         // to `suspended` before it, leaves the guards above closed for their
         // whole window; its expired dispatch fence lets the user claim take
@@ -703,6 +716,15 @@ impl K8sStore {
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,
     ) -> Result<bool, SubstrateError> {
+        if aggregate_enforce::enforced() {
+            return restore_lease::complete_owned_user_restore_enforced(
+                &self.pool,
+                sandbox_id,
+                restore_lease_token,
+            )
+            .await
+            .map_err(|error| enforce_error("failed to complete owned sandbox restore", error));
+        }
         restore_lease::complete_owned_user_restore(&self.pool, sandbox_id, restore_lease_token)
             .await
             .db_context("failed to complete owned sandbox restore")
@@ -750,6 +772,15 @@ impl K8sStore {
         // but retain the paired token and attempt clock at NOW(). The transient
         // sweeper requires a full quiet window after that clock before changing
         // `restoring`, while the next retry atomically replaces the stale pair.
+        if aggregate_enforce::enforced() {
+            return restore_lease::release_user_restore_lease_enforced(
+                &self.pool,
+                sandbox_id,
+                restore_lease_token,
+            )
+            .await
+            .map_err(|error| enforce_error("failed to release sandbox restore lease", error));
+        }
         restore_lease::release_user_restore_lease(&self.pool, sandbox_id, restore_lease_token)
             .await
             .db_context("failed to release sandbox restore lease")

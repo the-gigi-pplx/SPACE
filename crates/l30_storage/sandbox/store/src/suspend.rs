@@ -18,8 +18,11 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+use pplx_space_sandbox_aggregate_model::{Actor, Command, OperationKind};
 use pplx_space_sql_locator::sql;
+
+use crate::aggregate_enforce::{self, EnforceError, Plan};
 
 /// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends,
 /// while it is `suspending` or `suspended` with `artifact_id` of
@@ -226,5 +229,136 @@ where
         .bind(clear_marker)
         .execute(tx.into_sqlx())
         .await?;
+    Ok(())
+}
+
+/// **Operation step**, enforce mode ([`crate::aggregate_enforce`]): the
+/// document decides [`claim`]. Opens a Suspend operation from whichever
+/// lifecycle the document allows one from (`started` or `paused`), and
+/// projects `suspending` while the execution at `generation` tracking
+/// `pod_uid` is still the active `running` one. Returns whether the suspend
+/// was claimed; a refused or lost claim writes nothing.
+///
+/// The document records the step as the reconciler's: the substrate that
+/// claims doesn't know who asked for the suspend.
+///
+/// # Errors
+///
+/// The database's or the document's errors.
+pub async fn claim_enforced(
+    db: &Db,
+    sandbox_id: SandboxId,
+    generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+) -> Result<bool, EnforceError> {
+    let mut tx = db.begin().await?;
+    let begin = Command::Begin {
+        kind: OperationKind::Suspend,
+        actor: Actor::Reconciler,
+        deadline: None,
+    };
+    let plan = match aggregate_enforce::plan(&mut tx, sandbox_id, &begin).await {
+        Err(EnforceError::Refused(_)) => return Ok(false),
+        plan => plan?,
+    };
+    let claimed = sqlx::query(sql!(
+        "UPDATE sandboxes s
+            SET lifecycle = 'suspending'
+          WHERE s.id = $1
+            AND EXISTS (
+                SELECT 1
+                  FROM sandbox_k8s_executions e
+                 WHERE e.sandbox_id = s.id
+                   AND e.generation = $2
+                   AND e.active
+                   AND e.pod_uid = $3
+                   AND e.state = 'running'
+            )"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(generation.get())
+    .bind(pod_uid.as_str())
+    .execute(Executor::into_sqlx(&mut tx))
+    .await
+    .map_err(DbError::from)?
+    .rows_affected()
+        == 1;
+    if !claimed {
+        return Ok(false);
+    }
+    match aggregate_enforce::commit(&mut tx, plan).await {
+        Err(EnforceError::Raced(_)) => return Ok(false),
+        committed => committed?,
+    };
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// **Inference**, enforce mode: whether the row's current local artifact is
+/// `artifact_id` of `artifact_kind`, from a suspend. The unlocked check
+/// [`lock_committed_artifact`] makes under its lock, without the lifecycle
+/// filter: the document decides the lifecycle.
+///
+/// # Errors
+///
+/// The database's error.
+pub async fn committed_artifact_matches(
+    tx: &mut Tx<'_>,
+    sandbox_id: SandboxId,
+    artifact_id: LocalArtifactId,
+    artifact_kind: ArtifactKind,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM sandboxes
+              WHERE id = $1
+                AND current_local_artifact_id = $2
+                AND current_local_artifact_kind = $3
+                AND current_local_artifact_origin = $4
+         )"
+    ))
+    .bind(sandbox_id)
+    .bind(artifact_id.as_uuid())
+    .bind(artifact_kind.as_str())
+    .bind(ArtifactOrigin::Suspend.as_str())
+    .fetch_one(Executor::into_sqlx(&mut *tx))
+    .await?)
+}
+
+/// Enforce mode: plan settling the open Suspend operation. The plan writes
+/// nothing when the document already settled it (`suspended`, nothing
+/// open); the caller then has nothing to finalize.
+///
+/// # Errors
+///
+/// [`EnforceError::Refused`] when no Suspend operation is open and the
+/// sandbox isn't `suspended`, and the database's or the document's errors.
+pub async fn settle_plan(tx: &mut Tx<'_>, sandbox_id: SandboxId) -> Result<Plan, EnforceError> {
+    let settle = Command::Settle {
+        kind: OperationKind::Suspend,
+        owner: None,
+        node: None,
+    };
+    aggregate_enforce::plan(tx, sandbox_id, &settle).await
+}
+
+/// **Operation step**, enforce mode: [`finalize_with_committed_artifact`]
+/// as the projection of `plan` (from [`settle_plan`]), then the plan's
+/// document writes.
+///
+/// # Errors
+///
+/// [`EnforceError::Raced`] when the document moved after the plan read it,
+/// and the database's or the document's errors.
+pub async fn finalize_enforced(
+    tx: &mut Tx<'_>,
+    plan: Plan,
+    artifact_id: LocalArtifactId,
+    artifact_kind: ArtifactKind,
+) -> Result<(), EnforceError> {
+    finalize_with_committed_artifact(&mut *tx, plan.sandbox_id(), artifact_id, artifact_kind)
+        .await?;
+    aggregate_enforce::commit(tx, plan).await?;
     Ok(())
 }

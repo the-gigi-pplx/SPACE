@@ -17,6 +17,8 @@
 //!
 //! [`drive`]: pplx_space_sandbox_aggregate_model::drive
 
+pub mod feed;
+
 use pplx_space_postgres_pool::{Db, DbError, Executor};
 use pplx_space_sandbox_aggregate_model::{
     CasOutcome, CreateOutcome, DocumentVersion, SandboxDocument, SandboxDocumentStore, Versioned,

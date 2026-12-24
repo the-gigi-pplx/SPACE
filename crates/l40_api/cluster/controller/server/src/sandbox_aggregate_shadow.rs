@@ -16,14 +16,25 @@
 //! It runs on the elected leader only (`run_reconcilers`) and stops between
 //! rows when leadership ends. Each tick also deletes a bounded number of
 //! documents whose `sandboxes` row tombstone retention removed.
+//!
+//! A scan sees each row's lifecycle at the scan, so a transition that
+//! starts and finishes between two ticks is invisible to it. Each tick also
+//! heartbeats and drains the lifecycle change feed
+//! ([`pplx_space_sandbox_aggregate_store::feed`]), which the database
+//! appends every lifecycle change to while the follower heartbeats, and
+//! sorts each change it drains the same way ([`TickReport::feed_edges`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_aggregate_model::lifecycle_graph::classify_edge;
 use pplx_space_sandbox_aggregate_model::{
     CasOutcome, Command, CreateOutcome, EdgeKind, Outcome, SandboxDocument, SandboxDocumentStore,
     StoredLifecycle, Versioned, apply, classify,
+};
+use pplx_space_sandbox_aggregate_store::feed::{
+    LifecycleChange, drain_lifecycle_changes, heartbeat_feed_consumer,
 };
 use pplx_space_sandbox_aggregate_store::{
     DocumentStoreError, PgDocumentStore, StoredDocument, delete_documents, document_ids_page,
@@ -47,6 +58,8 @@ const DEFAULT_TICK: Duration = Duration::from_secs(5);
 const PAGE_SIZE: u32 = 500;
 /// Compare-and-sets a mirror retries after losing one, within a tick.
 const RETRIES: u32 = 3;
+/// Pages of feed changes a tick drains at most; the rest wait for the next.
+const FEED_PAGES: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Config {
@@ -107,11 +120,29 @@ pub(crate) struct TickReport {
     pub(crate) edges: BTreeMap<(StoredLifecycle, StoredLifecycle, EdgeKind), u64>,
     /// Documents by golden-state cell.
     pub(crate) census: BTreeMap<&'static str, u64>,
+    /// Feed changes drained.
+    pub(crate) feed_changes: u64,
+    /// Feed changes an enforced step made.
+    pub(crate) feed_enforced: u64,
+    /// Every lifecycle change the feed recorded, by how the aggregate's
+    /// graph explains the edge, including ones no scan saw.
+    pub(crate) feed_edges: BTreeMap<(StoredLifecycle, StoredLifecycle, EdgeKind), u64>,
 }
 
 impl TickReport {
     fn edges_of(&self, kind: EdgeKind) -> u64 {
-        self.edges
+        Self::of(&self.edges, kind)
+    }
+
+    fn feed_edges_of(&self, kind: EdgeKind) -> u64 {
+        Self::of(&self.feed_edges, kind)
+    }
+
+    fn of(
+        edges: &BTreeMap<(StoredLifecycle, StoredLifecycle, EdgeKind), u64>,
+        kind: EdgeKind,
+    ) -> u64 {
+        edges
             .iter()
             .filter(|((_, _, k), _)| *k == kind)
             .map(|(_, n)| n)
@@ -152,6 +183,13 @@ impl TickReport {
             edges_missed = self.edges_of(EdgeKind::Missed),
             edges_illegal = self.edges_of(EdgeKind::Illegal),
             unexplained = %unexplained,
+            feed_changes = self.feed_changes,
+            feed_enforced = self.feed_enforced,
+            feed_direct = self.feed_edges_of(EdgeKind::Direct),
+            feed_skipped = self.feed_edges_of(EdgeKind::Skipped),
+            feed_repair = self.feed_edges_of(EdgeKind::Repair),
+            feed_missed = self.feed_edges_of(EdgeKind::Missed),
+            feed_illegal = self.feed_edges_of(EdgeKind::Illegal),
             census = %census,
             elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             "sandbox aggregate shadow tick"
@@ -203,6 +241,7 @@ pub(crate) async fn tick(
     now: impl Fn() -> OffsetDateTime,
 ) -> Result<TickReport, DocumentStoreError> {
     let mut report = TickReport::default();
+    drain_feed(store, page_size, &mut report).await?;
     let mut after = None;
     let high_water = shadow_source_high_water(store.db()).await?;
     while let Some(upper) = high_water {
@@ -556,6 +595,57 @@ fn held<T>(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Heartbeat the feed, then drain up to [`FEED_PAGES`] pages of it into the
+/// report. Heartbeating first keeps the trigger appending for the next
+/// five minutes, so a change between two ticks isn't lost.
+async fn drain_feed(
+    store: &PgDocumentStore,
+    page_size: u32,
+    report: &mut TickReport,
+) -> Result<(), DocumentStoreError> {
+    heartbeat_feed_consumer(store.db()).await?;
+    let limit = i64::from(page_size);
+    for _ in 0..FEED_PAGES {
+        let changes = drain_lifecycle_changes(store.db(), limit).await?;
+        let drained = changes.len();
+        for change in changes {
+            record_change(report, &change);
+        }
+        if i64::try_from(drained).unwrap_or(i64::MAX) < limit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn record_change(report: &mut TickReport, change: &LifecycleChange) {
+    report.feed_changes += 1;
+    if change.enforced {
+        report.feed_enforced += 1;
+    }
+    let parse = |value: &str| {
+        value
+            .parse::<StoredSandboxLifecycle>()
+            .ok()
+            .map(stored_lifecycle)
+    };
+    let (Some(from), Some(to)) = (parse(&change.from), parse(&change.to)) else {
+        report.unparsed += 1;
+        return;
+    };
+    let kind = classify_edge(from, to);
+    if !change.enforced && matches!(kind, EdgeKind::Repair | EdgeKind::Illegal) {
+        tracing::info!(
+            sandbox_id = %change.sandbox_id,
+            from = %from,
+            to = %to,
+            edge = kind.as_str(),
+            "fed lifecycle change the aggregate's graph doesn't explain"
+        );
+    }
+    *report.feed_edges.entry((from, to, kind)).or_default() += 1;
 }
 
 fn record_edge(

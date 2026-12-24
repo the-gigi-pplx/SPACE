@@ -1,0 +1,310 @@
+use std::collections::BTreeMap;
+
+use pplx_space_accounts::{OrgId, UserId};
+use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
+use pplx_space_db_test_fixtures::{
+    SEED_ORG_ID, SEED_USER_ID, TestDb, try_pg_test_db_with_max_connections,
+};
+use pplx_space_execution_spec::DiskIoLimits;
+use pplx_space_k8s_ids::PodUid;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_aggregate_model::{
+    Command, OperationKind, Refusal, StoredLifecycle, Versioned,
+};
+use pplx_space_sandbox_aggregate_store::document_by_id;
+use pplx_space_sandbox_aggregate_store::feed::{drain_lifecycle_changes, heartbeat_feed_consumer};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle as L};
+use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
+use pplx_space_sql_locator::sql;
+use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::{EnforceError, commit, plan, project_lifecycle};
+use crate::{SandboxCreate, SandboxMetadata, insert_unplaced, restore_lease, suspend};
+
+async fn test_db() -> TestResult<Option<TestDb>> {
+    try_pg_test_db_with_max_connections(4).await
+}
+
+async fn create(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
+    let id = SandboxId::new();
+    insert_unplaced(
+        pool,
+        &SandboxCreate {
+            id,
+            name: None,
+            user_id: UserId::from_uuid(SEED_USER_ID),
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            managed_by: "k8s",
+            template: "tmpl-aggregate-enforce",
+            content_hash: "sha256:synthetic",
+            vcpu: None,
+            memory_mib: None,
+            disk_mib: None,
+            disk_io_limits: DiskIoLimits::default(),
+            env: &BTreeMap::new(),
+            metadata: &SandboxMetadata::new(),
+            auto_lifecycle: &AutoLifecyclePolicy::default(),
+            network_policy_override_json: None,
+            egress_profiles: &[],
+            activating_client_id: None,
+        },
+        false,
+        None,
+        0,
+    )
+    .await?;
+    set_lifecycle(pool, id, lifecycle).await?;
+    Ok(id)
+}
+
+/// A legacy writer's lifecycle change: no enforce mark on the transaction.
+async fn set_lifecycle(pool: &PgPool, id: SandboxId, lifecycle: &str) -> TestResult {
+    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+        .bind(id.as_uuid())
+        .bind(lifecycle)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn row_lifecycle(pool: &PgPool, id: SandboxId) -> TestResult<String> {
+    Ok(
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(id.as_uuid())
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+async fn running_execution(pool: &PgPool, id: SandboxId, pod_uid: &PodUid) -> TestResult {
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_k8s_executions
+            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip, state, active)
+         VALUES ($1, 1, $2, 'space-sandboxes', $3, '10.0.0.7', 'running', TRUE)"
+    ))
+    .bind(id.as_uuid())
+    .bind(format!("sbx-{id}"))
+    .bind(pod_uid.as_str())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn document(pool: &PgPool, id: SandboxId) -> TestResult<Versioned> {
+    let mut conn = pool.acquire().await?;
+    let read = document_by_id(&mut *conn, id).await?.expect("a document");
+    Ok(read)
+}
+
+fn generation() -> ExecutionGeneration {
+    ExecutionGeneration::new(1).expect("a generation")
+}
+
+fn pod() -> PodUid {
+    PodUid::parse(Uuid::now_v7().to_string()).expect("a pod uid")
+}
+
+fn live(lifecycle: L) -> StoredLifecycle {
+    StoredLifecycle::Live(lifecycle)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_enforced_suspend_claims_and_finalizes_through_the_document() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    let pod_uid = pod();
+    running_execution(pool, id, &pod_uid).await?;
+
+    assert!(suspend::claim_enforced(&handle, id, generation(), &pod_uid).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "suspending");
+    let claimed = document(pool, id).await?;
+    assert_eq!(claimed.document.lifecycle, live(L::Suspending));
+    let op = claimed.document.operation.clone().expect("an open suspend");
+    assert_eq!(op.kind, OperationKind::Suspend);
+    // The document is busy now: a second claim writes nothing.
+    assert!(!suspend::claim_enforced(&handle, id, generation(), &pod_uid).await?);
+    assert_eq!(document(pool, id).await?.version, claimed.version);
+
+    let artifact = LocalArtifactId::new();
+    let mut tx = handle.begin().await?;
+    let settle = suspend::settle_plan(&mut tx, id).await?;
+    assert!(settle.writes());
+    suspend::finalize_enforced(&mut tx, settle, artifact, ArtifactKind::Full).await?;
+    tx.commit().await?;
+    assert_eq!(row_lifecycle(pool, id).await?, "suspended");
+    let settled = document(pool, id).await?;
+    assert_eq!(settled.document.lifecycle, live(L::Suspended));
+    assert_eq!(settled.document.operation, None);
+    assert_eq!(settled.document.node, None);
+
+    // A retried settle finds it done.
+    let mut tx = handle.begin().await?;
+    let retry = suspend::settle_plan(&mut tx, id).await?;
+    assert!(!retry.writes());
+    assert!(suspend::committed_artifact_matches(&mut tx, id, artifact, ArtifactKind::Full).await?);
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_restore_claim_is_owned_released_taken_over_and_completed() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "suspended").await?;
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+
+    let claim =
+        |owner| restore_lease::claim_user_restore_enforced(&handle, id, 60, owner, 30, None);
+    let claimed = claim(first).await?.expect("the first claim");
+    assert_eq!(claimed.lifecycle, "suspended");
+    assert_eq!(claimed.restore_lease_token, Some(first));
+    assert_eq!(row_lifecycle(pool, id).await?, "restoring");
+    let doc = document(pool, id).await?;
+    let op = doc.document.operation.clone().expect("an open restore");
+    assert_eq!((op.kind, op.owner), (OperationKind::Restore, Some(first)));
+
+    // A live lease refuses another owner.
+    assert!(claim(second).await?.is_none());
+
+    // Released, the next claim takes it over from `restoring`.
+    restore_lease::release_user_restore_lease_enforced(&handle, id, first).await?;
+    let taken = claim(second).await?.expect("the takeover");
+    assert_eq!(taken.lifecycle, "restoring");
+    let doc = document(pool, id).await?;
+    assert_eq!(doc.document.operation.expect("open").owner, Some(second));
+
+    // The fenced owner can't complete; the new one does once a routable
+    // execution is behind the row.
+    running_execution(pool, id, &pod()).await?;
+    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, first).await?);
+    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, second).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "started");
+    let doc = document(pool, id).await?;
+    assert_eq!(doc.document.lifecycle, live(L::Started));
+    assert_eq!(doc.document.operation, None);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_write_fences_the_document() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "suspended").await?;
+    let owner = Uuid::now_v7();
+    restore_lease::claim_user_restore_enforced(&handle, id, 60, owner, 30, None)
+        .await?
+        .expect("claimed");
+    let before = document(pool, id).await?;
+
+    // A legacy takeover replaces the lease token and leaves the lifecycle.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    let fenced = document(pool, id).await?;
+    assert_eq!(fenced.version, before.version.next());
+    assert_eq!(fenced.document.operation.expect("still open").owner, None);
+
+    running_execution(pool, id, &pod()).await?;
+    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "restoring");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_step_planned_before_another_commits_loses() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    let pod_uid = pod();
+    running_execution(pool, id, &pod_uid).await?;
+
+    let mut slow = handle.begin().await?;
+    let begin = Command::Begin {
+        kind: OperationKind::Suspend,
+        actor: pplx_space_sandbox_aggregate_model::Actor::Reconciler,
+        deadline: None,
+    };
+    let planned = plan(&mut slow, id, &begin).await?;
+    assert!(suspend::claim_enforced(&handle, id, generation(), &pod_uid).await?);
+    assert!(project_lifecycle(&mut slow, &planned).await?);
+    let lost = commit(&mut slow, planned).await.unwrap_err();
+    assert!(
+        matches!(lost, EnforceError::Raced(lost) if lost == id),
+        "{lost:?}"
+    );
+    slow.rollback().await?;
+
+    // And the busy document refuses a fresh plan outright.
+    let mut tx = handle.begin().await?;
+    let refused = plan(&mut tx, id, &begin).await.unwrap_err();
+    assert!(
+        matches!(refused, EnforceError::Refused(Refusal::Busy { .. })),
+        "{refused:?}"
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_feed_records_changes_only_while_its_consumer_heartbeats() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    assert!(drain_lifecycle_changes(pool, 100).await?.is_empty());
+
+    heartbeat_feed_consumer(pool).await?;
+    let pod_uid = pod();
+    running_execution(pool, id, &pod_uid).await?;
+    // A legacy round trip inside one follower tick, then an enforced claim.
+    set_lifecycle(pool, id, "paused").await?;
+    set_lifecycle(pool, id, "started").await?;
+    assert!(suspend::claim_enforced(&handle, id, generation(), &pod_uid).await?);
+    let changes = drain_lifecycle_changes(pool, 100).await?;
+    let edges: Vec<_> = changes
+        .iter()
+        .map(|c| (c.from.as_str(), c.to.as_str(), c.enforced))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            ("started", "paused", false),
+            ("paused", "started", false),
+            ("started", "suspending", true),
+        ]
+    );
+    assert!(changes.iter().all(|c| c.sandbox_id == id));
+    assert!(drain_lifecycle_changes(pool, 100).await?.is_empty());
+
+    // A consumer gone quiet stops the feed.
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_feed_consumer
+            SET heartbeat_at = now() - INTERVAL '10 minutes'"
+    ))
+    .execute(pool)
+    .await?;
+    set_lifecycle(pool, id, "failed").await?;
+    assert!(drain_lifecycle_changes(pool, 100).await?.is_empty());
+    Ok(())
+}

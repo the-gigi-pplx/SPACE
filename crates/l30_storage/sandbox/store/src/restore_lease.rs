@@ -25,9 +25,11 @@
 //! row is an outcome, not an error.
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor};
+use pplx_space_sandbox_aggregate_model::{Actor, Command, OperationKind, StoredLifecycle};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 
 use pplx_space_sandbox_portability::{
@@ -37,6 +39,8 @@ use pplx_space_sandbox_portability::{
 use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
 use uuid::Uuid;
+
+use crate::aggregate_enforce::{self, EnforceError};
 
 pub(crate) mod claim_handle {
     use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
@@ -1153,3 +1157,197 @@ pub async fn observe_user_restores(
 
 #[cfg(test)]
 mod tests;
+
+/// Why an enforce-mode user restore claim returned no outcome.
+#[derive(Debug, thiserror::Error)]
+pub enum EnforcedClaimError {
+    #[error(transparent)]
+    Claim(#[from] RestoreClaimError),
+    #[error(transparent)]
+    Enforce(#[from] EnforceError),
+}
+
+impl From<DbError> for EnforcedClaimError {
+    fn from(err: DbError) -> Self {
+        Self::Claim(RestoreClaimError::Database(err))
+    }
+}
+
+/// **Operation step**, enforce mode ([`crate::aggregate_enforce`]): the
+/// document decides [`claim_user_restore_checked_with_policy`]. Claims a
+/// Restore operation owned by `restore_lease_token` for `lease_ttl_secs`,
+/// opening one from `suspended` or taking over an expired one, and projects
+/// the claim onto the row: `restoring`, the marker cleared and the lease
+/// pair, with the document's deadline as the lease's expiry.
+///
+/// The row keeps the claim's business preconditions: no fresh active
+/// execution, no disk-pinned `suspended` row, no unsettled runtime-upgrade
+/// dispatch, no evacuation marker on a `restoring` row, and a lapsed row
+/// lease (a legacy owner renews the row's lease without the document).
+/// Returns `None` when the document or the row refuses the claim, or the
+/// document moved under it.
+///
+/// # Errors
+///
+/// [`RestoreClaimError`] for a denied policy or a capture ahead of the
+/// clock, and the database's or the document's errors.
+pub async fn claim_user_restore_enforced(
+    db: &Db,
+    sandbox_id: SandboxId,
+    lease_ttl_secs: i64,
+    restore_lease_token: Uuid,
+    execution_ownership_ttl_secs: i64,
+    policy_check: Option<ImplicitWakePolicyCheck>,
+) -> Result<Option<RestoreClaimRow>, EnforcedClaimError> {
+    let mut tx = db.begin().await?;
+    if let Some(policy_check) = policy_check {
+        check_implicit_wake_policy_sqlx(Executor::into_sqlx(&mut tx), sandbox_id, policy_check)
+            .await?;
+    }
+    let claim = Command::Claim {
+        kind: OperationKind::Restore,
+        actor: Actor::User,
+        owner: restore_lease_token,
+        deadline: Duration::from_secs(u64::try_from(lease_ttl_secs).unwrap_or(0)),
+    };
+    let plan = match aggregate_enforce::plan(&mut tx, sandbox_id, &claim).await {
+        Err(EnforceError::Refused(_)) => return Ok(None),
+        plan => plan?,
+    };
+    let claimed = sqlx::query(sql!(
+        "UPDATE sandboxes s
+            SET lifecycle = 'restoring',
+                evacuation_restore_target = NULL,
+                restore_lease_expires_at = $2,
+                restore_lease_token = $3
+          WHERE s.id = $1
+            AND (s.lifecycle = 'suspended' OR s.evacuation_restore_target IS NULL)
+            AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= NOW())
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_k8s_executions e
+                 WHERE e.sandbox_id = s.id
+                   AND e.active
+                   AND e.state IN ('creating', 'created', 'recovering', 'running')
+                   AND e.updated_at > NOW() - make_interval(secs => $4)
+            )
+            AND NOT (
+                s.lifecycle = 'suspended'
+                AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk'
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = s.id
+                   AND d.settled_at IS NULL
+            )"
+    ))
+    .bind(sandbox_id)
+    .bind(plan.deadline())
+    .bind(restore_lease_token)
+    .bind(execution_ownership_ttl_secs)
+    .execute(Executor::into_sqlx(&mut tx))
+    .await
+    .map_err(DbError::from)?
+    .rows_affected()
+        == 1;
+    if !claimed {
+        return Ok(None);
+    }
+    let from = plan.from;
+    if from != StoredLifecycle::Live(SandboxLifecycle::Restoring) {
+        advance_fresh_restore_claim_cutoff(Executor::into_sqlx(&mut tx), sandbox_id).await?;
+    }
+    match aggregate_enforce::commit(&mut tx, plan).await {
+        Err(EnforceError::Raced(_)) => return Ok(None),
+        committed => committed?,
+    };
+    tx.commit().await?;
+    Ok(Some(RestoreClaimRow {
+        lifecycle: from.as_str().to_owned(),
+        restore_lease_token: Some(restore_lease_token),
+    }))
+}
+
+/// **Operation step**, enforce mode: the document decides
+/// [`complete_owned_user_restore`]. Settles the Restore operation
+/// `restore_lease_token` holds and projects `started` and `on_node` while
+/// the row has a routable execution behind it. Returns whether the restore
+/// completed; a refused or lost settle writes nothing.
+///
+/// # Errors
+///
+/// The database's or the document's errors.
+pub async fn complete_owned_user_restore_enforced(
+    db: &Db,
+    sandbox_id: SandboxId,
+    restore_lease_token: Uuid,
+) -> Result<bool, EnforceError> {
+    let mut tx = db.begin().await?;
+    let settle = Command::Settle {
+        kind: OperationKind::Restore,
+        owner: Some(restore_lease_token),
+        node: None,
+    };
+    let plan = match aggregate_enforce::plan(&mut tx, sandbox_id, &settle).await {
+        Err(EnforceError::Refused(_)) => return Ok(false),
+        plan => plan?,
+    };
+    let routable = routable_execution_or_non_k8s("sandboxes", "$2");
+    let query = format!(
+        "UPDATE sandboxes
+            SET lifecycle = 'started', placement = 'on_node'
+          WHERE id = $1
+            AND {routable}"
+    );
+    let completed = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
+        .bind(sandbox_id)
+        .bind(SubstrateKind::Kubernetes)
+        .execute(Executor::into_sqlx(&mut tx))
+        .await
+        .map_err(DbError::from)?
+        .rows_affected()
+        == 1;
+    if !completed {
+        return Ok(false);
+    }
+    match aggregate_enforce::commit(&mut tx, plan).await {
+        Err(EnforceError::Raced(_)) => return Ok(false),
+        committed => committed?,
+    };
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// **Operation step**, enforce mode: the document decides
+/// [`release_user_restore_lease`]. Ends the lease on the operation
+/// `restore_lease_token` holds and expires the row's lease under the same
+/// token. A lease the document no longer gives that token writes nothing.
+///
+/// # Errors
+///
+/// The database's or the document's errors.
+pub async fn release_user_restore_lease_enforced(
+    db: &Db,
+    sandbox_id: SandboxId,
+    restore_lease_token: Uuid,
+) -> Result<(), EnforceError> {
+    let mut tx = db.begin().await?;
+    let release = Command::Release {
+        owner: restore_lease_token,
+    };
+    let plan = match aggregate_enforce::plan(&mut tx, sandbox_id, &release).await {
+        Err(EnforceError::Refused(_)) => return Ok(()),
+        plan => plan?,
+    };
+    if !plan.writes() {
+        return Ok(());
+    }
+    release_user_restore_lease(&mut tx, sandbox_id, restore_lease_token).await?;
+    match aggregate_enforce::commit(&mut tx, plan).await {
+        Err(EnforceError::Raced(_)) => return Ok(()),
+        committed => committed?,
+    };
+    tx.commit().await?;
+    Ok(())
+}

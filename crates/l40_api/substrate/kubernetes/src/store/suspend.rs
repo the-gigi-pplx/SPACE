@@ -3,6 +3,10 @@
 
 use super::*;
 use pplx_space_node_model::NodeDrain;
+use pplx_space_sandbox_store::{aggregate_enforce, suspend};
+use pplx_space_substrate::enforce_error;
+
+const SETTLE_SUSPEND: &str = "failed to settle the suspend in its document";
 
 impl K8sStore {
     pub(crate) async fn finish_suspended_execution(
@@ -12,6 +16,16 @@ impl K8sStore {
         expected_pod_uid: &PodUid,
         published_artifact: pplx_space_substrate::PublishedLocalArtifact,
     ) -> Result<(), SubstrateError> {
+        if aggregate_enforce::enforced() {
+            return self
+                .finish_suspended_execution_enforced(
+                    sandbox_id,
+                    expected_generation,
+                    expected_pod_uid,
+                    published_artifact,
+                )
+                .await;
+        }
         let mut tx = self
             .pool
             .begin()
@@ -96,6 +110,95 @@ impl K8sStore {
         Ok(())
     }
 
+    /// [`Self::finish_suspended_execution`] in enforce mode: the document,
+    /// not the sandbox row lock, decides whether the suspend is pending
+    /// finalization or already settled. The artifact check runs unlocked;
+    /// the execution lock and the successor check stay.
+    async fn finish_suspended_execution_enforced(
+        &self,
+        sandbox_id: SandboxId,
+        expected_generation: ExecutionGeneration,
+        expected_pod_uid: &PodUid,
+        published_artifact: pplx_space_substrate::PublishedLocalArtifact,
+    ) -> Result<(), SubstrateError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start suspended pod transaction")?;
+        let artifact_matches = suspend::committed_artifact_matches(
+            &mut tx,
+            sandbox_id,
+            published_artifact.id,
+            published_artifact.kind,
+        )
+        .await
+        .db_context("failed to read suspend artifact for pod retirement")?;
+        if !artifact_matches {
+            return Err(SubstrateError::Unavailable {
+                message: "sandbox changed before suspended pod retirement".to_string(),
+            });
+        }
+        let execution_active =
+            pplx_space_sandbox_store::k8s_executions::suspend::lock_suspended_execution(
+                &mut tx,
+                sandbox_id,
+                expected_generation.get(),
+                expected_pod_uid.as_str(),
+                ActiveExecutionState::Suspended.as_str(),
+            )
+            .await
+            .db_context("failed to lock suspended Kubernetes execution")?;
+        let Some(execution_active) = execution_active else {
+            return Err(SubstrateError::Unavailable {
+                message: "sandbox execution changed before suspended pod retirement".to_string(),
+            });
+        };
+        let plan = suspend::settle_plan(&mut tx, sandbox_id)
+            .await
+            .map_err(|e| enforce_error(SETTLE_SUSPEND, e))?;
+        let pending_finalization = plan.writes() && execution_active;
+        let already_finalized = !plan.writes()
+            && !execution_active
+            && !pplx_space_sandbox_store::k8s_executions::successor_exists(
+                &mut tx,
+                sandbox_id,
+                expected_generation.get(),
+            )
+            .await
+            .db_context("failed to check for successor Kubernetes execution")?;
+        if !pending_finalization && !already_finalized {
+            return Err(SubstrateError::Unavailable {
+                message: "sandbox or execution changed before suspended pod retirement".to_string(),
+            });
+        }
+        if pending_finalization {
+            suspend::finalize_enforced(
+                &mut tx,
+                plan,
+                published_artifact.id,
+                published_artifact.kind,
+            )
+            .await
+            .map_err(|e| enforce_error("failed to mark suspended sandbox unplaced", e))?;
+        }
+        let slot_deleted =
+            WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut tx, sandbox_id)
+                .await
+                .db_context("failed to delete claimed pool slot")?;
+        if slot_deleted {
+            tracing::info!(
+                sandbox_id = %sandbox_id,
+                path = "suspend_finalize",
+                "deleted claimed pool slot inline with pod teardown"
+            );
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit suspended pod transaction")?;
+        Ok(())
+    }
+
     pub(crate) async fn persist_or_accept_suspend_commit(
         &self,
         sandbox_id: SandboxId,
@@ -144,14 +247,28 @@ impl K8sStore {
                 .await
                 .db_context("failed to commit suspend after terminal Kubernetes pod cleanup")?;
             if forgotten_execution_committed == 1 {
-                pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
-                    &mut tx,
-                    sandbox_id,
-                    published_artifact.id,
-                    published_artifact.kind,
-                )
-                .await
-                .db_context("failed to mark suspended sandbox unplaced")?;
+                if aggregate_enforce::enforced() {
+                    let plan = suspend::settle_plan(&mut tx, sandbox_id)
+                        .await
+                        .map_err(|e| enforce_error(SETTLE_SUSPEND, e))?;
+                    suspend::finalize_enforced(
+                        &mut tx,
+                        plan,
+                        published_artifact.id,
+                        published_artifact.kind,
+                    )
+                    .await
+                    .map_err(|e| enforce_error("failed to mark suspended sandbox unplaced", e))?;
+                } else {
+                    suspend::finalize_with_committed_artifact(
+                        &mut tx,
+                        sandbox_id,
+                        published_artifact.id,
+                        published_artifact.kind,
+                    )
+                    .await
+                    .db_context("failed to mark suspended sandbox unplaced")?;
+                }
                 tx.commit().await.db_context(
                     "failed to commit finalized Kubernetes suspend after pod cleanup",
                 )?;
@@ -210,18 +327,30 @@ impl K8sStore {
         generation: ExecutionGeneration,
         expected_pod_uid: &PodUid,
     ) -> Result<SuspendExecutionClaim, SubstrateError> {
-        for previous in [SandboxLifecycle::Started, SandboxLifecycle::Paused] {
-            let claimed = pplx_space_sandbox_store::suspend::claim(
-                &self.pool,
-                sandbox_id,
-                generation,
-                expected_pod_uid,
-                previous,
-            )
-            .await
-            .db_context("failed to claim Kubernetes suspend execution")?;
+        if aggregate_enforce::enforced() {
+            let claimed =
+                suspend::claim_enforced(&self.pool, sandbox_id, generation, expected_pod_uid)
+                    .await
+                    .map_err(|e| {
+                        enforce_error("failed to claim Kubernetes suspend execution", e)
+                    })?;
             if claimed {
                 return Ok(SuspendExecutionClaim::Claimed);
+            }
+        } else {
+            for previous in [SandboxLifecycle::Started, SandboxLifecycle::Paused] {
+                let claimed = suspend::claim(
+                    &self.pool,
+                    sandbox_id,
+                    generation,
+                    expected_pod_uid,
+                    previous,
+                )
+                .await
+                .db_context("failed to claim Kubernetes suspend execution")?;
+                if claimed {
+                    return Ok(SuspendExecutionClaim::Claimed);
+                }
             }
         }
 

@@ -8,15 +8,20 @@ license.workspace = true
 publish.workspace = true
 
 [package.metadata.space.state]
-postgres = ["sandbox_documents"]
+postgres = [
+  "sandbox_documents",
+  "sandbox_lifecycle_changes",
+  "sandbox_lifecycle_feed_consumer",
+]
 
 [lints]
 workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
-sqlx = { workspace = true, features = ["json", "postgres", "uuid"] }
+sqlx = { workspace = true, features = ["json", "postgres", "time", "uuid"] }
 thiserror = { workspace = true }
+time = { workspace = true }
 uuid = { workspace = true }
 
 # internal
@@ -26,7 +31,6 @@ pplx-space-sandbox-model = { workspace = true }
 pplx-space-sql-locator = { workspace = true }
 
 [dev-dependencies]
-time = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync"] }
 
 # internal

@@ -55,6 +55,7 @@ fn an_open_operation_converges_until_its_deadline_then_is_overdue() {
             actor: Actor::User,
             opened_at: t0(),
             deadline,
+            owner: None,
         }),
         ..settled(DesiredState::Stopped, StoredLifecycle::Live(L::Stopping))
     };
