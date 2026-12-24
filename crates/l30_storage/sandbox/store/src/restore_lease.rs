@@ -1286,6 +1286,11 @@ pub async fn claim_user_restore_enforced(
 /// an owner) settles the unowned operation, and the row's token guard
 /// decides whether `restore_lease_token` holds it.
 ///
+/// A document that moves between the plan and its commit (a shadow
+/// follower's write, say) rolls the attempt back, and the completion
+/// decides again from the start, up to [`COMPLETE_ATTEMPTS`] times: the
+/// caller reads `false` as a lost lease and doesn't retry.
+///
 /// # Errors
 ///
 /// The database's or the document's errors.
@@ -1294,6 +1299,28 @@ pub async fn complete_owned_user_restore_enforced(
     sandbox_id: SandboxId,
     restore_lease_token: Uuid,
 ) -> Result<bool, EnforceError> {
+    for _ in 1..COMPLETE_ATTEMPTS {
+        if let Some(completed) = complete_once(db, sandbox_id, restore_lease_token).await? {
+            return Ok(completed);
+        }
+    }
+    Ok(complete_once(db, sandbox_id, restore_lease_token)
+        .await?
+        .unwrap_or(false))
+}
+
+/// How many times [`complete_owned_user_restore_enforced`] decides again
+/// after the document moves under it.
+const COMPLETE_ATTEMPTS: u32 = 3;
+
+/// One attempt of [`complete_owned_user_restore_enforced`]: whether the
+/// restore completed, or `None` when the document moved before the commit
+/// and the attempt rolled back.
+async fn complete_once(
+    db: &Db,
+    sandbox_id: SandboxId,
+    restore_lease_token: Uuid,
+) -> Result<Option<bool>, EnforceError> {
     let mut tx = db.begin().await?;
     let settle = |doc: &Versioned| Command::Settle {
         kind: OperationKind::Restore,
@@ -1304,11 +1331,11 @@ pub async fn complete_owned_user_restore_enforced(
         node: None,
     };
     let plan = match aggregate_enforce::plan_with(&mut tx, sandbox_id, settle).await {
-        Err(EnforceError::Refused(_)) => return Ok(false),
+        Err(EnforceError::Refused(_)) => return Ok(Some(false)),
         plan => plan?,
     };
     if !plan.decided() {
-        return Ok(false);
+        return Ok(Some(false));
     }
     let routable = routable_execution_or_non_k8s("sandboxes", "$3");
     let query = format!(
@@ -1329,14 +1356,15 @@ pub async fn complete_owned_user_restore_enforced(
         .rows_affected()
         == 1;
     if !completed {
-        return Ok(false);
+        return Ok(Some(false));
     }
     match aggregate_enforce::commit(&mut tx, plan).await {
-        Err(EnforceError::Raced(_)) => return Ok(false),
+        // Dropping the transaction rolls the row write back.
+        Err(EnforceError::Raced(_)) => return Ok(None),
         committed => committed?,
     };
     tx.commit().await?;
-    Ok(true)
+    Ok(Some(true))
 }
 
 /// **Operation step**, enforce mode: the document decides

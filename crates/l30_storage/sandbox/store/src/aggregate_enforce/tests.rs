@@ -207,6 +207,55 @@ async fn a_restore_claim_is_owned_released_taken_over_and_completed() -> TestRes
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_restore_completion_that_loses_to_a_document_write_decides_again() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "suspended").await?;
+    let owner = Uuid::now_v7();
+    restore_lease::claim_user_restore_enforced(&handle, id, 60, owner, 30, None)
+        .await?
+        .expect("claimed");
+    running_execution(pool, id, &pod()).await?;
+    let claimed = document(pool, id).await?;
+
+    // A document write between the completion's plan and its commit, as a
+    // shadow follower's would land: once, from the completion's own row
+    // write (a sequence, so the rollback doesn't re-arm it).
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE c2_race_once;
+         CREATE FUNCTION c2_race() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+           IF nextval('c2_race_once') = 1 THEN
+             UPDATE sandbox_documents SET version = version + 1
+              WHERE sandbox_id = NEW.id;
+           END IF;
+           RETURN NEW;
+         END $$;
+         CREATE TRIGGER c2_race AFTER UPDATE OF lifecycle ON sandboxes
+           FOR EACH ROW WHEN (NEW.id = '{}' AND NEW.lifecycle = 'started')
+           EXECUTE FUNCTION c2_race();",
+        id.as_uuid()
+    )))
+    .execute(pool)
+    .await?;
+
+    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
+    assert_eq!(row_lifecycle(pool, id).await?, "started");
+    let done = document(pool, id).await?;
+    assert_eq!(done.document.lifecycle, live(L::Started));
+    assert_eq!(done.document.operation, None);
+    assert_eq!(
+        done.version,
+        claimed.version.next(),
+        "the lost attempt rolled back"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_legacy_write_fences_the_document() -> TestResult {
     let Some(db) = test_db().await? else {
         return Ok(());
