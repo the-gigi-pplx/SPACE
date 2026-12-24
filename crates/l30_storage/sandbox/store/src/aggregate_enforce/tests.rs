@@ -31,11 +31,11 @@ use crate::{
     SandboxCreate, SandboxMetadata, ingest_enforce, insert_unplaced, restore_lease, suspend,
 };
 
-async fn test_db() -> TestResult<Option<TestDb>> {
+pub(super) async fn test_db() -> TestResult<Option<TestDb>> {
     try_pg_test_db_with_max_connections(4).await
 }
 
-async fn create(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
+pub(super) async fn create(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
     let id = SandboxId::new();
     insert_unplaced(
         pool,
@@ -68,7 +68,7 @@ async fn create(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
 }
 
 /// A legacy writer's lifecycle change: no enforce mark on the transaction.
-async fn set_lifecycle(pool: &PgPool, id: SandboxId, lifecycle: &str) -> TestResult {
+pub(super) async fn set_lifecycle(pool: &PgPool, id: SandboxId, lifecycle: &str) -> TestResult {
     sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
         .bind(id.as_uuid())
         .bind(lifecycle)
@@ -77,7 +77,7 @@ async fn set_lifecycle(pool: &PgPool, id: SandboxId, lifecycle: &str) -> TestRes
     Ok(())
 }
 
-async fn row_lifecycle(pool: &PgPool, id: SandboxId) -> TestResult<String> {
+pub(super) async fn row_lifecycle(pool: &PgPool, id: SandboxId) -> TestResult<String> {
     Ok(
         sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
             .bind(id.as_uuid())
@@ -100,7 +100,7 @@ async fn running_execution(pool: &PgPool, id: SandboxId, pod_uid: &PodUid) -> Te
     Ok(())
 }
 
-async fn document(pool: &PgPool, id: SandboxId) -> TestResult<Versioned> {
+pub(super) async fn document(pool: &PgPool, id: SandboxId) -> TestResult<Versioned> {
     let mut conn = pool.acquire().await?;
     let read = document_by_id(&mut *conn, id).await?.expect("a document");
     Ok(read)
@@ -114,7 +114,7 @@ fn pod() -> PodUid {
     PodUid::parse(Uuid::now_v7().to_string()).expect("a pod uid")
 }
 
-fn live(lifecycle: L) -> StoredLifecycle {
+pub(super) fn live(lifecycle: L) -> StoredLifecycle {
     StoredLifecycle::Live(lifecycle)
 }
 
@@ -197,8 +197,8 @@ async fn a_restore_claim_is_owned_released_taken_over_and_completed() -> TestRes
     // The fenced owner can't complete; the new one does once a routable
     // execution is behind the row.
     running_execution(pool, id, &pod()).await?;
-    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, first).await?);
-    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, second).await?);
+    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, first, None).await?);
+    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, second, None).await?);
     assert_eq!(row_lifecycle(pool, id).await?, "started");
     let doc = document(pool, id).await?;
     assert_eq!(doc.document.lifecycle, live(L::Started));
@@ -242,7 +242,7 @@ async fn a_restore_completion_that_loses_to_a_document_write_decides_again() -> 
     .execute(pool)
     .await?;
 
-    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
+    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, owner, None).await?);
     assert_eq!(row_lifecycle(pool, id).await?, "started");
     let done = document(pool, id).await?;
     assert_eq!(done.document.lifecycle, live(L::Started));
@@ -285,9 +285,9 @@ async fn a_legacy_write_fences_the_document() -> TestResult {
     // The replaced owner can't complete. The legacy claim's holder, whom
     // the document doesn't know, completes under the row's token guard.
     running_execution(pool, id, &pod()).await?;
-    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
+    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner, None).await?);
     assert_eq!(row_lifecycle(pool, id).await?, "restoring");
-    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, legacy).await?);
+    assert!(restore_lease::complete_owned_user_restore_enforced(&handle, id, legacy, None).await?);
     assert_eq!(row_lifecycle(pool, id).await?, "started");
     let done = document(pool, id).await?;
     assert_eq!(done.document.lifecycle, live(L::Started));
@@ -754,7 +754,7 @@ async fn an_ingest_restore_converge_before_the_controller_s_settles_the_document
     );
 
     // The controller's completion then finds nothing to do.
-    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
+    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner, None).await?);
     assert_eq!(document(pool, id).await?.version, settled.version);
     Ok(())
 }
@@ -876,7 +876,7 @@ async fn a_receipt_release_before_the_controller_s_settles_the_document() -> Tes
         "one settle, no fence"
     );
 
-    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner).await?);
+    assert!(!restore_lease::complete_owned_user_restore_enforced(&handle, id, owner, None).await?);
     assert_eq!(document(pool, id).await?.version, settled.version);
     Ok(())
 }

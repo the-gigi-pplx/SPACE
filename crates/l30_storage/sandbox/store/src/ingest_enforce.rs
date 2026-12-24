@@ -50,6 +50,7 @@ fn observed(target: SandboxLifecycle) -> impl Fn(&Versioned) -> Command {
                 kind: op.kind,
                 owner: None,
                 node: None,
+                execution: None,
             }
         }
         _ => Command::Observe {

@@ -28,6 +28,7 @@ fn started() -> (MemoryDocumentStore, SandboxId, NodeId) {
     let complete = |epoch| Command::Complete {
         epoch,
         node: Some(node),
+        execution: None,
     };
     ready(drive(
         &store,
@@ -199,6 +200,7 @@ fn a_superseded_operation_cannot_complete() {
         &Command::Complete {
             epoch: suspend_epoch,
             node: Some(node),
+            execution: None,
         },
         t0(),
         ATTEMPTS,
@@ -303,6 +305,7 @@ fn run_interleaving(seed: u64) {
                         Command::Complete {
                             epoch: op.epoch,
                             node: Some(node),
+                            execution: None,
                         }
                     };
                 }

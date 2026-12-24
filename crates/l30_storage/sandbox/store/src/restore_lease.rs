@@ -1291,6 +1291,11 @@ pub async fn claim_user_restore_enforced(
 /// decides again from the start, up to [`COMPLETE_ATTEMPTS`] times: the
 /// caller reads `false` as a lost lease and doesn't retry.
 ///
+/// `execution` is the generation of the execution the restore activated,
+/// when the caller knows it: the document refuses the settle when it has
+/// recorded a newer execution since (the restore's was superseded), so a
+/// stale generation and epoch pair completes nothing.
+///
 /// # Errors
 ///
 /// The database's or the document's errors.
@@ -1298,15 +1303,21 @@ pub async fn complete_owned_user_restore_enforced(
     db: &Db,
     sandbox_id: SandboxId,
     restore_lease_token: Uuid,
+    execution: Option<i64>,
 ) -> Result<bool, EnforceError> {
+    let execution = execution.and_then(|generation| u64::try_from(generation).ok());
     for _ in 1..COMPLETE_ATTEMPTS {
-        if let Some(completed) = complete_once(db, sandbox_id, restore_lease_token).await? {
+        if let Some(completed) =
+            complete_once(db, sandbox_id, restore_lease_token, execution).await?
+        {
             return Ok(completed);
         }
     }
-    Ok(complete_once(db, sandbox_id, restore_lease_token)
-        .await?
-        .unwrap_or(false))
+    Ok(
+        complete_once(db, sandbox_id, restore_lease_token, execution)
+            .await?
+            .unwrap_or(false),
+    )
 }
 
 /// How many times [`complete_owned_user_restore_enforced`] decides again
@@ -1320,6 +1331,7 @@ async fn complete_once(
     db: &Db,
     sandbox_id: SandboxId,
     restore_lease_token: Uuid,
+    execution: Option<u64>,
 ) -> Result<Option<bool>, EnforceError> {
     let mut tx = db.begin().await?;
     let settle = |doc: &Versioned| Command::Settle {
@@ -1329,6 +1341,7 @@ async fn complete_once(
             _ => Some(restore_lease_token),
         },
         node: None,
+        execution,
     };
     let plan = match aggregate_enforce::plan_with(&mut tx, sandbox_id, settle).await {
         Err(EnforceError::Refused(_)) => return Ok(Some(false)),

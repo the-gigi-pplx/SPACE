@@ -2881,7 +2881,13 @@ impl KubernetesSubstrate {
         {
             match self
                 .store
-                .complete_owned_user_restore(sandbox_id, restore_lease_token)
+                .complete_owned_user_restore(
+                    sandbox_id,
+                    restore_lease_token,
+                    result.as_ref().ok().and_then(|(_, activation)| {
+                        activation.as_ref().map(|(_, generation)| *generation)
+                    }),
+                )
                 .await
             {
                 // Reported here, in the restore's detached task, so a caller

@@ -233,6 +233,7 @@ async fn a_superseded_operation_cannot_complete() -> TestResult {
         &Command::Complete {
             epoch: suspend_epoch,
             node: None,
+            execution: None,
         },
         now(),
         ATTEMPTS,
@@ -254,6 +255,7 @@ async fn a_superseded_operation_cannot_complete() -> TestResult {
         &Command::Complete {
             epoch: delete_epoch,
             node: None,
+            execution: None,
         },
         now(),
         ATTEMPTS,

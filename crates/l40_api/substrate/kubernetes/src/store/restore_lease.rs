@@ -711,16 +711,21 @@ impl K8sStore {
     /// runs no lifecycle-controller completion, stays `restoring` until the
     /// node's published state converges it, and a user request may not dial
     /// it until then.
+    ///
+    /// `execution` is the generation of the execution the restore
+    /// activated, which enforce mode checks against the document's.
     pub(crate) async fn complete_owned_user_restore(
         &self,
         sandbox_id: SandboxId,
         restore_lease_token: Uuid,
+        execution: Option<i64>,
     ) -> Result<bool, SubstrateError> {
         if aggregate_enforce::enforced() {
             return restore_lease::complete_owned_user_restore_enforced(
                 &self.pool,
                 sandbox_id,
                 restore_lease_token,
+                execution,
             )
             .await
             .map_err(|error| enforce_error("failed to complete owned sandbox restore", error));

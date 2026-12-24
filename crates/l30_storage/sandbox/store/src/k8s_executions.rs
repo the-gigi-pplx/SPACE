@@ -476,7 +476,10 @@ pub async fn predates_current_stop(
 /// it is a hint: a concurrent claim can take that generation first.
 ///
 /// Mirrors the claim's generation allocation, [`claim::mint_generation`];
-/// change them together.
+/// change them together. Under enforce mode the claim takes the creating
+/// operation's epoch when it's higher
+/// ([`crate::aggregate_enforce::execution::mint`]), so this is a lower
+/// bound there: every generation a claim can take is at least this one.
 pub async fn unclaimed_generation(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,

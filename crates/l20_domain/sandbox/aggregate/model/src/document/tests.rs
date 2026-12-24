@@ -64,6 +64,7 @@ fn a_document_round_trips_through_json() {
             owner: None,
         }),
         lifecycle_changed_at: t0(),
+        execution_generation: None,
     };
     let encoded = serde_json::to_value(&doc).expect("serializes");
     assert_eq!(encoded["lifecycle"], json!("suspending"));
@@ -96,4 +97,22 @@ fn version_zero_names_no_write() {
     assert_eq!(DocumentVersion::new(0), None);
     assert_eq!(DocumentVersion::new(1), Some(DocumentVersion::FIRST));
     assert_eq!(DocumentVersion::FIRST.next().get(), 2);
+}
+
+#[test]
+fn a_document_without_an_execution_generation_reads_and_writes_as_before() {
+    let doc =
+        SandboxDocument::observed(StoredLifecycle::Live(SandboxLifecycle::Started), None, t0());
+    let encoded = serde_json::to_value(&doc).expect("serializes");
+    assert!(encoded.get("execution_generation").is_none(), "{encoded}");
+    let decoded: SandboxDocument = serde_json::from_value(encoded.clone()).expect("deserializes");
+    assert_eq!(decoded.execution_generation, None);
+    let recorded = SandboxDocument {
+        execution_generation: Some(12),
+        ..doc
+    };
+    let encoded = serde_json::to_value(&recorded).expect("serializes");
+    assert_eq!(encoded["execution_generation"], json!(12));
+    let decoded: SandboxDocument = serde_json::from_value(encoded).expect("deserializes");
+    assert_eq!(decoded, recorded);
 }

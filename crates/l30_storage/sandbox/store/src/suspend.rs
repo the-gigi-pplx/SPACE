@@ -311,6 +311,7 @@ pub async fn settle_plan(tx: &mut Tx<'_>, sandbox_id: SandboxId) -> Result<Plan,
         kind: OperationKind::Suspend,
         owner: None,
         node: None,
+        execution: None,
     };
     aggregate_enforce::plan(tx, sandbox_id, &settle).await
 }
@@ -349,6 +350,7 @@ fn observed_suspend(current: &Versioned) -> Command {
             kind: OperationKind::Suspend,
             owner: None,
             node: None,
+            execution: None,
         },
         _ => Command::Observe {
             lifecycle: StoredLifecycle::Live(SandboxLifecycle::Suspended),

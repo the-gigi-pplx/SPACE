@@ -123,7 +123,7 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
 
         let completed = fixture
             .store
-            .complete_owned_user_restore(sandbox_id, token)
+            .complete_owned_user_restore(sandbox_id, token, None)
             .await?;
         let reverted = fixture
             .store

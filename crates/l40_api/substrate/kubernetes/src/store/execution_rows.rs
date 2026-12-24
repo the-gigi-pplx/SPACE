@@ -3,6 +3,8 @@
 
 use super::*;
 use pplx_space_node_model::NodeDrain;
+use pplx_space_sandbox_store::aggregate_enforce;
+use pplx_space_substrate::enforce_error;
 
 type SubRes<T> = Result<T, SubstrateError>;
 type RedriveOwner = (Option<Uuid>, Option<SandboxActivationAttemptId>);
@@ -26,7 +28,8 @@ impl K8sStore {
     /// For a cold create under an ID a warm-pool slot reserved: the slot's
     /// pod was built as this ID's generation 1 (`space-sbx-<id>-g1`) and may
     /// still exist while the pool collects it. Generation allocation is
-    /// `MAX(generation) + 1` everywhere (create, wake, restore, recovery), so
+    /// never below `MAX(generation) + 1` (create, wake, restore, recovery;
+    /// enforce mode's clock can take a higher one), so
     /// one retired row moves this execution and every later one past that
     /// pod's name, route identity, and readiness identity. The row is
     /// inactive, so nothing routes to it. A no-op when the sandbox already
@@ -74,12 +77,25 @@ impl K8sStore {
         // The minted generation is correct only under the caller's sandbox
         // row lock with the insert below run next in this transaction; see
         // `pplx_space_sandbox_store::k8s_executions::claim::mint_generation`.
-        let generation = pplx_space_sandbox_store::k8s_executions::claim::mint_generation(
-            &mut *conn,
-            sandbox_uuid,
-        )
-        .await
-        .db_context("failed to allocate Kubernetes execution generation")?;
+        // Enforce mode mints on the document's clock instead (the creating
+        // operation's epoch, never below one past the highest row) and
+        // records it on the document after the insert.
+        let what = "failed to allocate Kubernetes execution generation";
+        let minted = if aggregate_enforce::enforced() {
+            aggregate_enforce::execution::mint(conn, sandbox_uuid)
+                .await
+                .map_err(|error| enforce_error(what, error))?
+        } else {
+            aggregate_enforce::execution::Minted::Legacy(
+                pplx_space_sandbox_store::k8s_executions::claim::mint_generation(
+                    &mut *conn,
+                    sandbox_uuid,
+                )
+                .await
+                .db_context(what)?,
+            )
+        };
+        let generation = minted.generation();
         let pod_name = Self::execution_pod_name(sandbox_uuid, generation);
 
         let what = "failed to insert Kubernetes execution row";
@@ -97,6 +113,11 @@ impl K8sStore {
         .map_err(|error| error.failed(what))?;
 
         let created = row.is_some();
+        aggregate_enforce::execution::record(conn, minted, created)
+            .await
+            .map_err(|error| {
+                enforce_error("failed to record Kubernetes execution generation", error)
+            })?;
         let row = match row {
             Some(row) => row,
             None => self

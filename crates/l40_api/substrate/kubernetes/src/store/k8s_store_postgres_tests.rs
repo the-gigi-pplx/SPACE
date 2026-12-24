@@ -8943,7 +8943,7 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
         .await?;
     if !fixture
         .store
-        .complete_owned_user_restore(sandbox_id, second_token)
+        .complete_owned_user_restore(sandbox_id, second_token, Some(execution.generation))
         .await?
     {
         return Err("the owned restore completion matched nothing".into());

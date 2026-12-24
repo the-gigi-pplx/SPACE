@@ -40,6 +40,12 @@ pub enum Command {
     Complete {
         epoch: DocumentVersion,
         node: Option<NodeId>,
+        /// The generation of the execution the operation finished, when
+        /// the writer knows it: one older than the document's record is a
+        /// stale writer's and is refused ([`Refusal::StaleGeneration`]); a
+        /// newer one (an execution an older build claimed) catches the
+        /// record up.
+        execution: Option<u64>,
     },
     /// Fail the operation opened at `epoch`: the sandbox moves to `failed`,
     /// an operator hold.
@@ -68,7 +74,18 @@ pub enum Command {
         kind: OperationKind,
         owner: Option<Uuid>,
         node: Option<NodeId>,
+        /// As [`Command::Complete`]'s.
+        execution: Option<u64>,
     },
+    /// Record a new execution of the sandbox, at the generation
+    /// [`SandboxDocument::next_execution_generation`] gives this write, with
+    /// `recorded` the highest generation the execution rows already hold.
+    /// The caller projects the execution row at that generation in the same
+    /// transaction. The record is a write inside the open operation, so it
+    /// fences an epoch-named [`Command::Complete`] or [`Command::Fail`] as
+    /// any write does: an operation that records an execution finishes by
+    /// [`Command::Settle`], as the enforce slice's owned operations do.
+    RecordExecution { recorded: Option<u64> },
     /// End the lease on the open operation `owner` holds, leaving it open
     /// with its deadline at now so the next claim takes it over.
     Release { owner: Uuid },
@@ -147,6 +164,10 @@ pub enum Refusal {
     /// A revert of a kind that opens from more than one lifecycle.
     #[error("a {kind} operation has no single lifecycle to revert to")]
     NoRevert { kind: OperationKind },
+    /// The writer names an execution older than the newest one the
+    /// document recorded: its execution was superseded.
+    #[error("execution generation {named} is stale; the document's is {current}")]
+    StaleGeneration { named: u64, current: u64 },
     /// The begin's deadline lies past the last instant a document can hold.
     #[error("a deadline {deadline:?} from now can't be represented")]
     DeadlineOutOfRange { deadline: Duration },
@@ -172,6 +193,7 @@ impl SandboxDocument {
                 owner: None,
             }),
             lifecycle_changed_at: now,
+            execution_generation: None,
         }
     }
 
@@ -190,6 +212,7 @@ impl SandboxDocument {
             node,
             operation: shadow_operation(lifecycle, None, DocumentVersion::FIRST, changed_at),
             lifecycle_changed_at: changed_at,
+            execution_generation: None,
         }
     }
 }
@@ -217,8 +240,13 @@ pub fn apply(
             actor,
             deadline,
         } => begin(doc, kind, actor, deadline, next_epoch, now),
-        Command::Complete { epoch, node } => {
+        Command::Complete {
+            epoch,
+            node,
+            execution,
+        } => {
             let op = open_at(current, epoch)?;
+            let execution_generation = finished_execution(doc, execution)?;
             let node = match op.kind.node_after() {
                 NodeAfter::Placed => node.or(doc.node),
                 NodeAfter::Kept => doc.node,
@@ -229,6 +257,7 @@ pub fn apply(
                 node,
                 operation: None,
                 lifecycle_changed_at: now,
+                execution_generation,
                 ..doc.clone()
             }))
         }
@@ -238,7 +267,21 @@ pub fn apply(
             owner,
             deadline,
         } => claim(doc, kind, actor, owner, deadline, next_epoch, now),
-        Command::Settle { kind, owner, node } => settle(doc, kind, owner, node, now),
+        Command::Settle {
+            kind,
+            owner,
+            node,
+            execution,
+        } => settle(doc, kind, owner, node, execution, now),
+        Command::RecordExecution { recorded } => {
+            if doc.lifecycle == StoredLifecycle::Deleted {
+                return Err(Refusal::Tombstoned);
+            }
+            Ok(write(SandboxDocument {
+                execution_generation: Some(doc.next_execution_generation(next_epoch, recorded)),
+                ..doc.clone()
+            }))
+        }
         Command::Release { owner } => {
             let op = held(doc, None, Some(owner))?;
             if op.deadline <= now {
@@ -380,11 +423,13 @@ fn settle(
     kind: OperationKind,
     owner: Option<Uuid>,
     node: Option<NodeId>,
+    execution: Option<u64>,
     now: OffsetDateTime,
 ) -> Result<Outcome, Refusal> {
     if doc.operation.is_none() && owner.is_none() && doc.lifecycle == kind.target() {
         return Ok(Outcome::Unchanged);
     }
+    let execution_generation = finished_execution(doc, execution)?;
     held(doc, Some(kind), owner)?;
     let node = match kind.node_after() {
         NodeAfter::Placed => node.or(doc.node),
@@ -396,8 +441,22 @@ fn settle(
         node,
         operation: None,
         lifecycle_changed_at: now,
+        execution_generation,
         ..doc.clone()
     }))
+}
+
+/// The document's execution record after an operation finished `named`:
+/// refused when `named` is older than the record (a superseded execution's
+/// writer), else the newer of the two.
+fn finished_execution(doc: &SandboxDocument, named: Option<u64>) -> Result<Option<u64>, Refusal> {
+    match (named, doc.execution_generation) {
+        (Some(named), Some(current)) if named < current => {
+            Err(Refusal::StaleGeneration { named, current })
+        }
+        (Some(named), current) => Ok(Some(current.map_or(named, |current| current.max(named)))),
+        (None, current) => Ok(current),
+    }
 }
 
 /// The open operation, when it is of `kind` (any kind when `None`) and

@@ -54,7 +54,9 @@ pub async fn retire_pool_reserved_generation(
 /// commits or rolls back, and the insert records the generation before the
 /// lock ends. The caller must pass its open transaction for that reason.
 /// [`super::unclaimed_generation`] reads the same allocation as a lock-free
-/// hint; change them together.
+/// hint; change them together. Enforce mode mints on the sandbox
+/// document's clock instead, never below this allocation
+/// ([`crate::aggregate_enforce::execution::mint`]).
 pub async fn mint_generation<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<i64, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,

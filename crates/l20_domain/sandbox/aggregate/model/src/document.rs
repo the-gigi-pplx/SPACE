@@ -305,7 +305,9 @@ impl OperationKind {
         match self {
             Self::Restore => Some(StoredLifecycle::Live(SandboxLifecycle::Suspended)),
             Self::Resume => Some(StoredLifecycle::Live(SandboxLifecycle::Paused)),
-            Self::Pause | Self::Checkpoint => Some(StoredLifecycle::Live(SandboxLifecycle::Started)),
+            Self::Pause | Self::Checkpoint => {
+                Some(StoredLifecycle::Live(SandboxLifecycle::Started))
+            }
             Self::Create | Self::Start | Self::Stop | Self::Suspend | Self::Delete => None,
         }
     }
@@ -408,6 +410,13 @@ pub struct SandboxDocument {
     /// When the lifecycle last changed.
     #[serde(with = "unix_micros")]
     pub lifecycle_changed_at: OffsetDateTime,
+    /// The generation of the newest execution (the sandbox's runtime
+    /// incarnation) the document recorded: the epoch of the operation that
+    /// created it ([`SandboxDocument::next_execution_generation`]). `None`
+    /// before the first, and in a document an older build wrote, which
+    /// keeps the field when it rewrites the document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_generation: Option<u64>,
 }
 
 impl SandboxDocument {
@@ -422,6 +431,39 @@ impl SandboxDocument {
     /// the operation drops it, and the owner's settle is then refused, so
     /// the exception fails closed.
     pub const SCHEMA: u32 = 1;
+
+    /// The generation a new execution takes when the write recording it
+    /// stores `own_write`, given `recorded`, the highest generation the
+    /// sandbox's execution rows hold (`None` for none).
+    ///
+    /// One clock: a new execution's generation is the epoch of the open
+    /// operation that creates it (a restore, resume, start or create), or,
+    /// with nothing open (a started sandbox's recovery), `own_write`. It
+    /// never goes below one past `recorded` or past the document's own
+    /// record, so it can't go backwards for a sandbox whose executions an
+    /// older build numbered one by one, and a second execution in one
+    /// operation (a reset claim) takes the next one up. A sandbox's first
+    /// execution is 1, the creating write's version, which the generation-1
+    /// rules (a fresh pod, the node's teardown protocol) read as "first".
+    pub fn next_execution_generation(
+        &self,
+        own_write: DocumentVersion,
+        recorded: Option<u64>,
+    ) -> u64 {
+        if recorded.is_none() && self.execution_generation.is_none() {
+            return 1;
+        }
+        let anchor = self
+            .operation
+            .as_ref()
+            .map_or(own_write, |op| op.epoch)
+            .get();
+        [recorded, self.execution_generation]
+            .into_iter()
+            .flatten()
+            .map(|generation| generation.saturating_add(1))
+            .fold(anchor, u64::max)
+    }
 }
 
 /// `at` truncated to the microsecond, the precision a document stores and

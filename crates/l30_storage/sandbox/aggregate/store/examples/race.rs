@@ -146,7 +146,11 @@ async fn race(
 
     // Stale writer: a worker read the document at the winner's epoch...
     let read = store.load(id).await?.ok_or("document vanished")?;
-    let complete = Command::Complete { epoch, node: None };
+    let complete = Command::Complete {
+        epoch,
+        node: None,
+        execution: None,
+    };
     let decided = match apply(&read, &complete, OffsetDateTime::now_utc()) {
         Ok(Outcome::Write { document, .. }) => document,
         other => return Err(format!("completion should apply to its own read: {other:?}").into()),

@@ -395,5 +395,7 @@ pub async fn commit(tx: &mut Tx<'_>, mut plan: Plan) -> Result<Versioned, Enforc
     Ok(plan.document)
 }
 
+pub mod execution;
+
 #[cfg(test)]
 mod tests;

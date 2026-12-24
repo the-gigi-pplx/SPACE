@@ -14,6 +14,7 @@ fn settled(desired: DesiredState, lifecycle: StoredLifecycle) -> SandboxDocument
         node: None,
         operation: None,
         lifecycle_changed_at: t0(),
+        execution_generation: None,
     }
 }
 

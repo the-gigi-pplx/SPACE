@@ -58,6 +58,7 @@ fn a_sandbox_walks_its_lifecycle_as_document_transitions() {
         &Command::Complete {
             epoch: epoch_of(&doc),
             node: None,
+            execution: None,
         },
     );
     assert_eq!(doc.document.lifecycle, live(L::Created));
@@ -85,6 +86,7 @@ fn a_sandbox_walks_its_lifecycle_as_document_transitions() {
             &Command::Complete {
                 epoch: epoch_of(&doc),
                 node: Some(node),
+                execution: None,
             },
         );
         assert_eq!(doc.document.lifecycle, live(settles_in), "{kind}");
@@ -106,6 +108,7 @@ fn a_sandbox_walks_its_lifecycle_as_document_transitions() {
         &Command::Complete {
             epoch: epoch_of(&doc),
             node: None,
+            execution: None,
         },
     );
     assert_eq!(doc.document.lifecycle, StoredLifecycle::Deleted);
@@ -123,6 +126,7 @@ fn a_second_operation_is_refused_while_one_is_open() {
         &Command::Complete {
             epoch: DocumentVersion::FIRST,
             node: None,
+            execution: None,
         },
     );
     let doc = step(&doc, &begin(OperationKind::Start));
@@ -142,6 +146,7 @@ fn an_operation_opens_only_from_its_lifecycles() {
         &Command::Complete {
             epoch: DocumentVersion::FIRST,
             node: None,
+            execution: None,
         },
     );
     assert_eq!(
@@ -160,6 +165,7 @@ fn delete_supersedes_an_open_operation_and_fences_its_completion() {
         &Command::Complete {
             epoch: DocumentVersion::FIRST,
             node: None,
+            execution: None,
         },
     );
     let doc = step(&doc, &begin(OperationKind::Start));
@@ -171,6 +177,7 @@ fn delete_supersedes_an_open_operation_and_fences_its_completion() {
     let stale = Command::Complete {
         epoch: start_epoch,
         node: Some(NodeId::new()),
+        execution: None,
     };
     assert_eq!(
         apply(&doc, &stale, t0()),
@@ -224,6 +231,7 @@ fn an_unknown_schema_refuses_every_command() {
         Command::Complete {
             epoch: DocumentVersion::FIRST,
             node: None,
+            execution: None,
         },
         Command::Observe {
             lifecycle: live(L::Started),
@@ -314,6 +322,7 @@ fn an_observation_mirrors_a_legacy_writer() {
     let old = Command::Complete {
         epoch: op.epoch,
         node: None,
+        execution: None,
     };
     assert_eq!(
         apply(&after, &old, later),
@@ -504,6 +513,7 @@ fn pause_resume_and_stop_keep_the_resident_node() {
             &Command::Complete {
                 epoch: epoch_of(&doc),
                 node: None,
+                execution: None,
             },
         );
         assert_eq!(doc.document.node, Some(node), "{kind}");
@@ -514,6 +524,7 @@ fn pause_resume_and_stop_keep_the_resident_node() {
         &Command::Complete {
             epoch: epoch_of(&doc),
             node: None,
+            execution: None,
         },
     );
     doc = step(&doc, &begin(OperationKind::Suspend));
@@ -522,6 +533,7 @@ fn pause_resume_and_stop_keep_the_resident_node() {
         &Command::Complete {
             epoch: epoch_of(&doc),
             node: Some(node),
+            execution: None,
         },
     );
     assert_eq!(
@@ -563,6 +575,7 @@ fn commands(doc: &Versioned) -> Vec<Command> {
         commands.push(Command::Complete {
             epoch,
             node: Some(NodeId::from_uuid(uuid_for(epoch))),
+            execution: None,
         });
         commands.push(Command::Fail { epoch });
     }
@@ -663,7 +676,11 @@ fn property_only_the_open_epoch_completes_or_fails() {
         for raw in 1..=doc.version.get() + 1 {
             let epoch = DocumentVersion::new(raw).expect("non-zero");
             for command in [
-                Command::Complete { epoch, node: None },
+                Command::Complete {
+                    epoch,
+                    node: None,
+                    execution: None,
+                },
                 Command::Fail { epoch },
             ] {
                 let applied = apply(&doc, &command, t0());
@@ -782,6 +799,7 @@ fn a_claim_past_its_deadline_is_taken_over_and_fences_the_old_owner() {
             kind: OperationKind::Restore,
             owner: Some(a),
             node: Some(node),
+            execution: None,
         },
         Command::Release { owner: a },
         Command::Revert {
@@ -807,6 +825,7 @@ fn a_claim_past_its_deadline_is_taken_over_and_fences_the_old_owner() {
             kind: OperationKind::Restore,
             owner: Some(b),
             node: Some(node),
+            execution: None,
         },
         later,
     );
@@ -823,7 +842,8 @@ fn a_claim_past_its_deadline_is_taken_over_and_fences_the_old_owner() {
             &Command::Settle {
                 kind: OperationKind::Restore,
                 owner: Some(b),
-                node: None
+                node: None,
+                execution: None,
             },
             later
         ),
@@ -895,6 +915,7 @@ fn an_unowned_settle_survives_a_restamp_and_is_idempotent() {
         kind: OperationKind::Suspend,
         owner: None,
         node: Some(node),
+        execution: None,
     };
     let suspended = step(&restamped, &settle);
     assert_eq!(suspended.document.lifecycle, live(L::Suspended));
@@ -912,7 +933,8 @@ fn an_unowned_settle_survives_a_restamp_and_is_idempotent() {
             &Command::Settle {
                 kind: OperationKind::Restore,
                 owner: None,
-                node: None
+                node: None,
+                execution: None,
             },
             t0()
         ),
@@ -974,7 +996,8 @@ fn a_delete_supersedes_a_claimed_lease() {
             &Command::Settle {
                 kind: OperationKind::Restore,
                 owner: Some(a),
-                node: None
+                node: None,
+                execution: None,
             },
             t0()
         ),
@@ -994,6 +1017,7 @@ fn an_owned_operation_settles_and_reverts_only_for_its_owner() {
             kind: OperationKind::Restore,
             owner,
             node: None,
+            execution: None,
         };
         assert!(
             matches!(apply(&claimed, &settle, t0()), Err(Refusal::NotHeld { .. })),
@@ -1016,4 +1040,266 @@ fn an_owned_operation_settles_and_reverts_only_for_its_owner() {
         },
     );
     assert_eq!(reverted.document.lifecycle, live(L::Suspended));
+}
+
+fn record(current: &Versioned, recorded: Option<u64>) -> Versioned {
+    step(current, &Command::RecordExecution { recorded })
+}
+
+fn generation_of(current: &Versioned) -> u64 {
+    current
+        .document
+        .execution_generation
+        .expect("a recorded execution")
+}
+
+fn settle_named(kind: OperationKind, owner: Option<uuid::Uuid>, execution: u64) -> Command {
+    Command::Settle {
+        kind,
+        owner,
+        node: None,
+        execution: Some(execution),
+    }
+}
+
+#[test]
+fn a_sandboxs_first_execution_is_generation_one() {
+    // The create's opening write is version 1, so the first execution's
+    // generation is its epoch, and the generation-1 rules still read it as
+    // the first.
+    let created = record(&first(), None);
+    assert_eq!(epoch_of(&first()), DocumentVersion::FIRST);
+    assert_eq!(generation_of(&created), 1);
+    // A warm-pool reservation's retired generation 1 moves it past.
+    assert_eq!(generation_of(&record(&first(), Some(1))), 2);
+}
+
+#[test]
+fn a_new_execution_takes_the_epoch_of_the_operation_that_creates_it() {
+    let mut doc = record(&first(), None);
+    // The record is a write inside the operation, so it fences an
+    // epoch-named completion: an operation that records an execution
+    // finishes by settling.
+    assert_eq!(
+        apply(
+            &doc,
+            &Command::Complete {
+                epoch: DocumentVersion::FIRST,
+                node: None,
+                execution: Some(1),
+            },
+            t0()
+        ),
+        Err(Refusal::StaleEpoch {
+            named: DocumentVersion::FIRST,
+            open: Some(DocumentVersion::FIRST)
+        })
+    );
+    doc = step(&doc, &settle_named(OperationKind::Create, None, 1));
+    let mut last = generation_of(&doc);
+    for kind in [
+        OperationKind::Start,
+        OperationKind::Suspend,
+        OperationKind::Restore,
+        OperationKind::Stop,
+        OperationKind::Start,
+    ] {
+        // The follower's observations and other writes bump the version
+        // between operations, which leaves gaps in the generations but
+        // never reorders them.
+        doc = Versioned {
+            version: DocumentVersion::new(doc.version.get() + 3).expect("non-zero"),
+            document: doc.document.clone(),
+        };
+        doc = step(&doc, &begin(kind));
+        let epoch = epoch_of(&doc);
+        let creates = matches!(kind, OperationKind::Start | OperationKind::Restore);
+        if creates {
+            doc = record(&doc, Some(last));
+            assert_eq!(generation_of(&doc), epoch.get(), "{kind}");
+            assert!(generation_of(&doc) > last + 1, "{kind}: a gap");
+            last = generation_of(&doc);
+        }
+        let settle = Command::Settle {
+            kind,
+            owner: None,
+            node: None,
+            execution: creates.then_some(last),
+        };
+        doc = step(&doc, &settle);
+        assert_eq!(doc.document.execution_generation, Some(last), "{kind}");
+    }
+}
+
+#[test]
+fn a_recovery_with_nothing_open_takes_its_own_write() {
+    let mut doc = record(&settled_in(L::Started), Some(1));
+    let read = doc.version;
+    doc = record(&doc, Some(generation_of(&doc)));
+    assert_eq!(generation_of(&doc), read.next().get());
+}
+
+#[test]
+fn the_generation_never_goes_back_across_legacy_and_enforced_minters() {
+    // A sandbox an older build ran up to generation 9 at a low document
+    // version: the enforced minter takes one past the rows, not the epoch.
+    let owner = uuid::Uuid::from_u128(1);
+    let mut doc = step(
+        &settled_in(L::Suspended),
+        &claim(OperationKind::Restore, owner),
+    );
+    assert!(epoch_of(&doc).get() < 10);
+    doc = record(&doc, Some(9));
+    assert_eq!(generation_of(&doc), 10);
+    // A reset claim in the same operation takes the next one up.
+    doc = record(&doc, Some(10));
+    assert_eq!(generation_of(&doc), 11);
+    // An old build's minter after it takes one past the rows (12); the
+    // document never saw it, and the next enforced mint goes past it too.
+    doc = record(&doc, Some(12));
+    assert_eq!(generation_of(&doc), 13);
+    // And with the rows behind the document (a row an old build's cleanup
+    // removed), the document's own record still moves it forward.
+    doc = record(&doc, Some(3));
+    assert_eq!(generation_of(&doc), 14);
+}
+
+#[test]
+fn a_stale_generation_and_epoch_pair_is_refused() {
+    let (a, b) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+    let mut doc = step(&settled_in(L::Suspended), &claim(OperationKind::Restore, a));
+    doc = record(&doc, Some(1));
+    let superseded = generation_of(&doc);
+    // `b` takes the restore over past its deadline and claims a new
+    // execution.
+    doc = step_at(
+        &doc,
+        &claim(OperationKind::Restore, b),
+        t0() + Duration::from_secs(120),
+    );
+    doc = record(&doc, Some(superseded));
+    let current = generation_of(&doc);
+    assert!(current > superseded);
+    // `a`'s completion names its own execution: refused on the generation
+    // even before the owner check, and either way it writes nothing.
+    assert_eq!(
+        apply(
+            &doc,
+            &settle_named(OperationKind::Restore, Some(a), superseded),
+            t0()
+        ),
+        Err(Refusal::StaleGeneration {
+            named: superseded,
+            current
+        })
+    );
+    // `b` naming the superseded generation is refused too.
+    assert_eq!(
+        apply(
+            &doc,
+            &settle_named(OperationKind::Restore, Some(b), superseded),
+            t0()
+        ),
+        Err(Refusal::StaleGeneration {
+            named: superseded,
+            current
+        })
+    );
+    let settled = step(
+        &doc,
+        &settle_named(OperationKind::Restore, Some(b), current),
+    );
+    assert_eq!(settled.document.lifecycle, live(L::Started));
+    assert_eq!(settled.document.execution_generation, Some(current));
+}
+
+#[test]
+fn a_completion_naming_a_newer_execution_catches_the_record_up() {
+    // An old build claimed generation 7 the document never recorded.
+    let owner = uuid::Uuid::from_u128(1);
+    let mut doc = step(
+        &settled_in(L::Suspended),
+        &claim(OperationKind::Restore, owner),
+    );
+    doc = record(&doc, Some(1));
+    assert!(generation_of(&doc) < 7);
+    let settled = step(&doc, &settle_named(OperationKind::Restore, Some(owner), 7));
+    assert_eq!(settled.document.execution_generation, Some(7));
+    // And a document with no record takes the named one.
+    let unrecorded = step(
+        &settled_in(L::Suspended),
+        &claim(OperationKind::Restore, owner),
+    );
+    let settled = step(
+        &unrecorded,
+        &settle_named(OperationKind::Restore, Some(owner), 4),
+    );
+    assert_eq!(settled.document.execution_generation, Some(4));
+}
+
+#[test]
+fn a_deleted_sandbox_records_no_execution() {
+    let doc = settled_in(L::Started);
+    let deleted = Versioned {
+        version: doc.version,
+        document: SandboxDocument {
+            lifecycle: StoredLifecycle::Deleted,
+            ..doc.document
+        },
+    };
+    assert_eq!(
+        apply(
+            &deleted,
+            &Command::RecordExecution { recorded: Some(1) },
+            t0()
+        ),
+        Err(Refusal::Tombstoned)
+    );
+}
+
+#[test]
+fn property_a_recorded_generation_is_past_everything_before_it() {
+    for (_, _, doc) in reachable(6) {
+        for prior in [None, Some(1), Some(doc.version.get() + 5)] {
+            let doc = Versioned {
+                version: doc.version,
+                document: SandboxDocument {
+                    execution_generation: prior,
+                    ..doc.document.clone()
+                },
+            };
+            for recorded in [None, Some(1), Some(doc.version.get() + 9)] {
+                let Ok(Outcome::Write { document, .. }) =
+                    apply(&doc, &Command::RecordExecution { recorded }, t0())
+                else {
+                    assert_eq!(doc.document.lifecycle, StoredLifecycle::Deleted);
+                    continue;
+                };
+                let generation = document.execution_generation.expect("recorded");
+                assert!(
+                    recorded.is_none_or(|r| generation > r),
+                    "{doc:?} {recorded:?}"
+                );
+                assert!(prior.is_none_or(|p| generation > p), "{doc:?} {recorded:?}");
+                if recorded.is_some() || prior.is_some() {
+                    let anchor = doc
+                        .document
+                        .operation
+                        .as_ref()
+                        .map_or(doc.version.next(), |op| op.epoch);
+                    assert!(generation >= anchor.get(), "{doc:?} {recorded:?}");
+                } else {
+                    assert_eq!(generation, 1);
+                }
+                // Nothing else in the document moves.
+                assert_eq!(
+                    SandboxDocument {
+                        execution_generation: prior,
+                        ..document
+                    },
+                    doc.document
+                );
+            }
+        }
+    }
 }
