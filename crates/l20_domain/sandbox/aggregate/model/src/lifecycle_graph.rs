@@ -60,8 +60,12 @@ pub fn is_direct(from: StoredLifecycle, to: StoredLifecycle) -> bool {
         return false;
     };
     match OperationKind::of_transient(from_live) {
-        // An open operation completes to its target or fails.
-        Some(kind) => to == kind.target() || to == StoredLifecycle::Live(SandboxLifecycle::Failed),
+        // An open operation completes to its target, fails, or reverts.
+        Some(kind) => {
+            to == kind.target()
+                || to == StoredLifecycle::Live(SandboxLifecycle::Failed)
+                || kind.reverts_to() == Some(to)
+        }
         None => false,
     }
 }

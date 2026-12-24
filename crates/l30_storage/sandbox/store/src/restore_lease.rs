@@ -28,7 +28,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_postgres_pool::{Db, DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
 use pplx_space_sandbox_aggregate_model::{
     Actor, Command, OperationKind, StoredLifecycle, Versioned,
 };
@@ -1223,7 +1223,7 @@ pub async fn claim_user_restore_enforced(
                 restore_lease_expires_at = $2,
                 restore_lease_token = $3
           WHERE s.id = $1
-            AND (s.lifecycle = 'suspended' OR s.evacuation_restore_target IS NULL)
+            AND (LOWER(TRIM(s.lifecycle)) = 'suspended' OR s.evacuation_restore_target IS NULL)
             AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= NOW())
             AND NOT EXISTS (
                 SELECT 1
@@ -1234,7 +1234,7 @@ pub async fn claim_user_restore_enforced(
                    AND e.updated_at > NOW() - make_interval(secs => $4)
             )
             AND NOT (
-                s.lifecycle = 'suspended'
+                LOWER(TRIM(s.lifecycle)) = 'suspended'
                 AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk'
             )
             AND NOT EXISTS (
@@ -1353,18 +1353,23 @@ pub async fn release_user_restore_lease_enforced(
     restore_lease_token: Uuid,
 ) -> Result<(), EnforceError> {
     let mut tx = db.begin().await?;
-    let release = Command::Release {
-        owner: restore_lease_token,
-    };
-    let plan = match aggregate_enforce::plan(&mut tx, sandbox_id, &release).await {
-        Err(EnforceError::Refused(_)) => None,
-        plan => Some(plan?).filter(Plan::decided),
-    };
+    // The plan marks the transaction enforced before the row write, so the
+    // fence trigger leaves the document's owner for the release to match.
+    let mut plan = release_plan(&mut tx, sandbox_id, restore_lease_token).await?;
     release_user_restore_lease(&mut tx, sandbox_id, restore_lease_token).await?;
-    if let Some(plan) = plan {
-        match aggregate_enforce::commit(&mut tx, plan).await {
-            // The document moved: release the row's lease alone. A race
-            // fails the first document write, so nothing of the plan's lands.
+    let mut attempts = 0;
+    while let Some(planned) = plan.take() {
+        match aggregate_enforce::commit(&mut tx, planned).await {
+            // The document moved (a shadow follower's write, say). A race
+            // fails the first document write, so nothing of the plan's
+            // landed: decide again against the moved document, which still
+            // holds the lease when its owner is the same.
+            Err(EnforceError::Raced(_)) if attempts < RELEASE_ATTEMPTS => {
+                attempts += 1;
+                plan = release_plan(&mut tx, sandbox_id, restore_lease_token).await?;
+            }
+            // Out of attempts: release the row's lease alone, and the next
+            // claim waits out the document's deadline.
             Err(EnforceError::Raced(_)) => {}
             committed => {
                 committed?;
@@ -1373,4 +1378,22 @@ pub async fn release_user_restore_lease_enforced(
     }
     tx.commit().await?;
     Ok(())
+}
+
+/// How many times [`release_user_restore_lease_enforced`] decides again
+/// after the document moves under it.
+const RELEASE_ATTEMPTS: u32 = 3;
+
+async fn release_plan(
+    tx: &mut Tx<'_>,
+    sandbox_id: SandboxId,
+    restore_lease_token: Uuid,
+) -> Result<Option<Plan>, EnforceError> {
+    let release = Command::Release {
+        owner: restore_lease_token,
+    };
+    match aggregate_enforce::plan(tx, sandbox_id, &release).await {
+        Err(EnforceError::Refused(_)) => Ok(None),
+        plan => Ok(Some(plan?).filter(Plan::decided)),
+    }
 }

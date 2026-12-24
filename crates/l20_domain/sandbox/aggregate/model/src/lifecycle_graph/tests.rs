@@ -1,7 +1,7 @@
 use pplx_space_sandbox_model::SandboxLifecycle as L;
 
 use super::*;
-use crate::document::StoredLifecycle;
+use crate::document::{OperationKind, StoredLifecycle};
 
 fn live(lifecycle: L) -> StoredLifecycle {
     StoredLifecycle::Live(lifecycle)
@@ -23,6 +23,24 @@ fn operations_open_complete_and_fail_directly() {
     );
     assert_eq!(
         classify_edge(live(L::Deleting), StoredLifecycle::Deleted),
+        EdgeKind::Direct
+    );
+}
+
+#[test]
+fn a_reverted_operation_returns_directly_to_where_it_opened() {
+    for kind in OperationKind::all() {
+        let Some(back) = kind.reverts_to() else {
+            continue;
+        };
+        assert_eq!(
+            classify_edge(live(kind.transient()), back),
+            EdgeKind::Direct,
+            "{kind:?}"
+        );
+    }
+    assert_eq!(
+        classify_edge(live(L::Restoring), live(L::Suspended)),
         EdgeKind::Direct
     );
 }

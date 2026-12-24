@@ -11,7 +11,8 @@ SET LOCAL statement_timeout = '5s';
 -- lease token is a legacy writer's, which the document didn't decide: the
 -- trigger bumps the document's version, so an enforced step that read the
 -- document before it loses its compare-and-set, and drops the open
--- operation's owner, so a lease the legacy writer replaced can't settle.
+-- operation's owner from a schema-1 document, so a lease the legacy writer
+-- replaced can't settle.
 -- The bump runs in the legacy writer's transaction, under its row lock: a
 -- document write (the shadow follower's compare-and-set included) waits for
 -- that transaction to end.
@@ -44,9 +45,13 @@ DECLARE
         IS NOT DISTINCT FROM 'enforce';
 BEGIN
     IF NOT is_enforced THEN
+        -- Only a schema this release writes loses its owner: a newer
+        -- release's document keeps its fields, and still loses its version.
         UPDATE sandbox_documents
            SET version = version + 1,
-               doc = doc #- '{operation,owner}',
+               doc = CASE WHEN doc->'schema' = '1'::jsonb
+                          THEN doc #- '{operation,owner}'
+                          ELSE doc END,
                updated_at = now()
          WHERE sandbox_id = NEW.id;
     END IF;

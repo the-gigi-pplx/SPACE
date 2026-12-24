@@ -410,12 +410,20 @@ across 18 files, and the items above cover 67 of those statements.
 
 ### Concept count
 
+Counting rules, shared with the golden-lifecycle prototype
+(`transmuter/c1-golden-lifecycle`): a lock mechanism is a distinct way a
+writer serializes or fences a lifecycle change, not a call site.
+Trigger-cleared markers are state a lock reads, not a lock, so they don't
+count. A table counts when a transaction that changes a lifecycle also
+writes it; one that's only read as a guard
+(`sandbox_runtime_upgrade_dispatches` in the restore claim) doesn't.
+
 | Concept | Before (`a229e69e8f`) | After (enforce) |
 | --- | --- | --- |
 | Lifecycle states | 16 live states plus the `deleted` tombstone, with trigger-cleared marker columns beside them (`command_ready_pending`, `evacuation_restore_target`, the restore lease) | The same 17, plus one `operation` slot (9 kinds) that holds what the markers and the lease encode; this branch removes no state |
-| Lock mechanisms for lifecycle serialization | 6: row `FOR UPDATE`/`FOR NO KEY UPDATE` locks, advisory transaction locks (fork source, per-sandbox operation key), guarded-`WHERE` CAS on lifecycle and change timestamps, restore lease columns, write tokens for compensations, trigger-cleared markers | 1: the document version compare-and-set (the operation epoch is the version) |
+| Lock mechanisms for lifecycle serialization | 6: row locks (`FOR UPDATE`/`FOR NO KEY UPDATE`, with the `NOWAIT` and `SKIP LOCKED` probes), guarded-`WHERE` CAS on lifecycle and change timestamps, advisory transaction locks (fork source, per-sandbox operation key), the restore lease token and expiry, the restore dispatch fence, and sweeper and compensation write tokens | 1: the document version compare-and-set (the operation epoch is the version) |
 | Places a transition can originate | 68 production `SET lifecycle` statements in 66 functions across 18 files, plus 4 triggers that react to them | 1 decision function (`apply`), with 2 write statements (insert and compare-and-set) |
-| Tables a lifecycle transition writes | 6: `sandboxes`, plus `sandbox_k8s_executions`, `sandbox_port_exposures`, `sandbox_observed_states`, `sandbox_quarantine_history` and `sandbox_quarantine_state` in the same statements | 1 for the decision (`sandbox_documents`); the sibling side effects stay where they are, which this prototype doesn't address |
+| Tables a lifecycle transition writes | 6: `sandboxes`, plus `sandbox_k8s_executions`, `sandbox_port_exposures`, `sandbox_observed_states`, `sandbox_quarantine_history` and `sandbox_quarantine_state` in the same transaction | 1 for the decision (`sandbox_documents`); the sibling side effects stay where they are, which this prototype doesn't address |
 
 ### Invariants now checked mechanically
 

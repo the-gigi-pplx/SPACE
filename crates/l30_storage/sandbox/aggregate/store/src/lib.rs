@@ -104,6 +104,13 @@ fn version_param(version: DocumentVersion) -> i64 {
 /// Store `document` at version 1 for `sandbox_id`, unless the sandbox has a
 /// document. Returns whether it stored one.
 ///
+/// The insert holds a share lock on the sandbox's row until it commits, so
+/// it waits for a writer that changed the row before the document existed
+/// (the legacy fence trigger had nothing to bump for it) to end first. A
+/// step that reads the new document then reads that writer's row too, and
+/// a later writer's change bumps the document. A sandbox with no row still
+/// gets its document.
+///
 /// # Errors
 ///
 /// The database's error, or the document's encoding error.
@@ -114,8 +121,12 @@ pub async fn insert_document(
 ) -> Result<bool, DocumentStoreError> {
     let doc = encode(document)?;
     let inserted = sqlx::query(sql!(
-        "INSERT INTO sandbox_documents (sandbox_id, version, doc)
-         VALUES ($1, 1, $2)
+        "WITH fence AS (
+             SELECT 1 FROM sandboxes WHERE id = $1 FOR SHARE
+         )
+         INSERT INTO sandbox_documents (sandbox_id, version, doc)
+         SELECT $1, 1, $2
+           FROM (SELECT count(*) FROM fence) AS fenced
          ON CONFLICT (sandbox_id) DO NOTHING"
     ))
     .bind(sandbox_id.as_uuid())

@@ -9,15 +9,16 @@ use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_aggregate_model::{
-    Command, OperationKind, Refusal, StoredLifecycle, Versioned,
+    Command, OperationKind, Refusal, SandboxDocument, StoredLifecycle, Versioned,
 };
-use pplx_space_sandbox_aggregate_store::document_by_id;
 use pplx_space_sandbox_aggregate_store::feed::{drain_lifecycle_changes, heartbeat_feed_consumer};
+use pplx_space_sandbox_aggregate_store::{document_by_id, insert_document};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle as L};
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{EnforceError, commit, plan, project_lifecycle};
@@ -248,6 +249,10 @@ async fn a_step_planned_before_another_commits_loses() -> TestResult {
     let id = create(pool, "started").await?;
     let pod_uid = pod();
     running_execution(pool, id, &pod_uid).await?;
+    // With a document, a plan reads without a row lock (a plan without one
+    // holds the row: `a_plan_without_a_document_holds_the_row_until_it_commits`).
+    let first = SandboxDocument::observed(live(L::Started), None, OffsetDateTime::now_utc());
+    assert!(insert_document(pool, id, &first).await?);
 
     let mut slow = handle.begin().await?;
     let begin = Command::Begin {
@@ -400,6 +405,53 @@ async fn a_plan_without_a_document_holds_the_row_until_it_commits() -> TestResul
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_first_document_waits_for_a_legacy_writer_it_cannot_fence() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "started").await?;
+    // A legacy writer changes the row before the sandbox has a document, so
+    // the trigger has nothing to bump.
+    let mut legacy = pool.begin().await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'paused' WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(&mut *legacy)
+    .await?;
+
+    // The shadow follower's first document, built from the committed row.
+    let first = SandboxDocument::observed(live(L::Started), None, OffsetDateTime::now_utc());
+    let mut follower = pool.begin().await?;
+    sqlx::query(sql!("SET LOCAL lock_timeout = '200ms'"))
+        .execute(&mut *follower)
+        .await?;
+    let blocked = insert_document(&mut *follower, id, &first)
+        .await
+        .unwrap_err();
+    assert!(blocked.to_string().contains("lock timeout"), "{blocked}");
+    follower.rollback().await?;
+
+    legacy.commit().await?;
+    assert!(insert_document(pool, id, &first).await?);
+    // A plan now reads the stale document and the legacy writer's row, and
+    // catches up before it decides.
+    let mut tx = handle.begin().await?;
+    let begin = Command::Begin {
+        kind: OperationKind::Resume,
+        actor: pplx_space_sandbox_aggregate_model::Actor::User,
+        deadline: None,
+    };
+    let planned = plan(&mut tx, id, &begin).await?;
+    assert_eq!(planned.from, live(L::Paused));
+    assert_eq!(planned.to, live(L::Resuming));
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_catch_up_alone_is_not_a_decided_settle() -> TestResult {
     let Some(db) = test_db().await? else {
         return Ok(());
@@ -418,5 +470,66 @@ async fn a_catch_up_alone_is_not_a_decided_settle() -> TestResult {
     assert!(retry.writes(), "the document catches up");
     assert!(!retry.decided(), "and the settle has nothing left to do");
     tx.rollback().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_enforced_restore_refuses_a_disk_pin_in_any_case() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = create(pool, "suspended").await?;
+    // The lifecycle parses through whitespace and case, so the projection
+    // has to match the disk pin the same way the legacy claim does.
+    sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET lifecycle = ' SUSPENDED',
+                current_local_artifact_id = gen_random_uuid(),
+                current_local_artifact_kind = 'disk',
+                current_local_artifact_origin = 'suspend'
+          WHERE id = $1"
+    ))
+    .bind(id.as_uuid())
+    .execute(pool)
+    .await?;
+    let claimed =
+        restore_lease::claim_user_restore_enforced(&handle, id, 60, Uuid::now_v7(), 30, None)
+            .await?;
+    assert!(claimed.is_none(), "a disk-pinned sandbox restored");
+    assert_eq!(row_lifecycle(pool, id).await?, " SUSPENDED");
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_legacy_write_keeps_a_newer_schema_s_fields() -> TestResult {
+    let Some(db) = test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = create(pool, "started").await?;
+    let newer = serde_json::json!({
+        "schema": 2,
+        "lifecycle": "started",
+        "operation": { "owner": Uuid::now_v7(), "kind": "suspend" },
+    });
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_documents (sandbox_id, version, doc) VALUES ($1, 4, $2)"
+    ))
+    .bind(id.as_uuid())
+    .bind(sqlx::types::Json(&newer))
+    .execute(pool)
+    .await?;
+    set_lifecycle(pool, id, "suspending").await?;
+
+    let (version, doc): (i64, sqlx::types::Json<serde_json::Value>) = sqlx::query_as(sql!(
+        "SELECT version, doc FROM sandbox_documents WHERE sandbox_id = $1"
+    ))
+    .bind(id.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(version, 5, "the fence still bumps the version");
+    assert_eq!(doc.0, newer, "and leaves a newer release's document alone");
     Ok(())
 }
