@@ -207,6 +207,31 @@ async fn enforce_refuses_a_concurrent_operation_before_it_runs() -> TestResult {
     Ok(())
 }
 
+/// A lifecycle a newer release wrote isn't "not found": `enforce` refuses
+/// the operation before it runs, and nothing is committed.
+#[tokio::test]
+async fn enforce_refuses_a_lifecycle_it_cant_read() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "hibernated").await?;
+    let gate = gate(Mode::Enforce, Duration::from_secs(60));
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    let refused = gate
+        .guard(&db, id, Some(OperationKind::Start), async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    let error = refused.expect_err("refused");
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!ran.load(Ordering::SeqCst), "the operation never ran");
+    assert_eq!(lease::read(&db, id).await?, None, "nothing committed");
+    Ok(())
+}
+
 #[tokio::test]
 async fn shadow_logs_a_refusal_and_runs_the_operation_anyway() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {

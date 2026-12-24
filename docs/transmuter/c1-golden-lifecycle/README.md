@@ -105,7 +105,8 @@ quarantines instead.
 
 What a newer release wrote stays out of the way. `acquire` only opens from
 a lifecycle this release knows, so it never commits a lease whose origin it
-can't read back. The `expired` scan filters on known kinds and origins in
+can't read back; on any other it reports the row unreadable, which
+`enforce` refuses with `503` instead of passing it through as not found. The `expired` scan filters on known kinds and origins in
 SQL, so a page of foreign leases can't starve the repairs behind it. The
 census keeps reporting such rows as unreadable instead of failing.
 
@@ -141,8 +142,9 @@ Postgres tests (testcontainers) for the store:
   lifecycle write match nothing;
 - a fenced write holds off a concurrent takeover until it commits;
 - a quarantine refuses every operation until it's cleared;
-- missing, deleted and unknown-lifecycle sandboxes open nothing, and leases
-  cascade with their sandbox;
+- missing and deleted sandboxes open nothing, an unknown-lifecycle sandbox
+  is refused as unreadable with nothing committed, and leases cascade with
+  their sandbox;
 - the census and expired scans feed the classifier the right facts; the
   census keeps an unreadable row apart instead of failing, and the expired
   scan skips it even when it's the oldest, so a one-row page still holds a
@@ -164,6 +166,8 @@ API tests (testcontainers):
 - `off` never writes a lease;
 - in `enforce`, a second operation while one is in flight gets `409` and
   never runs; in `shadow` it runs and the refusal is logged;
+- in `enforce`, an operation on a lifecycle a newer release wrote gets `503`
+  and never runs, and no lease is committed;
 - the stale-writer case end to end: an in-flight suspend outlives its
   deadline with the row still `started`, the reconciler takes it over and
   rolls it back at epoch 2, the
@@ -201,12 +205,13 @@ Stage 1 (code and tests), on the build box:
 |---|---|---|
 | `pplx-space-golden-lifecycle` (domain, incl. 111,780-case sweep) | 18 | pass |
 | `pplx-space-sandbox-store` lease tests (Postgres) | 10 | pass |
-| `pplx-space-control-plane` `golden_lifecycle` tests (Postgres) | 8 | pass |
-| Full suites of the three touched crates plus the DB fixtures, flag off | 1582 | pass, no regressions |
+| `pplx-space-control-plane` `golden_lifecycle` tests (Postgres) | 9 | pass |
+| Full suites of the three touched crates plus the DB fixtures, flag off | 1583 | pass, no regressions |
 
 `cargo fmt --check`, `cargo arch`, squawk and the partial-index guard pass on
 the new migration, and clippy with `-D warnings` finds nothing in the new
-code.
+code (the base already carries one dead-code error in the sandbox
+controller, so the final run allows `dead_code`).
 
 Two Codex review passes ran over the branch.
 
@@ -225,6 +230,10 @@ The second found six:
   transitional row quarantines.
 - `acquire` committed a lease before parsing its origin, and unreadable
   expired leases could fill the scan's page. Fixed in SQL, each with a test.
+
+A third pass over that fix found that an unknown lifecycle then read as
+"not found", which `enforce` lets through; `acquire` now reports it as
+unreadable, and an API test checks `enforce` refuses it.
 - A wake or start on a `started` row (implicit recovery) stays ungated, and
   the census's full-table sort isn't index-backed. Both are limitations
   below.

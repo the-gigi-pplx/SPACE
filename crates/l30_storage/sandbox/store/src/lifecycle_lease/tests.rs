@@ -17,8 +17,8 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::{
-    Acquired, acquire, census, clear_hold, close, close_at, expired, facts_of, quarantine, read,
-    take_over, write_lifecycle_fenced,
+    Acquired, LeaseError, acquire, census, clear_hold, close, close_at, expired, facts_of,
+    quarantine, read, take_over, write_lifecycle_fenced,
 };
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -263,9 +263,15 @@ async fn missing_deleted_and_unknown_sandboxes_open_nothing_and_leases_cascade()
     // A newer release's lifecycle: no lease is committed whose origin this
     // release can't read back.
     let newer = insert_sandbox(pool, "hibernated").await?;
-    assert_eq!(
-        acquire(pool, newer, OperationKind::Start, "api", MINUTE).await?,
-        Acquired::NotFound
+    assert!(
+        matches!(
+            acquire(pool, newer, OperationKind::Start, "api", MINUTE).await,
+            Err(LeaseError::Unreadable {
+                column: "lifecycle",
+                ..
+            })
+        ),
+        "refused, not passed through as missing"
     );
     assert_eq!(read(pool, newer).await?, None, "nothing committed");
 

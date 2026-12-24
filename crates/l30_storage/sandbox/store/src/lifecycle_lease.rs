@@ -24,7 +24,7 @@ use pplx_space_golden_lifecycle::classify::{Facts, ObservedFact, StoredFact};
 use pplx_space_golden_lifecycle::graph::OperationKind;
 use pplx_space_golden_lifecycle::lease::{Epoch, LeaseView, OpenOperation, Outcome};
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, is_tombstone};
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
 use time::OffsetDateTime;
@@ -129,7 +129,9 @@ fn secs(duration: Duration) -> f64 {
 
 /// Opens `kind` on the sandbox: one upsert that creates the lease at epoch 1
 /// or bumps it, only while no operation is open and no hold is set, and
-/// records the stored lifecycle as the origin and `now() + deadline`.
+/// records the stored lifecycle as the origin and `now() + deadline`. It only
+/// opens from a lifecycle this release knows; any other is
+/// [`LeaseError::Unreadable`], with nothing committed.
 ///
 /// The decision is that one statement. When it matches nothing, a second read
 /// says why; it can trail the decision, so a winner that closed in between
@@ -180,7 +182,23 @@ pub async fn acquire(
         });
     }
     let Some(lease) = read(executor, sandbox_id).await? else {
-        return Ok(Acquired::NotFound);
+        // No lease and nothing opened: either the sandbox is missing or
+        // deleted, or a newer release wrote a lifecycle this one can't read.
+        // The second must refuse, not pass through as not found.
+        let stored: Option<String> =
+            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+                .bind(sandbox_id)
+                .fetch_optional(executor.into_sqlx())
+                .await?;
+        return match stored {
+            // A tombstone isn't a lifecycle, just a row on its way out.
+            Some(stored)
+                if !is_tombstone(&stored) && stored.parse::<SandboxLifecycle>().is_err() =>
+            {
+                Err(unreadable(sandbox_id, "lifecycle", &stored))
+            }
+            _ => Ok(Acquired::NotFound),
+        };
     };
     Ok(match (lease.hold, lease.open) {
         (Some(reason), _) => Acquired::Held { reason },
@@ -287,7 +305,6 @@ pub async fn take_over(
     .bind(expected.get())
     .bind(owner)
     .bind(secs(deadline))
-    .bind(known_lifecycles())
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(epoch.map(Epoch::new))
