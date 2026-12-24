@@ -412,9 +412,11 @@ only (tests, docs and build files excluded):
 | Aggregate store `lib.rs`, sandbox store `lib.rs` | 16 | 2 |
 | Change feed: `feed.rs`, follower, edge graph, migration (up and down) | 339 | 7 |
 | Ingest suspend finalize: `suspend.rs`, `aggregate_enforce.rs`, internal API `published_state.rs` | 128 | 3 |
-| Total | 1,624 | 35 |
+| Ingest restore converge and receipt release: `ingest_enforce.rs`, `ingest.rs` (148 lines of queries moved to module scope, counted both ways), internal API `published_state.rs` and `sandbox_quarantine_store.rs` | 427 | 159 |
+| Codex pass 14 and 16 fixes: `restore_lease.rs`, follower, aggregate store `lib.rs`, migration | 118 | 27 |
+| Total | 2,169 | 221 |
 
-Tests added 1,060 lines. Bypassed on the enforce path, left in place for
+Tests added 1,426 lines. Bypassed on the enforce path, left in place for
 mode off: about 280 lines (the suspend claim 35, the checked restore claim
 90, the owned restore completion 32, the legacy pod-retirement body 82,
 and the Kubernetes claim loop and legacy branches 41). The legacy
@@ -423,7 +425,7 @@ finalizer statements (`finalize_with_committed_artifact`,
 projections, not bypassed.
 
 At a cutover that deletes the bypassed code, the slice comes to about
-+1,310 lines net with the feed, or about +980 without it. The migration, which also
++1,670 lines net with the feed, or about +1,280 without it. The migration, which also
 holds the fence trigger, is counted with the feed. Much of the rest is
 mixed-mode fencing (the first-document row lock, the release retry, the
 lease token guards) that only matters while legacy writers remain. The slice's own enforced functions are small: the restore claim 95
@@ -532,11 +534,72 @@ on both the row and the document. Pruning the build cache and restarting
 the worker node containers recovered the stack, and the rerun above
 passed.
 
-The probe and the rollback run also show a separate lag on the restore
-side. Right after a start returns, the document read `restoring` while the
-row read `started` in 1 of 6 probe cycles and 2 of 10 rollback starts. Every
-operation in both runs still succeeded. This run didn't trace which writer
-finishes those restores, and this change doesn't touch them.
+That run also showed a separate lag on the restore side. Right after a
+start returned, the document read `restoring` while the row read `started`
+in 1 of 6 probe cycles and 2 of 10 rollback starts. It isn't inherent, and
+`185c711781`, `39726e9419` and `4fb16ab35a` close it.
+
+A temporary trigger on the bench's database recorded the writer of every
+row move from `restoring` to `started`: the enforce mark, and the
+statement's source locator. It named three finishers. The controller's
+enforced completion (`restore_lease::complete_owned_user_restore_enforced`)
+finished most restores. Two legacy writes in the internal API's ingest of
+the node's published state race it: the converge of a `restoring` row the
+node reports `started` (`ingest::converge_published_restoring_to_started`)
+and the release of the activation-completed receipt the node writes once
+the guest is ready (`ingest::release_completed_activations`). The trace
+caught the receipt release finishing a restore. Either one moves the row
+as a legacy write, which the trigger fences: the document keeps
+`restoring` with its owner dropped, the controller's completion then finds
+the row already `started` and writes nothing, and the document waits for
+the follower's next tick.
+
+With enforce on, both ingest paths now settle through the document
+(`ingest_enforce`), the way the suspend finalize does. Each locked row
+gets a plan under the ingest's row locks: settle an open unowned operation
+that ends in the target (a legacy claim's, or one the trigger fenced), or
+else mirror the report, which closes the Restore an enforced claim holds.
+The legacy statement runs as the projection, and each projected row's
+document commits in the same transaction, re-planned up to three times on
+a race. A document that refuses or doesn't decode sends the batch down
+the fenced legacy write. Five Postgres tests cover it: the converge and
+the receipt release each finishing an enforced claim before the
+controller (one settle, no fence, and the controller's completion then
+finds nothing to do), each one's legacy contrast leaving the document
+`restoring`, and the converge settling a restore a legacy takeover left
+unowned.
+
+Codex pass 16 then found a third cause in the slice's own completion. A
+follower write between the completion's plan and its commit (a node
+observation, say) made the completion roll back and return `false`, which
+its caller reads as a lost lease and doesn't retry. The restore then
+waited in `restoring` for another writer. The completion now decides
+again from the start, up to three times, and a Postgres test injects one
+document write from the completion's own row update to check it.
+
+On a KinD stack built from this branch and rebuilt at `4fb16ab35a`,
+December 24, 2026, 1:15 to 1:24 AM Pacific, with enforce on in all four
+deployments and the trace trigger installed (`rollback.sh` toggles only
+`space-api` and `space-cluster-controller`, so the internal API stayed
+enforced throughout):
+
+| Check | Result |
+| --- | --- |
+| Lockstep probe, 6 suspend and start cycles, 0.2-second samples | the document reached `suspended` in the same sample as the row in 6 of 6, and `started` with no operation open in the same sample as the row in 6 of 6 |
+| `rollback.sh` (same rounds as above) | 20 operations, all passed; every snapshot after a start shows the document `started` with no operation open |
+| Restore finishers traced across both runs (16 restores) | 10 by the enforced completion, 1 by the enforced receipt release (a restore the API claimed with enforce off), 5 by the legacy completion with enforce off; no fenced legacy finish with enforce on |
+| Internal API errors from the suspend finalize, the restore converge and the receipt release | 0 |
+| Census after the runs | 4 documents, none with an open operation or a lifecycle that differs from its row, an empty feed |
+
+An earlier probe on the same stack, at `185c711781` (before the receipt
+release change), also read 0 of 6 lagged starts: the controller won every
+race in that run, and the trace named it for all 6. The bench's trace
+trigger also caused one stall of its own, which isn't a branch finding:
+the first install ran as the database owner without `SECURITY DEFINER`, so
+the services' role couldn't write the trace table and every restore
+finish failed until it was reinstalled. It also has to be dropped before
+the stack's migration job runs, because the job's role bootstrap can't
+adopt objects it doesn't own.
 
 #### Latency and database load
 
@@ -574,7 +637,7 @@ both modes. The follower's p99 tick took 12 ms in the enforce-off run.
 
 #### Codex passes on the slice
 
-Four `codex review --base a229e69e8f` passes ran on the slice. The first
+Six `codex review --base a229e69e8f` passes ran on the slice. The first
 three were each followed by a fix commit and a clean clippy and test gate
 (91 targeted tests in the third pass's gate):
 
@@ -591,12 +654,32 @@ three were each followed by a fix commit and a clean clippy and test gate
    a tick that drained the feed after losing leadership and a lost partial
    report (`654e44299`).
 4. Pass 14, at `c1f5a60448`, found nothing in the ingest change. It
-   raised four edge cases in earlier slice code, left open: Rust's
-   `trim()` and SQL's `TRIM` disagree on a tab-padded lifecycle at the
-   restore disk-pin guard, the trigger compares the schema as JSONB (so
-   `1.0` passes) before stripping an owner, the feed heartbeat isn't
-   polled while a tick awaits, and the document prune can chase new
-   documents without a high-water mark.
+   raised four edge cases in earlier slice code, all fixed in
+   `185c711781`: the restore claim's disk-pin guard now keys on the
+   lifecycle the plan parsed (Rust's `trim()` and SQL's `TRIM` disagreed
+   on a tab-padded `suspended`); the trigger strips an owner only from an
+   integer schema-1 document with an object operation (`1.0` keeps its
+   fields, and a malformed operation can't fail the legacy write); the
+   follower heartbeats the feed beside its ticks, not between them; and
+   the prune stops at the highest document id when it starts.
+5. Pass 15, at `185c711781`, found nothing in the restore converge. It
+   raised a P1 that's structural for landing, not for the prototype: the
+   repository's migration-isolation check wants the two migrations in
+   their own pull request ahead of the code. Its four P2s are left open:
+   a legacy restore-lease release (expiry only) that the trigger doesn't
+   fence, so an enforced claim released that way waits out the
+   document's deadline; a feed backlog with no bound when the follower
+   falls behind; an enforced claim on a missing sandbox that answers
+   retryable `Unavailable` where the legacy claim answers `NotFound`; and
+   a store-level retry of an ownerless `Settle` or `Revert` that could
+   act on a replacement operation of the same kind.
+6. Pass 16, at `39726e9419`, found the completion race above as a P1,
+   fixed in `4fb16ab35a`. Its P2s are left open: the feed backlog again;
+   `Complete` and `Fail` that match on the epoch alone and so could close
+   an owned operation without its owner (the slice's restore steps use
+   `Settle`, which checks the owner); and the enforced Kubernetes suspend
+   finish, which duplicates the legacy finalizer's locks and retirement
+   instead of sharing one flow.
 
 ## Simplification scorecard
 
