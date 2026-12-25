@@ -835,7 +835,7 @@ mod seed {
     use pplx_space_node_registration_store::drain_write::{
         DrainColumnsUpdate, update_drain_columns,
     };
-    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
+    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
     use pplx_space_sandbox_store::action_stamp::{
         ActionStamp, StartSubstrate, stamp_action_lifecycle,
     };
@@ -970,9 +970,9 @@ mod seed {
             sandbox_id,
             ExecutionGeneration::new(generation)?,
             &PodUid::parse(pod_uid)?,
-            SandboxLifecycle::Started,
         )
-        .await?;
+        .await?
+        .is_some();
         if !claimed {
             return Err("the suspend claim refused the row".into());
         }

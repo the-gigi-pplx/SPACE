@@ -6081,9 +6081,9 @@ async fn claim_suspend(pool: &sqlx::PgPool, sandbox_id: SandboxId, generation: i
         sandbox_id,
         ExecutionGeneration::new(generation)?,
         &pplx_space_k8s_ids::PodUid::parse(format!("pod-uid-{generation}"))?,
-        pplx_space_sandbox_model::SandboxLifecycle::Started,
     )
-    .await?;
+    .await?
+    .is_some();
     if !claimed {
         return Err(format!("sandbox {sandbox_id} refused the suspend claim").into());
     }

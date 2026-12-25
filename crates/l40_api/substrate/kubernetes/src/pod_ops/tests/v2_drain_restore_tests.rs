@@ -356,12 +356,21 @@ async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
     pplx_space_sandbox_test_fixtures::matrix::stored_lifecycle(&db.pool, sid, "restoring").await?;
     let nf = || sd::kube_status(StatusCode::NOT_FOUND, "NotFound");
     let (client, log) = sd::scripted_kube_client(move |_| nf());
-    let pn = Ks::execution_pod_name(sid, 2);
-    let pn3 = Ks::execution_pod_name(sid, 3);
+    // The generation the restore's claim takes (one clock), and the reset's
+    // after it.
+    let g = pplx_space_sandbox_store::k8s_executions::claim::mint_generation(
+        &mut *db.pool.acquire().await?,
+        sid,
+    )
+    .await?;
+    let (pn, pn3) = (
+        Ks::execution_pod_name(sid, g),
+        Ks::execution_pod_name(sid, g + 1),
+    );
     let k_id = SandboxPodKey::SandboxId.as_str();
     let k_gen = SandboxPodKey::ExecutionGeneration.as_str();
     let k_uri = SandboxPodKey::SuspendRestoreStorageUri.as_str();
-    let ann = serde_json::json!({ k_id: sid.to_string(), k_gen: "2", k_uri: REMOTE_URI });
+    let ann = serde_json::json!({ k_id: sid.to_string(), k_gen: g.to_string(), k_uri: REMOTE_URI });
     let cached_pod: Pod = serde_json::from_value(serde_json::json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -382,7 +391,8 @@ async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
         assert!(claim.created && row.pod_uid.is_none() && row.pod_ip.is_none() && reqs.len() == 1);
         assert!(reqs[0].method == Method::GET && reqs[0].path == exp);
     }
-    let ann3 = serde_json::json!({ k_id: sid.to_string(), k_gen: "3", k_uri: REMOTE_URI });
+    let ann3 =
+        serde_json::json!({ k_id: sid.to_string(), k_gen: (g + 1).to_string(), k_uri: REMOTE_URI });
     let g3_pod: Pod = serde_json::from_value(serde_json::json!({
         "apiVersion": "v1",
         "kind": "Pod",
@@ -403,7 +413,7 @@ async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
     let (st2, u_st) = (&sub2.store, Some("stale-uid"));
     let ens = || sub2.ensure_pod_exists(&sbx, None, None, r_uri, Default::default());
     let (tx_r, _rx_r) = tokio::sync::oneshot::channel();
-    let rp = ((sid, 2), (u_st, row.updated_at), (None, None));
+    let rp = ((sid, g), (u_st, row.updated_at), (None, None));
     assert!(st2.revoked_pre(rp, tx_r).await?.is_some());
     ens().await.map_err(|e| e.into_error())?;
     let row2 = st2.active_execution_status(sid).await?.unwrap();
@@ -411,19 +421,21 @@ async fn no_restore_context_is_retryable_only_under_a_v2_drain() -> TestResult {
         let lg = log2.lock().unwrap();
         let del = lg.iter().find(|r| r.method == Method::DELETE);
         let del_uid = del.and_then(|r| r.body.as_ref()?.pointer("/preconditions/uid")?.as_str());
-        assert_eq!((row2.generation, del_uid), (2, u_st));
+        assert_eq!((row2.generation, del_uid), (g, u_st));
     }
     conflict.store(false, SeqCst);
     ens().await.map_err(|e| e.into_error())?;
     let row3 = st2.active_execution_status(sid).await?.unwrap();
-    assert!(row3.generation == 3 && row3.pod_uid.as_ref().map(|u| u.as_str()) == Some("g3-uid"));
+    assert!(
+        row3.generation == g + 1 && row3.pod_uid.as_ref().map(|u| u.as_str()) == Some("g3-uid")
+    );
     log2.lock().unwrap().clear();
     let rev3 = (row3.updated_at, row3.updated_at, std::time::Instant::now());
-    let rk3 = (sid, 3, "g3-uid".into());
+    let rk3 = (sid, g + 1, "g3-uid".into());
     st2.revoked_pods.lock().unwrap().insert(rk3, rev3);
     ens().await.map_err(|e| e.into_error())?;
     let lg3 = log2.lock().unwrap();
     assert!(!lg3.iter().any(|r| r.method == Method::DELETE));
-    assert!(!st2.is_revoked_pod(sid, 3, Some("g3-uid")));
+    assert!(!st2.is_revoked_pod(sid, g + 1, Some("g3-uid")));
     Ok(())
 }

@@ -303,9 +303,9 @@ mod not_running {
                         id,
                         pplx_space_sandbox_model::ExecutionGeneration::new(1)?,
                         &pplx_space_k8s_ids::PodUid::parse(&pod_uid)?,
-                        pplx_space_sandbox_model::SandboxLifecycle::Started,
                     )
                     .await?
+                    .is_some()
                     && (lifecycle == "suspending" || finalize_suspend(pool, id, &pod_uid).await?)
             }
             other => {
@@ -397,47 +397,48 @@ mod not_running {
         id: pplx_space_sandbox_model::SandboxId,
         pod_uid: &str,
     ) -> TestDbResult<bool> {
-        use pplx_space_sandbox_store::{k8s_executions, row_locks, suspend};
+        use pplx_space_sandbox_store::suspend;
         let artifact_id = pplx_space_snapshot_model::LocalArtifactId::from_uuid(Uuid::now_v7());
         let artifact_kind = pplx_space_snapshot_model::ArtifactKind::Full;
+        let generation = pplx_space_sandbox_model::ExecutionGeneration::new(1)?;
+        let pod_uid = pplx_space_k8s_ids::PodUid::parse(pod_uid)?;
+        // The claim just ran, so the row's epoch is the suspend's.
+        let Some(epoch) = pplx_space_sandbox_store::lifecycle_epoch::read(pool, id).await? else {
+            return Ok(false);
+        };
         let mut commit = pool.begin().await?;
-        let committed = row_locks::lock_id(&mut *commit, id).await?.is_some()
-            && k8s_executions::suspend::mark_committed(
-                &mut *commit,
-                id,
-                1,
-                pod_uid,
-                "suspended",
-                "running",
-            )
-            .await?
-                == 1
-            && suspend::record_committed_artifact(&mut *commit, id, artifact_id, artifact_kind)
-                .await?;
+        let committed = suspend::commit_artifact(
+            &mut *commit,
+            id,
+            epoch,
+            generation,
+            &pod_uid,
+            artifact_id,
+            artifact_kind,
+            "suspended",
+            "running",
+        )
+        .await?
+        .committed();
         if !committed {
             return Ok(false);
         }
         commit.commit().await?;
         let mut finalize = pool.begin().await?;
-        let pending =
-            suspend::lock_committed_artifact(&mut *finalize, id, artifact_id, artifact_kind)
-                .await?
-                .as_deref()
-                == Some("suspending")
-                && k8s_executions::suspend::lock_suspended_execution(
-                    &mut *finalize,
-                    id,
-                    1,
-                    pod_uid,
-                    "suspended",
-                )
-                .await?
-                    == Some(true);
-        if !pending {
+        if !suspend::finalize(
+            &mut *finalize,
+            id,
+            epoch,
+            generation,
+            &pod_uid,
+            artifact_id,
+            artifact_kind,
+            "suspended",
+        )
+        .await?
+        {
             return Ok(false);
         }
-        suspend::finalize_with_committed_artifact(&mut *finalize, id, artifact_id, artifact_kind)
-            .await?;
         finalize.commit().await?;
         Ok(true)
     }

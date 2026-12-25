@@ -23,32 +23,32 @@ use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::{FACET_SANDBOX_DESIRED_STATE, SANDBOX_LOCAL_SUSPEND_KEY};
 use uuid::Uuid;
 
-/// Whether `sandbox_id` is `suspending` with an active execution at
-/// `generation` tracking `pod_uid` that is `running` or `suspended`: a
-/// suspend claim already held by that execution.
+use crate::lifecycle_epoch::LifecycleEpoch;
+
+/// The epoch of the suspend claim the execution at `generation` tracking
+/// `pod_uid` already holds: `sandbox_id` is `suspending` and that execution
+/// is active and `running` or `suspended`. `None` otherwise.
 pub async fn claim_held(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: ExecutionGeneration,
     pod_uid: &PodUid,
-) -> Result<bool, DbError> {
+) -> Result<Option<LifecycleEpoch>, DbError> {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
-                 SELECT 1
-                   FROM sandboxes s
-                   JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-                  WHERE s.id = $1
-                    AND s.lifecycle = 'suspending'
-                    AND e.generation = $2
-                    AND e.active
-                    AND e.pod_uid = $3
-                    AND e.state IN ('running', 'suspended')
-             )"
+        "SELECT s.lifecycle_epoch
+               FROM sandboxes s
+               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
+              WHERE s.id = $1
+                AND s.lifecycle = 'suspending'
+                AND e.generation = $2
+                AND e.active
+                AND e.pod_uid = $3
+                AND e.state IN ('running', 'suspended')"
     ))
     .bind(sandbox_id)
     .bind(generation.get())
     .bind(pod_uid.as_str())
-    .fetch_one(executor.into_sqlx())
+    .fetch_optional(executor.into_sqlx())
     .await?)
 }
 

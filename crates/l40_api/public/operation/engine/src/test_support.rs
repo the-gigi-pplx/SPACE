@@ -423,9 +423,9 @@ where
         sandbox_id,
         pplx_space_sandbox_model::ExecutionGeneration::new(1)?,
         &pod_uid,
-        pplx_space_sandbox_model::SandboxLifecycle::Started,
     )
     .await?
+    .is_some()
     {
         return Err("the suspend was not claimed".into());
     }

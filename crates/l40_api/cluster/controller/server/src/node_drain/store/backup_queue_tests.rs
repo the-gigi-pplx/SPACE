@@ -737,9 +737,9 @@ async fn a_blocker_no_promotion_can_act_on_leaves_the_queue_complete() -> TestRe
         suspending,
         ExecutionGeneration::new(1)?,
         &PodUid::parse(seed::SUSPEND_POD_UID)?,
-        SandboxLifecycle::Started,
     )
     .await?
+    .is_some()
     {
         return Err("the suspend claim matched no row".into());
     }

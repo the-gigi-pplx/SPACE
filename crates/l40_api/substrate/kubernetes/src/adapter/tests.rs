@@ -676,9 +676,9 @@ async fn seed_suspended_wake_on_access_sandbox(
             sandbox_id,
             ExecutionGeneration::new(1)?,
             &pod_uid,
-            SandboxLifecycle::Started,
         )
         .await?
+        .is_some()
     );
 
     let artifact_id = LocalArtifactId::new();

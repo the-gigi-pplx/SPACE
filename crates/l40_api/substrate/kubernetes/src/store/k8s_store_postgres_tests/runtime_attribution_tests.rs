@@ -205,7 +205,7 @@ async fn tear_down(
                         &pod_uid
                     )
                     .await?,
-                SuspendExecutionClaim::Claimed
+                SuspendExecutionClaim::Claimed(_)
             )
         }
         "quarantined" | "failed" => {

@@ -113,13 +113,20 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
         .clone();
     assert_eq!(creates.len(), 2, "one conflicted POST, then the retry's");
     let retry = creates.last().expect("two creates were just counted");
+    let generation = pplx_space_sandbox_store::debug_reads::executions(&pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.active)
+        .ok_or("no active execution")?
+        .generation;
+    assert!(generation > 1, "a new generation: {generation}");
     assert_eq!(
         (
             retry.pointer("/metadata/name").and_then(|v| v.as_str()),
             retry.pointer("/spec/nodeName").and_then(|v| v.as_str()),
         ),
         (
-            Some(format!("space-sbx-{}-g2", sandbox_id.as_uuid().simple()).as_str()),
+            Some(format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple()).as_str()),
             Some(WORKER_NODE),
         ),
         "the retry must restart the sandbox on its disk's node under a new generation"

@@ -102,8 +102,6 @@ pplx-space-sandbox-quarantine-store = { workspace = true }
 pplx-space-sandbox-residency = { workspace = true }
 pplx-space-node-registration-store = { workspace = true }
 pplx-space-node-status-store = { workspace = true }
-pplx-space-sandbox-aggregate-model = { workspace = true }
-pplx-space-sandbox-aggregate-store = { workspace = true }
 pplx-space-sandbox-store = { workspace = true }
 pplx-space-sandbox-teardown = { workspace = true }
 pplx-space-snapshot-storage = { workspace = true, features = ["s3"] }

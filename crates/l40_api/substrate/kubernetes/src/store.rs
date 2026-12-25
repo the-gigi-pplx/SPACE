@@ -40,6 +40,7 @@ use pplx_space_substrate::ExecutionIdentity;
 use uuid::Uuid;
 
 use pplx_space_sandbox_store::direct::sandbox_listing::Sandbox;
+pub(crate) use pplx_space_sandbox_store::lifecycle_epoch::LifecycleEpoch;
 use pplx_space_substrate::fetch_sandbox as fetch_api_sandbox;
 
 use pplx_space_substrate::{
@@ -179,19 +180,29 @@ struct CommittedSuspendArtifactRow {
     artifact_origin: Option<ArtifactOrigin>,
 }
 
+/// How a suspend found its claim. `Claimed` and `Existing` carry the
+/// suspend's lifecycle epoch, which its commit and finalize name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SuspendExecutionClaim {
-    Claimed,
-    Existing,
+    Claimed(LifecycleEpoch),
+    Existing(LifecycleEpoch),
     Completed(PublishedLocalArtifact),
 }
 
 impl SuspendExecutionClaim {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
-            Self::Claimed => "claimed",
-            Self::Existing => "existing",
+            Self::Claimed(_) => "claimed",
+            Self::Existing(_) => "existing",
             Self::Completed(_) => "completed",
+        }
+    }
+
+    /// The claim's epoch; `None` for a suspend that already finalized.
+    pub(super) const fn epoch(self) -> Option<LifecycleEpoch> {
+        match self {
+            Self::Claimed(epoch) | Self::Existing(epoch) => Some(epoch),
+            Self::Completed(_) => None,
         }
     }
 }

@@ -72,9 +72,9 @@
 //!   [`sweeper::lock_placement_changed_at`] for the sweeper's revert,
 //!   [`restore_lease::lock_restore_claim`] for the restore revert,
 //!   [`restore_lease::lock_restore_lease_token`] for the create-claim
-//!   cleanup, [`restore_dispatch_fence::lock_dispatch_ownership`] for the
-//!   restore's Wake dispatch and [`suspend::lock_committed_artifact`] for
-//!   the suspend's pod retirement). The caller keeps its transaction, its
+//!   cleanup and [`restore_dispatch_fence::lock_dispatch_ownership`] for
+//!   the restore's Wake dispatch). The suspend flow takes no separate row
+//!   lock: each [`suspend`] step's guarded `UPDATE` is its lock. The caller keeps its transaction, its
 //!   lock settings and errors, and the re-checks it runs under the lock.
 //! * **The node-local SQLite `sandboxes` table**
 //!   (`crates/l30_storage/sbx/mgr/store`) is a different database on a
@@ -243,8 +243,6 @@ use uuid::Uuid;
 pub mod action_stamp;
 pub mod active_quarantines;
 pub mod admin_occupancy;
-pub mod aggregate_enforce;
-pub mod aggregate_shadow_source;
 pub mod artifact_marker;
 pub mod attribute_runtime;
 pub mod auto_lifecycle_delete_completion;
@@ -265,11 +263,11 @@ pub mod fork_source_lifecycle;
 pub mod guest_config;
 pub mod idle_delete;
 pub mod ingest;
-pub mod ingest_enforce;
 pub mod intent;
 pub mod k8s_executions;
 pub mod k8s_node_attribution;
 mod lifecycle;
+pub mod lifecycle_epoch;
 pub mod lost;
 pub mod memory_drop;
 pub mod node_desired_state;

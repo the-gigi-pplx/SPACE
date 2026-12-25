@@ -99,7 +99,6 @@ members = [
     "crates/l20_domain/node/mgr/protocol",
     "crates/l20_domain/node/model",
     "crates/l20_domain/sandbox/admission/model",
-    "crates/l20_domain/sandbox/aggregate/model",
     "crates/l20_domain/sandbox/model",
     "crates/l40_api/node/mgr/server",
     "crates/l30_storage/node/registration/store",
@@ -139,7 +138,6 @@ members = [
     "crates/l10_foundation/redis/limiter",
     "crates/l10_foundation/rate/limit",
     "crates/l30_storage/sandbox/admission/store",
-    "crates/l30_storage/sandbox/aggregate/store",
     "crates/l40_api/sandbox/admission",
     "crates/l20_domain/public/api",
     "crates/l40_api/native/files",
@@ -636,8 +634,6 @@ pplx-space-rate-limit = { path = "crates/l10_foundation/rate/limit" }
 pplx-space-sandbox-admission = { path = "crates/l40_api/sandbox/admission" }
 pplx-space-sandbox-admission-model = { path = "crates/l20_domain/sandbox/admission/model" }
 pplx-space-sandbox-admission-store = { path = "crates/l30_storage/sandbox/admission/store" }
-pplx-space-sandbox-aggregate-model = { path = "crates/l20_domain/sandbox/aggregate/model" }
-pplx-space-sandbox-aggregate-store = { path = "crates/l30_storage/sandbox/aggregate/store" }
 pplx-space-public-api = { path = "crates/l20_domain/public/api" }
 pplx-space-native-files = { path = "crates/l40_api/native/files" }
 pplx-space-public-api-http = { path = "crates/l40_api/public/api/http" }

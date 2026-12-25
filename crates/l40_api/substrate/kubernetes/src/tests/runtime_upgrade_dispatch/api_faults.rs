@@ -388,6 +388,7 @@ async fn materialization_reports_its_upgrade_pod(
         return Ok(());
     }
     let (db, sandbox_id, substrate, cluster) = start_subject("stopped", false).await?;
+    let mut kept_generation = None;
     match failure {
         MaterializeFailure::BeforeTheClaim => {
             sqlx::query(sql!(
@@ -420,13 +421,20 @@ async fn materialization_reports_its_upgrade_pod(
                 .store(true, Ordering::SeqCst);
         }
         MaterializeFailure::CreateConflictsWithAnotherUpgradePod => {
-            let pod_name = format!("space-sbx-{}-g2", sandbox_id.as_uuid().simple());
             sqlx::query(sql!(
                 "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
             ))
             .bind(sandbox_id)
             .execute(&db.pool)
             .await?;
+            // The generation the restore's claim will take (one clock).
+            let generation = pplx_space_sandbox_store::k8s_executions::claim::mint_generation(
+                &mut *db.pool.acquire().await?,
+                sandbox_id,
+            )
+            .await?;
+            kept_generation = Some(generation);
+            let pod_name = format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple());
             let create_trigger = format!(
                 "CREATE FUNCTION fail_pod_metadata_persist() RETURNS trigger AS $$
                  BEGIN
@@ -451,7 +459,7 @@ async fn materialization_reports_its_upgrade_pod(
                     "uid": format!("{pod_name}-kept-upgrade-uid"),
                     "annotations": {
                         pplx_space_sandbox_pod::SANDBOX_ID_ANNOTATION: sandbox_id.to_string(),
-                        pplx_space_sandbox_pod::SANDBOX_EXECUTION_GENERATION_ANNOTATION: "2",
+                        pplx_space_sandbox_pod::SANDBOX_EXECUTION_GENERATION_ANNOTATION: generation.to_string(),
                         pplx_space_sandbox_pod::SANDBOX_SUSPEND_RESTORE_STORAGE_URI_ANNOTATION: CHECKPOINT_URI,
                         pplx_space_sandbox_pod::SANDBOX_RUNTIME_UPGRADE_OPERATION_ID_ANNOTATION: uuid::Uuid::now_v7().to_string(),
                         pplx_space_sandbox_pod::SANDBOX_RUNTIME_UPGRADE_TARGET_ENVIRONMENT_ANNOTATION: E1,
@@ -525,8 +533,9 @@ async fn materialization_reports_its_upgrade_pod(
             error.error
         );
         let expected_kept_uid = format!(
-            "space-sbx-{}-g2-kept-upgrade-uid",
-            sandbox_id.as_uuid().simple()
+            "space-sbx-{}-g{}-kept-upgrade-uid",
+            sandbox_id.as_uuid().simple(),
+            kept_generation.ok_or("the kept upgrade pod was seeded")?
         );
         assert_eq!(cluster.pods.creates.load(Ordering::SeqCst), 0);
         assert_eq!(

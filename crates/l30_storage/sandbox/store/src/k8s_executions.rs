@@ -471,26 +471,25 @@ pub async fn predates_current_stop(
 }
 
 /// The generation a new execution claim for `sandbox_id` would take now,
-/// one past the highest it has recorded (`1` for none), or `None` when an
-/// active execution exists and a claim would reuse it. Taken without a lock,
-/// it is a hint: a concurrent claim can take that generation first.
-///
-/// Mirrors the claim's generation allocation, [`claim::mint_generation`];
-/// change them together. Under enforce mode the claim takes the creating
-/// operation's epoch when it's higher
-/// ([`crate::aggregate_enforce::execution::mint`]), so this is a lower
-/// bound there: every generation a claim can take is at least this one.
+/// as [`claim::mint_generation`] allocates it (`1` for none, else the
+/// lifecycle epoch or one past the highest recorded generation, whichever
+/// is larger), or `None` when an active execution exists and a claim would
+/// reuse it. Taken without a lock, it is a
+/// hint: a concurrent claim or epoch bump can change it first. Change the
+/// two together.
 pub async fn unclaimed_generation(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<i64>, DbError> {
     Ok(sqlx::query_scalar::<_, Option<i64>>(sql!(
         "SELECT CASE
-                        WHEN BOOL_OR(active) THEN NULL
-                        ELSE COALESCE(MAX(generation), 0) + 1
+                        WHEN BOOL_OR(e.active) THEN NULL
+                        WHEN MAX(e.generation) IS NULL THEN 1
+                        ELSE GREATEST(MAX(e.generation) + 1, MAX(s.lifecycle_epoch))
                     END
-             FROM sandbox_k8s_executions
-             WHERE sandbox_id = $1"
+             FROM sandboxes s
+             LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
+             WHERE s.id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(executor.into_sqlx())
@@ -535,27 +534,6 @@ pub async fn active_in_state(
     .bind(generation)
     .bind(state)
     .fetch_optional(executor.into_sqlx())
-    .await?)
-}
-
-/// Whether `sandbox_id` has an execution newer than `generation`, in any
-/// state.
-pub async fn successor_exists(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    generation: i64,
-) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT EXISTS (
-                     SELECT 1
-                       FROM sandbox_k8s_executions
-                      WHERE sandbox_id = $1
-                        AND generation > $2
-                 )"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_one(executor.into_sqlx())
     .await?)
 }
 

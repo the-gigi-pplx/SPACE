@@ -178,9 +178,9 @@ async fn suspended_by_legacy_publish(
         sandbox_id,
         ExecutionGeneration::new(1)?,
         &PodUid::parse(POD_UID)?,
-        SandboxLifecycle::Started,
     )
-    .await?;
+    .await?
+    .is_some();
     if !claimed {
         return Err(format!("sandbox {sandbox_id}: the suspend claim matched no row").into());
     }
@@ -297,9 +297,9 @@ async fn user_suspending(pool: &PgPool, sandbox_id: SandboxId, node: NodeId) -> 
         sandbox_id,
         ExecutionGeneration::new(1)?,
         &PodUid::parse(POD_UID)?,
-        SandboxLifecycle::Started,
     )
-    .await?;
+    .await?
+    .is_some();
     if !claimed {
         return Err(format!("sandbox {sandbox_id}: the suspend claim matched no row").into());
     }

@@ -1,46 +1,15 @@
-//! The execution lock and writes of a Kubernetes suspend's commit and
-//! finalization, on the suspended pod's execution.
+//! The execution writes of a Kubernetes suspend's commit, on the suspended
+//! pod's execution.
 //!
-//! The `sandboxes` row's suspend writes are the top-level
-//! [`crate::suspend`] module's. The caller locks that row first, keeps its
-//! transaction and its re-checks between statements, and maps each outcome.
-//! Each write is a guarded transition, its generation, pod UID, `active` and
-//! state guard whole and bound to the values the caller decided on.
+//! The `sandboxes` row's suspend writes, and the commit and finalize
+//! statements that carry the active execution's write with them, are the
+//! top-level [`crate::suspend`] module's. Each write here is a guarded
+//! transition, its generation, pod UID, `active` and state guard whole and
+//! bound to the values the caller decided on.
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
-
-/// Lock `sandbox_id`'s execution at `generation` tracking `pod_uid` while it
-/// is in `suspended_state`, `FOR UPDATE`, and return whether it is still
-/// active. `None`: there is no such execution. The lock lasts until the
-/// caller's transaction ends. The caller must pass its open transaction.
-pub async fn lock_suspended_execution<C>(
-    conn: &mut C,
-    sandbox_id: SandboxId,
-    generation: i64,
-    pod_uid: &str,
-    suspended_state: &str,
-) -> Result<Option<bool>, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    Ok(sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT active
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1
-                AND generation = $2
-                AND pod_uid = $3
-                AND state = $4
-              FOR UPDATE"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .bind(pod_uid)
-    .bind(suspended_state)
-    .fetch_optional(conn.into_sqlx())
-    .await?)
-}
 
 /// Mark the suspend of `sandbox_id`'s active execution at `generation`
 /// tracking `pod_uid` committed: move it from `running_state` to

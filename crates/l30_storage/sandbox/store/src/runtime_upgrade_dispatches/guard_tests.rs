@@ -387,7 +387,7 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
         );
         tx.commit().await?;
 
-        // Both prelocked (Start/Stop) and 1-RTT single-statement (Resume/Pause/Suspend) stamps.
+        // Epoch CAS (Start/Stop) and 1-RTT single-statement (Resume/Pause/Suspend) stamps.
         for (init_lc, act) in [
             (
                 "restoring",
@@ -540,7 +540,8 @@ where
 }
 
 /// 2-connection READ COMMITTED EPQ races covering:
-/// 1. All 5 prelocked R1a writers under bare lock-only (no `sandboxes` write) AND W1.
+/// 1. The kept prelocked R1a writers under bare lock-only (no `sandboxes` write)
+///    and W1, and the epoch CAS writers under W1.
 /// 2. All 0-RTT R1a writers under executable W1 / W1+W2 producer contracts (including
 ///    `claim_evacuation_restore_checked` proving the R1 lease-predicate fix closes it).
 /// 3. Ordering & rollback: W1 rollback lets the waiting reader proceed; `settle`
@@ -573,54 +574,58 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         }};
     }
 
-    // 1. All 5 kept prelocked R1a writers close EPQ even under BareLockOnly (no sandboxes write)
-    //    and under W1.
+    // 1. The kept prelocked R1a writers close EPQ even under BareLockOnly (no
+    //    sandboxes write) and under W1. The epoch CAS writers
+    //    (`complete_wake` and the action stamps) rely on the producer
+    //    contract's W1 row write, so they race W1 only.
     for (tag, mode) in [
         ("BareLockOnly", ProducerMode::BareLockOnly),
         ("W1", ProducerMode::W1),
     ] {
-        let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-        assert_race!(
-            format!("{tag}:complete_wake"),
-            id,
-            mode,
-            true,
-            1,
-            false,
-            |p, id| { Ok(wake::complete_wake(&p, id, true).await?) }
-        );
-
-        for act in [
-            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-            ActionStamp::Stop,
-        ] {
+        if matches!(mode, ProducerMode::W1) {
             let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
             assert_race!(
-                format!("{tag}:stamp_action_lifecycle({act:?})"),
+                format!("{tag}:complete_wake"),
                 id,
                 mode,
                 true,
                 1,
                 false,
-                |p, id| { Ok(stamp::stamp_action_lifecycle(&p, id, act).await?) }
+                |p, id| { Ok(wake::complete_wake(&p, id, true).await?) }
+            );
+
+            for act in [
+                ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+                ActionStamp::Stop,
+            ] {
+                let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
+                assert_race!(
+                    format!("{tag}:stamp_action_lifecycle({act:?})"),
+                    id,
+                    mode,
+                    true,
+                    1,
+                    false,
+                    |p, id| { Ok(stamp::stamp_action_lifecycle(&p, id, act).await?) }
+                );
+            }
+
+            let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
+            assert_race!(
+                format!("{tag}:stamp_started_after_start"),
+                id,
+                mode,
+                true,
+                1,
+                false,
+                |p, id| {
+                    Ok(
+                        stamp::stamp_started_after_start(&p, id, StartSubstrate::ClaimsRestoring)
+                            .await?,
+                    )
+                }
             );
         }
-
-        let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-        assert_race!(
-            format!("{tag}:stamp_started_after_start"),
-            id,
-            mode,
-            true,
-            1,
-            false,
-            |p, id| {
-                Ok(
-                    stamp::stamp_started_after_start(&p, id, StartSubstrate::ClaimsRestoring)
-                        .await?,
-                )
-            }
-        );
 
         let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
         assert_race!(
@@ -842,10 +847,9 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
 
     // 3b. Settle serialization: while `settle(KeepEpochIfSandboxUnchanged)` holds
     //     its own `sandboxes FOR NO KEY UPDATE` lock uncommitted, a 1-statement
-    //     claim returns `None` immediately without blocking (and succeeds only
-    //     after `settle` commits, not after rollback), while a prelocked writer
-    //     (`complete_wake`) blocks on `settle`'s row lock, defers on rollback,
-    //     and succeeds on commit.
+    //     claim and the epoch CAS (`complete_wake`) refuse immediately
+    //     without blocking, and succeed only after `settle` commits, not after
+    //     rollback.
     for commit_settle in [false, true] {
         let sid = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
         set_age(pool, sid, 600, Some(-120), None).await?;
@@ -855,9 +859,6 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         assert!(record_attempt_id(pool, sid, op, &pre, &aid).await?);
         let row = crate::get(pool, sid).await?.unwrap();
         let mut t1 = pool.begin().await?;
-        let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-            .fetch_one(&mut *t1)
-            .await?;
         let fence = KeepEpochIfSandboxUnchanged {
             attempt_id: &aid,
             lifecycle: row.lifecycle.parse()?,
@@ -873,16 +874,15 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             .await??
             .is_none()
         );
-        // Prelocked writer blocks on settle's own FOR NO KEY UPDATE lock.
-        let p2 = pool.clone();
-        let h = tokio::spawn(async move { wake::complete_wake(&p2, sid, true).await });
-        wait_blocked(pool, pid, "pplx_space_sandbox_store").await?;
+        // So does the epoch CAS (`complete_wake`): its snapshot still
+        // reads the dispatch unsettled, so it doesn't wait on settle's lock.
+        assert!(!tokio::time::timeout(LOCK_WAIT, wake::complete_wake(pool, sid, true)).await??);
         if commit_settle {
             t1.commit().await?;
         } else {
             t1.rollback().await?;
         }
-        assert_eq!(tokio::time::timeout(LOCK_WAIT, h).await???, commit_settle);
+        assert_eq!(wake::complete_wake(pool, sid, true).await?, commit_settle);
         // Fresh 1-statement claim after rollback still defers.
         if !commit_settle {
             assert!(
@@ -977,7 +977,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         );
     }
 
-    // 3d. Borrowed production `Db`/`Tx` ownership: prelocked writes on `&mut Tx`
+    // 3d. Borrowed production `Db`/`Tx` ownership: epoch CAS writes on `&mut Tx`
     //     must not commit the caller's transaction and must roll back with it.
     let db_handle = Db::from(pool.clone());
     let tx_id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
@@ -992,7 +992,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
 
     // 3e. CAS preservation (no admission widening): an ineligible committed `suspended`
     //     row with an uncommitted concurrent `suspended -> restoring` claim must make
-    //     stale prelocked writers return `false` immediately without blocking on or
+    //     stale epoch CAS writers return `false` immediately without blocking on or
     //     overwriting the newer claim.
     let cas_id = seed_sbx(pool, Sub::Kubernetes, "suspended", Some(node)).await?;
     let claim_tok = Uuid::now_v7();

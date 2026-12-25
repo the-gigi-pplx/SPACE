@@ -460,9 +460,11 @@ pub async fn settle(
         .transpose()
 }
 
-/// Handle (`&Db`, `&mut Tx`, or test pool/conn/tx) for guarded writes that
-/// lock `sandboxes` in a separate statement before checking unsettled
-/// dispatches under a fresh `READ COMMITTED` snapshot.
+/// Handle (`&Db`, `&mut Tx`, or test pool/conn/tx) for guarded writes whose
+/// guard reads unsettled dispatches: an epoch CAS
+/// ([`crate::lifecycle_epoch`]) or, for the writers not yet moved to it, a lock
+/// on `sandboxes` in a separate statement before the check under a fresh
+/// `READ COMMITTED` snapshot.
 pub trait GuardedWriteHandle: guard_tx::Sealed {}
 impl<T: guard_tx::Sealed> GuardedWriteHandle for T {}
 
@@ -523,6 +525,10 @@ pub(crate) mod guard_tx {
             &mut self,
             query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
         ) -> impl Future<Output = Result<bool, DbError>> + Send;
+        fn fetch_pair(
+            &mut self,
+            query: sqlx::query::QueryAs<'_, Postgres, (bool, bool), sqlx::postgres::PgArguments>,
+        ) -> impl Future<Output = Result<(bool, bool), DbError>> + Send;
         fn begin_guard_tx(self) -> impl Future<Output = Result<Self::Guard, DbError>> + Send;
         fn execute_single(
             self,
@@ -539,6 +545,12 @@ pub(crate) mod guard_tx {
             &mut self,
             query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
         ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(*self)).await?)
+        }
+        async fn fetch_pair(
+            &mut self,
+            query: sqlx::query::QueryAs<'_, Postgres, (bool, bool), sqlx::postgres::PgArguments>,
+        ) -> Result<(bool, bool), DbError> {
             Ok(query.fetch_one(Executor::into_sqlx(*self)).await?)
         }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
@@ -563,6 +575,12 @@ pub(crate) mod guard_tx {
         ) -> Result<bool, DbError> {
             Ok(query.fetch_one(Executor::into_sqlx(&mut **self)).await?)
         }
+        async fn fetch_pair(
+            &mut self,
+            query: sqlx::query::QueryAs<'_, Postgres, (bool, bool), sqlx::postgres::PgArguments>,
+        ) -> Result<(bool, bool), DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(&mut **self)).await?)
+        }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(BorrowedPoolTx(self))
         }
@@ -583,6 +601,12 @@ pub(crate) mod guard_tx {
             &mut self,
             query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
         ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(Executor::into_sqlx(*self)).await?)
+        }
+        async fn fetch_pair(
+            &mut self,
+            query: sqlx::query::QueryAs<'_, Postgres, (bool, bool), sqlx::postgres::PgArguments>,
+        ) -> Result<(bool, bool), DbError> {
             Ok(query.fetch_one(Executor::into_sqlx(*self)).await?)
         }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
@@ -607,6 +631,12 @@ pub(crate) mod guard_tx {
         ) -> Result<bool, DbError> {
             Ok(query.fetch_one(&mut ***self).await?)
         }
+        async fn fetch_pair(
+            &mut self,
+            query: sqlx::query::QueryAs<'_, Postgres, (bool, bool), sqlx::postgres::PgArguments>,
+        ) -> Result<(bool, bool), DbError> {
+            Ok(query.fetch_one(&mut ***self).await?)
+        }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {
             Ok(BorrowedSqlxTx(self))
         }
@@ -627,6 +657,12 @@ pub(crate) mod guard_tx {
             &mut self,
             query: sqlx::query::QueryScalar<'_, Postgres, bool, sqlx::postgres::PgArguments>,
         ) -> Result<bool, DbError> {
+            Ok(query.fetch_one(&mut **self).await?)
+        }
+        async fn fetch_pair(
+            &mut self,
+            query: sqlx::query::QueryAs<'_, Postgres, (bool, bool), sqlx::postgres::PgArguments>,
+        ) -> Result<(bool, bool), DbError> {
             Ok(query.fetch_one(&mut **self).await?)
         }
         async fn begin_guard_tx(self) -> Result<Self::Guard, DbError> {

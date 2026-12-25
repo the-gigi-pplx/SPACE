@@ -1717,9 +1717,9 @@ mod kubernetes_tests {
             sandbox_id,
             ExecutionGeneration::new(generation)?,
             &PodUid::parse(pod_uid)?,
-            SandboxLifecycle::Started,
         )
         .await?
+        .is_some()
         {
             return Err(format!("sandbox {sandbox_id} refused the suspend claim").into());
         }
@@ -1778,9 +1778,9 @@ mod kubernetes_tests {
             sandbox_id,
             ExecutionGeneration::new(1)?,
             &PodUid::parse("pod-uid-g1")?,
-            SandboxLifecycle::Started,
         )
         .await?
+        .is_some()
         {
             return Err(format!("sandbox {sandbox_id} refused the suspend claim").into());
         }
@@ -1856,10 +1856,13 @@ mod kubernetes_tests {
             id: LocalArtifactId::new(),
             kind: ArtifactKind::Full,
         };
+        let epoch =
+            pplx_space_sandbox_store::lifecycle_epoch::read(&pool, typed_sandbox_id).await?;
         assert!(matches!(
             substrate
                 .finish_suspend_handoff(
                     typed_sandbox_id,
+                    epoch,
                     generation,
                     pod_uid.clone(),
                     pod_name.to_string(),
@@ -1873,10 +1876,13 @@ mod kubernetes_tests {
             0,
             "artifact mismatch must fail before pod retirement"
         );
+        let epoch =
+            pplx_space_sandbox_store::lifecycle_epoch::read(&pool, typed_sandbox_id).await?;
 
         let returned_artifact = substrate
             .finish_suspend_handoff(
                 typed_sandbox_id,
+                epoch,
                 generation,
                 pod_uid,
                 pod_name.to_string(),
@@ -1916,14 +1922,9 @@ mod kubernetes_tests {
             Some("127.0.0.1"),
         )
         .await?;
-        if !pplx_space_sandbox_store::suspend::claim(
-            &pool,
-            sandbox_id,
-            generation,
-            &pod_uid,
-            SandboxLifecycle::Started,
-        )
-        .await?
+        if !pplx_space_sandbox_store::suspend::claim(&pool, sandbox_id, generation, &pod_uid)
+            .await?
+            .is_some()
         {
             return Err("the sandbox must take the suspend claim".into());
         }
@@ -1944,10 +1945,14 @@ mod kubernetes_tests {
             .await?
             .ok_or("sandbox row must exist")?;
 
+        // A read: the projector's row lock doesn't block it.
+        let epoch =
+            pplx_space_sandbox_store::lifecycle_epoch::read(&pool, typed_sandbox_id).await?;
         let handoff = tokio::spawn(async move {
             substrate
                 .finish_suspend_handoff(
                     typed_sandbox_id,
+                    epoch,
                     generation,
                     pod_uid,
                     pod_name.to_string(),
@@ -1966,7 +1971,7 @@ mod kubernetes_tests {
                                FROM pg_stat_activity
                               WHERE datname = current_database()
                                 AND wait_event_type = 'Lock'
-                                AND query LIKE '%SELECT id%FROM sandboxes%FOR UPDATE%'
+                                AND query LIKE '%pplx_space_sandbox_store::suspend:%'
                          )"
                 ))
                 .fetch_one(&pool)
@@ -1980,7 +1985,7 @@ mod kubernetes_tests {
         .await??;
         assert!(
             handoff_waiting_on_sandbox_lock,
-            "suspend handoff must reach the row-locked commit before projection"
+            "suspend handoff's commit must wait on the projector's row lock"
         );
 
         pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
@@ -2838,9 +2843,10 @@ mod kubernetes_tests {
         let binding = tokio::time::timeout(Duration::from_secs(5), access).await???;
 
         // Assert.
-        assert_eq!(binding.execution_generation, 2);
+        // A new generation, which the restore's epoch numbers (one clock).
         let active_generation = active_execution_row(&pool, sandbox_id).await?.generation;
-        assert_eq!(active_generation, 2);
+        assert!(active_generation > 1, "{active_generation}");
+        assert_eq!(i64::try_from(binding.execution_generation)?, active_generation);
         let pod_creates = pod_creates.lock().expect("capture mutex poisoned");
         assert_eq!(pod_creates.len(), 1);
         assert_eq!(
@@ -3637,7 +3643,7 @@ mod kubernetes_tests {
             publish_sandbox_states(&mut tx, node_id, &[published]).await?;
             tx.commit().await?;
             let activation = tokio::time::timeout(Duration::from_secs(5), wake).await???;
-            assert_eq!(activation.binding.execution_generation, 2);
+            assert!(activation.binding.execution_generation > 1);
             let creates = pod_creates.lock().unwrap();
             assert_eq!(creates.len(), 1);
             assert_eq!(
@@ -5029,9 +5035,9 @@ mod kubernetes_tests {
                     sandbox_id,
                     ExecutionGeneration::new(2)?,
                     &PodUid::parse(pod_uid)?,
-                    SandboxLifecycle::Started,
                 )
-                .await?;
+                .await?
+                .is_some();
             if !landed {
                 return Err::<(), BoxError>(
                     "the owner's completion and the suspend claim must land".into(),
@@ -10558,7 +10564,7 @@ mod kubernetes_tests {
 
         let e = active_execution_row(&pool, sandbox_id).await?;
         let (generation, state): (i64, String) = (e.generation, e.state);
-        assert_eq!(generation, 2);
+        assert!(generation > 1, "a new generation: {generation}");
         assert_eq!(state, "created");
 
         Ok(())
@@ -13730,7 +13736,7 @@ mod kubernetes_tests {
             )
             .await;
         assert!(
-            matches!(claim, Ok(store::SuspendExecutionClaim::Claimed)),
+            matches!(claim, Ok(store::SuspendExecutionClaim::Claimed(_))),
             "{claim:?}"
         );
 
@@ -17810,9 +17816,8 @@ mod kubernetes_tests {
             Some(14_400)
         );
         for bad in ["0", "-1", "abc", "14.5"] {
-            let err =
-                parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
-                    .unwrap_err();
+            let err = parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
+                .unwrap_err();
             assert!(
                 matches!(
                     err,

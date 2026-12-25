@@ -90,7 +90,7 @@ impl KubernetesSubstrate {
         );
         let committed_suspend_artifact = match suspend_claim {
             SuspendExecutionClaim::Completed(artifact) => Some(artifact),
-            SuspendExecutionClaim::Claimed | SuspendExecutionClaim::Existing => {
+            SuspendExecutionClaim::Claimed(_) | SuspendExecutionClaim::Existing(_) => {
                 self.store
                     .committed_suspend_artifact(sandbox_id, expected_generation, &expected_pod_uid)
                     .await?
@@ -263,6 +263,7 @@ impl KubernetesSubstrate {
 
         self.finish_suspend_handoff(
             sandbox_id,
+            suspend_claim.epoch(),
             expected_generation,
             expected_pod_uid,
             execution.pod_name,
@@ -633,9 +634,12 @@ pub(crate) fn suspend_pod_deletion_confirmation(
 }
 
 impl KubernetesSubstrate {
+    /// `epoch` is the suspend claim's ([`SuspendExecutionClaim::epoch`]),
+    /// `None` when the claim found the suspend already finalized.
     pub(crate) async fn finish_suspend_handoff(
         &self,
         sandbox_id: SandboxId,
+        epoch: Option<LifecycleEpoch>,
         expected_generation: ExecutionGeneration,
         expected_pod_uid: PodUid,
         pod_name: String,
@@ -655,8 +659,9 @@ impl KubernetesSubstrate {
             (Some(persisted), _) => persisted,
             (None, Some(from_node)) => {
                 self.store
-                    .persist_or_accept_suspend_commit(
+                    .persist_or_accept_suspend_commit_at(
                         sandbox_id,
+                        epoch,
                         expected_generation,
                         &expected_pod_uid,
                         from_node,
@@ -734,8 +739,9 @@ impl KubernetesSubstrate {
         }
 
         self.store
-            .finish_suspended_execution(
+            .finish_suspended_execution_at(
                 sandbox_id,
+                epoch,
                 expected_generation,
                 &expected_pod_uid,
                 published_artifact,

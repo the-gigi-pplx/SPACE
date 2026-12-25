@@ -6,7 +6,7 @@
 //! renamed because the direct name's claim does not hold here, and their
 //! docs name the direct test: `untracked_runtime_actions_without_a_row_are_not_found`,
 //! `untracked_actions_report_status_and_leave_the_row_unless_suspend_claims_it`
-//! and `activations_and_suspend_wait_for_a_key_share_lock`.
+//! and `activations_wait_for_a_key_share_lock_and_suspend_does_not`.
 //!
 //! Rows are seeded `managed_by = 'k8s'`; live sandboxes come from the
 //! `test_support::kubernetes` fixtures.
@@ -978,14 +978,12 @@ enum SandboxPod {
 /// active, and once the lock ends it is retired as `forgotten`. Only then
 /// does their recovering runtime client recreate the pod.
 ///
-/// Suspend blocks too, on `SELECT id FROM sandboxes WHERE id = $1 FOR
-/// UPDATE` (`row_locks::lock_id`, which
-/// `lock_sandbox_for_execution_mutation_in` calls), which
-/// `persist_or_accept_suspend_commit` takes to persist its commit: the
-/// counterpart of direct suspend's artifact lock. That statement has many
-/// callers, and its locator does not tell the suspend commit apart from
-/// them; that the commit is the one waiting is an inference from the code. Kubernetes suspend then ends `unplaced`, where
-/// direct suspend leaves the row `on_node`.
+/// Suspend doesn't block. It claims and persists its commit with
+/// conditional updates of non-key columns (`suspend::claim`,
+/// `commit_artifact` and `finalize`, each fenced by the lifecycle epoch),
+/// whose `FOR NO KEY UPDATE` row lock doesn't conflict with `FOR KEY SHARE`.
+/// Kubernetes suspend then ends `unplaced`, where direct suspend leaves the
+/// row `on_node`.
 ///
 /// In this interleaving the blocking transaction ends promptly, and each
 /// waiter then completes. A longer blocker is not waited out indefinitely.
@@ -1001,16 +999,12 @@ enum SandboxPod {
 /// - stop and kill with the pod gone: nothing. The wait is in pod
 ///   resolution, before `ensure_execution_ready_for_access` takes its wait
 ///   budget;
-/// - suspend: nothing. Its `suspend_durability` deadline bounds the node-api
-///   resolve, connect and suspend poll, not `finish_suspend_handoff`, which
-///   persists the commit. The suspend also runs in a tracked task that
-///   outlives its request.
 ///
 /// Each wait is tied to the holder's backend pid through `pg_blocking_pids`
 /// and to the waiting statement's text and `sql!` locator, which names the
 /// store verb, not its caller, and every wait is bounded.
 #[tokio::test(flavor = "current_thread")]
-async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
+async fn activations_wait_for_a_key_share_lock_and_suspend_does_not() -> TestResult {
     if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
         return Ok(());
     }
@@ -1020,7 +1014,6 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
     let pool = &db.pool;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
     let materialization_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT s\.lifecycle, n\.drain_engine, n\.drain_phase, n\.drain_mode, n\.id\s+FROM sandboxes s\s+LEFT JOIN nodes n ON n\.id = s\.active_node_id\s+WHERE s\.id = \$1\s+FOR UPDATE OF s$";
-    let id_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT id FROM sandboxes WHERE id = \$1 FOR UPDATE$";
 
     for (action, prior, resident, completed, pod_seed, waits_on) in [
         (
@@ -1093,7 +1086,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "running",
             "suspended",
             SandboxPod::Cached,
-            Some(id_lock),
+            None,
         ),
     ] {
         let case = format!("{action:?} with the pod {pod_seed:?}");

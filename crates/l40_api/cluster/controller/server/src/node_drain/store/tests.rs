@@ -865,7 +865,7 @@ pub(in crate::node_drain) mod seed {
     }
 
     /// Suspend `id` the way a Kubernetes suspend does once its node commits
-    /// the artifact: claim `suspending` from `from` against the active
+    /// the artifact: claim `suspending` against the active
     /// generation-1 execution tracking `pod_uid`, record `artifact_id` (a
     /// full `suspend` artifact) on the row, and finalize, which retires the
     /// execution and leaves the row `suspended` and unplaced. The target
@@ -874,12 +874,14 @@ pub(in crate::node_drain) mod seed {
         pool: &PgPool,
         id: SandboxId,
         pod_uid: &str,
-        from: SandboxLifecycle,
         artifact_id: LocalArtifactId,
     ) -> TestResult {
         let pod_uid = PodUid::parse(pod_uid)?;
         let generation = ExecutionGeneration::new(1)?;
-        if !suspend::claim(pool, id, generation, &pod_uid, from).await? {
+        if !suspend::claim(pool, id, generation, &pod_uid)
+            .await?
+            .is_some()
+        {
             return Err(format!("sandbox {id}: the suspend claim matched no row").into());
         }
         let mut tx = pool.begin().await?;
@@ -904,14 +906,7 @@ pub(in crate::node_drain) mod seed {
     ) -> TestResult<SandboxId> {
         let id = started_on(pool, node_id).await?;
         first_execution(pool, id, Some(SUSPEND_POD_UID), None).await?;
-        suspend_committed(
-            pool,
-            id,
-            SUSPEND_POD_UID,
-            SandboxLifecycle::Started,
-            LocalArtifactId::new(),
-        )
-        .await?;
+        suspend_committed(pool, id, SUSPEND_POD_UID, LocalArtifactId::new()).await?;
         Ok(id)
     }
 
@@ -930,7 +925,10 @@ pub(in crate::node_drain) mod seed {
         first_execution(pool, id, Some(SUSPEND_POD_UID), None).await?;
         let pod_uid = PodUid::parse(SUSPEND_POD_UID)?;
         let generation = ExecutionGeneration::new(1)?;
-        if !suspend::claim(pool, id, generation, &pod_uid, SandboxLifecycle::Started).await? {
+        if !suspend::claim(pool, id, generation, &pod_uid)
+            .await?
+            .is_some()
+        {
             return Err(format!("sandbox {id}: the suspend claim matched no row").into());
         }
         let mut tx = pool.begin().await?;

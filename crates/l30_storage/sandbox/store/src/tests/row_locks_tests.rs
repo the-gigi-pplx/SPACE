@@ -3,8 +3,7 @@
 //! verb names, and that a guarded lock takes no lock on a row whose guard
 //! already fails when the statement reads it.
 use super::*;
-use crate::{restore_dispatch_fence, restore_lease, row_locks, suspend};
-use pplx_space_snapshot_model::ArtifactKind;
+use crate::{restore_dispatch_fence, restore_lease, row_locks};
 
 /// Whether another transaction finds the row locked: its own
 /// `FOR UPDATE NOWAIT` fails with `lock_not_available`. Every row-lock mode
@@ -264,42 +263,5 @@ async fn guarded_row_locks_leave_a_row_that_already_fails_their_guard_unlocked()
     );
     tx.rollback().await?;
 
-    // The pod retirement's lock needs the committed suspend artifact.
-    let artifact = LocalArtifactId::from_uuid(Uuid::now_v7());
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'suspending',
-                current_local_artifact_id = $2,
-                current_local_artifact_kind = 'full',
-                current_local_artifact_origin = 'suspend'
-          WHERE id = $1"
-    ))
-    .bind(suspended)
-    .bind(artifact.as_uuid())
-    .execute(pool)
-    .await?;
-    let other_artifact = LocalArtifactId::from_uuid(Uuid::now_v7());
-    let mut tx = pool.begin().await?;
-    assert_eq!(
-        suspend::lock_committed_artifact(
-            &mut *tx,
-            suspended_id,
-            other_artifact,
-            ArtifactKind::Full
-        )
-        .await?,
-        None
-    );
-    assert!(!row_locked(pool, suspended).await?);
-    assert!(!key_share_blocked(pool, suspended).await?);
-    assert_eq!(
-        suspend::lock_committed_artifact(&mut *tx, suspended_id, artifact, ArtifactKind::Full)
-            .await?
-            .as_deref(),
-        Some("suspending")
-    );
-    assert!(row_locked(pool, suspended).await?);
-    assert!(key_share_blocked(pool, suspended).await?);
-    tx.rollback().await?;
     Ok(())
 }

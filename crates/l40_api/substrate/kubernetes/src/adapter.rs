@@ -3,7 +3,9 @@ use pplx_space_sandbox_model::SandboxId;
 use super::per_sandbox_setup::{NetworkPolicySetup, NodeFilesystemSetup, PerSandboxSetup};
 use super::pool::pooled_route_activation_id;
 use super::sandbox_pod_view::quantity_as_u64;
-use super::store::{ActiveExecutionStatusRow, PlacementRetryDisposition, SuspendExecutionClaim};
+use super::store::{
+    ActiveExecutionStatusRow, LifecycleEpoch, PlacementRetryDisposition, SuspendExecutionClaim,
+};
 use super::support::*;
 use super::wait_ready::{
     CommandReadyPod, KueueAdmissionTimeout, OwnedCreatePodProxyOutcome, PodProxyWaitTarget,

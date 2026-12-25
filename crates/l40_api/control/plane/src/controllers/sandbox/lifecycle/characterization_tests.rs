@@ -288,9 +288,9 @@ async fn land_lifecycle(
                     .pod_uid
                     .as_ref()
                     .ok_or("the running execution tracks its pod")?,
-                record.lifecycle.parse()?,
             )
             .await?
+            .is_some()
         }
         _ => {
             write_landed_lifecycle(pool, sandbox_id, lifecycle).await?;
@@ -1296,7 +1296,7 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
 /// completes once the insert ends.
 ///
 /// This holds on direct only: on Kubernetes, start and wake wait too
-/// (`kubernetes::activations_and_suspend_wait_for_a_key_share_lock`).
+/// (`kubernetes::activations_wait_for_a_key_share_lock_and_suspend_does_not`).
 #[tokio::test(flavor = "current_thread")]
 async fn completed_actions_do_not_wait_for_a_key_share_lock() -> TestResult {
     use std::time::Duration;

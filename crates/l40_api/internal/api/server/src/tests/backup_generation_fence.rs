@@ -6,7 +6,7 @@ use super::*;
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_api_client::cluster::backup_execution_superseded_generation;
 use pplx_space_sandbox_model::{
-    AbandonedRestoreRetirement, ExecutionGeneration, SandboxActivationAttemptId, SandboxLifecycle,
+    AbandonedRestoreRetirement, ExecutionGeneration, SandboxActivationAttemptId,
     SandboxQuarantineReasonCode, SandboxTransitionTargetState,
 };
 use pplx_space_sandbox_store::k8s_executions::{activation_fence, claim, materialize, retire};
@@ -258,9 +258,9 @@ async fn teardown_backup_of_the_active_generation_registers_and_replays() -> Tes
         sandbox_id,
         ExecutionGeneration::new(3)?,
         &PodUid::parse(pod_uid(sandbox_id, 3))?,
-        SandboxLifecycle::Started,
     )
     .await?
+    .is_some()
     .then_some(())
     .ok_or("the suspend claim didn't flip the row")?;
 

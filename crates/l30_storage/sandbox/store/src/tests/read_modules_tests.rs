@@ -121,7 +121,6 @@ async fn k8s_executions_decode_the_columns_they_alias_or_trim() -> TestResult {
         k8s_executions::inactive_k8s_node_names(&db.pool, sandbox_id).await?,
         ["node-a"]
     );
-    assert!(k8s_executions::successor_exists(&db.pool, sandbox_id, 1).await?);
     assert_eq!(
         k8s_executions::unclaimed_generation(&db.pool, sandbox_id).await?,
         None,

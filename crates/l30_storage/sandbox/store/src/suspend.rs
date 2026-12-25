@@ -1,112 +1,154 @@
 //! Writes the Kubernetes suspend flow makes to `sandboxes`: claiming a
-//! suspend, recording its committed artifact, and finalizing the suspended
-//! row, including the missing-pod finalization from the current snapshot.
+//! suspend, committing its artifact, and finalizing the suspended row,
+//! including the missing-pod finalization from the current snapshot.
 //!
-//! Also the sandbox row lock the pod retirement takes on a row that still
-//! carries the committed suspend artifact
-//! ([`lock_committed_artifact`]); the suspend commit's id-only lock is
-//! [`crate::row_locks::lock_id`].
-//!
-//! The caller keeps everything around them: the execution row locks
-//! (`SELECT ... FOR UPDATE` on `sandbox_k8s_executions`), the transactions
-//! the locks last for, the execution-row writes beside each step, and the
-//! claimed warm-pool slot delete. Every write runs on the executor its
-//! caller passes, so it composes into the caller's transaction when there
-//! is one; the lock runs on the caller's open transaction.
+//! Each step is CAS-first: its guarded `UPDATE` on the sandbox row is the
+//! step's first statement and its only lock round trip, and the execution
+//! writes ride in the same statement, joined on the row it claimed. There
+//! is no separate `SELECT ... FOR UPDATE`. The claim returns the suspend's
+//! [`LifecycleEpoch`], and the commit and the finalize name it, so a step
+//! of a suspend the aggregate has since moved past matches nothing. Checks that read other tables
+//! run after the CAS in the same transaction, and the caller rolls back
+//! when one fails. Every write runs on the executor its caller passes.
 
 use pplx_space_k8s_ids::PodUid;
-use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 
-use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
-use pplx_space_sandbox_aggregate_model::{
-    Actor, Command, OperationKind, StoredLifecycle, Versioned,
-};
-use pplx_space_sandbox_aggregate_store::DocumentStoreError;
+use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
 
-use crate::aggregate_enforce::{self, EnforceError, Plan};
-use crate::ingest::{SuspendedCaptureFinalizationCandidate, finalize_suspended_with_captures};
-
-/// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends,
-/// while it is `suspending` or `suspended` with `artifact_id` of
-/// `artifact_kind` as its current local `suspend` artifact. Returns the
-/// row's lifecycle as stored, or `None` when the row doesn't match. A row
-/// that already fails the guard when the statement reads it is not locked;
-/// under READ COMMITTED, one that a concurrent writer moves off the guard
-/// while the statement waits for its lock can stay locked until the
-/// transaction ends. The caller must pass its open transaction.
-pub async fn lock_committed_artifact<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    artifact_id: LocalArtifactId,
-    artifact_kind: ArtifactKind,
-) -> Result<Option<String>, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    Ok(sqlx::query_scalar::<_, String>(sql!(
-        "SELECT lifecycle
-              FROM sandboxes
-              WHERE id = $1
-                AND lifecycle IN ('suspending', 'suspended')
-                AND current_local_artifact_id = $2
-                AND current_local_artifact_kind = $3
-                AND current_local_artifact_origin = $4
-              FOR UPDATE"
-    ))
-    .bind(sandbox_id)
-    .bind(artifact_id.as_uuid())
-    .bind(artifact_kind.as_str())
-    .bind(ArtifactOrigin::Suspend.as_str())
-    .fetch_optional(tx.into_sqlx())
-    .await?)
-}
+use crate::lifecycle_epoch::LifecycleEpoch;
 
 /// **Operation step.** Claim the suspend of the execution at `generation`
-/// tracking `pod_uid`: flip the row from `previous` to `suspending` while
-/// that execution is still the active `running` one. Returns whether the row
-/// flipped.
-///
-/// The caller tries each lifecycle a suspend may start from (`started`,
-/// `paused`) in turn; a zero-row match means another writer won or the
-/// execution moved on.
+/// tracking `pod_uid`: flip the row from `started` or `paused` to
+/// `suspending` while that execution is still the active `running` one.
+/// Returns the suspend's epoch (the one the flip bumped to), or `None` when
+/// another writer won or the execution moved on.
 pub async fn claim(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     generation: ExecutionGeneration,
     pod_uid: &PodUid,
-    previous: SandboxLifecycle,
-) -> Result<bool, DbError> {
-    let claimed = sqlx::query(sql!(
+) -> Result<Option<LifecycleEpoch>, DbError> {
+    Ok(sqlx::query_scalar::<_, LifecycleEpoch>(sql!(
         "UPDATE sandboxes s
                     SET lifecycle = 'suspending'
                    FROM sandbox_k8s_executions e
                   WHERE s.id = $1
-                    AND s.lifecycle = $4
+                    AND s.lifecycle IN ('started', 'paused')
                     AND e.sandbox_id = s.id
                     AND e.generation = $2
                     AND e.active
                     AND e.pod_uid = $3
-                    AND e.state = 'running'"
+                    AND e.state = 'running'
+              RETURNING s.lifecycle_epoch"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(generation.get())
     .bind(pod_uid.as_str())
-    .bind(previous.as_str())
-    .execute(executor.into_sqlx())
-    .await?;
-    Ok(claimed.rows_affected() == 1)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
+/// What [`commit_artifact`] wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitArtifact {
+    /// The `suspending` row took the artifact marker (and its row lock).
+    pub sandbox: bool,
+    /// The execution moved to (or stayed in) `suspended_state`.
+    pub execution: bool,
+}
+
+impl CommitArtifact {
+    /// Both writes landed; anything else must roll back.
+    pub fn committed(self) -> bool {
+        self.sandbox && self.execution
+    }
 }
 
 /// **Operation step.** Record the artifact a node committed for the
-/// in-flight suspend as the row's current local artifact marker (origin
-/// `suspend`). Returns whether the row was still `suspending`.
+/// in-flight suspend at `epoch` of the active execution at `generation`
+/// tracking `pod_uid`: set it as the `suspending` row's current local artifact
+/// marker (origin `suspend`) and move that execution from `running_state`
+/// to `suspended_state` (or touch it when it is already there).
 ///
-/// The only guard is `lifecycle = 'suspending'`, which the statement also
-/// re-assigns. The caller locks the row first and, in the same transaction,
-/// fences a `deleting` artifact and marks the execution suspend-committed. The
-/// caller must pass its open transaction.
+/// One statement, sandbox first: the sandbox CAS is the step's only lock
+/// round trip, and the execution write re-checks its own guard on the row
+/// it locks. When only the sandbox half lands ([`CommitArtifact::committed`]
+/// is false) the caller must roll back. Checks that read other tables (the
+/// deleting-artifact fence) go after it, in the same transaction, so they
+/// see every writer the row lock serialized. The caller must pass its open
+/// transaction.
+#[allow(clippy::too_many_arguments, reason = "distinct fences and states")]
+pub async fn commit_artifact<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    epoch: LifecycleEpoch,
+    generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+    artifact_id: LocalArtifactId,
+    artifact_kind: ArtifactKind,
+    suspended_state: &str,
+    running_state: &str,
+) -> Result<CommitArtifact, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let (sandbox, execution) = sqlx::query_as::<_, (bool, bool)>(sql!(
+        "WITH committed_sandbox AS (
+                 UPDATE sandboxes s
+                    SET current_local_artifact_id = $4,
+                        current_local_artifact_kind = $5,
+                        current_local_artifact_origin = 'suspend'
+                  WHERE s.id = $1
+                    AND s.lifecycle = 'suspending'
+                    AND s.lifecycle_epoch = $8
+                    AND EXISTS (
+                        SELECT 1
+                          FROM sandbox_k8s_executions x
+                         WHERE x.sandbox_id = s.id
+                           AND x.generation = $2
+                           AND x.active
+                           AND x.pod_uid = $3
+                           AND x.state IN ($6, $7)
+                    )
+                 RETURNING s.id
+             ),
+             committed_execution AS (
+                 UPDATE sandbox_k8s_executions e
+                    SET state = $6,
+                        updated_at = NOW()
+                   FROM committed_sandbox
+                  WHERE e.sandbox_id = committed_sandbox.id
+                    AND e.generation = $2
+                    AND e.active
+                    AND e.pod_uid = $3
+                    AND e.state IN ($6, $7)
+                 RETURNING e.sandbox_id
+             )
+             SELECT EXISTS (SELECT 1 FROM committed_sandbox),
+                    EXISTS (SELECT 1 FROM committed_execution)"
+    ))
+    .bind(sandbox_id)
+    .bind(generation.get())
+    .bind(pod_uid.as_str())
+    .bind(artifact_id.as_uuid())
+    .bind(artifact_kind.as_str())
+    .bind(suspended_state)
+    .bind(running_state)
+    .bind(epoch)
+    .fetch_one(tx.into_sqlx())
+    .await?;
+    Ok(CommitArtifact { sandbox, execution })
+}
+
+/// **Test staging.** Record the artifact a node committed for the
+/// in-flight suspend as the row's current local artifact marker (origin
+/// `suspend`), with no execution write. Returns whether the row was still
+/// `suspending`. The product's commit is [`commit_artifact`]; tests use
+/// this single-statement CAS to stage a committed suspend.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn record_committed_artifact<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -118,8 +160,7 @@ where
 {
     let updated = sqlx::query(sql!(
         "UPDATE sandboxes
-                SET lifecycle = 'suspending',
-                    current_local_artifact_id = $2,
+                SET current_local_artifact_id = $2,
                     current_local_artifact_kind = $3,
                     current_local_artifact_origin = 'suspend'
               WHERE id = $1
@@ -131,6 +172,98 @@ where
     .execute(tx.into_sqlx())
     .await?;
     Ok(updated.rows_affected() == 1)
+}
+
+/// **Operation step.** Finalize the committed suspend at `epoch` of the
+/// execution at `generation` tracking `pod_uid`: leave the `suspending` row
+/// that carries
+/// `artifact_id` as its `suspend` marker `suspended` and unplaced, retire
+/// that execution (active, in `suspended_state`) and invalidate open port
+/// exposures. Returns whether it finalized.
+///
+/// One statement led by the sandbox CAS, which takes the row lock; the
+/// execution and port writes join on it, so nothing else is locked first.
+/// The execution write re-checks its own guard on the row it locks; when it
+/// misses (`false` with the sandbox half written) the caller must roll back.
+/// The caller must pass its open transaction.
+#[allow(clippy::too_many_arguments, reason = "distinct fences and states")]
+pub async fn finalize<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    epoch: LifecycleEpoch,
+    generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+    artifact_id: LocalArtifactId,
+    artifact_kind: ArtifactKind,
+    suspended_state: &str,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "WITH finalized AS (
+                 UPDATE sandboxes s
+                    SET lifecycle = 'suspended',
+                        placement = 'unplaced',
+                        active_node_id = NULL,
+                        command_ready_pending = FALSE
+                  WHERE s.id = $1
+                    AND s.lifecycle = 'suspending'
+                    AND s.lifecycle_epoch = $8
+                    AND s.current_local_artifact_id = $4
+                    AND s.current_local_artifact_kind = $5
+                    AND s.current_local_artifact_origin = $6
+                    AND EXISTS (
+                        SELECT 1
+                          FROM sandbox_k8s_executions x
+                         WHERE x.sandbox_id = s.id
+                           AND x.generation = $2
+                           AND x.active
+                           AND x.pod_uid = $3
+                           AND x.state = $7
+                    )
+                 RETURNING s.id
+             ),
+             retired_execution AS (
+                 UPDATE sandbox_k8s_executions e
+                    SET active = FALSE,
+                        pod_ip = NULL,
+                        terminated_at = COALESCE(e.terminated_at, NOW()),
+                        updated_at = NOW()
+                   FROM finalized
+                  WHERE e.sandbox_id = finalized.id
+                    AND e.generation = $2
+                    AND e.active
+                    AND e.pod_uid = $3
+                    AND e.state = $7
+                 RETURNING e.sandbox_id
+             ),
+             reset_port_exposures AS (
+                 UPDATE sandbox_port_exposures spe
+                    SET apply_state = 'pending',
+                        last_applied_node_id = NULL,
+                        last_error = NULL,
+                        last_bridge_status = NULL,
+                        last_applied_bridge_generation = NULL,
+                        last_observed_at = NULL,
+                        updated_at = NOW()
+                   FROM finalized
+                  WHERE spe.sandbox_id = finalized.id
+                    AND spe.desired_state = 'open'
+                 RETURNING spe.sandbox_id
+             )
+             SELECT EXISTS (SELECT 1 FROM retired_execution)"
+    ))
+    .bind(sandbox_id)
+    .bind(generation.get())
+    .bind(pod_uid.as_str())
+    .bind(artifact_id.as_uuid())
+    .bind(artifact_kind.as_str())
+    .bind(ArtifactOrigin::Suspend.as_str())
+    .bind(suspended_state)
+    .bind(epoch)
+    .fetch_one(tx.into_sqlx())
+    .await?)
 }
 
 /// **Operation step.** Finalize a committed suspend: retire the active
@@ -236,199 +369,5 @@ where
     Ok(())
 }
 
-/// **Operation step**, enforce mode ([`crate::aggregate_enforce`]): the
-/// document decides [`claim`]. Opens a Suspend operation from whichever
-/// lifecycle the document allows one from (`started` or `paused`), and
-/// projects `suspending` while the execution at `generation` tracking
-/// `pod_uid` is still the active `running` one. Returns whether the suspend
-/// was claimed; a refused or lost claim writes nothing.
-///
-/// The document records the step as the reconciler's: the substrate that
-/// claims doesn't know who asked for the suspend.
-///
-/// # Errors
-///
-/// The database's or the document's errors.
-pub async fn claim_enforced(
-    db: &Db,
-    sandbox_id: SandboxId,
-    generation: ExecutionGeneration,
-    pod_uid: &PodUid,
-) -> Result<bool, EnforceError> {
-    let mut tx = db.begin().await?;
-    let begin = Command::Begin {
-        kind: OperationKind::Suspend,
-        actor: Actor::Reconciler,
-        deadline: None,
-    };
-    let plan = match aggregate_enforce::plan(&mut tx, sandbox_id, &begin).await {
-        Err(EnforceError::Refused(_)) => return Ok(false),
-        plan => plan?,
-    };
-    let claimed = sqlx::query(sql!(
-        "UPDATE sandboxes s
-            SET lifecycle = 'suspending'
-          WHERE s.id = $1
-            AND EXISTS (
-                SELECT 1
-                  FROM sandbox_k8s_executions e
-                 WHERE e.sandbox_id = s.id
-                   AND e.generation = $2
-                   AND e.active
-                   AND e.pod_uid = $3
-                   AND e.state = 'running'
-            )"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(generation.get())
-    .bind(pod_uid.as_str())
-    .execute(Executor::into_sqlx(&mut tx))
-    .await
-    .map_err(DbError::from)?
-    .rows_affected()
-        == 1;
-    if !claimed {
-        return Ok(false);
-    }
-    match aggregate_enforce::commit(&mut tx, plan).await {
-        Err(EnforceError::Raced(_)) => return Ok(false),
-        committed => committed?,
-    };
-    tx.commit().await?;
-    Ok(true)
-}
-
-/// Enforce mode: plan settling the open Suspend operation. The plan writes
-/// nothing when the document already settled it (`suspended`, nothing
-/// open); the caller then has nothing to finalize.
-///
-/// # Errors
-///
-/// [`EnforceError::Refused`] when no Suspend operation is open and the
-/// sandbox isn't `suspended`, and the database's or the document's errors.
-pub async fn settle_plan(tx: &mut Tx<'_>, sandbox_id: SandboxId) -> Result<Plan, EnforceError> {
-    let settle = Command::Settle {
-        kind: OperationKind::Suspend,
-        owner: None,
-        node: None,
-        execution: None,
-    };
-    aggregate_enforce::plan(tx, sandbox_id, &settle).await
-}
-
-/// **Operation step**, enforce mode: [`finalize_with_committed_artifact`]
-/// as the projection of `plan` (from [`settle_plan`]), then the plan's
-/// document writes.
-///
-/// # Errors
-///
-/// [`EnforceError::Raced`] when the document moved after the plan read it,
-/// and the database's or the document's errors.
-pub async fn finalize_enforced(
-    tx: &mut Tx<'_>,
-    plan: Plan,
-    artifact_id: LocalArtifactId,
-    artifact_kind: ArtifactKind,
-) -> Result<(), EnforceError> {
-    finalize_with_committed_artifact(&mut *tx, plan.sandbox_id(), artifact_id, artifact_kind)
-        .await?;
-    aggregate_enforce::commit(tx, plan).await?;
-    Ok(())
-}
-
-/// How many times [`finalize_observed_enforced`] re-plans a sandbox whose
-/// document moved between its plan and its commit.
-const OBSERVED_COMMIT_ATTEMPTS: usize = 3;
-
-/// The command an observed suspend decides on the document, as caught up
-/// to the row: settle the open unowned Suspend operation (the one an
-/// enforced claim opened), or else mirror the node's report as `suspended`,
-/// which closes whatever else is open, as the shadow follower would.
-fn observed_suspend(current: &Versioned) -> Command {
-    match &current.document.operation {
-        Some(op) if op.kind == OperationKind::Suspend && op.owner.is_none() => Command::Settle {
-            kind: OperationKind::Suspend,
-            owner: None,
-            node: None,
-            execution: None,
-        },
-        _ => Command::Observe {
-            lifecycle: StoredLifecycle::Live(SandboxLifecycle::Suspended),
-            node: None,
-            changed_at: current.document.lifecycle_changed_at,
-        },
-    }
-}
-
-/// **Observed projection**, enforce mode: the internal API's
-/// [`crate::ingest::finalize_suspended_with_captures`] as the projection of
-/// one plan per candidate, then each finalized row's document writes, so the
-/// document settles in the ingest's transaction instead of the trigger
-/// fencing it and the shadow follower settling it later. A node report that
-/// lands before the controller's own finalize then leaves the controller's
-/// settle nothing to write.
-///
-/// Every candidate is planned before the statement, under the caller's row
-/// locks. When any candidate's document refuses or doesn't decode (a newer
-/// schema), or its row's lifecycle doesn't parse, the whole batch falls back
-/// to the legacy write, which the trigger fences. Clears the
-/// transaction's enforce mark before returning, so the caller's later
-/// writes in the same transaction stay legacy writes the trigger fences.
-///
-/// # Errors
-///
-/// [`EnforceError::Raced`] when a document kept moving after
-/// [`OBSERVED_COMMIT_ATTEMPTS`] plans, and the database's or the document's
-/// errors.
-pub async fn finalize_observed_enforced(
-    tx: &mut Tx<'_>,
-    candidates: &[SuspendedCaptureFinalizationCandidate],
-) -> Result<Vec<(SandboxId, bool)>, EnforceError> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut plans = Vec::with_capacity(candidates.len());
-    let mut refused = false;
-    for candidate in candidates {
-        match aggregate_enforce::plan_with(tx, candidate.sandbox_id, observed_suspend).await {
-            Ok(plan) => plans.push(plan),
-            Err(
-                EnforceError::Refused(_)
-                | EnforceError::Unreadable { .. }
-                | EnforceError::Document(DocumentStoreError::Decode { .. }),
-            ) => {
-                refused = true;
-                break;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    if refused {
-        aggregate_enforce::unmark(tx).await?;
-        return Ok(finalize_suspended_with_captures(&mut *tx, candidates).await?);
-    }
-    let finalized = finalize_suspended_with_captures(&mut *tx, candidates).await?;
-    for plan in plans {
-        let sandbox_id = plan.sandbox_id();
-        if !finalized.iter().any(|(id, _)| *id == sandbox_id) {
-            continue;
-        }
-        let mut attempt = plan;
-        let mut attempts = 1;
-        loop {
-            match aggregate_enforce::commit(tx, attempt).await {
-                Err(EnforceError::Raced(_)) if attempts < OBSERVED_COMMIT_ATTEMPTS => {
-                    attempts += 1;
-                    attempt =
-                        aggregate_enforce::plan_with(tx, sandbox_id, observed_suspend).await?;
-                }
-                committed => {
-                    committed?;
-                    break;
-                }
-            }
-        }
-    }
-    aggregate_enforce::unmark(tx).await?;
-    Ok(finalized)
-}
+#[cfg(test)]
+mod tests;

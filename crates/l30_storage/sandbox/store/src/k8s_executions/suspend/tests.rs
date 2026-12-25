@@ -1,6 +1,5 @@
 //! Each suspend-commit write against the row it takes and the rows its guard
-//! refuses, which it leaves unchanged, and the suspended-execution lock's
-//! mode until the transaction ends.
+//! refuses, which it leaves unchanged.
 
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_node_model::SubstrateKind;
@@ -10,7 +9,7 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{lock_suspended_execution, mark_committed, mark_forgotten_committed};
+use super::{mark_committed, mark_forgotten_committed};
 
 async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
     let id = SandboxId::new();
@@ -71,78 +70,6 @@ async fn execution(
     .bind(generation)
     .fetch_one(pool)
     .await?)
-}
-
-/// Whether another transaction's `FOR KEY SHARE NOWAIT` on the execution
-/// row fails with `lock_not_available`. Only `FOR UPDATE` refuses it, so
-/// this pins the lock's mode.
-async fn execution_key_share_blocked(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    generation: i64,
-) -> TestResult<bool> {
-    let mut probe = pool.begin().await?;
-    let result = sqlx::query(sql!(
-        "SELECT 1 FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2
-          FOR KEY SHARE NOWAIT"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .fetch_optional(&mut *probe)
-    .await;
-    probe.rollback().await?;
-    match result {
-        Ok(_) => Ok(false),
-        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => Ok(true),
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn lock_suspended_execution_holds_the_execution_until_the_transaction_ends() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let active = insert_sandbox(pool, "suspending").await?;
-    insert_execution(pool, active, 2, "suspended", true).await?;
-    let retired = insert_sandbox(pool, "suspended").await?;
-    insert_execution(pool, retired, 2, "suspended", false).await?;
-
-    for (sandbox_id, still_active, commit) in [
-        (active, true, true),
-        (active, true, false),
-        (retired, false, true),
-    ] {
-        let mut tx = pool.begin().await?;
-        assert_eq!(
-            lock_suspended_execution(&mut *tx, sandbox_id, 2, "uid-2", "suspended").await?,
-            Some(still_active)
-        );
-        assert!(execution_key_share_blocked(pool, sandbox_id, 2).await?);
-        if commit {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        assert!(!execution_key_share_blocked(pool, sandbox_id, 2).await?);
-    }
-
-    // No row: another generation, another pod, another state.
-    let mut tx = pool.begin().await?;
-    for (generation, pod_uid, state) in [
-        (3, "uid-2", "suspended"),
-        (2, "uid-3", "suspended"),
-        (2, "uid-2", "running"),
-    ] {
-        assert_eq!(
-            lock_suspended_execution(&mut *tx, active, generation, pod_uid, state).await?,
-            None
-        );
-    }
-    tx.rollback().await?;
-    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]

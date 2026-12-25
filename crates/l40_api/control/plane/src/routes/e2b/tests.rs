@@ -632,9 +632,9 @@ async fn missing_pod_suspend_fixture(
         sandbox_id,
         pplx_space_sandbox_model::ExecutionGeneration::new(1)?,
         &pplx_space_k8s_ids::PodUid::parse(pod_uid)?,
-        SandboxLifecycle::Started,
     )
     .await?
+    .is_some()
     .then_some(())
     .ok_or("the suspend claims the running pod")?;
     insert_suspend_snapshot(
@@ -1101,6 +1101,16 @@ async fn execution_states(
             .collect();
     executions.sort_by_key(|(generation, _, _)| *generation);
     Ok(executions)
+}
+
+/// `executions`, sorted by generation, numbered by claim order instead: a
+/// replacement's generation is its restore's lifecycle epoch (one clock),
+/// so generations can skip values, and these tests pin the order.
+fn in_claim_order(executions: Vec<(i64, bool, String)>) -> Vec<(i64, bool, String)> {
+    (1..)
+        .zip(executions)
+        .map(|(order, (_, active, state))| (order, active, state))
+        .collect()
 }
 
 /// `sandbox_id`'s row as the admin debug view reads it.
@@ -5131,7 +5141,7 @@ async fn connect_route_recovers_missing_pod_after_current_suspend_snapshot(
     .await?;
     let executions = execution_states(&fixture.app_state.pool, fixture.sandbox_id).await?;
     assert_eq!(
-        executions,
+        in_claim_order(executions),
         vec![
             (1, false, "suspended".to_string()),
             (2, true, "running".to_string()),
@@ -5430,7 +5440,7 @@ async fn runtime_client_recovers_missing_suspending_pod(
     // Assert.
     let executions = execution_states(&fixture.app_state.pool, fixture.sandbox_id).await?;
     assert_eq!(
-        executions,
+        in_claim_order(executions),
         vec![
             (1, false, "suspended".to_string()),
             (2, true, "running".to_string()),
@@ -5674,7 +5684,10 @@ async fn assert_single_replacement(
             .find(|execution| execution.active)
             .ok_or("the sandbox has an active execution")?
             .generation;
-    assert_eq!(active_generation, 2);
+    assert!(
+        active_generation > 1,
+        "a new generation: {active_generation}"
+    );
     let pod_creates = race
         .app_state
         .pod_creates

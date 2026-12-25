@@ -1130,7 +1130,7 @@ async fn finish_suspended_execution_with_artifact(
         .await?;
     if !matches!(
         suspend_claim,
-        SuspendExecutionClaim::Claimed | SuspendExecutionClaim::Existing
+        SuspendExecutionClaim::Claimed(_) | SuspendExecutionClaim::Existing(_)
     ) {
         return Err(format!("the suspend claim was not taken: {suspend_claim:?}").into());
     }
@@ -2036,7 +2036,7 @@ async fn selected_route_pod_ip_makes_a_started_execution_suspendable(
             .state;
         if state == "created" {
             assert!(
-                matches!(claim, Ok(SuspendExecutionClaim::Claimed)),
+                matches!(claim, Ok(SuspendExecutionClaim::Claimed(_))),
                 "a started execution with a pod IP must be claimable: {claim:?}"
             );
             assert_eq!(stored, "running");
@@ -2269,9 +2269,9 @@ async fn started_recovery_maps_concurrent_suspend_to_retryable_deferral() -> Tes
         sandbox_id,
         ExecutionGeneration::new(execution.generation)?,
         &PodUid::parse("suspending-pod-uid")?,
-        SandboxLifecycle::Started,
     )
     .await?
+    .is_some()
     {
         return Err("the suspend claim was refused".into());
     }
@@ -5770,7 +5770,7 @@ async fn seed_suspending(
         .store
         .claim_suspend_execution(sandbox_id, generation, &pod_uid)
         .await?;
-    if suspend != SuspendExecutionClaim::Claimed {
+    if !matches!(suspend, SuspendExecutionClaim::Claimed(_)) {
         return Err(format!("the suspend claim answered {suspend:?}").into());
     }
     Ok((generation, pod_uid))
@@ -7206,7 +7206,7 @@ async fn seed_bound_claimed_pool_slot(
                 .store
                 .claim_suspend_execution(sandbox_id, generation, &PodUid::parse("pod-uid")?)
                 .await?;
-            if suspend != SuspendExecutionClaim::Claimed {
+            if !matches!(suspend, SuspendExecutionClaim::Claimed(_)) {
                 return Err(format!("the suspend claim answered {suspend:?}").into());
             }
         }
@@ -7253,7 +7253,7 @@ async fn claim_suspend(
         .claim_suspend_execution(sandbox_id, generation, pod_uid)
         .await?
     {
-        SuspendExecutionClaim::Claimed => Ok(()),
+        SuspendExecutionClaim::Claimed(_) => Ok(()),
         other => Err(format!("the suspend claim returned {other:?}").into()),
     }
 }
@@ -8943,7 +8943,7 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
         .await?;
     if !fixture
         .store
-        .complete_owned_user_restore(sandbox_id, second_token, Some(execution.generation))
+        .complete_owned_user_restore(sandbox_id, second_token)
         .await?
     {
         return Err("the owned restore completion matched nothing".into());
@@ -9545,8 +9545,14 @@ async fn restored_generation_accepts_late_pod_metadata(fixture: &PostgresStore) 
         .ensure_active_execution_row(sandbox_id)
         .await?;
 
+    // One clock: the restore's execution takes its lifecycle epoch.
     assert_eq!(first.generation, 1);
-    assert_eq!(restored.generation, 2);
+    assert_eq!(
+        Some(restored.generation),
+        pplx_space_sandbox_store::lifecycle_epoch::read(&fixture.pool, sandbox_id)
+            .await?
+            .map(pplx_space_sandbox_store::lifecycle_epoch::LifecycleEpoch::get)
+    );
 
     let before = fixture
         .store

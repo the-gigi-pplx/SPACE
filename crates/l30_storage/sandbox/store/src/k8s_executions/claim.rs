@@ -45,8 +45,13 @@ pub async fn retire_pool_reserved_generation(
         > 0)
 }
 
-/// Mint the generation of `sandbox_id`'s next execution: one past the
-/// highest it has recorded, `1` for none.
+/// Mint the generation of `sandbox_id`'s next execution: `1` for none,
+/// else the sandbox's lifecycle epoch or one past the highest generation it
+/// has recorded, whichever is larger. One clock: an execution's generation
+/// is the epoch of the operation that claimed it, unless a second claim in
+/// the same epoch (a reset) needs the next value. Generations stay strictly
+/// increasing and can skip values; a first execution stays `1`, the
+/// create's epoch.
 ///
 /// Correct only under the caller's `FOR UPDATE` lock on the sandbox's
 /// `sandboxes` row, with [`insert_creating_claim`] run next in the same
@@ -54,17 +59,19 @@ pub async fn retire_pool_reserved_generation(
 /// commits or rolls back, and the insert records the generation before the
 /// lock ends. The caller must pass its open transaction for that reason.
 /// [`super::unclaimed_generation`] reads the same allocation as a lock-free
-/// hint; change them together. Enforce mode mints on the sandbox
-/// document's clock instead, never below this allocation
-/// ([`crate::aggregate_enforce::execution::mint`]).
+/// hint; change them together.
 pub async fn mint_generation<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<i64, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT COALESCE(MAX(generation), 0) + 1
-             FROM sandbox_k8s_executions
-             WHERE sandbox_id = $1"
+        "SELECT CASE
+                    WHEN MAX(e.generation) IS NULL THEN 1
+                    ELSE GREATEST(MAX(e.generation) + 1, MAX(s.lifecycle_epoch))
+                END
+             FROM sandboxes s
+             LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
+             WHERE s.id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(conn.into_sqlx())

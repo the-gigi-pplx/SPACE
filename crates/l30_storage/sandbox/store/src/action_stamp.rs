@@ -132,7 +132,8 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 
-use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
+use crate::lifecycle_epoch;
+use crate::runtime_upgrade_dispatches::GuardedWriteHandle;
 
 /// How a start's substrate handles a `suspended` row, as far as its stamp
 /// is concerned.
@@ -228,127 +229,108 @@ impl ActionStamp {
 
 /// **Operation step.** Stamp `stamp`'s lifecycle onto the row, ending a
 /// lifecycle action, unless the row has left the action's in-flight
-/// lifecycles (`ActionStamp::admits`). Returns whether the row was
-/// written; `false` means the row is gone or another writer owns it.
+/// lifecycles (`ActionStamp::admits`) or carries an unsettled
+/// runtime-upgrade dispatch. Returns whether the row was written; `false`
+/// means the row is gone or another writer owns it.
+///
+/// One epoch CAS ([`crate::lifecycle_epoch`]): no lock-only statement, and
+/// a stamp that admits `restoring` sees a dispatch producer that commits
+/// while it waits on the row.
 pub async fn stamp_action_lifecycle(
-    executor: impl GuardedWriteHandle,
+    mut executor: impl GuardedWriteHandle,
     id: SandboxId,
     stamp: ActionStamp,
 ) -> Result<bool, DbError> {
-    let query = sql!(
-        "UPDATE sandboxes
-            SET lifecycle = $1
-          WHERE id = $2
-            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
-            AND (
-                SELECT 1
-                  FROM sandbox_runtime_upgrade_dispatches d
-                 WHERE d.sandbox_id = sandboxes.id
-                   AND d.settled_at IS NULL
-            ) IS NULL"
-    );
-    // Stamps that exclude `restoring` (`Resume`, `Pause`, `Suspend`) are
-    // rejected via PostgreSQL EPQ once a concurrent runtime-upgrade producer
-    // commits `lifecycle = 'restoring'`, so they need no extra prelock round
-    // trip. `Start(_)` and `Stop` admit `restoring`, so they lock in a
-    // separate statement before checking unsettled dispatches under a fresh
-    // `READ COMMITTED` snapshot.
-    if !stamp.admits(SandboxLifecycle::Restoring) {
-        let result = executor
-            .execute_single(
-                sqlx::query(query)
-                    .bind(stamp.lifecycle().as_str())
-                    .bind(id)
-                    .bind(stamp.admitted_values()),
-            )
-            .await?;
-        return Ok(result.rows_affected() > 0);
-    }
-    let mut tx = executor.begin_guard_tx().await?;
-    let locked: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT 1
-           FROM sandboxes
-          WHERE id = $1
-            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
-            FOR NO KEY UPDATE"
-    ))
-    .bind(id)
-    .bind(stamp.admitted_values())
-    .fetch_optional(tx.as_sqlx())
-    .await?;
-    if locked.is_none() {
-        tx.finish().await?;
-        return Ok(false);
-    }
-    let result = sqlx::query(query)
-        .bind(stamp.lifecycle().as_str())
+    let lifecycle = stamp.lifecycle().as_str();
+    let admitted = stamp.admitted_values();
+    lifecycle_epoch::run(&mut executor, || {
+        sqlx::query_as(sql!(
+            "WITH snap AS MATERIALIZED (
+                 SELECT s.lifecycle_epoch AS epoch,
+                        LOWER(TRIM(s.lifecycle)) = ANY($3::TEXT[])
+                        AND NOT EXISTS (
+                            SELECT 1
+                              FROM sandbox_runtime_upgrade_dispatches d
+                             WHERE d.sandbox_id = s.id
+                               AND d.settled_at IS NULL
+                        ) AS eligible
+                   FROM sandboxes s
+                  WHERE s.id = $2
+             ),
+             written AS (
+                 UPDATE sandboxes
+                    SET lifecycle = $1
+                   FROM snap
+                  WHERE sandboxes.id = $2
+                    AND snap.eligible
+                    AND sandboxes.lifecycle_epoch = snap.epoch
+                 RETURNING 1
+             )
+             SELECT EXISTS (SELECT 1 FROM written),
+                    COALESCE((SELECT eligible FROM snap), FALSE)"
+        ))
+        .bind(lifecycle)
         .bind(id)
-        .bind(stamp.admitted_values())
-        .execute(tx.as_sqlx())
-        .await?;
-    tx.finish().await?;
-    Ok(result.rows_affected() > 0)
+        .bind(admitted.clone())
+    })
+    .await
 }
 
 /// **Operation step.** Stamp a successful start, `started` and `on_node`,
 /// onto the row, dropping a `disk` artifact pin and keeping a `full` one.
-/// Same guard as [`stamp_action_lifecycle`] with [`ActionStamp::Start`]; it
-/// does not touch the node assignment. Returns whether the row was written.
-/// The api's `maybe_mark_started_after_start` documents why the `disk` pin
-/// goes.
+/// Same guard as [`stamp_action_lifecycle`] with [`ActionStamp::Start`], and
+/// the same epoch CAS; it does not touch the node assignment. Returns
+/// whether the row was written. The api's `maybe_mark_started_after_start`
+/// documents why the `disk` pin goes.
 pub async fn stamp_started_after_start(
-    executor: impl GuardedWriteHandle,
+    mut executor: impl GuardedWriteHandle,
     id: SandboxId,
     substrate: StartSubstrate,
 ) -> Result<bool, DbError> {
     let admitted = ActionStamp::Start(substrate).admitted_values();
-    let mut tx = executor.begin_guard_tx().await?;
-    let locked: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT 1
-           FROM sandboxes
-          WHERE id = $1
-            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
-            FOR NO KEY UPDATE"
-    ))
-    .bind(id)
-    .bind(admitted)
-    .fetch_optional(tx.as_sqlx())
-    .await?;
-    if locked.is_none() {
-        tx.finish().await?;
-        return Ok(false);
-    }
-    let result = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'started',
-                placement = 'on_node',
-                current_local_artifact_id = CASE
-                    WHEN current_local_artifact_kind = 'disk' THEN NULL
-                    ELSE current_local_artifact_id
-                END,
-                current_local_artifact_kind = CASE
-                    WHEN current_local_artifact_kind = 'disk' THEN NULL
-                    ELSE current_local_artifact_kind
-                END,
-                current_local_artifact_origin = CASE
-                    WHEN current_local_artifact_kind = 'disk' THEN NULL
-                    ELSE current_local_artifact_origin
-                END
-          WHERE id = $1
-            AND LOWER(TRIM(lifecycle)) = ANY($2::TEXT[])
-            AND (
-                SELECT 1
-                  FROM sandbox_runtime_upgrade_dispatches d
-                 WHERE d.sandbox_id = sandboxes.id
-                   AND d.settled_at IS NULL
-            ) IS NULL"
-    ))
-    .bind(id)
-    .bind(ActionStamp::Start(substrate).admitted_values())
-    .execute(tx.as_sqlx())
-    .await?;
-    tx.finish().await?;
-    Ok(result.rows_affected() > 0)
+    lifecycle_epoch::run(&mut executor, || {
+        sqlx::query_as(sql!(
+            "WITH snap AS MATERIALIZED (
+                 SELECT s.lifecycle_epoch AS epoch,
+                        LOWER(TRIM(s.lifecycle)) = ANY($2::TEXT[])
+                        AND NOT EXISTS (
+                            SELECT 1
+                              FROM sandbox_runtime_upgrade_dispatches d
+                             WHERE d.sandbox_id = s.id
+                               AND d.settled_at IS NULL
+                        ) AS eligible
+                   FROM sandboxes s
+                  WHERE s.id = $1
+             ),
+             written AS (
+                 UPDATE sandboxes
+                    SET lifecycle = 'started',
+                        placement = 'on_node',
+                        current_local_artifact_id = CASE
+                            WHEN current_local_artifact_kind = 'disk' THEN NULL
+                            ELSE current_local_artifact_id
+                        END,
+                        current_local_artifact_kind = CASE
+                            WHEN current_local_artifact_kind = 'disk' THEN NULL
+                            ELSE current_local_artifact_kind
+                        END,
+                        current_local_artifact_origin = CASE
+                            WHEN current_local_artifact_kind = 'disk' THEN NULL
+                            ELSE current_local_artifact_origin
+                        END
+                   FROM snap
+                  WHERE sandboxes.id = $1
+                    AND snap.eligible
+                    AND sandboxes.lifecycle_epoch = snap.epoch
+                 RETURNING 1
+             )
+             SELECT EXISTS (SELECT 1 FROM written),
+                    COALESCE((SELECT eligible FROM snap), FALSE)"
+        ))
+        .bind(id)
+        .bind(admitted.clone())
+    })
+    .await
 }
 
 /// **Operation step.** Stamp a pooled create's completed wake, `started`

@@ -2127,7 +2127,7 @@ async fn a_local_suspend_upload_settles_until_its_capture_is_durable(
 #[tokio::test(flavor = "current_thread")]
 async fn a_pending_upload_must_belong_to_the_resident_execution() -> TestResult {
     use pplx_space_artifact_model::ExactStorageUri;
-    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
+    use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
     use pplx_space_sandbox_store::{k8s_executions, suspend};
     use pplx_space_snapshot_model::{
         ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
@@ -2213,9 +2213,9 @@ async fn a_pending_upload_must_belong_to_the_resident_execution() -> TestResult 
             claimed,
             generation,
             &pplx_space_k8s_ids::PodUid::parse(claimed.to_string())?,
-            SandboxLifecycle::Started
         )
         .await?
+        .is_some()
     );
     let (status, body) = preview().await;
     assert_eq!(status, StatusCode::CONFLICT);

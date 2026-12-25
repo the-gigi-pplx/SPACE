@@ -1097,9 +1097,9 @@ async fn begin_suspend(
         sandbox_id,
         ExecutionGeneration::new(1)?,
         &PodUid::parse(format!("{}-uid", sandbox_id.as_uuid().simple()))?,
-        SandboxLifecycle::Started,
     )
     .await?
+    .is_some()
     {
         return Err("the suspend claim refused the row".into());
     }

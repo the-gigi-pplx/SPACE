@@ -526,9 +526,9 @@ async fn a_late_confirmation_does_not_undo_a_committed_suspend() -> TestResult {
         sandbox_id,
         execution_generation,
         &pod_uid,
-        SandboxLifecycle::Started,
     )
     .await?
+    .is_some()
     {
         return Err("the running execution claims the suspend".into());
     }
