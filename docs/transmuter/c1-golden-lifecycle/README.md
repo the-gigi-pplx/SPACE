@@ -594,6 +594,14 @@ above Low. `pplx-space-sandbox-store`, `pplx-space-direct-store` and
 `cargo fmt --check` are clean on the touched crates, and the smoke inventory
 check and the golden lifecycle smoke unit tests pass.
 
+On the KinD stack at this commit, all five typed scenarios pass:
+`local.golden_lifecycle_generation_is_epoch` (the create's execution is
+generation 1, then two suspend and restore cycles give generations 3 and 5,
+each its restore's epoch, with epochs 2 and 4 for the suspends and nothing
+left open), plus the four from the hardening pass
+(`reconnect_after_suspend_rollback`, `concurrent_restore_converges`,
+`interrupted_cross_node_restore` and `mode_rollback`).
+
 ## Simplification scorecard
 
 Measured at base `a229e69e8f` against the hardened head. The first stage 2 scorecard
