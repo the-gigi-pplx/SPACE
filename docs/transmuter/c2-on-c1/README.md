@@ -20,7 +20,7 @@ Columns are fully typed (`BIGINT`, `BOOLEAN`, `TEXT` with `CHECK`,
 `TIMESTAMPTZ`, `UUID`, `INET`, `TEXT[]`, `BIGINT[]`). There's no JSONB and
 no partial index.
 
-It's stacked on C1's head `47f5918569` (the open folded into each
+It's stacked on C1's head `5017deb49c` (the open folded into each
 operation's first write, and a wake that lost its open answers with the
 winner) and was built in three slices:
 
@@ -32,6 +32,18 @@ winner) and was built in three slices:
    production statement off the view.
 3. C: what the fold made redundant goes, and the periodic and no-op writers
    stop writing tuples they don't need.
+
+## Pillars
+
+| Pillar | What it is | Status |
+|---|---|---|
+| Golden lifecycle (G2 and G3) | C1's golden states, classifier, reconciler, operations with deadlines and one epoch per sandbox | In place, from C1. This branch moves its state onto the row and folds the open into each operation's first statement |
+| Sandbox aggregate (G1) | One typed `sandboxes` row holds the lease and the current execution, with no JSONB | In place (slices A, B and C), with statement-count folds in progress |
+| Unified placement (G6) | One substrate-neutral placement on the row for Kubernetes and Direct: generic columns, Kubernetes-only pod columns under a `CHECK` on the substrate, and Direct's route identity and provenance tables folded in, so the generation is the operation epoch for both | Planned. The first step is a column-by-column mapping |
+
+The next planned change, before G6, is the delete contract: once a delete is accepted,
+every later operation answers not-found, and a failed teardown is retried
+rather than reverted.
 
 ## The rule on one row
 
@@ -54,9 +66,12 @@ bump and close.
 - A closing write is one plain `UPDATE`: the guarded write clears `op_*` and
   sets `last_outcome` in its own `SET`, and checks that the open's
   transaction committed (`closing_write!`, `pg_xact_status`).
-- A background write bumps `lifecycle_epoch` in its own `SET`
-  (`idle_bump!`). C1's statement rewriter for `idle_write` (string surgery
-  on `WITH` and `RETURNING`) is gone.
+- A background write bumps `lifecycle_epoch` in its own `SET` and checks
+  that no operation is open and no hold is set on the same row. Statements
+  written with the macros do that directly (`idle_bump!`, `idle_fence!`).
+  The ones passed through `idle_write` get it from its rewriter, which puts
+  the bump and the check into the outer `UPDATE sandboxes` (40 call
+  sites). There's no CTE over a second table.
 - A write to another table (Direct route reservation and receipts, the
   suspend artifact write, the restore dispatch confirm) keeps
   `sandbox_lifecycle_fence_assert`, which now locks the `sandboxes` row
@@ -73,12 +88,12 @@ same as C1, minus C1's lock statement.
 
 A new execution's generation is the opening operation's `lifecycle_epoch`,
 and an open takes `GREATEST(lifecycle_epoch, execution_generation) + 1`.
-Both are own-row expressions. `sandbox_lifecycle_generation_floor` no longer
-takes a `MAX` over executions: it reads the row and one primary-key row of
-Direct's `sandbox_direct_route_provenance`, which isn't on the same clock
-(a second activation in one operation runs past the epoch). Folding the
-provenance's two columns onto the row would delete the function; that's
-Direct's storage and is left for later.
+Both are own-row expressions. Direct's route provenance isn't on the same
+clock (a second activation in one operation runs past the epoch), so its
+mint still reads one primary-key row of `sandbox_direct_route_provenance`,
+inlined into the write (`epoch_floor!`) instead of calling
+`sandbox_lifecycle_generation_floor`. The unified placement pillar folds
+that table onto the row and puts Direct on the operation epoch too.
 
 ## Tables and columns, before and after
 
@@ -175,34 +190,61 @@ waits on another table's write and the `n_tup_upd` and `n_tup_hot_upd`
 counts on `sandboxes` against C1's `sandboxes` plus
 `sandbox_lifecycle_leases` and `sandbox_k8s_executions`.
 
-## Round trips
+## Statements per verb
 
-Counted from the code for a successful, uncontended call. Relative to C1 at
-`47f5918569`; C1's README has main against C1.
+Counted with `pg_stat_statements` (`track = all`, `track_utility = on`, so
+`BEGIN` and `COMMIT` count) by the lifecycle perf harness's profile: one
+worker, 300 operations per verb on a 10,000-sandbox template, statistics
+reset before each verb, foreground role only. That's a unit-level count, not
+a perf run. Round trips are top-level calls; statements include nested ones
+(a function's own queries, `sandbox_lifecycle_fence_assert`'s lock).
 
-| Verb | C1 | This branch | Why |
-|---|---|---|---|
-| Pause, resume | 1 | 1 | one statement opens, writes and closes |
-| Stop, Kubernetes | 2 | 2 | the read and the one-write result |
-| Stop, Direct | C1's | −1 | the route clear's open doesn't lock the row first |
-| Start, result phase | 3 | 3 | the open is in the execution claim's transaction |
-| Restore claim, and a wake that redrives `restoring` | C1's | −1 | the claim's open doesn't lock the row first |
-| Suspend, Kubernetes | C1's (claim becomes `BEGIN`, lock, open, claim, `COMMIT`) | −1 | `BEGIN`, open, claim, `COMMIT` |
-| Suspend, Direct | C1's | same | opens in its own commit before the node call |
-| Delete | C1's | same | open in the intent's transaction |
-| Closing write | 1 | 1 | one row version instead of two |
-| Background write | 1 | 1 | one row version instead of two |
-| Execution write coupled to the lifecycle | a sandbox-row lock plus the execution write, or a CTE over both | one `UPDATE` | same row |
+Main is `a229e69e8f`. C1 is `cc47fd54a5` (its `5017deb49c` changes only a
+smoke scenario and docs). This branch is HEAD_PLACEHOLDER.
 
-Commits per operation are C1's: the fold adds none and removes none. What
-moves is statements inside transactions and row versions per commit.
+TABLE_PLACEHOLDER
 
-The remaining two-statement transaction on a hot path is the Kubernetes
-suspend claim (open, then claim). Both are updates of the same row, so they
-could be one statement, but the open's refusal handling (`LF001`, the
-deferred state's rollback on a late or ended scope) depends on running in a
-transaction that can roll back after the open landed. Folding it is a
-follow-up, not done here.
+The harness calls the gate without the row it loaded (`guard`), so every
+verb here pays the gate's peek (one primary-key read). The API's handlers
+pass the row they already loaded (`guard_seen`), which skips that read, so
+in the service every verb that peeks is one round trip lower than the table
+shows.
+
+### What pass 2 folded
+
+1. The open moves into the first write's `SET`. The suspend claim
+   (`OPEN_AND_CLAIM_SQL`), the execution mint (`OPEN_AND_MINT_SQL`), the
+   delete mark (`OPEN_AND_MARK_DELETING_SQL`) and the user restore claim
+   (`OPEN_AND_CLAIM_USER_RESTORE_SQL`) each open the operation and do their
+   write in one `UPDATE`. The Kubernetes suspend claim is one autocommit
+   statement, not `BEGIN`, open, claim, `COMMIT`.
+2. The generation floor is inlined into that `UPDATE` (`epoch_floor!`, and
+   `epoch_floor` for statements built at run time, with a test that the two
+   agree). `sandbox_lifecycle_generation_floor` has no Rust callers left.
+3. The gate takes its peek from the sandbox row the handler already loaded
+   (`Sandbox::seen_lease`, `guard_seen`, `guard_joining_seen`).
+4. A fence check right after an open in the same transaction is skipped
+   (`open_pending_fenced`, `scope_opened`): the open set the epoch under the
+   row lock that transaction holds.
+5. Where a row count can refuse, the fence is an inline own-row predicate
+   (`fence_row!`) instead of a `sandbox_lifecycle_fence_assert()` call: the
+   delete's `DELETE`, and the suspend's two finalizing writes. No row means
+   refused or gone, and `refuse_if_present` tells which.
+
+Plus C1's raced-wake winner check, ported to the row: a wake that lost its
+open answers from the winner only if the winner's operation is the same wake
+and it closed at the epoch it opened (`op_key_epoch = lifecycle_epoch`, no
+open operation and no hold).
+
+Semantics notes:
+
+- The fused open has no equality guard on the prior epoch: it opens on
+  whatever row its predicate (lifecycle, no open operation, no hold)
+  matches, and the origin is the lifecycle of the row it wrote (`SET`
+  expressions see the old row).
+- A cancelled Kubernetes suspend whose fused claim committed leaves its
+  operation open until the reconciler's deadline, as a crash after the open
+  did before.
 
 ## Indexes, size and HOT
 
@@ -300,6 +342,35 @@ Deleted against C1: 1,322 lines in six whole files (the two lease
 migrations, the schema-variant fixture and its 1,005-line test file), and
 52 functions by name (the listed store functions, the view tests and their
 helpers, and the tests of removed behavior).
+
+## API behavior changes vs main
+
+This branch answers as C1 does. C1's README lists those answers ("API
+behavior changes vs main"): the `409` for an operation that meets another
+one open or a hold, a refused pause or resume answering `409` instead of
+`200`, the `409` "lease contended, retry" for a wake whose first write lost
+its open to a racing opener that then failed (main answers `500`), and the
+`409` for a body that succeeded after a takeover. The raced-wake winner check
+is C1's, read from the row here.
+
+The delete contract (next slice, approved, not in this head) changes these
+against main:
+
+- A delete that meets another operation open, or a hold, keeps answering
+  `409`, with a `Retry-After` from the open operation's deadline.
+- Once a delete is accepted, every later or racing operation on the sandbox
+  answers not-found, never `409`. User reads and lists stop showing
+  `deleting` sandboxes. At this head, an operation that meets the open
+  delete, or the quarantine hold of a `deleting` row, answers `409`.
+- A failed delete never goes back to the previous lifecycle. At this head,
+  as on main, an unconditional delete whose teardown or finalization fails
+  restores the previous lifecycle and returns the error. Under the new
+  contract the row stays `deleting`, teardown is retried through the
+  guarded-delete completion path, and past the deadline the reconciler's
+  quarantine holds it, still not-found to users.
+- The checks that today fail after the mark (a suspend upload in flight, a
+  fork in progress) run after the delete opens and before the mark. A
+  failing check closes the operation and answers `409`.
 
 ## Behavior changes
 
@@ -449,8 +520,7 @@ Against C1 at `47f5918569`:
   `inactive_pod_names`, `inactive_execution_pod_names`,
   `tracked_execution_pod_names*`. Cleanup lists pods by the sandbox-id label.
 - `claim_execution`, `retire_pool_reserved_generation`, `lock_active_nowait`,
-  `note_failed_cleanup_attempt`, the `idle_write` statement rewriter, every
-  `MAX(generation)` read.
+  `note_failed_cleanup_attempt`, every `MAX(generation)` read.
 - C1's row-lock step in `open_with`.
 
 ## Teardown and label GC
@@ -475,5 +545,5 @@ Gates, the KinD golden scenarios and the review pass at this head are recorded h
 - The compatibility view stays for the cold remainder. Its insert trigger
   reimplements a claim's residue and supersession bookkeeping for test
   fixtures.
-- `sandbox_lifecycle_generation_floor` stays for Direct's route provenance.
-- The Kubernetes suspend claim is still two statements in a transaction.
+- `sandbox_lifecycle_generation_floor` has no Rust callers. It stays in the
+  schema for a mixed-version rollout, where old binaries still call it.

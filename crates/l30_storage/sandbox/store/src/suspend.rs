@@ -264,10 +264,11 @@ where
 /// and unplaced, with `artifact_id` as its current local `suspend` artifact.
 ///
 /// One statement: it retires the execution on the row itself and a CTE
-/// writes the port exposures. It has no lifecycle
-/// predicate of its own and matches the row by id alone: it relies on the
-/// caller's sandbox and execution row locks and the re-checks it made under
-/// them in the same transaction. The caller must pass its open transaction.
+/// writes the port exposures. It has no lifecycle predicate of its own: it
+/// relies on the caller's sandbox row lock and the re-checks it made under
+/// it in the same transaction. Its only other test is the lease fence, on
+/// the row, so a refused fence is the one way it matches no row. The caller
+/// must pass its open transaction.
 pub async fn finalize_with_committed_artifact<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -278,12 +279,14 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     let epoch = lifecycle_lease::fence_epoch(sandbox_id);
-    sqlx::query(sql!(
+    let finalized = sqlx::query(crate::lease_sql!(
         "WITH candidate AS MATERIALIZED (
                  SELECT id
                    FROM sandboxes
                   WHERE id = $1
-                    AND public.sandbox_lifecycle_fence_assert($1, $5)
+                    AND ",
+        crate::fence_row!("sandboxes", "$5"),
+        "
              ),
              reset_port_exposures AS (\n\
                  UPDATE sandbox_port_exposures spe\n\
@@ -319,15 +322,23 @@ where
                     last_outcome = CASE WHEN s.op_kind IS NULL THEN s.last_outcome ELSE 'completed' END,
                     last_outcome_at = CASE WHEN s.op_kind IS NULL THEN s.last_outcome_at ELSE now() END
                FROM candidate
-              WHERE s.id = candidate.id"
+              WHERE s.id = candidate.id
+                AND ",
+        // Rechecked on the row the update locks, beside the candidate's read.
+        crate::fence_row!("s", "$5")
     ))
     .bind(sandbox_id)
     .bind(artifact_id.as_uuid())
     .bind(artifact_kind.as_str())
     .bind(ArtifactOrigin::Suspend.as_str())
     .bind(epoch)
-    .execute(tx.into_sqlx())
+    .execute((&mut *tx).into_sqlx())
     .await?;
+    // The lease's test is the only one besides the id: no row is a refusal,
+    // or a gone row.
+    if finalized.rows_affected() == 0 {
+        lifecycle_lease::refuse_if_present(&mut *tx, sandbox_id).await?;
+    }
     // The suspend's final write: it closed the operation (once its
     // transaction commits).
     lifecycle_lease::note_closed(sandbox_id, true);
@@ -351,19 +362,23 @@ pub async fn finalize_missing_pod_from_current_snapshot<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
+    let finalized = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes s SET lifecycle = 'suspended',
                     placement = 'unplaced',
                     active_node_id = NULL,
                     command_ready_pending = FALSE,
                     current_local_artifact_id = CASE WHEN $2 THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN $2 THEN NULL ELSE s.current_local_artifact_kind END,\n\
-                    current_local_artifact_origin = CASE WHEN $2 THEN NULL ELSE s.current_local_artifact_origin END WHERE s.id = $1 AND public.sandbox_lifecycle_fence_assert($1, $3)"
+                    current_local_artifact_origin = CASE WHEN $2 THEN NULL ELSE s.current_local_artifact_origin END WHERE s.id = $1 AND ",
+        crate::fence_row!("s", "$3")
     ))
-        .bind(sandbox_id)
-        .bind(clear_marker)
-        .bind(lifecycle_lease::fence_epoch(sandbox_id))
-        .execute(tx.into_sqlx())
-        .await?;
+    .bind(sandbox_id)
+    .bind(clear_marker)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    .execute((&mut *tx).into_sqlx())
+    .await?;
+    if finalized.rows_affected() == 0 {
+        lifecycle_lease::refuse_if_present(&mut *tx, sandbox_id).await?;
+    }
     Ok(())
 }
