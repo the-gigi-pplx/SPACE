@@ -200,7 +200,10 @@ a perf run. Round trips are top-level calls; statements include nested ones
 (a function's own queries, `sandbox_lifecycle_fence_assert`'s lock).
 
 Main is `a229e69e8f`. C1 is `cc47fd54a5` (its `5017deb49c` changes only a
-smoke scenario and docs). This branch is HEAD_PLACEHOLDER.
+smoke scenario and docs). This branch was counted at `1c62095a02`; the code commit after it
+(`82730adb39`) changes no statement the profile runs (rustfmt, the epoch
+floor's move to `direct/epoch_floor.rs`, and a pause or resume check that
+answers from a row the harness doesn't pass).
 
 | Verb | main round trips | C1 round trips | c2-on-c1 round trips | main statements | C1 statements | c2-on-c1 statements |
 |---|---:|---:|---:|---:|---:|---:|
@@ -279,9 +282,17 @@ The perf harness's concurrent runs are the numbers to judge it by.
    close don't read that transaction's status (`open_landed`).
 
 Plus C1's raced-wake winner check, ported to the row: a wake that lost its
-open answers from the winner only if the winner's operation is the same wake
-and it closed at the epoch it opened (`op_key_epoch = lifecycle_epoch`, no
-open operation and no hold).
+open answers from the winner only if the winner's operation is the same wake,
+it's the last operation that opened (`op_key_epoch`, which only an open
+writes), it completed with the row `started`, and nothing is open or held.
+C1 also required that no bump had moved the epoch since that open
+(`op_key_epoch = lifecycle_epoch`). That loses a race on KinD: the node's
+activation receipt for the restored pod is a background write that bumps the
+epoch a few tens of milliseconds after the restore closes, and a refused wake
+that reads the row after it gets `409` though the restore it lost to did its
+work. Here a bump that opens nothing leaves the answer standing; a settle
+that opens and closes in one statement clears `op_key_epoch`, so its outcome
+isn't credited to the last keyed open.
 
 Semantics notes:
 
@@ -406,6 +417,12 @@ one open or a hold, a refused pause or resume answering `409` instead of
 its open to a racing opener that then failed (main answers `500`), and the
 `409` for a body that succeeded after a takeover. The raced-wake winner check
 is C1's, read from the row here.
+
+One difference from C1: a pause or a resume whose handler read a row that
+shows another operation open or a hold is refused before its node call (the
+gate's first check answers from that row, at no extra statement). In C1 it
+reads nothing first, so the node call runs and only its result write is
+refused, which can leave the VM paused while the row says `started`.
 
 The delete contract (next slice, approved, not in this head) changes these
 against main:

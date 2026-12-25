@@ -853,7 +853,8 @@ pub(crate) static JOINING: std::sync::Mutex<Vec<SandboxId>> = std::sync::Mutex::
 /// keeps the key it opened with, bound to its epoch, though not its kind,
 /// so a closed operation answers a wake that opened with the same key (the
 /// same action, blocking or not) if [`join`] at its epoch sees it start the
-/// sandbox. A later operation or bump at another epoch answers nothing.
+/// sandbox. A later open answers nothing; a background write's bump since
+/// opens nothing and leaves the answer standing.
 async fn answered_by_closed_winner(
     db: &Db,
     sandbox_id: SandboxId,
@@ -965,15 +966,18 @@ async fn join(
                 if view.open.is_none() && view.hold.is_none() =>
             {
                 // Only the joined operation's own success answers: if
-                // another one ran since, the joiner goes back to the lease.
+                // another one opened since, the joiner goes back to the
+                // lease. A background write's bump since (the node's
+                // activation receipt lands right after a restore closes)
+                // opens nothing, so the joined operation still answers.
                 let Ok(outcome) =
                     tokio::time::timeout_at(until, lease::last_outcome(db, sandbox_id)).await
                 else {
                     return Ok(Joined::TimedOut);
                 };
                 match outcome? {
-                    Some((at, Some(Outcome::Completed | Outcome::Converged)))
-                        if at == epoch && view.epoch == epoch =>
+                    Some((Some(at), Some(Outcome::Completed | Outcome::Converged)))
+                        if at == epoch =>
                     {
                         Joined::Started
                     }

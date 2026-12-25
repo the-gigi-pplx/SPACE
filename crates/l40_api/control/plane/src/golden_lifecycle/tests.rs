@@ -1150,8 +1150,9 @@ async fn a_wake_doesnt_join_one_that_opened_with_another_key() -> TestResult {
 /// answered by that opener only by the rule a waiting caller joins by: the
 /// same wake, opened with the same key, and landing. Once it has closed,
 /// the key it opened with still answers, and only while it's the last
-/// operation and started the sandbox; a different key, a bump since, or a
-/// winner that failed, answers nothing.
+/// operation that opened and started the sandbox; a different key, an open
+/// since, or a winner that failed, answers nothing, and a background write's
+/// bump since doesn't change that.
 #[tokio::test]
 async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -1214,9 +1215,9 @@ async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult
         "a closed winner with another key answers nothing"
     );
 
-    // A bump that opens nothing, from a writer that leaves the key in
-    // place (an older release's background write): the closed winner no
-    // longer answers.
+    // A background write's bump since the close opens nothing (the node's
+    // activation receipt lands right after a restore closes): the closed
+    // winner still answers.
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1 WHERE id = $1"
     ))
@@ -1224,12 +1225,35 @@ async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult
     .execute(&test_db.pool)
     .await?;
     assert!(
-        !within(
-            "a bumped winner",
+        within(
+            "a winner bumped since",
             super::answered_by_winner(&db, id, OperationKind::Restore, Some("restore"), until()),
         )
         .await,
-        "a bump since the winner closed answers nothing"
+        "a bump that opens nothing leaves the closed winner's answer"
+    );
+
+    // An operation that opens since, with another key, takes the answer
+    // away, though the row ends `started` again.
+    set_lifecycle(&test_db.pool, id, "suspended").await?;
+    let (release, other) = open_wake_as(
+        &gate,
+        &test_db.pool,
+        id,
+        OperationKind::Restore,
+        "start",
+        true,
+    )
+    .await;
+    let _ = release.send(());
+    within("the other wake", other).await??;
+    assert!(
+        !within(
+            "a winner opened over",
+            super::answered_by_winner(&db, id, OperationKind::Restore, Some("restore"), until()),
+        )
+        .await,
+        "an operation opened since answers nothing for the earlier key"
     );
 
     // A winner that fails answers nothing once it has closed.

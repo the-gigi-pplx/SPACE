@@ -1130,16 +1130,19 @@ pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<S
     scan(executor, rows).await
 }
 
-/// The lease's epoch and how its last operation ended (`None` if none has
-/// closed yet). `None`: no such sandbox. A joiner reads it once the operation it
-/// joined has closed, because a failed recovery of a `started` sandbox
-/// leaves the row `started`.
+/// The epoch the last operation opened at (`op_key_epoch`; `None` if the
+/// last open recorded none, such as a memory drop's seal) and how the last
+/// operation ended (`None` if none has closed yet). `None`: no such sandbox.
+/// A joiner reads it once the operation it joined has closed, because a
+/// failed recovery of a `started` sandbox leaves the row `started`. Only an
+/// open moves `op_key_epoch`, so a background write's bump after the close
+/// (a node's activation receipt, say) leaves it naming that operation.
 pub async fn last_outcome(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-) -> Result<Option<(Epoch, Option<Outcome>)>, LeaseError> {
-    let row: Option<(i64, Option<String>)> = sqlx::query_as(sql!(
-        "SELECT lifecycle_epoch, last_outcome
+) -> Result<Option<(Option<Epoch>, Option<Outcome>)>, LeaseError> {
+    let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(sql!(
+        "SELECT op_key_epoch, last_outcome
            FROM sandboxes
           WHERE id = $1"
     ))
@@ -1154,26 +1157,27 @@ pub async fn last_outcome(
                     .map_err(|_| unreadable(sandbox_id, "last_outcome", &value))
             })
             .transpose()?;
-        Ok((Epoch::new(epoch), outcome))
+        Ok((epoch.map(Epoch::new), outcome))
     })
     .transpose()
 }
 
-/// The epoch and join key of the operation that closed last, while nothing
-/// is open or held and no bump has moved the epoch since it opened: what a
-/// wake that lost its open to it checks before that operation answers it.
-/// Every open records its epoch with its keys (`op_key_epoch`) and no other
-/// bump does, so a key read here is the one the closed operation opened
-/// with at that epoch, whichever release wrote the bump.
+/// The epoch and join key of the operation that opened last, while nothing
+/// is open or held: what a wake that lost its open to it checks before that
+/// operation answers it. Every open records its epoch with its keys
+/// (`op_key_epoch`) and no other bump does, so a key read here is the one
+/// that operation opened with at that epoch, whichever release wrote the
+/// bump, and a background write's bump since (a node's activation receipt
+/// lands right after a restore closes) leaves it standing.
 pub async fn closed_join(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<(Epoch, Option<String>)>, LeaseError> {
     let row: Option<(i64, Option<String>)> = sqlx::query_as(sql!(
-        "SELECT lifecycle_epoch, op_join
+        "SELECT op_key_epoch, op_join
            FROM sandboxes
           WHERE id = $1 AND op_kind IS NULL AND hold_reason IS NULL
-            AND op_key_epoch = lifecycle_epoch"
+            AND op_key_epoch IS NOT NULL"
     ))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
@@ -2200,7 +2204,9 @@ static SETTLE_ONE_WRITE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::
         )),
         "sandboxes",
         "sandboxes.op_kind IS NULL",
-        ", last_outcome = 'completed', last_outcome_at = now()",
+        // It opens with no key, so the outcome it records isn't the last
+        // keyed open's ([`closed_join`]).
+        ", last_outcome = 'completed', last_outcome_at = now(), op_key_epoch = NULL",
     )
 });
 
