@@ -1044,7 +1044,7 @@ class Compensations(unittest.TestCase):
         drain._control = harness
         events = []
         flag = "false"
-        pod = "smoke-inactive-" + "a" * 24
+        sandbox = NODE_ID
 
         def set_flag(values, *_args, **_kwargs):
             nonlocal flag
@@ -1052,9 +1052,12 @@ class Compensations(unittest.TestCase):
             events.append(flag)
 
         def sql(statement, **_kwargs):
-            self.assertIn(pod, statement)
+            self.assertIn(sandbox, statement)
             events.append(statement.split()[0])
-            return pod
+            if statement.startswith("SELECT"):
+                return "7|"
+            self.assertIn("superseded_below_generation = 8", statement)
+            return sandbox
 
         with (
             mock.patch.object(harness, "_acquire_named_mutation_lease", return_value=object()),
@@ -1066,7 +1069,6 @@ class Compensations(unittest.TestCase):
             mock.patch.object(harness, "sandbox_pool_nodes", return_value=[NODE]),
             mock.patch.object(harness, "_node_service_env", side_effect=lambda *_: {"SPACE_DRAIN_RETAIN_PAUSED_CAPTURE": flag}),
             mock.patch.object(harness, "_psql", side_effect=sql),
-            mock.patch("space_smoke.adapters.secrets.token_hex", return_value="a" * 24),
             mock.patch.object(drain, "_start_drain"),
             mock.patch.object(drain, "_undrain_if_draining", side_effect=[RuntimeError("lost cancel"), None]),
             mock.patch.object(drain, "expect_uncordoned_unsealed", side_effect=[RuntimeError("still sealed"), None]),
@@ -1075,14 +1077,14 @@ class Compensations(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "lost cancel"):
                 with drain.paused_capture_retention() as (refuse, _recover), refuse(NODE_ID):
                     pass
-            self.assertEqual(events, ["true", "INSERT"])
+            self.assertEqual(events, ["true", "SELECT", "UPDATE"])
             failures = scope.close()
             self.assertEqual([f.critical for f in failures], [True, True])
             self.assertIn("still sealed", failures[0].detail)
             self.assertIn("release withheld", failures[1].detail)
-            self.assertEqual(events, ["true", "INSERT"])
+            self.assertEqual(events, ["true", "SELECT", "UPDATE"])
             self.assertEqual(scope.close(), ())
-            self.assertEqual(events, ["true", "INSERT", "DELETE", "false", "release"])
+            self.assertEqual(events, ["true", "SELECT", "UPDATE", "UPDATE", "false", "release"])
 
     def test_a_refused_terminate_arms_no_replacement_start(self) -> None:
         control = _MutatingControl(terminate_status=409)

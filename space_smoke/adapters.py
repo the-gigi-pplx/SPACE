@@ -1538,12 +1538,11 @@ RETIRE_PAUSED_SUSPEND_SQL = """\
 WITH ready AS MATERIALIZED (
     SELECT s.id
       FROM sandboxes s
-      JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
      WHERE s.id = '{sandbox_id}'
        AND s.lifecycle IN ('started', 'suspending', 'paused')
-       AND e.generation = {generation}
-       AND e.pod_uid = '{pod_uid}'
-       AND e.active
+       AND s.execution_generation = {generation}
+       AND s.execution_pod_uid = '{pod_uid}'
+       AND s.execution_active
        AND EXISTS (
            SELECT 1
              FROM snapshots sn
@@ -1553,13 +1552,7 @@ WITH ready AS MATERIALIZED (
               AND sn.state = 'ready'
               AND sn.artifact_origin = 'suspend'
               AND l.orphaned_at IS NULL)
-       FOR UPDATE OF s, e
-), execution AS (
-    UPDATE sandbox_k8s_executions e
-       SET active = FALSE, state = 'suspended', pod_ip = NULL,
-           terminated_at = NOW(), updated_at = NOW()
-      FROM ready
-     WHERE e.sandbox_id = ready.id AND e.active
+       FOR UPDATE OF s
 ), slot AS (
     DELETE FROM kubernetes_pool_slots p
      USING ready
@@ -1567,6 +1560,11 @@ WITH ready AS MATERIALIZED (
 )
 UPDATE sandboxes s
    SET lifecycle = 'suspended',
+       execution_active = FALSE,
+       execution_state = 'suspended',
+       execution_pod_ip = NULL,
+       execution_terminated_at = NOW(),
+       execution_updated_at = NOW(),
        placement = 'unplaced',
        target_node_id = COALESCE(s.target_node_id, s.active_node_id),
        active_node_id = NULL,
@@ -9114,7 +9112,7 @@ console.log(JSON.stringify({
         cleanup = _PausedCaptureCleanup(ownership, restore_setting, standing, secrets.token_hex(16))
         write_dispatched = False
         enabled = False
-        successor: tuple[str, str] | None = None
+        successor: tuple[str, int, int | None] | None = None
         insert_confirmed = False
         needs_unseal = False
 
@@ -9167,26 +9165,41 @@ console.log(JSON.stringify({
             nonlocal successor, needs_unseal, insert_confirmed
             require_ready()
             sandbox = _sql_uuid(sandbox_id)
-            pod = f"smoke-inactive-{secrets.token_hex(12)}"
             self._renew_lease(ownership, "seeding an inactive successor")
-            # Even if the INSERT reply is lost, remove only this run's row.
-            successor = sandbox, pod
+            # The sandbox row keeps one execution; a replaced, materialized
+            # successor is `superseded_below_generation` plus its entry in
+            # `replaced_generations`, which the backup fence reads as that row.
+            resident = self._psql(
+                f"""SELECT execution_generation || '|' || COALESCE(superseded_below_generation::text, '')
+                    FROM sandboxes
+                    WHERE id = '{sandbox}' AND execution_active AND execution_pod_uid IS NOT NULL;""",
+                action="read the resident execution to supersede",
+            )
+            if not resident:
+                raise RuntimeError("no materialized active resident to supersede")
+            generation, _, below = resident.splitlines()[0].partition("|")
+            synthetic = int(generation) + 1
+            prior = int(below) if below else None
+            # Even if the UPDATE reply is lost, undo only this run's marker.
+            successor = sandbox, synthetic, prior
             insert_confirmed = False
-            remove = f"remove synthetic successor {pod} for {sandbox}; then {restore_setting}"
+            remove = f"remove synthetic successor generation {synthetic} for {sandbox}; then {restore_setting}"
             cleanup.remaining = remove
-            result = self._psql(
-                f"""INSERT INTO sandbox_k8s_executions
-                    (sandbox_id, generation, pod_name, pod_namespace, state, active,
-                     pod_materialized_at, terminated_at)
-                    SELECT sandbox_id, generation + 1, '{pod}', pod_namespace, 'replaced', false,
-                           now(), now()
-                    FROM sandbox_k8s_executions
-                    WHERE sandbox_id = '{sandbox}' AND active AND pod_uid IS NOT NULL
-                    RETURNING pod_name;""",
-                action="seed an inactive successor to refuse the resident's capture",
+            prior_sql = "NULL" if prior is None else str(prior)
+            result = self._returned_value(
+                self._psql(
+                    f"""UPDATE sandboxes
+                        SET superseded_below_generation = {synthetic},
+                            replaced_generations = replaced_generations || {synthetic}::BIGINT
+                        WHERE id = '{sandbox}' AND execution_active AND execution_pod_uid IS NOT NULL
+                          AND execution_generation = {synthetic - 1}
+                          AND superseded_below_generation IS NOT DISTINCT FROM {prior_sql}::BIGINT
+                        RETURNING id;""",
+                    action="seed an inactive successor to refuse the resident's capture",
+                )
             )
             insert_confirmed = True
-            if pod not in result.splitlines():
+            if not result:
                 raise RuntimeError("no materialized active resident to supersede")
             self._renew_lease(ownership, "starting the capture drain")
             needs_unseal = True
@@ -9202,24 +9215,32 @@ console.log(JSON.stringify({
                     cleanup.remaining = restore_setting
                 if successor is None:
                     return
-                sandbox, pod = successor
+                sandbox, synthetic, prior = successor
                 # Removing the successor lets the original registration through.
-                remove = f"remove synthetic successor {pod} for {sandbox}"
+                remove = f"remove synthetic successor generation {synthetic} for {sandbox}"
                 cleanup.remaining = f"{remove}; then {restore_setting}"
                 self._renew_lease(ownership, remove)
-                identity = f"sandbox_id = '{sandbox}' AND pod_name = '{pod}'"
-                removed = self._psql(
-                    f"""DELETE FROM sandbox_k8s_executions
-                        WHERE {identity} AND NOT active AND state = 'replaced' AND pod_uid IS NULL
-                        RETURNING pod_name;""",
-                    action="remove only the synthetic inactive successor",
+                prior_sql = "NULL" if prior is None else str(prior)
+                removed = self._returned_value(
+                    self._psql(
+                        f"""UPDATE sandboxes
+                            SET superseded_below_generation = {prior_sql}::BIGINT,
+                                replaced_generations = array_remove(replaced_generations, {synthetic}::BIGINT)
+                            WHERE id = '{sandbox}' AND superseded_below_generation = {synthetic}
+                              AND execution_generation < {synthetic}
+                            RETURNING id;""",
+                        action="remove only the synthetic inactive successor",
+                    )
                 )
-                # An unanswered INSERT can still commit after an empty read.
-                # After a lost DELETE reply check even rows outside its guard.
-                if pod not in removed.splitlines() and (
+                # An unanswered UPDATE can still commit after an empty read.
+                # After a lost reply check the marker outside the guard.
+                if not removed and (
                     not insert_confirmed
                     or self._psql(
-                        f"SELECT count(*) FROM sandbox_k8s_executions WHERE {identity};",
+                        f"""SELECT count(*) FROM sandboxes
+                            WHERE id = '{sandbox}'
+                              AND (superseded_below_generation = {synthetic}
+                                   OR {synthetic}::BIGINT = ANY (replaced_generations));""",
                         action="verify the synthetic successor is absent",
                     ).strip()
                     != "0"

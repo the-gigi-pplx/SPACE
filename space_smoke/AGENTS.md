@@ -64,7 +64,8 @@ Postgres rows:
   cleared before it can schedule (`withhold_restore_route`): no API creates
   a legacy pod with an unpublished route. Its real attempt and UID stay in
   place. Wake publishes the route; sandbox deletion owns failure cleanup.
-- One inactive, materialized successor in `sandbox_k8s_executions` for a
+- One inactive, materialized successor on the sandbox row
+  (`superseded_below_generation` and `replaced_generations`) for a
   scenario-owned paused resident (`paused_capture_retention`, through
   `PausedCaptureRetention.arm_refusal`): no API
   can make the backup fence refuse its generation while leaving its pod
@@ -72,8 +73,8 @@ Postgres rows:
 - `snapshots.state` moved from `ready` to `deleting`
   (`mark_snapshot_deleting`): the claim a pruner leaves when it dies before
   the reap. No API stops a prune between its two writes.
-- A sandbox whose suspend left its VM paused, finalized in `sandboxes`,
-  `sandbox_k8s_executions` and `kubernetes_pool_slots` with the current
+- A sandbox whose suspend left its VM paused, finalized in `sandboxes`
+  and `kubernetes_pool_slots` with the current
   artifact unset (`retire_paused_suspend`): the row of a suspended sandbox
   whose warm pod outlived it. No API retires an execution and leaves its pod.
 - A suspended sandbox's `sandboxes.current_local_artifact_id`, `_kind` and

@@ -86,6 +86,40 @@ ALTER TABLE sandboxes
             = (execution_runtime_upgrade_authorization_id IS NULL)
     ) NOT VALID;
 
+-- The execution columns are the execution's bookkeeping, not a change to the
+-- sandbox, as they were on their own table: they don't advance updated_at.
+-- Replaced before the copy so the copy doesn't advance it either.
+CREATE OR REPLACE FUNCTION public.set_sandbox_updated_at() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+DECLARE
+    unchanged CONSTANT TEXT[] := ARRAY[
+        'updated_at', 'last_used_at', 'last_access_at', 'last_command_at', 'next_auto_event_at',
+        'lifecycle_epoch', 'op_kind', 'op_owner', 'op_origin', 'op_opened_at', 'op_deadline',
+        'op_key', 'op_key_epoch', 'op_join', 'last_outcome', 'last_outcome_at', 'hold_reason',
+        'execution_generation', 'execution_active', 'execution_pod_name', 'execution_pod_namespace',
+        'execution_pod_uid', 'execution_pod_ip', 'execution_k8s_node_name', 'execution_state',
+        'execution_created_at', 'execution_updated_at', 'execution_terminated_at',
+        'execution_activation_attempt_id', 'execution_activation_attempt_expires_at',
+        'execution_activation_attempt_target_state', 'execution_route_activation_id',
+        'execution_pod_materialized_at', 'execution_runtime_upgrade_operation_id',
+        'execution_runtime_upgrade_target_environment_ref', 'execution_runtime_upgrade_authorization_id',
+        'stopped_residue_k8s_node_names', 'superseded_below_generation', 'replaced_generations'];
+BEGIN
+    IF NEW.updated_at IS DISTINCT FROM OLD.updated_at THEN
+        RETURN NEW;
+    END IF;
+
+    IF (to_jsonb(NEW) - unchanged) IS DISTINCT FROM (to_jsonb(OLD) - unchanged) THEN
+        NEW.updated_at := NOW();
+    ELSE
+        NEW.updated_at := OLD.updated_at;
+    END IF;
+
+    RETURN NEW;
+END;
+$$;
+
 -- The copy. Per sandbox, the current execution is the active one, else the
 -- newest generation. The residue is every distinct non-blank node of the
 -- other executions, ordered by the newest generation that ran on it, which
@@ -196,39 +230,6 @@ $$;
 
 COMMENT ON FUNCTION public.sandbox_lifecycle_generation_floor(UUID) IS
     'The lowest epoch a new or bumped lifecycle epoch may take: past the row''s epoch and execution generation and Direct''s route provenance; locks the sandbox row first';
-
--- The execution columns are the execution's bookkeeping, not a change to the
--- sandbox, as they were on their own table: they don't advance updated_at.
-CREATE OR REPLACE FUNCTION public.set_sandbox_updated_at() RETURNS trigger
-    LANGUAGE plpgsql
-    AS $$
-DECLARE
-    unchanged CONSTANT TEXT[] := ARRAY[
-        'updated_at', 'last_used_at', 'last_access_at', 'last_command_at', 'next_auto_event_at',
-        'lifecycle_epoch', 'op_kind', 'op_owner', 'op_origin', 'op_opened_at', 'op_deadline',
-        'op_key', 'op_key_epoch', 'op_join', 'last_outcome', 'last_outcome_at', 'hold_reason',
-        'execution_generation', 'execution_active', 'execution_pod_name', 'execution_pod_namespace',
-        'execution_pod_uid', 'execution_pod_ip', 'execution_k8s_node_name', 'execution_state',
-        'execution_created_at', 'execution_updated_at', 'execution_terminated_at',
-        'execution_activation_attempt_id', 'execution_activation_attempt_expires_at',
-        'execution_activation_attempt_target_state', 'execution_route_activation_id',
-        'execution_pod_materialized_at', 'execution_runtime_upgrade_operation_id',
-        'execution_runtime_upgrade_target_environment_ref', 'execution_runtime_upgrade_authorization_id',
-        'stopped_residue_k8s_node_names', 'superseded_below_generation', 'replaced_generations'];
-BEGIN
-    IF NEW.updated_at IS DISTINCT FROM OLD.updated_at THEN
-        RETURN NEW;
-    END IF;
-
-    IF (to_jsonb(NEW) - unchanged) IS DISTINCT FROM (to_jsonb(OLD) - unchanged) THEN
-        NEW.updated_at := NOW();
-    ELSE
-        NEW.updated_at := OLD.updated_at;
-    END IF;
-
-    RETURN NEW;
-END;
-$$;
 
 -- squawk-ignore ban-drop-table
 DROP TABLE sandbox_k8s_executions;
