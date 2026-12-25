@@ -200,10 +200,12 @@ a perf run. Round trips are top-level calls; statements include nested ones
 (a function's own queries, `sandbox_lifecycle_fence_assert`'s lock).
 
 Main is `a229e69e8f`. C1 is `cc47fd54a5` (its `5017deb49c` changes only a
-smoke scenario and docs). This branch was counted at `1c62095a02`; the code commit after it
-(`82730adb39`) changes no statement the profile runs (rustfmt, the epoch
-floor's move to `direct/epoch_floor.rs`, and a pause or resume check that
-answers from a row the harness doesn't pass).
+smoke scenario and docs). This branch was counted at `1c62095a02`; the code commits after it add
+no statement the profile runs: `82730adb39` (rustfmt, the epoch floor's
+move to `direct/epoch_floor.rs`, and a pause or resume check that answers
+from a row the harness doesn't pass), `7d483e78fd` (the raced-wake check's
+two reads, which only a refused wake makes, and one more column in the
+one-statement settle's `SET`) and the takeover's extra column.
 
 | Verb | main round trips | C1 round trips | c2-on-c1 round trips | main statements | C1 statements | c2-on-c1 statements |
 |---|---:|---:|---:|---:|---:|---:|
@@ -606,7 +608,66 @@ generations, which the row no longer names, are found by the
 
 ## Results
 
-Gates, the KinD golden scenarios and the review pass at this head are recorded here when they finish.
+Gates on the build devbox, at the final code head (the same
+package set as the earlier passes: 29 workspace packages, with the
+`kubernetes` and `test-support` features):
+
+| Gate | Result |
+|---|---|
+| `cargo clippy --all-targets -D warnings` | 0 warnings |
+| `cargo nextest run` | 9,104 passed, 3 skipped |
+| `cargo arch` | 0 required findings |
+| `cargo fmt --check` | Clean except a diff in `l30_storage/data/plane/session/store/src/tests.rs`, a file this branch doesn't touch |
+| Python (`space_smoke` unit tests, at `1c62095a02`; later commits change no Python) | 6 failures, all from the runner's environment |
+
+KinD (`local.*` on the ECW surface, two API replicas, the golden lifecycle
+on with its defaults), at `7d483e78fd`:
+
+| Scenario | Result |
+|---|---|
+| `golden_lifecycle_generation_is_epoch` | PASS |
+| `golden_lifecycle_held_operation_is_repaired` | PASS |
+| `golden_lifecycle_reconnect_after_suspend_rollback` | PASS |
+| `golden_lifecycle_concurrent_restore_converges` | PASS, 3 of 3 runs |
+| `golden_lifecycle_interrupted_cross_node_restore` | PASS |
+| `concurrent_restore_converges_to_one_execution` | Happy, handoff and failed_post phases pass in 3 of 3 runs; the teardown phase ends `INFRA_ERROR` (see below) |
+| `orphaned_restore_pod_gc_removes_suspended_warm_pod` | Not run: its cold setup needs an admin token file and a durable receipt directory this stack doesn't have |
+
+At `82730adb39` the two concurrent-restore scenarios failed in their happy
+phase: 18 callers got `200` and 2 got `409 lease contended, retry`, though
+one execution and one pod converged. A trigger on the KinD database that
+logged every epoch change showed why. The node's activation receipt for the
+restored pod (`ingest.rs`, an idle write) bumps the epoch tens of
+milliseconds after the restore closes. C1's closed-winner check wanted no
+bump since the winner's open, so a refused wake that read the row after the
+receipt got `409`. `7d483e78fd` makes the check credit the last keyed open
+(see "What pass 2 folded"). The takeover commit after it also clears
+`op_key_epoch`, so a reconciler's close isn't credited to the open it took
+over. That commit touches only the reconciler's takeover, which
+`golden_lifecycle_held_operation_is_repaired` drives, and it ran at
+`7d483e78fd`.
+
+The teardown phase of `concurrent_restore_converges_to_one_execution`
+deletes while a capped restore's operation is open. Delete refuses that with
+`409 ... has a restore operation open at epoch N`, which is C1's delete
+contract (the same message comes from C1's `golden_lifecycle.rs`), and the
+smoke's `kill` maps it to `EcwSandboxBusy`, an infra error. The approved
+delete contract (slice D: `409` with `Retry-After` while an operation is
+open, and every operation not-found once the delete is accepted) is the
+change that addresses it.
+
+Row census after the run: no row has an execution generation above its
+epoch, none has an operation open or a hold, and `sandboxes` took 1,016
+updates, 299 of them HOT.
+
+Review: `codex review` against the base, then against `1c62095a02` for
+pass 2's last commits. The earlier P1s are fixed (a held pause or resume
+is refused before its node call) or documented under Limitations
+(reconciler on by default, C1's lease-column drop, the missing relation
+between `20261224014309` and `20261224014312`, the down migration's lost
+residue nodes). Pass 2's review raised two: a takeover left `op_key_epoch`
+in place (fixed), and C1's settle doesn't clear it in a mixed fleet
+(documented under Limitations).
 
 ## Limitations
 
@@ -630,6 +691,13 @@ Gates, the KinD golden scenarios and the review pass at this head are recorded h
   rolled-back binary loses the residue nodes of earlier executions
   (`stopped_residue_k8s_node_names`) that keep a stopped re-placement off
   them.
+- The closed-winner answer relies on every writer that records an outcome
+  without a keyed open clearing `op_key_epoch` (the one-statement settle,
+  a takeover, the memory drop's seal). C1's binaries don't, so in a mixed
+  C1/C2 fleet a C1 replica's resume after a failed keyed wake would be
+  credited to that wake. It answers `started` for a row that is `started`,
+  but by the wrong operation. Another case for not treating these
+  migrations as a rolling upgrade.
 - The reconciler starts on every API replica with no switch, as in C1, and
   quarantines an expired operation whose facts settle neither origin nor
   target.

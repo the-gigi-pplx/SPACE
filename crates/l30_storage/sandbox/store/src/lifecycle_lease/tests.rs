@@ -208,6 +208,15 @@ async fn a_takeover_fences_the_superseded_actor() -> TestResult {
         .await?
         .expect("expired");
     assert_eq!(reconciler, api.next());
+    let key_epoch: Option<i64> =
+        sqlx::query_scalar(sql!("SELECT op_key_epoch FROM sandboxes WHERE id = $1"))
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(
+        key_epoch, None,
+        "the takeover drops the epoch the superseded open bound its key to"
+    );
     assert_eq!(
         take_over(pool, id, reconciler, "other", MINUTE).await?,
         None,

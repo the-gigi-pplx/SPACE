@@ -678,9 +678,10 @@ pub(crate) fn no_op_within(row: &str, age_param: &str) -> String {
 
 /// Takes over the open operation, only while it's past its deadline and still
 /// at `expected`: bumps the epoch (past every execution generation, as
-/// [`acquire`] does), keeps the kind and origin, drops the key
-/// (the new epoch is the taker's, so no retry of the original operation may
-/// reuse it), and gives `owner` until `now() + deadline`. `None`: someone else moved first, or the
+/// [`acquire`] does), keeps the kind and origin, drops the key and the
+/// epoch it was bound to (the new epoch is the taker's, so no retry of the
+/// original operation may reuse it and no joiner of it is answered by the
+/// taker's close, [`closed_join`]), and gives `owner` until `now() + deadline`. `None`: someone else moved first, or the
 /// operation hasn't expired.
 pub async fn take_over(
     executor: impl Executor<'_>,
@@ -696,6 +697,7 @@ pub async fn take_over(
         ",
                 op_owner = $3,
                 op_key = NULL,
+                op_key_epoch = NULL,
                 op_join = NULL,
                 op_deadline = now() + make_interval(secs => $4)
           WHERE id = $1
