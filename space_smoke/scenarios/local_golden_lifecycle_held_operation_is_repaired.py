@@ -3,6 +3,7 @@
 import time
 
 import space_smoke as smoke
+from space_smoke.golden_lifecycle import REPAIRED_OUTCOMES
 
 # Long enough to try an operation against it, short against the scenario.
 HOLD_SECONDS = 60
@@ -59,10 +60,18 @@ def golden_lifecycle_held_operation_is_repaired(test: smoke.KindEcw) -> None:
             )
 
         with test.phase("the reconciler repairs the open operation; new ones take new epochs"):
-            repaired = gate.expect_settled(sid, label="repair", after_epoch=held - 1, timeout=HOLD_SECONDS + 120)
+            # The takeover bumps the epoch past the held one, which fences the
+            # held owner out, and closes the operation as a repair.
+            repaired = gate.expect_settled(sid, label="repair", after_epoch=held, timeout=HOLD_SECONDS + 120)
+            test.verify(
+                repaired.last_outcome in REPAIRED_OUTCOMES,
+                "the held operation settled without a reconciler repair",
+                held=held,
+                lease=repaired.__dict__,
+            )
             if lifecycle() != "started":
                 test.reconnect_by_id(timeout=120)
-                repaired = gate.expect_settled(sid, label="repair_reconnect", after_epoch=repaired.epoch - 1)
+                repaired = gate.expect_settled(sid, label="repair_reconnect", after_epoch=repaired.epoch)
             test.pause()
             suspended = gate.expect_settled(sid, label="suspend", after_epoch=repaired.epoch)
             test.reconnect_by_id(timeout=120)

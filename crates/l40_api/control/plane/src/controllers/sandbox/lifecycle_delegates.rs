@@ -102,15 +102,15 @@ impl SandboxController {
         )?;
         let join_key = join_key(action, options.blocking);
         let lifecycle = &self.lifecycle;
-        let run = move |activation| {
-            Box::pin(lifecycle.action(
+        let run = move |activation, spent| {
+            Box::pin(lifecycle.action_after(
                 db,
                 id,
                 sandbox,
                 metric_identity,
                 action,
-                activation,
-                activating_client,
+                (activation, activating_client),
+                spent,
             ))
         };
         // Only a wake joins and waits within the caller's ready timeout; a
@@ -118,7 +118,7 @@ impl SandboxController {
         if !kind.is_some_and(crate::golden_lifecycle::is_wake) {
             return self
                 .golden_lifecycle
-                .guard(db, id, kind, run(activation))
+                .guard(db, id, kind, run(activation, std::time::Duration::ZERO))
                 .await;
         }
         self.golden_lifecycle
@@ -129,7 +129,10 @@ impl SandboxController {
                 join_key,
                 // A wake that starts after a failed join only waits what's
                 // left of the caller's ready timeout.
-                move |left| run(within_left(activation, options.ready_timeout, left)),
+                move |left| {
+                    let spent = options.ready_timeout.saturating_sub(left);
+                    run(within_left(activation, options.ready_timeout, left), spent)
+                },
                 options.ready_timeout,
                 move || joined_wake_body(id, action),
             )
@@ -155,8 +158,15 @@ impl SandboxController {
         let gate = &self.golden_lifecycle;
         let stored = stored_lifecycle(Some(sandbox));
         let run = |action| {
-            let tracked =
-                lifecycle.tracked_action(db, sandbox, identity, action, args, Some(started));
+            let tracked = lifecycle.tracked_action(
+                db,
+                sandbox,
+                identity,
+                action,
+                args,
+                Some(started),
+                std::time::Duration::ZERO,
+            );
             // A join waits only as long as the connect's own budget has
             // left.
             let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());

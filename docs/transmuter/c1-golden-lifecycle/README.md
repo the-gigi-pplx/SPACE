@@ -17,7 +17,7 @@ design itself.
 
 Every sandbox has exactly one lease row, `sandbox_lifecycle_leases`. An
 `AFTER INSERT` trigger on `sandboxes` creates it with the sandbox, whichever
-release inserts the row, and the migration backfills the existing ones. Its
+release inserts the row, and a second migration backfills the existing ones. Its
 `epoch` starts at 0, and the first operation opens at 1.
 
 - Opening an operation is one statement: a conditional `UPDATE` of the lease
@@ -128,7 +128,7 @@ rather than reporting a success the reconciler may be undoing.
 | Layer | Path | What it does |
 |---|---|---|
 | Domain (pure) | `crates/l20_domain/golden/lifecycle` | Golden states, each operation as a graph of sub-operations (`graph`), the lease vocabulary and a reference model (`lease`), and the classifier with its repair table (`classify`). No I/O. |
-| Schema | `db/postgres/20261224014306_sandbox_lifecycle_leases.*.sql` | The lease table, the insert trigger and backfill, `sandbox_lifecycle_fence_assert`, and `sandbox_lifecycle_generation_floor`. One migration. |
+| Schema | `db/postgres/20261224014306_sandbox_lifecycle_leases.*.sql` | The lease table, the insert trigger, `sandbox_lifecycle_fence_assert`, and `sandbox_lifecycle_generation_floor`; then `20261224014307_sandbox_lifecycle_leases_backfill.*.sql`, the batched backfill. |
 | Store | `crates/l30_storage/sandbox/store/src/lifecycle_lease.rs` | `acquire`, `close`, `close_at`, `quarantine`, `take_over`, `clear_hold`, the reconciler's `census` and `expired` scans, and the check macros (`lease_allows!`, `closing_write!`). |
 | Hot-path writes | `action_stamp.rs`, `wake.rs`, `suspend.rs`, `restore_lease.rs`, `direct.rs` (the restore lease and the live adoption), `delete.rs`, `k8s_executions/claim.rs` in the same crate, the Kubernetes store's unsent-restore takeover and user restore dispatch confirm, and the Direct substrate's route reservation, receipts and route clear | Each lifecycle write of the gated operations checks the lease in its own statement, or asserts the fence in its transaction. The stamps and the wake completion are closing writes. |
 | API gate | `crates/l40_api/control/plane/src/golden_lifecycle.rs` | The action to operation mapping and `Gate::guard`, which opens the lease and runs the operation inside its fencing token. Always on. |
@@ -254,17 +254,19 @@ which three readers rely on.
 The table is new and every write of it is in this branch, so the rollout is
 expand and contract.
 
-Expand, in one migration that can ship before the code:
+Expand, in two migrations that can ship before the code:
 
 1. Create `sandbox_lifecycle_leases`, the insert trigger, the fence and floor
-   functions.
-2. Backfill one row per existing sandbox (`ON CONFLICT DO NOTHING`). Here
-   it runs in the migration's own transaction, which holds the trigger's
-   `CREATE TRIGGER` lock on `sandboxes` for the whole backfill. That's fine
-   for a prototype's table sizes. A real rollout batches it in a separate
-   step, after the trigger commits (the trigger already covers new
-   sandboxes, so the order is safe), and the code that reads the lease ships
-   only once the backfill is done.
+   functions, in one short transaction.
+2. Backfill one row per existing sandbox, after the trigger commits (it
+   already covers new sandboxes, so the order is safe). This one runs
+   outside a transaction, as one `DO` block that commits every 1000
+   sandboxes, so it holds no lock on `sandboxes` beyond each batch's
+   key-share row locks. It's rerunnable (`ON CONFLICT DO NOTHING`) and
+   fails unless every sandbox ends with a lease, so the code that reads the
+   lease ships only once the backfill is whole. A production table may still
+   want it as a separate job with its own review of row counts and write
+   load, which the repo's migration rules ask for on hot tables.
 
 An older binary against the expanded schema:
 
@@ -406,6 +408,12 @@ floor migrations, now folded into one.
   alone may take five; a timed-out acquisition is closed rather than left
   open; and a wake after a failed join only gets the rest of the caller's
   ready timeout.
+- After the twelfth review: the backfill moved to its own batched
+  migration outside the trigger's transaction; a wake that finds a suspend
+  open answers `503` with `Retry-After`, as a wake that found the suspend
+  finalizing always has; the wake's substrate timeout also leaves out what
+  the gate spent; and the held-operation scenario requires the takeover's
+  newer epoch and a repair outcome.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes

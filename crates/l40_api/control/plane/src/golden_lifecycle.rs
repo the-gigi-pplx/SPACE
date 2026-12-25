@@ -549,6 +549,19 @@ impl Gate {
                         }
                     }
                 }
+                // A wake refused by a suspend answers as a wake that found
+                // the suspend finalizing always has: retry shortly.
+                Ok(Acquired::Busy {
+                    kind: OperationKind::Suspend,
+                    ..
+                }) if is_wake(kind) => {
+                    return Err(
+                        crate::controllers::substrate::SubstrateError::suspend_in_flight(
+                            sandbox_id,
+                        )
+                        .into(),
+                    );
+                }
                 Ok(Acquired::Busy {
                     kind: open, epoch, ..
                 }) => {

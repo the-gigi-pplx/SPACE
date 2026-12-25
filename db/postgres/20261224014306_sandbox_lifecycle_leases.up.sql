@@ -20,9 +20,9 @@ SET LOCAL statement_timeout = '5s';
 -- makes matches no row.
 --
 -- Every sandbox has exactly one row: the trigger below inserts it with the
--- sandbox, and this migration backfills the existing ones. So an acquire is
--- always an UPDATE, and a refusal takes no lock. The only index is the
--- primary key, which no verb changes, so every update can be HOT; the
+-- sandbox, and the next migration backfills the existing ones. So an
+-- acquire is always an UPDATE, and a refusal takes no lock. The only index
+-- is the primary key, which no verb changes, so every update can be HOT; the
 -- reconciler's scan for expired operations reads the table instead.
 CREATE TABLE sandbox_lifecycle_leases (
     sandbox_id UUID NOT NULL,
@@ -90,10 +90,9 @@ CREATE TRIGGER sandboxes_lifecycle_lease_insert
     FOR EACH ROW
     EXECUTE FUNCTION public.sandbox_lifecycle_lease_insert();
 
--- A real rollout batches this backfill; the prototype's databases are small.
-INSERT INTO sandbox_lifecycle_leases (sandbox_id)
-SELECT id FROM sandboxes
-    ON CONFLICT (sandbox_id) DO NOTHING;
+-- The existing sandboxes get theirs from the next migration, in batches
+-- outside this transaction, so the trigger's lock on sandboxes is only held
+-- for this file's DDL.
 
 -- The fence for a write that has no row count to report a refusal through
 -- (a transaction that already read and checked its rows): it raises SQLSTATE

@@ -1264,6 +1264,33 @@ impl super::lifecycle_controller::LifecycleController {
         activation: Option<SandboxActivationRequest>,
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
+        let options = (activation, activating_client);
+        self.action_after(
+            db,
+            id,
+            sandbox,
+            metric_identity,
+            action,
+            options,
+            Duration::ZERO,
+        )
+        .await
+    }
+
+    /// [`Self::action`] for a caller that already spent `spent` of its
+    /// blocking budget (a wake that waited on the lifecycle gate), which a
+    /// wake's substrate timeout leaves out.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn action_after(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        sandbox: Option<&Sandbox>,
+        metric_identity: SandboxApiMetricIdentity,
+        action: SandboxAction,
+        (activation, activating_client): (Option<SandboxActivationRequest>, ActivationClient),
+        spent: Duration,
+    ) -> Result<serde_json::Value, ControllerError> {
         let Some(sandbox) = sandbox else {
             admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
             return self
@@ -1271,10 +1298,12 @@ impl super::lifecycle_controller::LifecycleController {
                 .await;
         };
         let options = (activation, activating_client);
-        let action = self.tracked_action(db, sandbox, metric_identity, action, options, None);
+        let action =
+            self.tracked_action(db, sandbox, metric_identity, action, options, None, spent);
         Box::pin(action).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn tracked_action(
         &self,
         db: &Db,
@@ -1283,6 +1312,7 @@ impl super::lifecycle_controller::LifecycleController {
         action: SandboxAction,
         (activation, activating_client): (Option<SandboxActivationRequest>, ActivationClient),
         connect_start: Option<std::time::Instant>,
+        spent: Duration,
     ) -> Result<serde_json::Value, ControllerError> {
         let id = sandbox.id;
         admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
@@ -1508,9 +1538,12 @@ impl super::lifecycle_controller::LifecycleController {
                     // below lives in this request future and dies with it.
                     // Charge the fence and admission to the same request, keeping
                     // the response margin for the access idle deadline update.
-                    let remaining = DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(
-                        connect_start.map_or(std::time::Duration::ZERO, |start| start.elapsed()),
-                    );
+                    let remaining = DEFAULT_BLOCKING_WAIT_TIMEOUT
+                        .saturating_sub(
+                            connect_start
+                                .map_or(std::time::Duration::ZERO, |start| start.elapsed()),
+                        )
+                        .saturating_sub(spent);
                     if remaining.is_zero() {
                         return Err(ControllerError::service_unavailable(
                             "connect deadline elapsed",
