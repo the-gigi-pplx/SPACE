@@ -410,6 +410,16 @@ impl Gate {
             let acquired = match peeked {
                 Ok(lease::Peeked::Free) => {
                     let Some(operation) = operation.take() else {
+                        // A joinable wake that already ran and was refused
+                        // by an operation that has closed since: its success
+                        // answers it, as a join would have.
+                        if is_wake(kind)
+                            && joined.is_some()
+                            && answered_by_winner(db, sandbox_id, join_until).await
+                            && let Some(answer) = joined.take()
+                        {
+                            return Ok(answer());
+                        }
                         return Err(again(&format!(
                             "sandbox {sandbox_id}: lease contended, retry"
                         )));
@@ -537,6 +547,22 @@ impl Gate {
                 {
                     contended += 1;
                     continue;
+                }
+                // A joinable wake that already ran lost its first write's
+                // open to a racing opener: that opener answers it, as a
+                // join would have, once it has started the sandbox.
+                Ok(Acquired::Contended)
+                    if is_wake(kind)
+                        && operation.is_none()
+                        && joined.is_some()
+                        && tokio::time::Instant::now() < join_until =>
+                {
+                    if answered_by_winner(db, sandbox_id, join_until).await
+                        && let Some(answer) = joined.take()
+                    {
+                        return Ok(answer());
+                    }
+                    format!("sandbox {sandbox_id}: lease contended, retry")
                 }
                 Ok(Acquired::Contended) => format!("sandbox {sandbox_id}: lease contended, retry"),
                 Err(error) => {
@@ -759,6 +785,27 @@ pub(crate) static JOINING: std::sync::Mutex<Vec<SandboxId>> = std::sync::Mutex::
 /// joiners cost about eighty one-row reads a second while it runs. The last
 /// sleep is cut to the time left, less a reserve for one more read, and every
 /// read is bounded by `until`.
+/// Whether the operation that holds or last held the lease (one that won
+/// the open over a wake that already ran) started the sandbox: [`join`] at
+/// the lease's current epoch. The read comes after the refusal, so it sees
+/// at least the winner's epoch.
+async fn answered_by_winner(db: &Db, sandbox_id: SandboxId, until: tokio::time::Instant) -> bool {
+    let Ok(Some(view)) = lease::read(db, sandbox_id).await else {
+        return false;
+    };
+    let started = matches!(
+        join(db, sandbox_id, view.epoch, until).await,
+        Ok(Joined::Started)
+    );
+    if started {
+        tracing::info!(
+            %sandbox_id, epoch = view.epoch.get(),
+            "golden lifecycle: a refused wake answered by the operation that won the open"
+        );
+    }
+    started
+}
+
 async fn join(
     db: &Db,
     sandbox_id: SandboxId,

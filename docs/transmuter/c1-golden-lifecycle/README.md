@@ -762,7 +762,13 @@ just changed, which are inside the lag bound (`converging`).
   operation that closes in between turns a refusal into a 200 (main's
   answer for every refused stamp); one that opens in between turns a
   lifecycle refusal into a 409.
-
+- A joinable wake (a restore or a resident wake) whose own first write
+  loses the open to a racing opener can't rerun: its operation has
+  already been consumed. Before it answers 409 it joins the winner's epoch
+  the way a waiting caller would, and answers with the winner's success
+  when that open finishes started inside the caller's join budget. Only a
+  winner that fails or outlasts the budget leaves the 409, which a retry
+  clears.
 - The worker floor is an admission check with an in-memory floor, not a
   fence at the node's mutation point. A floor lives 15 minutes past its
   sandbox's last fenced call, and a sandbox-manager restart forgets it; the
