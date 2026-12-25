@@ -206,9 +206,12 @@ pub async fn acquire_joinable(
     deadline: Duration,
     join: Option<&str>,
 ) -> Result<Acquired, LeaseError> {
+    // The open only counts `prior`'s lifecycle as its origin while the
+    // epoch and last close it read still stand: the row lock may come after
+    // another operation opened, moved the row and closed.
     let row: Option<AcquireRow> = sqlx::query_as(sql!(
         "WITH prior AS (
-             SELECT l.epoch, l.op_kind, l.op_join, l.hold_reason, s.lifecycle
+             SELECT l.epoch, l.op_kind, l.op_join, l.hold_reason, l.last_outcome_at, s.lifecycle
                FROM sandbox_lifecycle_leases l
                JOIN sandboxes s ON s.id = l.sandbox_id
               WHERE l.sandbox_id = $1
@@ -240,6 +243,8 @@ pub async fn acquire_joinable(
               WHERE l.sandbox_id = $1
                 AND l.op_kind IS NULL
                 AND l.hold_reason IS NULL
+                AND l.epoch = prior.epoch
+                AND l.last_outcome_at IS NOT DISTINCT FROM prior.last_outcome_at
                 AND prior.lifecycle = ANY($5)
              RETURNING l.epoch, l.epoch = prior.epoch AS reused
          )
@@ -291,7 +296,8 @@ pub async fn acquire_joinable(
     if row.prior_lifecycle.parse::<SandboxLifecycle>().is_err() {
         return Err(unreadable(sandbox_id, "lifecycle", &row.prior_lifecycle));
     }
-    // Free on this statement's snapshot, but a racing opener won the row.
+    // Free on this statement's snapshot, but a racing opener won the row,
+    // or an operation opened and closed before the row lock.
     Ok(Acquired::Contended)
 }
 
@@ -565,7 +571,8 @@ struct FactsRow {
     lifecycle: String,
     lifecycle_changed_at: OffsetDateTime,
     observed_status: Option<String>,
-    /// The report came from a node other than the current placement.
+    /// The report came from a node other than the current placement, or
+    /// the sandbox has no placement any more.
     observed_stale: bool,
     observed_node_id: Option<uuid::Uuid>,
     active_node_id: Option<uuid::Uuid>,
@@ -667,7 +674,7 @@ async fn scan(executor: impl Executor<'_> + Copy, rows: Vec<FactsRow>) -> Result
 pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
-                COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
+                (o.sandbox_id IS NOT NULL AND o.node_id IS DISTINCT FROM s.active_node_id) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
@@ -690,7 +697,7 @@ pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Sc
 pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
-                COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
+                (o.sandbox_id IS NOT NULL AND o.node_id IS DISTINCT FROM s.active_node_id) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
@@ -767,7 +774,7 @@ pub async fn facts_witnessed(
 ) -> Result<Option<(Facts, Witness)>, LeaseError> {
     let row: Option<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
-                COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
+                (o.sandbox_id IS NOT NULL AND o.node_id IS DISTINCT FROM s.active_node_id) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason

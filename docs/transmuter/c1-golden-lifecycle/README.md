@@ -208,10 +208,12 @@ compares them with the operation's graph:
 
 A node report only counts as evidence when it comes from the sandbox's
 current placement (`active_node_id`). A report the previous node left after
-a cross-node move is stale: it never agrees with a state, and an expired
+a cross-node move, or any report once the row has no placement, is stale: it never agrees with a state, and an expired
 operation whose only report is stale waits up to the lag bound for the
 current placement to report (`awaiting_report` in the tick), then
-quarantines if it still hasn't. A report without a status (a degraded
+quarantines if it still hasn't. That's conservative for an unplaced row: an
+expired operation on one whose last node still reports it holds for an
+operator instead of converging. A report without a status (a degraded
 publication) is unknown, not absent, so it never agrees with a suspended,
 stopped or created row.
 
@@ -384,6 +386,13 @@ floor migrations, now folded into one.
   `a_report_without_a_status_isnt_an_absence` (the store), and
   `an_overlapping_refused_caller_never_lowers_an_authorized_floor` (the
   worker floor).
+- New after the ninth review: `a_superseded_owner_cant_reclaim_the_active_execution`
+  (Kubernetes; the execution claim checks the fence before it reuses the
+  active execution or mints one). An acquisition now opens only while the
+  epoch and last close it read still stand, so an operation that opened and
+  closed before the row lock can't lend it a stale origin; and a caller
+  with a deadline (a wake, a start or a restore with a ready timeout) is
+  bounded by it from the first acquisition through the operation.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes

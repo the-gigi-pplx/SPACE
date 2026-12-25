@@ -731,6 +731,34 @@ impl K8sStore {
         owed_backup_enqueued: Option<Uuid>,
     ) -> Result<SandboxExecutionClaim, SubstrateError> {
         let sandbox_uuid = sandbox_id;
+        // A takeover moves the lifecycle epoch without rotating the restore
+        // token, so inside an operation the claim needs the lease still at
+        // its epoch before either branch below changes execution ownership:
+        // reusing the active execution reassigns its activation attempt as
+        // surely as minting one does. The lease row stays locked until the
+        // commit.
+        if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
+            match pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut *tx, sandbox_id)
+                .await
+            {
+                Ok(()) => {}
+                Err(error)
+                    if pplx_space_sandbox_store::lifecycle_lease::is_fence_refusal(&error) =>
+                {
+                    tracing::info!(%sandbox_id, "execution claim refused by the lifecycle lease");
+                    return Err(SubstrateError::Conflict {
+                        message: format!(
+                            "sandbox {sandbox_id}: the lifecycle lease refuses the execution \
+                             claim: {error}"
+                        ),
+                    });
+                }
+                Err(error) => {
+                    return Err(error)
+                        .db_context("failed to check the lifecycle lease for an execution claim");
+                }
+            }
+        }
         let mut claim = match self.active_execution_row(&mut *tx, sandbox_uuid).await? {
             Some(row) => SandboxExecutionClaim {
                 row,

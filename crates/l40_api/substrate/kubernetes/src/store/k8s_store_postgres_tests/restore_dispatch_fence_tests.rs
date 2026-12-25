@@ -1036,3 +1036,60 @@ pub(super) async fn a_superseded_owner_doesnt_dispatch_its_wake(
     assert_eq!(dispatched, RestoreDispatch::Owned);
     Ok(())
 }
+
+/// Reusing the active execution reassigns its activation attempt, which is
+/// execution ownership as surely as minting one: a superseded owner's claim
+/// is refused before either branch, with the token it still holds.
+pub(super) async fn a_superseded_owner_cant_reclaim_the_active_execution(
+    fixture: &PostgresStore,
+) -> TestResult {
+    use pplx_space_sandbox_store::lifecycle_lease;
+    use pplx_space_sandbox_store::test_support::lifecycle_operation::open_restore;
+
+    // Arrange.
+    let store = fenced(fixture);
+    let pool = &fixture.pool;
+    let sandbox_id = SandboxId::new();
+    owner_claims_restore_and_execution(&store, pool, sandbox_id).await?;
+    let generation = active_generation(pool, sandbox_id).await?;
+    let stale = open_restore(pool, sandbox_id, std::time::Duration::ZERO)
+        .await?
+        .ok_or("the restore didn't open")?;
+    lifecycle_lease::take_over(
+        pool,
+        sandbox_id,
+        stale,
+        "test-reconciler",
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    .ok_or("the takeover didn't land")?;
+    let attempt: SandboxActivationAttemptId = "ffffffff-0000-7000-8000-0000000000c1".parse()?;
+
+    // Act.
+    let refused = lifecycle_lease::fenced(
+        sandbox_id,
+        stale,
+        store.begin_activation_execution_row(
+            sandbox_id,
+            attempt,
+            SandboxTransitionTargetState::Started,
+        ),
+    )
+    .await;
+
+    // Assert.
+    assert!(
+        matches!(
+            &refused,
+            Err(SubstrateError::Conflict { message }) if message.contains("lifecycle lease")
+        ),
+        "the superseded owner reclaimed the execution: {refused:?}"
+    );
+    assert_eq!(
+        active_generation(pool, sandbox_id).await?,
+        generation,
+        "the refused claim left the execution"
+    );
+    Ok(())
+}
