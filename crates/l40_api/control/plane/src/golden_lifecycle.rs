@@ -460,7 +460,11 @@ impl Gate {
                     );
                     let (result, closed) =
                         lease::fenced_closing(sandbox_id, epoch, operation(left())).await;
-                    if closed && result.is_ok() {
+                    // A closing write closed the lease, or the operation
+                    // left it open for the reconciler (its node work landed
+                    // but its result write didn't): either way the gate
+                    // closes nothing.
+                    if closed {
                         return result;
                     }
                     let outcome = if result.is_ok() {

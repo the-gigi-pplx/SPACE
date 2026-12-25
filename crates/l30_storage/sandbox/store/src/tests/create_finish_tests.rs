@@ -500,3 +500,47 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
     assert_claim_rejected(cid, cf, taken, Superseded).await?;
     Ok(())
 }
+
+/// A restoring create's finalize that waits on a takeover of its operation
+/// reads the epoch the takeover left, not its snapshot from before the wait,
+/// and doesn't publish over the repair.
+#[tokio::test(flavor = "current_thread")]
+async fn a_restoring_finalize_that_waits_on_a_takeover_refuses() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let node = NodeId::new();
+    let (id, sandbox_id) = seed_sbx(pool, "restoring").await?;
+    let epoch = set_restore_lease(pool, id, Some(node)).await?;
+
+    let mut takeover = pool.begin().await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1, op_owner = 'reconciler'
+          WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .execute(&mut *takeover)
+    .await?;
+    let commit = async {
+        // Long enough for the finalize to queue on the lease row.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        takeover.commit().await
+    };
+    let (finalized, committed) = tokio::join!(
+        create::finalize_created(
+            pool,
+            sandbox_id,
+            "started",
+            "on_node",
+            Some(node),
+            true,
+            Some(epoch)
+        ),
+        commit
+    );
+    committed?;
+    assert!(!finalized?, "the taken-over create doesn't publish");
+    assert_eq!(read_placement(pool, id).await?.2, "restoring");
+    Ok(())
+}

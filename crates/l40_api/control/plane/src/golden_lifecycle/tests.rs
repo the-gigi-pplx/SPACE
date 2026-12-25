@@ -644,6 +644,34 @@ async fn an_operation_taken_over_before_it_completes_is_a_conflict() -> TestResu
     Ok(())
 }
 
+/// An operation whose result write failed leaves the lease open for the
+/// reconciler, even though it fails: the gate's close, which would succeed
+/// once the database answers again, doesn't run.
+#[tokio::test]
+async fn an_operation_left_for_the_reconciler_stays_open_when_it_fails() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    gate.guard(&db, id, Some(OperationKind::Stop), async {
+        lease::leave_open_for_reconciler();
+        Err::<(), _>(ControllerError::internal("the result write failed"))
+    })
+    .await
+    .expect_err("the call reports the failed result write");
+    let (epoch, outcome, _) = lease_row(&test_db.pool, id).await?;
+    assert_eq!((epoch, outcome), (1, None), "nothing closed the operation");
+    assert!(
+        lease::read(&db, id)
+            .await?
+            .is_some_and(|lease| lease.open.is_some()),
+        "the reconciler finds it open at its deadline"
+    );
+    Ok(())
+}
+
 /// A joiner never runs past a newer operation: if the joined wake lands and
 /// another operation opens before the joiner looks again, the joiner goes
 /// back to the lease, which refuses it.

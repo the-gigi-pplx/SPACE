@@ -1528,7 +1528,10 @@ macro_rules! lease_allows {
 /// epoch the owner's restore claim ran under. It replaces the restore lease
 /// token: every opened operation, takeover and background write bumps the
 /// epoch, so a claim another operation or writer moved past matches nothing.
-/// A plain read of the lease row; the caller's own row lock orders it.
+/// It locks the lease row `FOR SHARE`: a takeover waiting to bump the epoch
+/// waits for the owner's write to commit, and an owner's write that waits on
+/// a takeover reads the epoch it left, so the two serialize instead of the
+/// owner writing on a snapshot from before the takeover.
 #[macro_export]
 macro_rules! epoch_owns {
     ($id:literal, $epoch:literal) => {
@@ -1537,7 +1540,7 @@ macro_rules! epoch_owns {
             $id,
             " AND ro.epoch = ",
             $epoch,
-            ")"
+            " FOR SHARE)"
         )
     };
 }

@@ -374,8 +374,9 @@ Adapted:
 
 ## Review items still open
 
-One review pass ran on the replacement (the earlier rounds were on the
-additive prototype). It raised six items; two were fixed, four stay open.
+Two review passes ran on the replacement (the earlier rounds were on the
+additive prototype). Between them they raised eight distinct items; four
+were fixed, four stay open.
 
 Fixed:
 
@@ -387,8 +388,15 @@ Fixed:
 - A failed result write (after node work succeeded) was logged and dropped,
   so the gate closed the operation `Completed` with the row never moved.
   It's now retried once; if it still fails, the call returns an error and
-  the gate leaves the operation open, so the reconciler takes it over at
-  its deadline and repairs it from the facts.
+  the operation is left open for the reconciler.
+- The gate then closed that operation `Failed` anyway, because it only
+  honored a closing write's marker on success. It now closes nothing when
+  the marker is set, whatever the result, and a test covers it.
+- A restoring create's finalize checked its epoch with a plain read of the
+  lease row, so one that waited on a takeover could publish `started` from
+  its snapshot. The owner check (`epoch_owns!`) now locks the lease row
+  `FOR SHARE`, so a takeover and an owner's write serialize, and a test
+  holds a takeover open while a finalize queues behind it.
 
 Open:
 
@@ -397,15 +405,20 @@ Open:
   it breaks restore claims. The rollout order in the migration story is
   the answer; this branch doesn't enforce it.
 - There's no bridge for legacy ownership while old and new replicas run
-  together: an old replica's restore token and an open new-style operation
-  don't see each other, and only the reconciler's quarantine stands between
-  them. A real rollout needs a compatibility window that honors both.
-- The reconciler has no default-off switch. That's deliberate (the
-  maintainer asked for no flag), and it's listed under limitations.
-- The reconciler runs in every API replica rather than in the cluster
-  controller. Listed under limitations.
+  together: the backfill opens no operation for a sandbox an old replica
+  holds by restore token or memory-drop seal, and an old replica doesn't
+  check the lease. A real rollout needs a compatibility phase that honors
+  both, with mixed-version tests.
+- A control verb's fallback wake (a dormant sandbox's runtime client) runs
+  its restore claim outside the gate. The claim refuses while an operation
+  is open, but it doesn't open one, so a wake can acquire the lease while
+  that restore runs. Listed under remaining legacy with the other implicit
+  wakes.
+- The reconciler has no default-off switch and runs in every API replica
+  rather than in the cluster controller. Both are deliberate here and
+  listed under limitations.
 
-One gap the review didn't raise: when a substrate refuses a restore
+One gap the reviews didn't raise: when a substrate refuses a restore
 because a detached memory drop is still running, the gate closes the
 restore `Failed`. The drop loses its epoch, and the next wake redrives the
 sandbox from the facts. No state is lost, but the drop's work is wasted
@@ -413,11 +426,47 @@ and the caller sees a failure it could have waited out.
 
 ## Results
 
-RESULTS_PLACEHOLDER
+Line counts against `a229e69e8f` (added, deleted, net):
+
+| Kind | Files | Added | Deleted | Net |
+|---|---:|---:|---:|---:|
+| Production | 99 | 6938 | 3395 | +3543 |
+| Tests | 147 | 6924 | 4880 | +2044 |
+| Test harness | 5 | 332 | 0 | +332 |
+| Migrations | 6 | 298 | 0 | +298 |
+| Build files | 22 | 201 | 14 | +187 |
+| Docs | 4 | 453 | 1 | +452 |
+| Total | 283 | 15146 | 8290 | +6856 |
+
+Production grows by about 3500 lines net: the lease module, the gate and
+the reconciler, against about 3400 lines of guards deleted. The new
+crate (`golden-lifecycle`: states, classifier, graph) is in those numbers.
+
+Gates at the final head, on a Linux/KVM Kind bench:
+
+- `cargo nextest` across the 18 packages the change touches: 8619 passed,
+  3 skipped, 0 failed.
+- Clippy with `-D warnings`: clean. The architecture check: clean.
+  `cargo fmt --check`: clean apart from one file this branch doesn't touch.
+- Migration version checks and squawk (PostgreSQL 17) on the three up
+  migrations: no issues.
+- Latency against main: pending (the benchmark runs on this head).
+- Kind end-to-end and incident replays: pending (they run on this head next).
 
 ## Simplification scorecard
 
-SCORECARD_PLACEHOLDER
+| Measure | Main at `a229e69e8f` | This branch |
+|---|---:|---:|
+| Concepts that decide whether a lifecycle write may land | 9 | 4 |
+| Lifecycle serialization mechanisms | 6 (allowlists, stamp prelocks, restore token and expiry, request-time takeover, dispatch fence, quiet window) | 1 (the lease) |
+| Lifecycle allowlist tables | 3 | 0 |
+| Lifecycle tables and columns | 4 columns, 2 constraints on `sandboxes` and `sandbox_k8s_executions` | 1 table (13 columns) |
+| Production files deleted | | 5 |
+| Functions deleted (production, tests) | | 41, 59 |
+| Stop, start round trips | 4, 4 | 2, 2 |
+| Restore and wake outer completion round trips | 4 | 1 |
+| Pause, resident resume round trips | 1 | 2 |
+| Flags or modes | | 0 |
 
 ## Limitations
 
