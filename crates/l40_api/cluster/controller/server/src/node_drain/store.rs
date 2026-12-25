@@ -1185,7 +1185,7 @@ struct TestStoppedPath {
     /// The post-action stamp another writer commits over the sandbox between
     /// the teardown's pod delete and its node release. `None` models no such
     /// writer.
-    before_release: Option<sandbox_store::action_stamp::ActionStamp>,
+    before_release: Option<sandbox_store::lifecycle_lease::Settle>,
     /// The pod an unfinished stay-stopped runtime upgrade left, if any.
     upgrade_pod: std::sync::Mutex<TestUpgradePod>,
     /// The publishes and upgrade-pod steps, in the order they ran.
@@ -1819,7 +1819,7 @@ impl SubstrateSink {
     fn with_stopped_path_before_release(
         pool: PgPool,
         artifact: EnqueuedArtifactBackup,
-        before_release: sandbox_store::action_stamp::ActionStamp,
+        before_release: sandbox_store::lifecycle_lease::Settle,
     ) -> Self {
         let mut sink = Self::with_stopped_path(pool, artifact);
         sink.substrate = SubstrateSinkBackend::StoppedPath(Arc::new(TestStoppedPath {
@@ -2607,11 +2607,9 @@ impl SubstrateSink {
                 .expect("stopped-path teardown recorder poisoned")
                 .push(sandbox_id);
             if let Some(stamp) = fake.before_release {
-                let applied = sandbox_store::action_stamp::stamp_action_lifecycle(
-                    &self.pool, sandbox_id, stamp,
-                )
-                .await
-                .expect("the concurrent writer's stamp must run");
+                let applied = sandbox_store::lifecycle_lease::settle(&self.pool, sandbox_id, stamp)
+                    .await
+                    .expect("the concurrent writer's stamp must run");
                 if !applied {
                     panic!("the concurrent writer's stamp must apply");
                 }
@@ -4365,7 +4363,7 @@ impl NodeDrainSink for SubstrateSink {
         // 3. Commit the suspend in the lifecycle column. `suspend_execution`
         //    on the K8s substrate touches `sandbox_k8s_executions` +
         //    placement but NOT `sandboxes.lifecycle`; the HTTP path does
-        //    that via `maybe_update_sandbox_lifecycle`. Guarded so we
+        //    that via `settle_best_effort`. Guarded so we
         //    don't stomp a concurrent change that somehow slipped past
         //    the `'suspending'` claim.
         if let Err(err) = drain::commit_evacuation_suspend(&self.pool, sandbox_id).await {

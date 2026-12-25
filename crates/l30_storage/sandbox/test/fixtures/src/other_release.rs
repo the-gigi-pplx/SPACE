@@ -33,7 +33,7 @@ pub enum LegacyLifecycle {
     /// writer stores it today.
     Checkpointing,
     /// `stopping`: no control-plane writer sets it today, so only a row an
-    /// older writer left holds it (`action_stamp`'s module docs). A node's
+    /// older writer left holds it (`lifecycle_lease`'s module docs). A node's
     /// stopped report converges it (`ingest::converge_published_stopped`),
     /// and the transient-lifecycle sweeper's `stopping_age`, already in the
     /// initial public release, ages it out.

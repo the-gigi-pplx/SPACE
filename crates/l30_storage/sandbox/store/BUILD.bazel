@@ -3,7 +3,6 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 space_rust_library(
     name = "lib",
     srcs = [
-        "src/action_stamp.rs",
         "src/active_quarantines.rs",
         "src/admin_occupancy.rs",
         "src/artifact_marker.rs",
@@ -193,8 +192,6 @@ space_rust_test(
     name = "unit_test",
     timeout = "moderate",
     srcs = [
-        "src/action_stamp.rs",
-        "src/action_stamp/tests.rs",
         "src/active_quarantines.rs",
         "src/admin_occupancy.rs",
         "src/admin_occupancy/pinned_local_only_plan_tests.rs",

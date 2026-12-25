@@ -645,7 +645,7 @@ pub async fn lifecycle_changed_a_minute_ago(
 /// Move `sandbox_id`'s last lifecycle change to three weeks ago. Fails with
 /// `DbErrorKind::NotFound` when the row doesn't exist.
 ///
-/// Stands in for a user's stop (`action_stamp::stamp_action_lifecycle` with
+/// Stands in for a user's stop (`lifecycle_lease::settle` with
 /// `Stop`) three weeks old, which a stopped evacuation's claim and teardown
 /// leave in place since they change no lifecycle: the lifecycle trigger
 /// stamped the stop with `NOW()`, so only waiting ages it.
@@ -1707,7 +1707,7 @@ pub async fn restore_lease_lapsed_on_node(
 ///
 /// Stands in for a claim (`k8s_executions::claim::insert_creating_claim`)
 /// made a moment before or after the lifecycle's writer, such as a stop
-/// (`action_stamp::stamp_action_lifecycle` with `Stop`): the claim's
+/// (`lifecycle_lease::settle` with `Stop`): the claim's
 /// `created_at` and the lifecycle trigger's stamp are each `NOW()` when
 /// written, so only time between them orders the two.
 pub async fn executions_created_around_lifecycle_change(
@@ -1760,7 +1760,7 @@ pub async fn executions_claimed_and_idle_ten_minutes(
 /// `INTERVAL` literal. Fails with `DbErrorKind::NotFound` when the row
 /// doesn't exist.
 ///
-/// Stands in for a stop (`action_stamp::stamp_action_lifecycle` with `Stop`)
+/// Stands in for a stop (`lifecycle_lease::settle` with `Stop`)
 /// a minute old, before a start's execution claim that a reader orders
 /// against it: the lifecycle trigger stamps the stop with `NOW()`, so only
 /// waiting puts it behind the claim.

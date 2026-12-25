@@ -28,8 +28,8 @@ use pplx_space_node_status_store::{
 };
 use pplx_space_sandbox_residency::CENSUS_PLACEMENT_SETTLE;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
-use pplx_space_sandbox_store::action_stamp::ActionStamp;
 use pplx_space_sandbox_store::create;
+use pplx_space_sandbox_store::lifecycle_lease::Settle;
 use pplx_space_sandbox_teardown::observed_states;
 use pplx_space_sandbox_test_fixtures::{aged, matrix};
 use serde_json::Value;
@@ -214,7 +214,7 @@ async fn insert_sandbox(pool: &PgPool, node_id: NodeId, lifecycle: &str) -> Test
     seed::finish_create_on(pool, sandbox_id, Some(node_id)).await?;
     match lifecycle {
         "started" => {}
-        "stopped" => seed::stamp(pool, sandbox_id, ActionStamp::Stop).await?,
+        "stopped" => seed::stamp(pool, sandbox_id, Settle::Stopped).await?,
         "quarantined" => seed::quarantine(pool, node_id, sandbox_id, "started").await?,
         "deleting" => {
             let mut tx = pool.begin().await?;

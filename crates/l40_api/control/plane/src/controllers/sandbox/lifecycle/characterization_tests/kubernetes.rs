@@ -607,7 +607,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
     Ok(())
 }
 
-/// Where `completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight`
+/// Where `a_completed_action_never_brings_back_a_terminal_lifecycle`
 /// lands the lifecycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Landing {
@@ -623,10 +623,10 @@ enum Landing {
 
 /// Resume, pause, stop and kill keep a terminal lifecycle that landed before
 /// the action ran and report success, as on direct: they re-read nothing
-/// that refuses it, so they reach the controller's guarded post-result
-/// write. Start and suspend re-read the row before calling the node, so a
-/// terminal lifecycle that landed before them is refused up front and the
-/// guarded write is never reached. Start refuses with a 409
+/// that refuses it, so they reach the controller's settle, which never
+/// writes over a terminal row. Start and suspend re-read the row before
+/// calling the node, so a terminal lifecycle that landed before them is
+/// refused up front and settle is never reached. Start refuses with a 409
 /// (`start_execution` accepts only recoverable live lifecycles). Suspend's
 /// ownership claim, a CAS from `started` or `paused` to `suspending`
 /// (`claim_suspend_execution`), fails with a 503.
@@ -635,26 +635,24 @@ enum Landing {
 /// call. Start's lands from the route-publication hook, after the node
 /// acknowledged its Wake (a [`RouteIdentity::Legacy`] execution). Suspend's
 /// lands with its own `suspended` finalization, its last write before the
-/// controller's. Each action then reports success, as on direct, and the
-/// controller's guarded write keeps the terminal lifecycle. Between suspend's
-/// claim and its finalization, the substrate's own writes accept only a
-/// `suspending` row; this test does not land a lifecycle there.
+/// controller's. Each action then reports success, as on direct, and settle
+/// keeps the terminal lifecycle.
 ///
 /// Start's post-Wake landing also lands a delete, stop or suspend's lifecycle
-/// (`deleting`, `stopping`, `suspending`, `suspended`), the race the stamp's
-/// guard closes on this substrate: the start reports success and its stamp
-/// keeps each one. A Kubernetes start claims `restoring` before it restores a
-/// `suspended` row, so unlike on direct its stamp keeps a landed `suspended`.
-/// Resume and pause also land a completed stop's `stopped` before they run:
-/// their runtime client reads the row and still dials the live pod, the
-/// action reports success, and its stamp keeps `stopped`, as on direct.
-/// Pause also lands a `restoring` before it runs: its non-recovering runtime
-/// client refuses a `restoring` row without dialing or joining the restore,
-/// so the pause fails with a 503 and the row stays the restore owner's.
+/// (`deleting`, `stopping`, `suspending`, `suspended`). Settle keeps
+/// `deleting` and writes `started` over the live ones: these tests run the
+/// action outside an operation, where nothing owns the row, and inside one
+/// no other writer can land. Resume and pause also land a completed stop's
+/// `stopped` before they run: their runtime client reads the row and still
+/// dials the live pod, the action reports success, and settle writes its own
+/// result over it. Pause also lands a `restoring` before it runs: its
+/// non-recovering runtime client refuses a `restoring` row without dialing
+/// or joining the restore, so the pause fails with a 503 and the row stays
+/// `restoring`.
 ///
-/// The row keeps the landed lifecycle in every case. Its placement is kept
-/// too, except after start's Wake: the substrate itself records the pod's
-/// node placement (`persist_pod_node_placement`), so that row ends `on_node`.
+/// A kept row keeps its placement too, except after start's Wake: the
+/// substrate itself records the pod's node placement
+/// (`persist_pod_node_placement`), so that row ends `on_node`.
 #[rstest::rstest]
 #[case::start_before_action(
     SandboxAction::Start,
@@ -713,7 +711,7 @@ enum Landing {
     Landing::WithSuspendFinalization
 )]
 #[tokio::test(flavor = "current_thread")]
-async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
+async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
     #[case] action: SandboxAction,
     #[case] prior: &str,
     #[case] resident: &str,
@@ -739,19 +737,16 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
     } else {
         RouteIdentity::Published
     };
-    // Every case lands the lifecycles both guard families treat as
-    // terminal. The `BeforeAction` cases of start, stop, kill and suspend
-    // land nothing else: there the action's own checks run against what
-    // landed, and the direct tests cover the stamp's guard over the
-    // cross-intent lifecycles a Direct row can hold; `suspending`, which no
-    // Direct writer leaves, lands below only after start's Wake ack, and the
-    // sandbox store's `each_stamp_writes_its_own_states_and_refuses_another_intents`
-    // covers every stamp's refusal of it. Resume and pause also land `stopped`, which
-    // their runtime client re-reads on this substrate before the node call
-    // and their stamp keeps. The `AfterWakeAck` case, whose write lands
-    // after the node acknowledged the start's Wake and before its stamp,
-    // also lands a delete, stop or suspend's lifecycle, which the stamp
-    // keeps on this substrate too.
+    // Every case lands the terminal lifecycles, which settle never writes
+    // over. The `BeforeAction` cases of start, stop, kill and suspend land
+    // nothing else: there the action's own checks run against what landed,
+    // and the direct tests cover settle over a Direct row's live lifecycles.
+    // Resume and pause also land `stopped`, which their runtime client
+    // re-reads on this substrate before the node call, and pause `restoring`,
+    // which it refuses to dial. The `AfterWakeAck` case, whose write lands
+    // after the node acknowledged the start's Wake and before its settle,
+    // also lands a delete, stop or suspend's lifecycle. Settle keeps the
+    // terminal one (`deleting`) and writes over the live ones.
     let cross_intent: &[&'static str] = match (landing, action) {
         (Landing::AfterWakeAck, _) => &["deleting", "stopping", "suspending", "suspended"],
         (Landing::BeforeAction, SandboxAction::Resume) => &["stopped"],
@@ -842,8 +837,17 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
             }
             _ => assert_eq!(result?, ok_body, "{case}"),
         }
+        // Settle writes over a live lifecycle and never over a terminal one.
+        let live = matches!(
+            landed,
+            Some("stopping" | "stopped" | "suspending" | "suspended" | "restoring")
+        );
+        let refused_up_front = landing == Landing::BeforeAction
+            && (matches!(action, SandboxAction::Start | SandboxAction::Suspend)
+                || (action, landed) == (SandboxAction::Pause, Some("restoring")));
         let expected = match (landed, landing) {
             (None, _) => Row::new(completed, completed_placement),
+            (Some(_), _) if live && !refused_up_front => Row::new(completed, completed_placement),
             (Some(lifecycle), Landing::AfterWakeAck) => Row::new(lifecycle, "on_node"),
             (Some(lifecycle), _) => Row::new(lifecycle, "unplaced"),
         };
@@ -857,7 +861,7 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
 /// route-receipt trigger: the native start operation writes `started` over
 /// it and succeeds without a retry. A Kubernetes start of a `created` row
 /// publishes the route once the node acknowledged its Wake, then the shared
-/// `maybe_mark_started_after_start` runs with only its in-flight guard,
+/// `settle_best_effort` with `Settle::StartedOnNode` runs with only its in-flight guard,
 /// which admits `stopped`, so the activation-receipt path the direct test's
 /// doc mentions is not what writes `started` here.
 #[tokio::test(flavor = "current_thread")]

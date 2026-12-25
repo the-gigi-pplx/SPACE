@@ -89,8 +89,9 @@ where
     } else {
         false
     };
-    let converged = sqlx::query(sql!(
-        "UPDATE sandboxes
+    let converged = sqlx::query(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
+        sql!(
+            "UPDATE sandboxes
             SET lifecycle = CASE WHEN $5 THEN lifecycle ELSE $3 END,
                 placement = 'unplaced',
                 target_node_id = COALESCE(target_node_id, active_node_id),
@@ -116,7 +117,9 @@ where
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
             ) IS NULL"
-    ))
+        ),
+        "sandboxes",
+    )))
     .bind(sandbox_id)
     .bind(node_id)
     .bind(target_state.as_str())

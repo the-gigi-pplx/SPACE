@@ -6,7 +6,7 @@ use crate::test_support::kubernetes::{
     LiveExecution, RouteIdentity, insert_kubernetes_worker_node, insert_live_execution, kubernetes,
     substrate_over_pods,
 };
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 
 /// Same outcome as on direct. The paused execution is an active
 /// `sandbox_k8s_executions` row whose `route_activation_id` is the attempt
@@ -85,7 +85,7 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         let observed = backend.observe(id).await?;
         if pause_after_observation {
             assert_eq!(observed.lifecycle, SandboxLifecycle::Started);
-            if !stamp_action_lifecycle(&db.pool, id, ActionStamp::Pause).await? {
+            if !settle(&db.pool, id, Settle::Paused).await? {
                 return Err("the started row takes the pause stamp".into());
             }
         }
@@ -148,7 +148,7 @@ async fn stored_ingress_access_joins_a_restore_whose_lease_lapsed()
     // only the lifecycle, so the row keeps the node columns it had before
     // the stamp, where the finalize would clear `active_node_id`.
     seed_pooled(&db.pool, id, "k8s", node, &policy, false).await?;
-    if !stamp_action_lifecycle(&db.pool, id, ActionStamp::Suspend).await? {
+    if !settle(&db.pool, id, Settle::Suspended).await? {
         return Err("the paused row takes the suspend stamp".into());
     }
     let restore_lease_token = uuid::Uuid::now_v7();
@@ -186,7 +186,7 @@ async fn stored_ingress_access_joins_a_restore_whose_lease_lapsed()
     let owner_pool = db.pool.clone();
     let owner = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        stamp_action_lifecycle(&owner_pool, id, ActionStamp::Start).await
+        settle(&owner_pool, id, Settle::Started).await
     });
 
     let outcome = backend.access(id).await;

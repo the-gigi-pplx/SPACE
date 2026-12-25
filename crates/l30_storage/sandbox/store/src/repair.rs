@@ -184,7 +184,8 @@ where
     /// Built once: every input is a literal or a bind placeholder.
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let eligibility = failed_repair_revert_eligibility("s");
-        sql!(format!(
+        crate::lifecycle_lease::idle_write(
+&sql!(format!(
             "WITH pre AS (
                  SELECT id, {clear} AS will_clear
                    FROM sandboxes s
@@ -210,7 +211,7 @@ where
             clear = eligibility.clear_marker,
             guards = failed_repair_row_state_guards("$3", "$2"),
             eligible = eligibility.eligible,
-        ))
+        )), "s")
     });
     Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(sandbox_id)
@@ -239,15 +240,18 @@ pub async fn recover_quarantined_publication_to_suspended<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended', placement = 'unplaced',
+    sqlx::query(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
+        sql!(
+            "UPDATE sandboxes SET lifecycle = 'suspended', placement = 'unplaced',
              active_node_id = NULL, target_node_id = NULL,
              lifecycle_changed_at = NOW(), placement_changed_at = NULL, updated_at = NOW(),
              current_local_artifact_id = $2, current_local_artifact_kind = 'full',
              current_local_artifact_origin = 'suspend', command_ready_pending = FALSE,
              restore_lease_expires_at = NULL, restore_lease_token = NULL
           WHERE id = $1"
-    ))
+        ),
+        "sandboxes",
+    )))
     .bind(sandbox_id)
     .bind(artifact_id)
     .execute(tx.into_sqlx())

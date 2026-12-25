@@ -12,10 +12,8 @@ use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, Executor as _, Tx};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
-use pplx_space_sandbox_store::action_stamp::{
-    ActionStamp, stamp_action_lifecycle, stamp_pooled_post_wake,
-};
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle, settle_pooled_wake};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sandbox_store::{
     SandboxCreate, SandboxDesiredStatePatch, debug_reads, insert_pooled, insert_unplaced,
@@ -88,10 +86,10 @@ async fn stamp_placed_lifecycle(
         SandboxLifecycle::Stopped => true,
         other => return Err(format!("no seed chain reaches {other:?}").into()),
     };
-    if !stamp_pooled_post_wake(pool, sandbox_id, Some(node_id)).await? {
+    if !settle_pooled_wake(pool, sandbox_id, Some(node_id)).await? {
         return Err(format!("sandbox {sandbox_id}: the wake stamp was refused").into());
     }
-    if stop && !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Stop).await? {
+    if stop && !settle(pool, sandbox_id, Settle::Stopped).await? {
         return Err(format!("sandbox {sandbox_id}: the stop stamp was refused").into());
     }
     Ok(())
@@ -423,7 +421,7 @@ async fn insert_pinned_id_on_another_sandbox(
         0,
     )
     .await?;
-    if !stamp_action_lifecycle(pool, other_id, ActionStamp::Stop).await? {
+    if !settle(pool, other_id, Settle::Stopped).await? {
         return Err(format!("sandbox {other_id}: the stop stamp was refused").into());
     }
     insert_catalog_snapshot(

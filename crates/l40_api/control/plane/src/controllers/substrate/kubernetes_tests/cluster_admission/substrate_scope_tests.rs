@@ -12,7 +12,7 @@ use crate::controllers::substrate::Substrate;
 
 /// A `suspended`, unplaced sandbox labelled `managed_by`: a create on that
 /// substrate inserts it and the post-action suspend stamp writes `suspended`.
-/// The stamp is Direct's (`ActionStamp::Suspend`); on a `'k8s'` row it stands
+/// The stamp is Direct's (`Settle::Suspended`); on a `'k8s'` row it stands
 /// in for the Kubernetes suspend's finalize, which also leaves the row
 /// `suspended` and unplaced.
 async fn insert_suspended_sandbox(
@@ -20,7 +20,7 @@ async fn insert_suspended_sandbox(
     sandbox_id: SandboxId,
     managed_by: &str,
 ) -> TestResult {
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 
     let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
     pplx_space_sandbox_store::insert_unplaced(
@@ -51,7 +51,7 @@ async fn insert_suspended_sandbox(
         0,
     )
     .await?;
-    if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+    if !settle(pool, sandbox_id, Settle::Suspended).await? {
         return Err("no created row to stamp suspended".into());
     }
     Ok(())

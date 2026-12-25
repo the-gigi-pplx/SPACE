@@ -16,7 +16,7 @@ use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update
 use pplx_space_node_test_fixtures::{insert_ready_worker_node, ready_worker_node_uid};
 
 async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    insert_pooled_sandbox(pool, sandbox_id, "k8s", None, None, Some(ActionStamp::Stop)).await
+    insert_pooled_sandbox(pool, sandbox_id, "k8s", None, None, Some(Settle::Stopped)).await
 }
 
 /// Same outcome as on direct. The Kubernetes teardown before the finalize
@@ -219,7 +219,7 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
         assert_eq!(worker.state().get(&id.to_string()).await?.status, "running");
         if generation.is_some() {
             // A worker can roll back to paused while the control row stays started.
-            assert!(stamp_action_lifecycle(&db.pool, id, ActionStamp::Resume).await?);
+            assert!(settle(&db.pool, id, Settle::Started).await?);
             worker.state().set_status(&id.to_string(), "paused").await?;
             let row = crate::controllers::sandbox::fetch_sandbox(&db.pool, id)
                 .await?
@@ -880,7 +880,7 @@ async fn a_stop_under_a_v2_drain_is_refused_before_its_requested_event() -> Test
         "k8s",
         Some(node_id),
         Some(&network_policy),
-        Some(ActionStamp::Resume),
+        Some(Settle::Started),
     )
     .await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)

@@ -20,9 +20,8 @@ use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_public_api::PublicSandboxId;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::{
-    SandboxCreate,
-    action_stamp::{ActionStamp, stamp_action_lifecycle},
-    insert_unplaced,
+    SandboxCreate, insert_unplaced,
+    lifecycle_lease::{Settle, settle},
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -137,7 +136,7 @@ async fn seed_stopped_sandbox(pool: &PgPool) -> TestDbResult<SandboxId> {
     {
         return Err(format!("sandbox {id}: the create's finalize was refused").into());
     }
-    if !stamp_action_lifecycle(pool, id, ActionStamp::Stop).await? {
+    if !settle(pool, id, Settle::Stopped).await? {
         return Err(format!("sandbox {id}: the stop stamp was refused").into());
     }
     Ok(id)

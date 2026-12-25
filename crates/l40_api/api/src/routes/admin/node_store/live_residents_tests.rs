@@ -847,7 +847,7 @@ async fn unsettled_placement_is_never_proven_absent() -> TestResult {
     // every other condition for the discount holds.
     let sandbox = SandboxId::new();
     adopt_pooled(pool, sandbox, node).await?;
-    if !pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(pool, sandbox, Some(node))
+    if !pplx_space_sandbox_store::lifecycle_lease::settle_pooled_wake(pool, sandbox, Some(node))
         .await?
     {
         return Err("the wake stamp was refused".into());

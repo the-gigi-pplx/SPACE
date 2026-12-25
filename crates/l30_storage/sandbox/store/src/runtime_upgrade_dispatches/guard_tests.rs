@@ -29,9 +29,9 @@ use super::{
     record_attempt_id, record_dispatch, settle,
 };
 use crate::{
-    action_stamp::{self as stamp, ActionStamp},
-    delete, direct, drain, evacuation_restores as er, pod_tracking, restore_dispatch_fence as rdf,
-    restore_lease as rl, wake,
+    delete, direct, drain, evacuation_restores as er,
+    lifecycle_lease::{self as stamp, Settle},
+    pod_tracking, restore_dispatch_fence as rdf, restore_lease as rl, wake,
 };
 
 pub(super) const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -391,18 +391,21 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
 
         // Every stamp is one lease-checked statement.
         for (init_lc, act) in [
-            ("restoring", ActionStamp::Start),
-            ("suspended", ActionStamp::Start),
-            ("restoring", ActionStamp::Stop),
-            ("paused", ActionStamp::Resume),
-            ("started", ActionStamp::Pause),
-            ("started", ActionStamp::Suspend),
+            ("restoring", Settle::Started),
+            ("suspended", Settle::Started),
+            ("restoring", Settle::Stopped),
+            ("paused", Settle::Started),
+            ("started", Settle::Paused),
+            ("started", Settle::Suspended),
         ] {
             let s = seed_k8s(pool, init_lc, Some(node), node, st).await?;
-            assert_eq!(stamp::stamp_action_lifecycle(pool, s, act).await?, allow);
+            assert_eq!(stamp::settle(pool, s, act).await?, allow);
         }
         let ss = seed_k8s(pool, "restoring", Some(node), node, st).await?;
-        assert_eq!(stamp::stamp_started_after_start(pool, ss).await?, allow);
+        assert_eq!(
+            stamp::settle(pool, ss, stamp::Settle::StartedOnNode).await?,
+            allow
+        );
 
         let dc = seed_sbx(pool, Sub::Space, "restoring", None).await?;
         set_age(pool, dc, 600, Some(-120), None).await?;
@@ -548,7 +551,7 @@ where
 
 /// 2-connection READ COMMITTED EPQ races covering:
 /// 1. The kept prelocked R1a writers and the lease-checked ones (`complete_wake`, the
-///    Start/Stop stamps, `stamp_started_after_start`) under lock-and-W0 AND W1.
+///    Start/Stop stamps, `settle` with `Settle::StartedOnNode`) under lock-and-W0 AND W1.
 /// 2. All 0-RTT R1a writers under executable W1 / W1+W2 producer contracts (including
 ///    `claim_evacuation_restore_checked` proving the R1 lease-predicate fix closes it).
 /// 3. Ordering & rollback: W1 rollback lets the waiting reader proceed; `settle`
@@ -599,28 +602,28 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             |p, id| { Ok(wake::complete_wake(&p, id, true).await?) }
         );
 
-        for act in [ActionStamp::Start, ActionStamp::Stop] {
+        for act in [Settle::Started, Settle::Stopped] {
             let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
             assert_race!(
-                format!("{tag}:stamp_action_lifecycle({act:?})"),
+                format!("{tag}:settle({act:?})"),
                 id,
                 mode,
                 true,
                 1,
                 false,
-                |p, id| { Ok(stamp::stamp_action_lifecycle(&p, id, act).await?) }
+                |p, id| { Ok(stamp::settle(&p, id, act).await?) }
             );
         }
 
         let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
         assert_race!(
-            format!("{tag}:stamp_started_after_start"),
+            format!("{tag}:settle_started_on_node"),
             id,
             mode,
             true,
             1,
             false,
-            |p, id| { Ok(stamp::stamp_started_after_start(&p, id).await?,) }
+            |p, id| { Ok(stamp::settle(&p, id, stamp::Settle::StartedOnNode).await?,) }
         );
 
         let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
@@ -796,19 +799,19 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     );
 
     for (init_lc, act) in [
-        ("paused", ActionStamp::Resume),
-        ("started", ActionStamp::Pause),
-        ("started", ActionStamp::Suspend),
+        ("paused", Settle::Started),
+        ("started", Settle::Paused),
+        ("started", Settle::Suspended),
     ] {
         let id = seed_sbx(pool, Sub::Kubernetes, init_lc, Some(node)).await?;
         assert_race!(
-            format!("W1:stamp_action_lifecycle({act:?})"),
+            format!("W1:settle({act:?})"),
             id,
             ProducerMode::W1,
             true,
             1,
             false,
-            |p, id| { Ok(stamp::stamp_action_lifecycle(&p, id, act).await?) }
+            |p, id| { Ok(stamp::settle(&p, id, act).await?) }
         );
     }
 
@@ -1017,16 +1020,16 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         "complete_wake(true) must not block on or admit committed suspended row"
     );
     assert!(
-        !tokio::time::timeout(LOCK_WAIT, stamp::stamp_started_after_start(pool, cas_id),).await??,
-        "stamp_started_after_start must not block on or admit committed suspended row"
-    );
-    assert!(
         !tokio::time::timeout(
             LOCK_WAIT,
-            stamp::stamp_action_lifecycle(pool, cas_id, ActionStamp::Stop),
+            stamp::settle(pool, cas_id, stamp::Settle::StartedOnNode),
         )
         .await??,
-        "stamp_action_lifecycle(Stop) must not block on or admit committed suspended row"
+        "settle(StartedOnNode) must not block on or admit committed suspended row"
+    );
+    assert!(
+        !tokio::time::timeout(LOCK_WAIT, stamp::settle(pool, cas_id, Settle::Stopped),).await??,
+        "settle(Stop) must not block on or admit committed suspended row"
     );
     assert!(
         !tokio::time::timeout(
@@ -1246,7 +1249,7 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     }
 
     check!("claim_user_restore_checked"; 1.0; &p1_args; tx => rl::claim_user_restore_checked(&mut tx, p1, 60, tok, 30, None).await?.is_some());
-    check!("claim_markerless_restoring_lease"; 1.0; &format!("'{u_p2}', 60, '{tok}', 30"); tx => rl::claim_markerless_restoring_lease(&mut *tx, p2, 60, tok, 30).await?.is_some());
+    check!("claim_markerless_restoring_lease"; 1.0; &format!("'{u_p2}', 60, '{tok}', 30, NULL"); tx => rl::claim_markerless_restoring_lease(&mut *tx, p2, 60, tok, 30).await?.is_some());
     check!("claim_evacuation_restore_checked"; 1.0; &format!("'{u_ev}', 60, NULL, 30, 'started'"); tx => rl::claim_evacuation_restore_checked(&mut tx, evac, 60, 30, Some(Life::Started)).await?.is_some());
     check!("lock_restore_claim(None)"; 1.0; &format!("'{u_p2}'"); tx => rl::lock_restore_claim(&mut *tx, p2, None).await?);
     check!("lock_restore_claim(Some)"; 1.0; &format!("'{u_lk}', '{live_tok}'"); tx => rl::lock_restore_claim(&mut *tx, lk_tok_id, Some(live_tok)).await?);
@@ -1254,9 +1257,9 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("evacuation_restores::pending(false)"; 16.0; ""; tx => !er::pending(&mut *tx, false).await?.is_empty());
     check!("evacuation_restores::restore_eligible(snap)"; 1.0; &format!("'{u_ev}'"); tx => er::restore_eligible(&mut *tx, evac, Life::Started).await? == Some(true));
     check!("evacuation_restores::restore_eligible(disk)"; 1.0; &format!("'{u_ed}'"); tx => er::restore_eligible(&mut *tx, evac_d, Life::Stopped).await? == Some(true));
-    check!("action_stamp::stamp_action_lifecycle(Start)"; 1.0; &format!("'started', '{u_p2}', NULL, ARRAY['restoring']::text[]"); tx => stamp::stamp_action_lifecycle(&mut *tx, p2, ActionStamp::Start).await?);
-    check!("action_stamp::stamp_action_lifecycle(Resume)"; 1.0; &format!("'started', '{u_pa}', NULL, ARRAY['paused']::text[]"); tx => stamp::stamp_action_lifecycle(&mut *tx, paused_id, ActionStamp::Resume).await?);
-    check!("action_stamp::stamp_started_after_start"; 1.0; &format!("'{u_p2}', NULL, ARRAY['restoring']::text[]"); tx => stamp::stamp_started_after_start(&mut *tx, p2).await?);
+    check!("lifecycle_lease::settle(Started)"; 1.0; &format!("'{u_p2}', 'started', FALSE"); tx => stamp::settle(&mut *tx, p2, Settle::Started).await?);
+    check!("lifecycle_lease::settle(Started, paused)"; 1.0; &format!("'{u_pa}', 'started', FALSE"); tx => stamp::settle(&mut *tx, paused_id, Settle::Started).await?);
+    check!("lifecycle_lease::settle(StartedOnNode)"; 1.0; &format!("'{u_p2}', 'started', TRUE"); tx => stamp::settle(&mut *tx, p2, stamp::Settle::StartedOnNode).await?);
     check!("direct::claim_restore_lease_checked"; 1.0; &format!("'{u_dir}', 60, '{tok}', NULL"); tx => direct::claim_restore_lease_checked(&mut tx, dir, 60, tok).await?.is_some());
     check!("direct::adopt_live_execution"; 1.0; &format!("'{u_dir}', '{u_nd}', 'restoring', TRUE, TRUE, 'space', NULL"); tx => direct::adopt_live_execution(&mut *tx, dir, node, Life::Restoring, true, true).await?);
     check!("take_over_unsent_user_restore"; 1.0; &format!("'{u_fun}'"); tx => rdf::take_over_unsent_user_restore(&mut *tx, f_un, 60, tok).await?.is_some());

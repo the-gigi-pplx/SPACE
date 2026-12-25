@@ -196,10 +196,10 @@ async fn a_route_refresh_refuses_a_sandbox_that_started_restoring()
     // stamp (the Direct substrate's commit of a suspend) stands in for the
     // Kubernetes suspend's claim and finalize: the route read looks only at
     // the row's lifecycle and placement.
-    sandbox_store::action_stamp::stamp_action_lifecycle(
+    sandbox_store::lifecycle_lease::settle(
         pool,
         sandbox_id,
-        sandbox_store::action_stamp::ActionStamp::Suspend,
+        sandbox_store::lifecycle_lease::Settle::Suspended,
     )
     .await?
     .then_some(())
@@ -271,10 +271,10 @@ async fn insert_started_sandbox(
         Some(node_id),
     )
     .await?;
-    sandbox_store::action_stamp::stamp_action_lifecycle(
+    sandbox_store::lifecycle_lease::settle(
         &mut *conn,
         sandbox_id,
-        sandbox_store::action_stamp::ActionStamp::Resume,
+        sandbox_store::lifecycle_lease::Settle::Started,
     )
     .await?
     .then_some(())
@@ -308,7 +308,7 @@ async fn rest_sandbox(
     lifecycle: SandboxLifecycle,
     operation: Option<(&str, &str)>,
 ) -> pplx_space_test_env::TestResult<Option<pplx_space_public_api::OperationId>> {
-    use sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use sandbox_store::lifecycle_lease::{Settle, settle};
     use sandbox_store::pod_tracking::unplace_after_pod_teardown;
     let mut conn = pool.acquire().await?;
     // A pod teardown unplaces any row but a stopped one, so a dormant row
@@ -319,14 +319,14 @@ async fn rest_sandbox(
     let (before_unplace, after_unplace) = match lifecycle {
         SandboxLifecycle::Started => (None, None),
         SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => {
-            (Some(ActionStamp::Suspend), None)
+            (Some(Settle::Suspended), None)
         }
-        SandboxLifecycle::Stopped => (None, Some(ActionStamp::Stop)),
-        SandboxLifecycle::Paused => (None, Some(ActionStamp::Pause)),
+        SandboxLifecycle::Stopped => (None, Some(Settle::Stopped)),
+        SandboxLifecycle::Paused => (None, Some(Settle::Paused)),
         other => return Err(format!("no rest chain for {other:?}").into()),
     };
     if let Some(stamp) = before_unplace {
-        stamp_action_lifecycle(&mut *conn, sandbox_id, stamp)
+        settle(&mut *conn, sandbox_id, stamp)
             .await?
             .then_some(())
             .ok_or("the sandbox takes its pre-teardown lifecycle")?;
@@ -336,7 +336,7 @@ async fn rest_sandbox(
         .then_some(())
         .ok_or("the sandbox unplaces")?;
     if let Some(stamp) = after_unplace {
-        stamp_action_lifecycle(&mut *conn, sandbox_id, stamp)
+        settle(&mut *conn, sandbox_id, stamp)
             .await?
             .then_some(())
             .ok_or("the sandbox takes its resting lifecycle")?;

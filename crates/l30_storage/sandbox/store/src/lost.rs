@@ -149,8 +149,9 @@ where
     static MARK_STARTED_LOST: LazyLock<String> = LazyLock::new(|| {
         let no_restore_source = started_restore_source_absent("s", "$4");
         sql!(
-            format!(
-                "UPDATE sandboxes s
+            crate::lifecycle_lease::idle_write(
+                &format!(
+                    "UPDATE sandboxes s
                     SET lifecycle = 'failed'
                   WHERE s.id = $1
                     AND s.managed_by = $5
@@ -168,6 +169,8 @@ where
                            AND e.k8s_node_name IS NULL
                     )
                     AND {no_restore_source}"
+                ),
+                "s"
             )
             .as_str()
         )
@@ -345,8 +348,9 @@ pub fn mark_unrecoverable_sandboxes_lost_query() -> String {
     let inflight_from_other_node =
         inflight_suspend_upload_from_other_node_exists("sandboxes", "$1");
     let bound_elsewhere = active_execution_bound_elsewhere("sandboxes", "$1");
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = 'failed'
           WHERE lifecycle = 'suspended'
             AND target_node_id = $1
@@ -388,6 +392,8 @@ pub fn mark_unrecoverable_sandboxes_lost_query() -> String {
                   AND k8s_node_uid IS NOT DISTINCT FROM $2
             )
           RETURNING id"
+        ),
+        "sandboxes",
     )
 }
 

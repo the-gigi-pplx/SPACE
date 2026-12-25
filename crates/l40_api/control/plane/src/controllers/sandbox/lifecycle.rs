@@ -46,6 +46,7 @@ use pplx_space_sandbox_store::delete::{
 use pplx_space_sandbox_store::fork_source_lifecycle::{
     active_fork_source_operation_exists, lock_fork_source_lifecycle,
 };
+use pplx_space_sandbox_store::lifecycle_lease::{self, Settle};
 use pplx_space_sbx_mgr_client::proto::{
     CreateSnapshotRequest, KillRequest, PauseRequest, ResumeRequest, SnapshotType, StatsRequest,
     StopRequest, WakeRequest,
@@ -57,7 +58,6 @@ use reconnect::{
     reconnect_admission_refusal_outcome, record_reconnect_attempt,
     record_reconnect_substrate_error, resolve_activation_options,
 };
-use stamps::{maybe_mark_started_after_start, maybe_update_sandbox_lifecycle, post_action_stamp};
 #[cfg(test)]
 use std::time::Duration;
 use user_admission::{UserLifecycleRequest, admit_user_lifecycle};
@@ -888,7 +888,7 @@ impl super::lifecycle_controller::LifecycleController {
     ///
     /// - entering `suspended` or `restoring`, the restore-lease winner
     ///   charges it ([`Self::defers_to_restore_claim`]);
-    /// - otherwise, an action [`Self::action`] charged at entry is paid;
+    /// - otherwise, an action [`Self::action_after`] charged at entry is paid;
     /// - an action on a live lifecycle isn't charged, and can create a pod
     ///   only if the running one is gone.
     fn action_charge(
@@ -1252,34 +1252,9 @@ impl super::lifecycle_controller::LifecycleController {
         Ok(())
     }
 
-    // The activation request plus the client the activation is for.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn action(
-        &self,
-        db: &Db,
-        id: SandboxId,
-        sandbox: Option<&Sandbox>,
-        metric_identity: SandboxApiMetricIdentity,
-        action: SandboxAction,
-        activation: Option<SandboxActivationRequest>,
-        activating_client: ActivationClient,
-    ) -> Result<serde_json::Value, ControllerError> {
-        let options = (activation, activating_client);
-        self.action_after(
-            db,
-            id,
-            sandbox,
-            metric_identity,
-            action,
-            options,
-            std::time::Duration::ZERO,
-        )
-        .await
-    }
-
-    /// [`Self::action`] for a caller that already spent `spent` of its
-    /// blocking budget (a wake that waited on the lifecycle gate), which a
-    /// wake's substrate timeout leaves out.
+    /// Run a lifecycle action. `spent` is how much of its blocking budget the
+    /// caller already used (a wake that waited on the lifecycle gate), which
+    /// a wake's substrate timeout leaves out; other callers pass zero.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn action_after(
         &self,
@@ -1523,7 +1498,7 @@ impl super::lifecycle_controller::LifecycleController {
                         requested_kind = None;
                         return Ok(body);
                     }
-                    maybe_mark_started_after_start(db, id).await;
+                    settle_best_effort(db, id, Settle::StartedOnNode).await;
                     self.substrate
                         .complete_activation_lease(typed_id, execution.lease_completion)
                         .await;
@@ -2086,8 +2061,8 @@ impl super::lifecycle_controller::LifecycleController {
                 self.forget_live_sandbox(suspend_teardown).await;
             }
             if let Some(status) = status {
-                if let Some(stamp) = post_action_stamp(action, self.substrate.capabilities()) {
-                    maybe_update_sandbox_lifecycle(db, id, stamp).await;
+                if let Some(result) = post_action_result(action, self.substrate.capabilities()) {
+                    settle_best_effort(db, id, result).await;
                 }
                 if status == SandboxLifecycleStatus::Started {
                     record_dormant_activation_if_needed(sandbox, metric_identity, action);
@@ -2378,11 +2353,64 @@ impl super::lifecycle_controller::LifecycleController {
     }
 }
 
+/// The result a successful run of `action` writes after its substrate call.
+/// `None` for the actions that write none there: start's arm already wrote
+/// its own ([`Settle::StartedOnNode`]), wake and restore run their own
+/// completion, a suspend on a substrate whose suspend commits the lifecycle
+/// itself writes none (`SubstrateCapabilities::suspend_commits_lifecycle`),
+/// and the rest leave the lifecycle alone.
+pub(crate) fn post_action_result(
+    action: SandboxAction,
+    capabilities: crate::controllers::substrate::SubstrateCapabilities,
+) -> Option<Settle> {
+    match action {
+        SandboxAction::Resume => Some(Settle::Started),
+        SandboxAction::Pause => Some(Settle::Paused),
+        SandboxAction::Stop | SandboxAction::Kill => Some(Settle::Stopped),
+        SandboxAction::Suspend => {
+            (!capabilities.suspend_commits_lifecycle).then_some(Settle::Suspended)
+        }
+        SandboxAction::Start
+        | SandboxAction::Wake
+        | SandboxAction::ImplicitWake(_)
+        | SandboxAction::Restore
+        | SandboxAction::Checkpoint
+        | SandboxAction::EnableSnapshots
+        | SandboxAction::DisableSnapshots
+        | SandboxAction::Stats
+        | SandboxAction::OpenPort
+        | SandboxAction::Rollback
+        | SandboxAction::Spaced
+        | SandboxAction::Update => None,
+    }
+}
+
+/// The operation's result write ([`lifecycle_lease::settle`]), after its node
+/// work succeeded. A refusal is another writer winning (the reconciler took
+/// the operation over), which the gate reports when it can't close the
+/// lease, so it's logged here and the call goes on; a database error is
+/// logged too, and the gate's close settles the lease.
+pub(crate) async fn settle_best_effort(db: &Db, id: SandboxId, result: Settle) {
+    match lifecycle_lease::settle(db, id, result).await {
+        Ok(true) => {}
+        Ok(false) => tracing::info!(
+            sandbox_id = %id,
+            lifecycle = %result.lifecycle(),
+            "sandbox lifecycle result refused: another writer owns the row"
+        ),
+        Err(err) => tracing::warn!(
+            sandbox_id = %id,
+            lifecycle = %result.lifecycle(),
+            error = %err,
+            "sandbox lifecycle result write failed"
+        ),
+    }
+}
+
 mod control_runtime;
 mod port_reconcile;
 pub(super) use pplx_space_sandbox_lifecycle::reconnect;
 pub(super) use pplx_space_sandbox_lifecycle::requested_size_metrics;
-use pplx_space_sandbox_lifecycle::stamps;
 pub mod user_admission {
     #[cfg(test)]
     pub(crate) use pplx_space_sandbox_lifecycle::user_admission::recorded;

@@ -20,7 +20,6 @@ use pplx_space_sandbox_model::{
 };
 use pplx_space_sandbox_quarantine_store::locks::lock_quarantine_state;
 use pplx_space_sandbox_quarantine_store::orphan_quarantine::{OrphanQuarantine, upsert_state};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::delete::mark_deleting;
 use pplx_space_sandbox_store::ingest::mark_published_failed;
 use pplx_space_sandbox_store::k8s_executions::activation_fence::{
@@ -34,6 +33,7 @@ use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generatio
 use pplx_space_sandbox_store::k8s_executions::quarantine_recovery::lock_executions;
 use pplx_space_sandbox_store::k8s_executions::quarantine_rollback::retire_rolled_back_execution;
 use pplx_space_sandbox_store::k8s_executions::retire::finish_active;
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 use pplx_space_sandbox_store::orphan::{OrphanGuard, mark_orphan_lost, quarantine_orphan};
 use pplx_space_sandbox_store::pod_tracking::{
     unplace_after_pod_teardown, unplace_after_pod_teardown_preserving_placement_clock,
@@ -121,7 +121,7 @@ async fn seed_started_sandbox(
         Some(node_id),
     )
     .await?;
-    stamp_action_lifecycle(&mut *conn, sandbox_id, ActionStamp::Resume)
+    settle(&mut *conn, sandbox_id, Settle::Started)
         .await?
         .then_some(())
         .ok_or("the pooled row resumes to started")?;
@@ -385,7 +385,7 @@ async fn dormant_sandbox_uses_exact_execution_node_as_ownership_evidence() -> Te
     let receipt_id = AutoLifecycleDeleteReceiptId::generate();
     let route_activation_id = seed_active_sandbox(&db.pool, sandbox_id, node_id).await?;
     let mut conn = db.pool.acquire().await?;
-    stamp_action_lifecycle(&mut *conn, sandbox_id, ActionStamp::Suspend)
+    settle(&mut *conn, sandbox_id, Settle::Suspended)
         .await?
         .then_some(())
         .ok_or("the started row suspends")?;

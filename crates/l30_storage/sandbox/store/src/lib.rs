@@ -21,7 +21,7 @@
 //!   ([`direct::sandbox_listing::Sandbox`]), still moves here as its own
 //!   verb: the caller reads that row after the verb in the same transaction,
 //!   as the pooled create does with [`direct::sandbox_listing::by_id`] after
-//!   [`action_stamp::stamp_pooled_post_wake`].
+//!   [`lifecycle_lease::settle_pooled_wake`].
 //! * **Column writes respect the row's triggers.** `sandboxes` carries five
 //!   `BEFORE UPDATE` triggers. `updated_at` is trigger-maintained, so verbs
 //!   here leave it to the trigger, except
@@ -240,7 +240,6 @@ use sqlx::types::JsonValue;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-pub mod action_stamp;
 pub mod active_quarantines;
 pub mod admin_occupancy;
 pub mod artifact_marker;

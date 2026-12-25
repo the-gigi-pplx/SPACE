@@ -8,7 +8,7 @@ use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType};
 use pplx_space_public_operation_store::operations::{
     NewOperation, claim_created, complete_claimed, insert,
 };
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 
 async fn resolve(fixture: &ClusterFixture, session_id: &str) -> Result<(), Status> {
     fixture
@@ -85,7 +85,7 @@ async fn a_placed_route_waits_for_an_activation_queued_for_its_sandbox() -> Test
     insert_data_plane_worker_node(&pool, node_id, "10.0.0.48").await?;
     use OperationKind::{ResumeSandbox, StartSandbox, SuspendSandbox, WakeSandbox};
     // The API's stamp after a stop or a pause of the started sandbox.
-    let (stopped, paused) = (Some(ActionStamp::Stop), Some(ActionStamp::Pause));
+    let (stopped, paused) = (Some(Settle::Stopped), Some(Settle::Paused));
     for (stamp, operation, held) in [
         // A stopped sandbox keeps its node; a client that follows the
         // `:start` hint and attaches before the start is claimed waits.
@@ -106,7 +106,7 @@ async fn a_placed_route_waits_for_an_activation_queued_for_its_sandbox() -> Test
         insert_active_execution(&pool, sandbox_id, "10.80.0.48", 2).await?;
         insert_data_plane_session(&pool, &session_id, sandbox_id).await?;
         if let Some(stamp) = stamp {
-            stamp_action_lifecycle(&pool, sandbox_id, stamp)
+            settle(&pool, sandbox_id, stamp)
                 .await?
                 .then_some(())
                 .ok_or("the stamp was refused")?;

@@ -8,8 +8,6 @@
 //! - [`drain_gate`]: the node-drain gates;
 //! - [`implicit_wake`]: the queue guest access hands a waiting session's
 //!   implicit wake to, which the api implements;
-//! - [`stamps`]: the best-effort lifecycle stamps an action writes after its
-//!   substrate call;
 //! - [`reconnect`]: reconnect classification, the activation options and
 //!   [`reconnect::SandboxActivationRequest`];
 //! - [`requested_size_metrics`]: the requested-size classification and
@@ -38,7 +36,6 @@ pub mod metrics;
 pub mod reconcile_queue;
 pub mod reconnect;
 pub mod requested_size_metrics;
-pub mod stamps;
 pub mod substrate;
 pub mod timeout_policy;
 pub mod user_admission;

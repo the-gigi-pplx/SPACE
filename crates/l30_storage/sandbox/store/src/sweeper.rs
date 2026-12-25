@@ -727,15 +727,21 @@ pub async fn heal_command_ready_pending(
 /// of the predicate. The `sandboxes_lifecycle_changed_at` and
 /// `sandboxes_clear_command_ready_pending` triggers fire on the resulting
 /// `started` -> `failed` change, so no follow-up write is needed.
-pub(crate) const REAP_COMMAND_READY_PENDING_SQL: &str = sql!(
-    "UPDATE sandboxes
+pub(crate) static REAP_COMMAND_READY_PENDING_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        crate::lifecycle_lease::idle_write(
+            sql!(
+                "UPDATE sandboxes
      SET lifecycle = 'failed'
      WHERE id = $1
        AND managed_by = $2
        AND lifecycle = 'started'
        AND command_ready_pending = true
      RETURNING to_char(lifecycle_changed_at, 'YYYY-MM-DD HH24:MI:SS.US')"
-);
+            ),
+            "sandboxes",
+        )
+    });
 
 /// Fail a `started` row whose `command_ready_pending` marker outlived the
 /// reaper's age and whose guest probe found it wedged
@@ -751,21 +757,22 @@ pub async fn reap_command_ready_pending(
     sandbox_id: SandboxId,
     managed_by: &str,
 ) -> Result<Option<String>, DbError> {
-    Ok(
-        sqlx::query_scalar::<_, String>(REAP_COMMAND_READY_PENDING_SQL)
-            .bind(sandbox_id)
-            .bind(managed_by)
-            .fetch_optional(executor.into_sqlx())
-            .await?,
-    )
+    Ok(sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
+        REAP_COMMAND_READY_PENDING_SQL.as_str(),
+    ))
+    .bind(sandbox_id)
+    .bind(managed_by)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
 }
 
 /// Put a reaped row back, bound to the reap's own write. Restores the marker
 /// explicitly: the trigger that cleared it on the way to `failed` does not put
 /// it back, and without it the row leaves the reaper for good.
 fn undo_reap_command_ready_pending_query() -> String {
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = 'started',
                 command_ready_pending = TRUE
           WHERE id = $1
@@ -773,6 +780,8 @@ fn undo_reap_command_ready_pending_query() -> String {
             AND lifecycle = 'failed'
             AND {LIFECYCLE_WRITE_TOKEN} = $3
           RETURNING id"
+        ),
+        "sandboxes",
     )
 }
 
@@ -851,14 +860,17 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
             routable_k8s_execution_exists("sandboxes")
         ),
     };
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = 'failed'
           WHERE managed_by = $1
             AND lifecycle = $2
             {guards}{routable_guard}
             AND id = $4
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
+        ),
+        "sandboxes",
     )
 }
 
@@ -895,14 +907,17 @@ pub async fn fail_aged_candidate(
 
 /// Put an aged-out row back, bound to the fail CAS's own write.
 fn undo_fail_aged_candidate_query() -> String {
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = $3
           WHERE id = $1
             AND managed_by = $2
             AND lifecycle = 'failed'
             AND {LIFECYCLE_WRITE_TOKEN} = $4
           RETURNING id"
+        ),
+        "sandboxes",
     )
 }
 
@@ -973,8 +988,9 @@ pub async fn undo_fail_aged_candidate(
 pub(crate) fn converge_restoring_query() -> String {
     let routable_execution = routable_execution_or_non_k8s("sandboxes", "$5");
     let owner_guard = activation_owner_guard("$2");
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
         SET lifecycle = $4
       WHERE managed_by = $1
         AND lifecycle = 'restoring'
@@ -990,6 +1006,8 @@ pub(crate) fn converge_restoring_query() -> String {
         ) IS NULL
         AND id = $3
       RETURNING id"
+        ),
+        "sandboxes",
     )
 }
 
@@ -1062,8 +1080,9 @@ pub(crate) fn revert_to_suspended_query() -> String {
     let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", false);
     let ownership_guards = restoring_ownership_guards("$3", Some(REVERT_EPISODE_DEADLINE));
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = 'suspended',
                 placement_changed_at = NULL
           WHERE managed_by = $1
@@ -1074,6 +1093,8 @@ pub(crate) fn revert_to_suspended_query() -> String {
                  OR ($1 = $6 AND {k8s_agreed})){ownership_guards}
             AND id = $4
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
+        ),
+        "sandboxes",
     )
 }
 
@@ -1086,8 +1107,9 @@ fn revert_to_suspended_lifecycle_only_query() -> String {
     let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", true);
     let ownership_guards = restoring_ownership_guards("$3", Some(REVERT_EPISODE_DEADLINE));
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = 'suspended'
           WHERE managed_by = $1
             AND lifecycle = $2
@@ -1097,6 +1119,8 @@ fn revert_to_suspended_lifecycle_only_query() -> String {
                  OR ($1 = $6 AND {k8s_agreed})){ownership_guards}
             AND id = $4
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
+        ),
+        "sandboxes",
     )
 }
 
@@ -1211,8 +1235,9 @@ where
 /// lease itself is deliberately *not* restored — another actor may hold one by
 /// now.
 pub(crate) fn undo_revert_to_suspended_query() -> String {
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = $3,
                 preserve_local_artifact_on_restore_failure = $5,
                 placement_changed_at = COALESCE(placement_changed_at, $6)
@@ -1221,6 +1246,8 @@ pub(crate) fn undo_revert_to_suspended_query() -> String {
             AND lifecycle = 'suspended'
             AND {LIFECYCLE_WRITE_TOKEN} = $4
           RETURNING id"
+        ),
+        "sandboxes",
     )
 }
 
@@ -1403,13 +1430,16 @@ pub async fn list_unrestorable_restoring(
 /// sandbox) makes this claim nothing.
 pub fn fail_unrestorable_restoring_query() -> String {
     let guards = unrestorable_restoring_guards();
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = 'failed'
           WHERE managed_by = $1
             {guards}
             AND id = $3
           RETURNING id"
+        ),
+        "sandboxes",
     )
 }
 
@@ -1544,15 +1574,18 @@ pub async fn restoring_unrestorable(
 /// state, so such a row is repaired like any other.
 ///
 /// A repaired start drops a `disk` artifact pin, as the API's own post-start
-/// write does (`maybe_mark_started_after_start`): a node that completes a
+/// write does (`settle_best_effort` with `Settle::StartedOnNode`): a node that completes a
 /// cold start drops its row's pin, and a cluster pin left naming the stopped
 /// rootfs would make a later forced drain refuse the sandbox as
 /// unattributable. A `full` pin is kept, as there.
 ///
 /// Bind order: `$1` = sandbox id, `$2` = [`SubstrateKind::Kubernetes`] (see
 /// the sweeper's `failed_active_execution_scope`).
-pub(crate) const REPAIR_FAILED_ACTIVE_EXECUTION_SQL: &str = sql!(
-    "UPDATE sandboxes s
+pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        crate::lifecycle_lease::idle_write(
+            sql!(
+                "UPDATE sandboxes s
      SET lifecycle = 'started',
          current_local_artifact_id = CASE
              WHEN s.current_local_artifact_kind = 'disk' THEN NULL
@@ -1588,7 +1621,10 @@ pub(crate) const REPAIR_FAILED_ACTIVE_EXECUTION_SQL: &str = sql!(
             AND d.settled_at IS NULL
      ) IS NULL
    RETURNING s.id"
-);
+            ),
+            "s",
+        )
+    });
 
 /// Put a `failed` row whose active execution is still running back to
 /// `started` (`REPAIR_FAILED_ACTIVE_EXECUTION_SQL`). Returns whether the row
@@ -1604,10 +1640,12 @@ pub async fn repair_failed_active_execution(
     sandbox_id: SandboxId,
     managed_by: SubstrateKind,
 ) -> Result<bool, DbError> {
-    let claimed = sqlx::query_scalar::<_, SandboxId>(REPAIR_FAILED_ACTIVE_EXECUTION_SQL)
-        .bind(sandbox_id)
-        .bind(managed_by)
-        .fetch_optional(executor.into_sqlx())
-        .await?;
+    let claimed = sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(
+        REPAIR_FAILED_ACTIVE_EXECUTION_SQL.as_str(),
+    ))
+    .bind(sandbox_id)
+    .bind(managed_by)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
     Ok(claimed.is_some())
 }

@@ -33,8 +33,8 @@ use pplx_space_sandbox_model::{
 };
 use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::k8s_executions::transition::compare_and_set_active_state;
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 use pplx_space_sandbox_store::restore_lease::{self, restore_ownership_snapshot};
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sandbox_store::{debug_reads, drain, wake};
@@ -504,14 +504,13 @@ async fn insert_unplaced_running(
     // A pause, stop or resume that lands before the create finalizes stamps
     // the lifecycle and leaves the row unplaced on its node.
     let stamp = match lifecycle {
-        "paused" => Some(pplx_space_sandbox_store::action_stamp::ActionStamp::Pause),
-        "stopped" => Some(pplx_space_sandbox_store::action_stamp::ActionStamp::Stop),
-        "started" => Some(pplx_space_sandbox_store::action_stamp::ActionStamp::Resume),
+        "paused" => Some(pplx_space_sandbox_store::lifecycle_lease::Settle::Paused),
+        "stopped" => Some(pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped),
+        "started" => Some(pplx_space_sandbox_store::lifecycle_lease::Settle::Started),
         _ => None,
     };
     if let Some(stamp) = stamp
-        && !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp)
-            .await?
+        && !pplx_space_sandbox_store::lifecycle_lease::settle(pool, sandbox_id, stamp).await?
     {
         return Err(format!("{lifecycle}: the action stamp was refused").into());
     }
@@ -1539,7 +1538,7 @@ async fn publication_waiting_on_a_row_lock_decides_on_the_committed_row() -> Tes
                     }
                 }
                 Concurrent::Stop => {
-                    if !stamp_action_lifecycle(&mut *writer, sandbox_id, ActionStamp::Stop).await? {
+                    if !settle(&mut *writer, sandbox_id, Settle::Stopped).await? {
                         return Err(format!("{stored}: the stop stamp refused the row").into());
                     }
                 }

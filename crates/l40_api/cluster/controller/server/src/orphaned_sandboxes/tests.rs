@@ -12,7 +12,6 @@ use pplx_space_node_status_store::{
 };
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId};
 use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
 use pplx_space_sandbox_store::create::{finalize_created, insert_unplaced};
 use pplx_space_sandbox_store::debug_reads::{ExecutionRow, SandboxDebugRecord, executions, record};
@@ -27,6 +26,7 @@ use pplx_space_sandbox_store::k8s_executions::activation_fence::{
 use pplx_space_sandbox_store::k8s_executions::claim::{insert_creating_claim, mint_generation};
 use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
 use pplx_space_sandbox_store::k8s_executions::pod_placement::claim_pod_materialization;
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 use pplx_space_sandbox_store::suspend::{self as suspend_store, record_committed_artifact};
 use pplx_space_sandbox_store::wake::record_pod_node_placement;
 use pplx_space_sandbox_store::{SandboxCreate, SandboxMetadata, port_exposures};
@@ -475,7 +475,7 @@ impl ProjectionPodCleaner for LifecycleRacePodCleaner {
         _name: &str,
         _expected_uid: Option<&PodUid>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
-        let stamped = stamp_action_lifecycle(&self.pool, self.sandbox_id, ActionStamp::Start)
+        let stamped = settle(&self.pool, self.sandbox_id, Settle::Started)
             .await
             .expect("test lifecycle race update should succeed");
         assert!(stamped, "the racing start stamp must admit the row");
@@ -1151,8 +1151,8 @@ async fn insert_current_suspend_artifact(
     publish_activity(pool, sandbox_id, node_id, Duration::from_secs(600)).await?;
     set_suspend_marker(pool, sandbox_id, artifact_id).await?;
     insert_ready_full_snapshot(pool, sandbox_id, artifact_id).await?;
-    for stamp in [ActionStamp::Pause, ActionStamp::Resume] {
-        if !stamp_action_lifecycle(pool, sandbox_id, stamp).await? {
+    for stamp in [Settle::Paused, Settle::Started] {
+        if !settle(pool, sandbox_id, stamp).await? {
             return Err("the stamp refused the row".into());
         }
     }
@@ -1197,7 +1197,7 @@ async fn split_operation_expired_stopped_row_has_no_orphan_owner_proof() -> Test
     .await?
     .ok_or("the second activation claim refused the execution")?;
     tx.commit().await?;
-    if !stamp_action_lifecycle(&db.pool, sandbox_id, ActionStamp::Stop).await? {
+    if !settle(&db.pool, sandbox_id, Settle::Stopped).await? {
         return Err("the stamp refused the started row".into());
     }
     // Fails with `NotFound` when the execution is gone.
@@ -1318,7 +1318,7 @@ async fn classification_reports_lifecycle_observed_inside_guarded_transaction() 
         .expect("candidate scan should find sandbox");
     assert_eq!(candidate.lifecycle, SandboxLifecycle::Started);
 
-    if !stamp_action_lifecycle(&db.pool, sandbox_id, ActionStamp::Pause).await? {
+    if !settle(&db.pool, sandbox_id, Settle::Paused).await? {
         return Err("the stamp refused the started row".into());
     }
 
@@ -1461,7 +1461,7 @@ async fn insert_paused_sandbox_restored_from_snapshot(
     publish_activity(pool, sandbox_id, node_id, Duration::from_secs(600)).await?;
     set_suspend_marker(pool, sandbox_id, artifact_id).await?;
     insert_ready_full_snapshot(pool, sandbox_id, artifact_id).await?;
-    if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Pause).await? {
+    if !settle(pool, sandbox_id, Settle::Paused).await? {
         return Err("the stamp refused the started row".into());
     }
     Ok(())

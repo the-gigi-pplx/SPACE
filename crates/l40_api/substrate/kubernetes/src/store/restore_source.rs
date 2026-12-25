@@ -316,7 +316,7 @@ impl K8sStore {
     /// a `stopped` row it has claimed for evacuation. The pin stays if the
     /// evacuation is abandoned before its teardown, and a stopped
     /// re-placement's finalize keeps it on the row it settles; a successful
-    /// start drops it (`maybe_mark_started_after_start`). Those are the only
+    /// start drops it (`settle_best_effort` with `Settle::StartedOnNode`). Those are the only
     /// rows this selector can return, and the stopped restart plan consults
     /// it only when no node is known.
     ///

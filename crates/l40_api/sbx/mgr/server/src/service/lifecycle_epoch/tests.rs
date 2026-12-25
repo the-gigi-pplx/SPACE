@@ -53,7 +53,9 @@ fn an_unfenced_call_is_admitted_and_leaves_the_floor_alone() {
     floors
         .admit("Wake", SANDBOX, &at(OTHER, 1))
         .expect("a token for another sandbox");
-    assert!(floors.admit("Wake", SANDBOX, &at(SANDBOX, 4)).is_err());
+    floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 4))
+        .expect_err("an epoch under the floor");
     floors
         .admit("Wake", OTHER, &at(OTHER, 1))
         .expect("floors are per sandbox");

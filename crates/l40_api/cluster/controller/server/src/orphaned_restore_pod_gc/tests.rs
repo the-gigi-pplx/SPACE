@@ -1934,7 +1934,6 @@ mod postgres_backed {
     use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
     use pplx_space_postgres_pool::DbErrorKind;
     use pplx_space_sandbox_model::SandboxId;
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
     use pplx_space_sandbox_store::create::{
         SandboxCreate, finalize_created, insert_unplaced, record_created_placement,
     };
@@ -1946,6 +1945,7 @@ mod postgres_backed {
         materialize::record_pod_metadata,
         retire::{abandon_unmaterialized_create_claim, finish_generation},
     };
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     use pplx_space_sandbox_store::restore_lease::claim_user_restore;
     use pplx_space_sandbox_test_fixtures::{corrupt, other_release};
     use sqlx::PgPool;
@@ -2174,9 +2174,7 @@ mod postgres_backed {
         retire(pool, started, 2, "replaced").await?;
         claim_execution(pool, started, 3, Some("uid-live")).await?;
         create_started(pool, direct_node, non_k8s, "space").await?;
-        if !stamp_action_lifecycle(pool, SandboxId::from_uuid(non_k8s), ActionStamp::Suspend)
-            .await?
-        {
+        if !settle(pool, SandboxId::from_uuid(non_k8s), Settle::Suspended).await? {
             return Err("the Direct suspend stamp was refused".into());
         }
         create_started(pool, direct_node, deleted, "space").await?;

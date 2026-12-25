@@ -2,24 +2,19 @@
 //! the lease gate around every lifecycle operation, and the reconciler that
 //! classifies sandboxes and repairs expired operations.
 //!
-//! The lease is the only lifecycle serialization. An operation that spans a
-//! node call (start, stop, suspend, restore, delete) opens the lease first: a
-//! refusal (another operation open, an operator hold) fails the request with
-//! `409 Conflict` before the operation starts, except that a wake that finds
-//! the same wake open joins it instead (see [`joins`]), and answers once it
-//! lands without running again ([`Gate::guard_joining`]). The operation then
-//! runs fenced at its epoch: once a takeover or a newer operation bumps the
-//! epoch, its lifecycle writes match nothing (`lifecycle_lease::fenced`), and
-//! the node RPCs it makes carry the epoch for the worker to refuse. Its final
-//! write closes the lease in the same statement, so the gate only closes an
-//! operation that failed or that ended without such a write.
-//!
-//! A pause or a resume is one node call and one write, so it doesn't open
-//! the lease. Before the node call the gate reads the lease once, without a
-//! lock, and refuses with `409 Conflict` while an operation is open or a
-//! hold is set, so neither pauses or resumes a VM another operation owns or
-//! an operator froze. Its write then lands only while that still holds: one
-//! read instead of an acquire and a close.
+//! The lease is the only lifecycle serialization. Every lifecycle operation
+//! (start, stop, pause, resume, suspend, restore and wake, delete) opens the
+//! lease first: a refusal (another operation open, an operator hold) fails
+//! the request with `409 Conflict` before the operation starts, except that
+//! a wake that finds the same wake open joins it instead (see [`joins`]), and
+//! answers once it lands without running again ([`Gate::guard_joining`]).
+//! The operation then runs fenced at its epoch: once a takeover or a newer
+//! operation bumps the epoch, its lifecycle writes match nothing
+//! (`lifecycle_lease::fenced`), and the node RPCs it makes carry the epoch
+//! for the worker to refuse. Its final write closes the lease in the same
+//! statement (`lifecycle_lease::settle`), so a successful operation costs its
+//! acquire and nothing else, and the gate only closes an operation that
+//! failed or that ended without such a write.
 //!
 //! An engine retry of a public operation whose attempt failed reopens the
 //! lease at the same epoch: the operation ID is the lease's key.
@@ -376,24 +371,6 @@ impl Gate {
         let Some(kind) = kind else {
             return operation(left()).await;
         };
-        if !opens_lease(kind) {
-            return match admit_unfenced(db, sandbox_id).await {
-                Ok(None) => operation(left()).await,
-                Ok(Some(refusal)) => {
-                    tracing::info!(
-                        %sandbox_id, op = kind.as_str(), refusal = %refusal,
-                        "golden lifecycle: lease refused"
-                    );
-                    Err(ControllerError::conflict(refusal))
-                }
-                Err(error) => {
-                    tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
-                    Err(ControllerError::service_unavailable(
-                        "lifecycle lease unavailable",
-                    ))
-                }
-            };
-        }
         let key = pplx_space_fencing_token::claimant();
         let (join_key, mut joined, within) = match joining {
             Some((key, joined, within)) => (Some(key), Some(joined), within),
@@ -628,38 +605,6 @@ impl Drop for Abandonable {
             }
         });
     }
-}
-
-/// Whether a pause or a resume may make its node call: no operation is open
-/// and no hold is set. One lock-free primary-key read; its final write
-/// rechecks the same thing under the lease row's lock. `Some`: the refusal.
-/// A missing lease row (the sandbox is gone) admits, and the operation
-/// reports its own not-found.
-async fn admit_unfenced(
-    db: &Db,
-    sandbox_id: SandboxId,
-) -> Result<Option<String>, lease::LeaseError> {
-    Ok(match lease::read(db, sandbox_id).await? {
-        Some(view) => match (view.open, view.hold) {
-            (Some(open), _) => Some(format!(
-                "sandbox {sandbox_id} has a {} operation open at epoch {}",
-                open.kind, open.epoch
-            )),
-            (None, Some(reason)) => Some(format!(
-                "sandbox {sandbox_id} is held for an operator: {reason}"
-            )),
-            (None, None) => None,
-        },
-        None => None,
-    })
-}
-
-/// Whether `kind` opens the lease. A pause and a resume don't: each is one
-/// node call and one write. The gate admits the call only while no operation
-/// is open and no hold is set ([`admit_unfenced`]), and the write itself only
-/// lands while that still holds.
-pub fn opens_lease(kind: OperationKind) -> bool {
-    !matches!(kind, OperationKind::Pause | OperationKind::Resume)
 }
 
 pub(crate) fn is_wake(kind: OperationKind) -> bool {

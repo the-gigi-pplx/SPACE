@@ -9,8 +9,8 @@ use pplx_space_node_model::{NodeRole, SubstrateKind};
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
 use pplx_space_node_template_inventory_store::upsert_published_templates;
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::create::{finalize_created, record_created_placement};
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 use pplx_space_sandbox_store::{SandboxCreate, SandboxMetadata, insert_unplaced};
 use pplx_space_sandbox_teardown::conditions::record_apply_failed;
 use pplx_space_sandbox_teardown::direct::observed_publication::{
@@ -193,7 +193,7 @@ async fn insert_sandbox_with_state(
     match lifecycle {
         "started" => {}
         "suspended" => {
-            if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+            if !settle(pool, sandbox_id, Settle::Suspended).await? {
                 return Err("the suspend stamp matched no row".into());
             }
         }

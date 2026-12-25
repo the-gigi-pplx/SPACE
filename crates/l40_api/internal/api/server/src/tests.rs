@@ -4355,7 +4355,7 @@ async fn target_sandbox_at(
     target: NodeId,
 ) -> TestResult {
     move_sandbox_to(pool, sandbox_id, target).await?;
-    if !pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(
+    if !pplx_space_sandbox_store::lifecycle_lease::settle_pooled_wake(
         pool,
         sandbox_id,
         Some(active),
@@ -4396,10 +4396,10 @@ async fn restart_sandbox_on(
     node_id: NodeId,
 ) -> TestResult {
     move_sandbox_to(pool, sandbox_id, node_id).await?;
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(
         pool,
         sandbox_id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
     )
     .await?
     {
@@ -6185,10 +6185,10 @@ async fn begin_replay_for_a_registered_attempt_stays_bound_to_its_source_node() 
         sandbox_id,
     )
     .await?
-        || !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        || !pplx_space_sandbox_store::lifecycle_lease::settle(
             pool,
             sandbox_id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
         )
         .await?
     {
@@ -6507,10 +6507,10 @@ async fn finalize_suspend_artifact_keeps_a_paused_row_whose_node_reports_it_unco
         let sandbox_id = SandboxId::new();
         seed_active_k8s_sandbox(pool, sandbox_id, node_id).await?;
         seed_active_k8s_execution(pool, sandbox_id, 4, "100.64.0.4").await?;
-        if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        if !pplx_space_sandbox_store::lifecycle_lease::settle(
             pool,
             sandbox_id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Pause,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Paused,
         )
         .await?
         {

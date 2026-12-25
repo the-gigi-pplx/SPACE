@@ -59,10 +59,10 @@ async fn seed_started(
         Some(node),
     )
     .await?;
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(
         pool,
         sandbox,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
     )
     .await?
     {

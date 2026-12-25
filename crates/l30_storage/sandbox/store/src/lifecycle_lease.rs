@@ -14,8 +14,10 @@
 //!
 //! - an owner's write (inside [`fenced`]) only while the lease is still at
 //!   its epoch;
-//! - any other write (a sweeper's, a node report's, a repair's) only while no
-//!   operation is open and no hold is set.
+//! - any other write (a sweeper's, a node report's, a repair's, a drain's)
+//!   only while no operation is open and no hold is set; a background one
+//!   ([`idle_write`]) also bumps the epoch, so a late write of an operation
+//!   that closed before it is stale.
 //!
 //! The check reads the lease row `FOR SHARE` (`FOR NO KEY UPDATE` for a
 //! write that closes it), so an acquire or a takeover waits for a write that
@@ -549,6 +551,118 @@ pub async fn write_lifecycle_fenced(
     Ok(written.rows_affected() == 1)
 }
 
+/// A background lifecycle write: `statement`, an `UPDATE` of `sandboxes`
+/// (aliased `row`, possibly after its own `WITH` entries) whose text ends with
+/// its `WHERE` clause and an optional final `RETURNING`, rewritten so each
+/// row lands only while the row's lease has no open operation and no hold,
+/// and each row that lands bumps its lease's epoch.
+///
+/// That's how the drain, the sweepers, node-state publication and the other
+/// background writers take part in the lease: a write of theirs is a
+/// one-statement operation. It can't land inside a user operation (the check
+/// reads the lease row `FOR NO KEY UPDATE`, so an acquire waits for a write
+/// that passed it and a write that comes after an acquire matches nothing,
+/// which its caller already reads as "another writer won"), and the bump
+/// makes any later write of the operation that closed before it stale, such
+/// as its detached work's.
+///
+/// The statement's rows come back as they were, plus a trailing
+/// `bg_lease_sandbox_id` column that row decoders ignore.
+pub fn idle_write(statement: &str, row: &str) -> String {
+    // Keep `sql!`'s locator comment in front, where it leads the statement.
+    let statement = statement.trim_start();
+    let (locator, statement) = match statement
+        .strip_prefix("/*")
+        .and_then(|rest| rest.split_once("*/"))
+    {
+        Some((comment, rest)) => (format!("/*{comment}*/ "), rest.trim_start()),
+        None => (String::new(), statement),
+    };
+    // The statement's own `WITH` entries join this one's list: a nested
+    // `WITH` can't hold a data-modifying entry.
+    let main = statement.rfind("UPDATE sandboxes").unwrap_or(0);
+    let (head, update) = statement.split_at_checked(main).unwrap_or(("", statement));
+    let entries = match head.trim_end().strip_prefix("WITH") {
+        Some(entries) => format!("{},", entries.trim()),
+        None => String::new(),
+    };
+    // The final `RETURNING` is the outer update's: it comes after it.
+    let (update, returning) = match update
+        .rfind("RETURNING")
+        .and_then(|at| update.split_at_checked(at))
+    {
+        Some((update, returning)) => (
+            update,
+            format!(
+                "{}, {row}.id AS bg_lease_sandbox_id",
+                returning.trim_start_matches("RETURNING").trim()
+            ),
+        ),
+        None => (update, format!("{row}.id AS bg_lease_sandbox_id")),
+    };
+    // Parenthesize the update's own filter, so a top-level `OR` or a trailing
+    // line comment in it can't swallow the lease check.
+    let (set, filter) = top_level_where(update)
+        .and_then(|at| update.split_at_checked(at))
+        .expect("a background lifecycle write filters its rows");
+    let update = format!("{set}WHERE ({}\n)", filter.trim_start_matches("WHERE"));
+    format!(
+        "{locator}WITH {entries} bg_written AS ({update}\n AND EXISTS (SELECT 1 FROM sandbox_lifecycle_leases bgl \
+         WHERE bgl.sandbox_id = {row}.id AND bgl.op_kind IS NULL AND bgl.hold_reason IS NULL \
+         FOR NO KEY UPDATE) RETURNING {returning}), \
+         bg_bumped AS (UPDATE sandbox_lifecycle_leases bl \
+         SET epoch = GREATEST(bl.epoch + 1, public.sandbox_lifecycle_generation_floor(bl.sandbox_id)) \
+         FROM bg_written WHERE bl.sandbox_id = bg_written.bg_lease_sandbox_id) \
+         SELECT * FROM bg_written"
+    )
+}
+
+/// Byte offset of `statement`'s `WHERE` outside any parentheses, string or
+/// comment, if it has one.
+fn top_level_where(statement: &str) -> Option<usize> {
+    let bytes = statement.as_bytes();
+    let at_byte = |at: usize| bytes.get(at).copied();
+    let (mut depth, mut at, mut found) = (0_i32, 0, None);
+    while let Some(byte) = at_byte(at) {
+        match byte {
+            b'\'' => {
+                at += 1;
+                while at_byte(at).is_some_and(|b| b != b'\'') {
+                    at += 1;
+                }
+            }
+            b'-' if at_byte(at + 1) == Some(b'-') => {
+                while at_byte(at).is_some_and(|b| b != b'\n') {
+                    at += 1;
+                }
+            }
+            b'/' if at_byte(at + 1) == Some(b'*') => {
+                at = bytes
+                    .get(at..)
+                    .and_then(|rest| rest.windows(2).position(|pair| pair == b"*/"))
+                    .map_or(bytes.len(), |end| at + end + 1);
+            }
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'W' if depth == 0
+                && bytes
+                    .get(at..)
+                    .is_some_and(|rest| rest.starts_with(b"WHERE"))
+                && !at
+                    .checked_sub(1)
+                    .and_then(at_byte)
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && !at_byte(at + "WHERE".len()).is_some_and(|b| b.is_ascii_alphanumeric()) =>
+            {
+                found = Some(at);
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
 /// The sandbox's lease, `None` when there's no such sandbox.
 pub async fn read(
     executor: impl Executor<'_>,
@@ -866,6 +980,171 @@ pub(crate) fn note_closed(sandbox_id: SandboxId, closed: bool) {
     }
 }
 
+/// The result an operation writes when its node work succeeds ([`settle`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    /// `started`, after a resume.
+    Started,
+    /// `started` and `on_node` after a start, dropping a `disk` artifact pin
+    /// and keeping a `full` one. A disk pin names the bytes of a stopped
+    /// rootfs, and a started guest can write past them, so once the start
+    /// lands the pin describes nothing current (the node drops its own when a
+    /// cold start completes). A `full` pin stays: a start can also restore a
+    /// suspended sandbox, and the node keeps that pin across a restore.
+    StartedOnNode,
+    /// `paused`, after a pause.
+    Paused,
+    /// `stopped`, after a stop or a kill.
+    Stopped,
+    /// `suspended`, after a suspend on a substrate whose suspend doesn't
+    /// commit the lifecycle itself (Direct).
+    Suspended,
+}
+
+impl Settle {
+    /// The lifecycle this result writes.
+    pub const fn lifecycle(self) -> SandboxLifecycle {
+        match self {
+            Self::Started | Self::StartedOnNode => SandboxLifecycle::Started,
+            Self::Paused => SandboxLifecycle::Paused,
+            Self::Stopped => SandboxLifecycle::Stopped,
+            Self::Suspended => SandboxLifecycle::Suspended,
+        }
+    }
+}
+
+/// The `SET` and filter of [`settle`]'s write: `$1` the sandbox, `$2` the
+/// lifecycle, `$3` whether it's a start's result ([`Settle::StartedOnNode`]).
+macro_rules! settle_update {
+    () => {
+        "UPDATE sandboxes
+            SET lifecycle = $2,
+                placement = CASE WHEN $3 THEN 'on_node' ELSE placement END,
+                current_local_artifact_id = CASE
+                    WHEN $3 AND current_local_artifact_kind = 'disk' THEN NULL
+                    ELSE current_local_artifact_id
+                END,
+                current_local_artifact_kind = CASE
+                    WHEN $3 AND current_local_artifact_kind = 'disk' THEN NULL
+                    ELSE current_local_artifact_kind
+                END,
+                current_local_artifact_origin = CASE
+                    WHEN $3 AND current_local_artifact_kind = 'disk' THEN NULL
+                    ELSE current_local_artifact_origin
+                END
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) IN (
+                'created', 'creating', 'starting', 'started', 'restoring',
+                'pausing', 'paused', 'resuming', 'suspending', 'suspended',
+                'stopping', 'stopped', 'checkpointing'
+            )
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
+    };
+}
+
+/// [`settle`] outside an operation: a write that lands only while the lease
+/// is idle, and bumps its epoch ([`idle_write`]).
+static SETTLE_IDLE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    idle_write(
+        &sql!(concat!(settle_update!(), "\n RETURNING id")),
+        "sandboxes",
+    )
+});
+
+/// **Operation step.** Write `result` onto the row: the final write of the
+/// operation in scope ([`fenced`]), which lands only while the lease is
+/// still at its epoch and closes it in the same statement. No other check
+/// is needed for who else may have moved the row: every other lifecycle
+/// writer is refused while an operation is open. Outside an operation it's
+/// a write that lands only while no operation is open and no hold is set.
+/// Either way it never brings back a terminal row (failed, quarantined,
+/// deleting, deleted or a retired stored value) and refuses one with an
+/// unsettled runtime-upgrade dispatch (that dispatch owns the row). Returns whether
+/// the row was written; `false` means another writer won or the row is gone.
+pub async fn settle(
+    executor: impl Executor<'_>,
+    id: SandboxId,
+    result: Settle,
+) -> Result<bool, DbError> {
+    let start = result == Settle::StartedOnNode;
+    let written = match fence_epoch(id) {
+        Some(epoch) => {
+            sqlx::query_scalar::<_, i64>(crate::lease_sql!(crate::closing_write!(
+                "$1",
+                "$4",
+                settle_update!()
+            )))
+            .bind(id)
+            .bind(result.lifecycle().as_str())
+            .bind(start)
+            .bind(epoch)
+            .fetch_one(executor.into_sqlx())
+            .await?
+                > 0
+        }
+        None => sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(SETTLE_IDLE_SQL.as_str()))
+            .bind(id)
+            .bind(result.lifecycle().as_str())
+            .bind(start)
+            .fetch_optional(executor.into_sqlx())
+            .await?
+            .is_some(),
+    };
+    note_closed(id, written);
+    Ok(written)
+}
+
+/// The lifecycles a pooled create's wake may find its row in: the claim
+/// inserts it `paused`, the wake resumes it, and a Kubernetes activation
+/// receipt can project `started` first.
+const POOLED_WAKE_FROM: [&str; 8] = [
+    "created",
+    "creating",
+    "starting",
+    "started",
+    "pausing",
+    "paused",
+    "resuming",
+    "checkpointing",
+];
+
+/// **Operation step.** Write a pooled create's completed wake, `started`
+/// and `on_node` on `active_node_id`. A pooled create opens no operation, so
+/// it lands only while none is open and no hold is set, over a row still in
+/// a lifecycle its wake leaves ([`POOLED_WAKE_FROM`]). Returns whether the
+/// row was written; `false` means the row is gone or another writer moved
+/// it while the wake was in flight, and the caller surfaces that rather than
+/// report the sandbox started.
+pub async fn settle_pooled_wake(
+    executor: impl Executor<'_>,
+    id: SandboxId,
+    active_node_id: Option<pplx_space_accounts::NodeId>,
+) -> Result<bool, DbError> {
+    let result = sqlx::query(crate::lease_sql!(
+        "UPDATE sandboxes
+            SET lifecycle = 'started',
+                placement = 'on_node',
+                active_node_id = $1,
+                placement_changed_at = NOW()
+          WHERE id = $2
+            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
+            AND ",
+        crate::lease_allows!("$2", "$4")
+    ))
+    .bind(active_node_id)
+    .bind(id)
+    .bind(POOLED_WAKE_FROM.as_slice())
+    .bind(fence_epoch(id))
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// The SQLSTATE `sandbox_lifecycle_fence_assert` raises for a refused write.
 pub const FENCE_REFUSED_SQLSTATE: &str = "LF001";
 
@@ -930,6 +1209,41 @@ macro_rules! lease_allows {
     };
 }
 
+/// The check of a background lifecycle write ([`idle_write`]) for a
+/// statement that can't be wrapped whole, such as one whose `sandboxes`
+/// update is a `WITH` entry: `idle_fence!("s")` holds while row `s`'s lease
+/// has no open operation and no hold, and locks the lease row
+/// `FOR NO KEY UPDATE`. Pair it with [`idle_bump!`](crate::idle_bump).
+#[macro_export]
+macro_rules! idle_fence {
+    ($row:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM sandbox_lifecycle_leases bgl WHERE bgl.sandbox_id = ",
+            $row,
+            ".id AND bgl.op_kind IS NULL AND bgl.hold_reason IS NULL FOR NO KEY UPDATE)"
+        )
+    };
+}
+
+/// The epoch bump of a background lifecycle write ([`idle_write`]), as a
+/// `WITH` entry: `idle_bump!("recovered", "id")` bumps the lease of every row
+/// `WITH` entry `recovered` returned, by its `id` column.
+#[macro_export]
+macro_rules! idle_bump {
+    ($written:literal, $id:literal) => {
+        concat!(
+            "bg_bumped AS (UPDATE sandbox_lifecycle_leases bl SET epoch = ",
+            "GREATEST(bl.epoch + 1, public.sandbox_lifecycle_generation_floor(bl.sandbox_id)) FROM ",
+            $written,
+            " WHERE bl.sandbox_id = ",
+            $written,
+            ".",
+            $id,
+            ")"
+        )
+    };
+}
+
 /// An operation's final write, which closes its lease in the same
 /// statement: `closing_write!("$1", "$2", "UPDATE sandboxes SET ... WHERE id = $1 AND ...")`
 /// appends the lease check to the update's `WHERE` (sandbox `$1`'s lease at
@@ -945,7 +1259,13 @@ macro_rules! lease_allows {
 /// [`note_closed`].
 #[macro_export]
 macro_rules! closing_write {
+    ($id:literal, $epoch:literal, $update:ident!() $(,)?) => {
+        $crate::closing_write!(@ $id, $epoch, $update!())
+    };
     ($id:literal, $epoch:literal, $($update:literal),+ $(,)?) => {
+        $crate::closing_write!(@ $id, $epoch, $($update),+)
+    };
+    (@ $id:literal, $epoch:literal, $($update:expr),+) => {
         concat!(
             "WITH written AS (",
             $($update,)+

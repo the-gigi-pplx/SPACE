@@ -3,7 +3,7 @@
 
 use super::*;
 use pplx_space_node_model::NodeRole;
-use pplx_space_sandbox_store::action_stamp::ActionStamp;
+use pplx_space_sandbox_store::lifecycle_lease::Settle;
 
 use crate::routes::admin::test_fixtures::seed_k8s_node;
 
@@ -37,11 +37,11 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
     // Legacy: observed, but the record carries no environment.
     let legacy = create_started_sandbox(&h.db.pool, node).await?;
     publish_running(&h.db.pool, legacy, node, Some(metadata(None))).await?;
-    stamp(&h.db.pool, legacy, ActionStamp::Stop).await?;
+    stamp(&h.db.pool, legacy, Settle::Stopped).await?;
     // Pre-metadata observation: no metadata at all, still a record.
     let pre_metadata = create_started_sandbox(&h.db.pool, node).await?;
     publish_running(&h.db.pool, pre_metadata, node, None).await?;
-    stamp(&h.db.pool, pre_metadata, ActionStamp::Pause).await?;
+    stamp(&h.db.pool, pre_metadata, Settle::Paused).await?;
     // Not reported by its node yet.
     insert_creating(&h.db.pool, SubstrateKind::Kubernetes).await?;
     // Suspended with no artifact marker: the newest ready snapshot with a
@@ -180,7 +180,7 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
     // Direct restores from its source node's artifact: the newest full
     // snapshot in any upload state decides (E0), even over an older ready one.
     let direct = create_started_on(&h.db.pool, SubstrateKind::Space, direct_node).await?;
-    stamp(&h.db.pool, direct, ActionStamp::Suspend).await?;
+    stamp(&h.db.pool, direct, Settle::Suspended).await?;
     for (snapshot, environment) in [
         (("ready", Some("suspend"), 300, true), e1),
         (("failed", Some("suspend"), 10, false), e0),
@@ -195,7 +195,7 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
     }
     // A Direct retry uses the pre-restore source (E0), not a later attempt.
     let direct_restoring = create_started_on(&h.db.pool, SubstrateKind::Space, direct_node).await?;
-    stamp(&h.db.pool, direct_restoring, ActionStamp::Suspend).await?;
+    stamp(&h.db.pool, direct_restoring, Settle::Suspended).await?;
     pplx_space_sandbox_store::direct::claim_restore_lease(
         &h.db.pool,
         direct_restoring,

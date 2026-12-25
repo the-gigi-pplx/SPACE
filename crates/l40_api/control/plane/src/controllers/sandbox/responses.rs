@@ -462,7 +462,7 @@ pub fn sandbox_to_response(sandbox: &Sandbox, live: Option<&SandboxInfo>) -> San
 
 /// Marks a pooled sandbox as started/on-node after its wake completes and
 /// returns the freshly-joined response row. The store verb's lifecycle guard
-/// ([`sandbox_store::action_stamp::stamp_pooled_post_wake`]) refuses a row
+/// ([`sandbox_store::lifecycle_lease::settle_pooled_wake`]) refuses a row
 /// another writer moved while the wake was in flight: this helper must
 /// surface the CAS miss rather than resurrecting a failed row as started or
 /// overwriting a delete or suspend that began. The read shares the write's
@@ -492,7 +492,7 @@ pub async fn update_and_fetch_post_wake_sandbox(
         )
     };
     let mut tx = db.begin().await.map_err(failed)?;
-    if !sandbox_store::action_stamp::stamp_pooled_post_wake(&mut tx, id, active_node_id)
+    if !sandbox_store::lifecycle_lease::settle_pooled_wake(&mut tx, id, active_node_id)
         .await
         .map_err(failed)?
     {

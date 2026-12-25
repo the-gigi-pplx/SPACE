@@ -21,10 +21,11 @@ use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node}
 use pplx_space_sandbox_model::{SandboxId, SandboxTransitionTargetState};
 use pplx_space_sandbox_store::{
     SandboxCreate,
-    action_stamp::{ActionStamp, stamp_action_lifecycle},
     create::finalize_created,
     delete::mark_deleting,
-    ingest, insert_unplaced, pod_tracking, quarantine,
+    ingest, insert_unplaced,
+    lifecycle_lease::{Settle, settle},
+    pod_tracking, quarantine,
 };
 use pplx_space_state_reconciliation::FACET_NETWORK_POLICY;
 use serde_json::{Value, json};
@@ -268,9 +269,9 @@ async fn seed(
     let id = seed_started(pool, org_id, user_id, managed_by, policy, node).await?;
     let moved = match lifecycle {
         "started" => true,
-        "paused" => stamp_action_lifecycle(pool, id, ActionStamp::Pause).await?,
-        "stopped" => stamp_action_lifecycle(pool, id, ActionStamp::Stop).await?,
-        "suspended" => stamp_action_lifecycle(pool, id, ActionStamp::Suspend).await?,
+        "paused" => settle(pool, id, Settle::Paused).await?,
+        "stopped" => settle(pool, id, Settle::Stopped).await?,
+        "suspended" => settle(pool, id, Settle::Suspended).await?,
         "deleting" => {
             mark_deleting(&mut *pool.acquire().await?, id).await?;
             true
@@ -416,7 +417,7 @@ async fn timeout_validation_scope_and_policy_matrix() -> TestDbResult<()> {
     let node = register_node(&db.pool).await?;
     let foreign =
         seed_started(&db.pool, foreign_org, foreign_user, "space", &default, node).await?;
-    if !stamp_action_lifecycle(&db.pool, foreign, ActionStamp::Suspend).await? {
+    if !settle(&db.pool, foreign, Settle::Suspended).await? {
         return Err("the foreign sandbox's suspend stamp was refused".into());
     }
     for target in [foreign, SandboxId::new()] {

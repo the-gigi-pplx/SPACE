@@ -150,10 +150,10 @@ async fn insert_direct_sandbox_on_node(
         Some(node_id),
     )
     .await?;
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(
         pool,
         sandbox_id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
     )
     .await?
     {
@@ -360,10 +360,10 @@ async fn a_runtime_grant_to_a_suspended_sandbox_admits_the_wake_its_activity_imp
         // Each node needs an endpoint of its own; nothing listens on these.
         let node_api = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let sandbox = insert_direct_sandbox_on_node(&db.pool, node_api, None).await?;
-        if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        if !pplx_space_sandbox_store::lifecycle_lease::settle(
             &db.pool,
             sandbox.id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Suspended,
         )
         .await?
         {

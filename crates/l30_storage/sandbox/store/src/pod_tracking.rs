@@ -183,8 +183,9 @@ where
     let agreed_revert_snapshot = restore_retry_suspended_revert_agreed("s", false);
     let restore_loads_pinned = pinned_capture_is_restore_source("s");
     let k8s_loads_pinned = pinned_snapshot_is_restore_source("s");
-    let query = format!(
-        "UPDATE sandboxes s
+    let query = crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes s
                 SET lifecycle = 'suspended',
                     placement = 'unplaced',
                     active_node_id = NULL,
@@ -214,6 +215,8 @@ where
                      WHERE d.sandbox_id = s.id
                        AND d.settled_at IS NULL
                 ) IS NULL"
+        ),
+        "s",
     );
     sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
@@ -290,7 +293,8 @@ where
     static EXECUTION_RETIRED_QUERY: LazyLock<String> = LazyLock::new(|| {
         let eligibility = started_suspend_capture_revert_eligibility("s");
         let k8s_current = newest_suspend_capture_agreed("s", false);
-        sql!(format!(
+        crate::lifecycle_lease::idle_write(
+&sql!(format!(
             "WITH args AS (
                  SELECT $2::BIGINT AS generation
              ),
@@ -331,13 +335,14 @@ where
                 AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_current})",
             clear_marker = eligibility.clear_marker,
             eligible = eligibility.eligible,
-        ))
+        )), "s")
     });
     /// Built once: every input is a literal or a bind placeholder.
     static FAILED_RECOVERY_QUERY: LazyLock<String> = LazyLock::new(|| {
         let eligibility = failed_repair_capture_revert_eligibility("s");
         let k8s_current = newest_suspend_activity_capture_agreed("s");
-        sql!(format!(
+        crate::lifecycle_lease::idle_write(
+&sql!(format!(
             "WITH args AS (
                  SELECT $2::BIGINT AS generation
              ),
@@ -384,7 +389,7 @@ where
                 AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_current})",
             clear_marker = eligibility.clear_marker,
             eligible = eligibility.eligible,
-        ))
+        )), "s")
     });
     let (generation, query) = match proof {
         StartedSuspendRecoveryProof::ExecutionRetired => (None, &*EXECUTION_RETIRED_QUERY),

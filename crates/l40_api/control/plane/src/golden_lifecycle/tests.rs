@@ -15,7 +15,7 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::reconciler::tick;
-use super::{Config, ConfigError, Gate, OP_DEADLINE_ENV, opens_lease, operation_for};
+use super::{Config, ConfigError, Gate, OP_DEADLINE_ENV, operation_for};
 use crate::controllers::ControllerError;
 
 fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -36,17 +36,6 @@ fn the_gate_reads_its_deadline_from_the_environment() {
         Config::from_lookup(env(&[(OP_DEADLINE_ENV, "0")])),
         Err(ConfigError::Seconds(OP_DEADLINE_ENV, "0".into()))
     );
-}
-
-#[test]
-fn every_operation_but_pause_and_resume_opens_the_lease() {
-    for kind in OperationKind::ALL {
-        assert_eq!(
-            opens_lease(*kind),
-            !matches!(kind, OperationKind::Pause | OperationKind::Resume),
-            "{kind:?}"
-        );
-    }
 }
 
 #[test]
@@ -145,8 +134,18 @@ async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId>
 async fn observe(pool: &PgPool, id: SandboxId, status: &str) -> TestResult<()> {
     let node = pplx_space_accounts::NodeId::new();
     pplx_space_db_test_fixtures::insert_ready_worker_node(pool, node).await?;
+    // The report is the placed node's and newer than any deadline a test
+    // lets pass, so a repair reads it as fresh evidence.
     sqlx::query(sql!(
-        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status) VALUES ($1, $2, $3)"
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(node)
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status, observed_at)
+         VALUES ($1, $2, $3, now() + interval '1 hour')"
     ))
     .bind(id)
     .bind(node)
@@ -185,10 +184,10 @@ async fn held_open(
     Ok(())
 }
 
-/// A pause or a resume runs without opening the lease, and the lease stays
-/// as it was.
+/// A pause or a resume opens the lease like every other operation and
+/// closes it when it completes: each one advances the epoch.
 #[tokio::test]
-async fn a_pause_or_a_resume_leaves_the_lease_alone() -> TestResult {
+async fn a_pause_or_a_resume_opens_and_closes_the_lease() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -198,12 +197,18 @@ async fn a_pause_or_a_resume_leaves_the_lease_alone() -> TestResult {
     for kind in [OperationKind::Pause, OperationKind::Resume] {
         gate.guard(&db, id, Some(kind), async { Ok(()) }).await?;
     }
-    assert_eq!(lease_row(&test_db.pool, id).await?, (0, None, None));
+    let (epoch, _, hold) = lease_row(&test_db.pool, id).await?;
+    assert_eq!((epoch, hold), (2, None));
+    assert!(
+        lease::read(&db, id)
+            .await?
+            .is_some_and(|lease| lease.open.is_none())
+    );
     Ok(())
 }
 
 /// A pause or a resume doesn't make its node call while another operation
-/// is open or a hold is set: the gate refuses it with `409` before it runs.
+/// is open or a hold is set: the gate refuses it before it runs.
 #[tokio::test]
 async fn a_pause_or_a_resume_is_refused_before_it_runs_while_an_operation_is_open_or_held()
 -> TestResult {
@@ -244,7 +249,13 @@ async fn a_pause_or_a_resume_is_refused_before_it_runs_while_an_operation_is_ope
                 })
                 .await
                 .expect_err("refused");
-            assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
+            // A wake refused by an open suspend answers retry-shortly.
+            let expected = if (id, kind) == (open, OperationKind::Resume) {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            };
+            assert_eq!(refused.status(), expected, "{kind:?}");
             assert!(!ran.load(Ordering::SeqCst), "{kind:?} never ran");
         }
     }
@@ -1026,8 +1037,8 @@ async fn held_then_stamped(
 }
 
 async fn stamp_start(db: &Db, id: SandboxId) -> Result<bool, ControllerError> {
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
-    stamp_action_lifecycle(db, id, ActionStamp::Start)
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
+    settle(db, id, Settle::Started)
         .await
         .map_err(|error| ControllerError::internal(error.to_string()))
 }
@@ -1076,7 +1087,14 @@ async fn the_gate_refuses_a_late_actors_in_operation_write() -> TestResult {
     assert_eq!(report.repairs.get("roll_back"), Some(&1), "{report:?}");
 
     let _ = release.send(());
-    assert!(!api.await??, "the late start's stamp matched nothing");
+    // Its write matched nothing, and the gate doesn't report a success the
+    // takeover superseded.
+    let late = api.await?;
+    assert!(
+        late.as_ref()
+            .is_err_and(|error| error.status() == StatusCode::CONFLICT),
+        "{late:?}"
+    );
     assert_eq!(
         lifecycle_of(pool, id).await?,
         "stopped",

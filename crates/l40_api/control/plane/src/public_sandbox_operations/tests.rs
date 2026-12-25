@@ -425,7 +425,7 @@ async fn seed_sandbox(pool: &PgPool, seed: SandboxSeed) -> TestResult<SandboxId>
 
 /// A row an older release left in a lifecycle no writer stores today
 /// (`starting`, `pausing`, `resuming`, `stopping` or `checkpointing`; see
-/// `pplx_space_sandbox_store::action_stamp` and the transient-lifecycle
+/// `pplx_space_sandbox_store::lifecycle_lease` and the transient-lifecycle
 /// sweeper). Such rows can remain in the database.
 async fn seed_left_by_older_writer(pool: &PgPool, seed: SandboxSeed) -> TestResult<SandboxId> {
     use pplx_space_sandbox_test_fixtures::other_release::{LegacyLifecycle, LegacyRow, legacy_row};

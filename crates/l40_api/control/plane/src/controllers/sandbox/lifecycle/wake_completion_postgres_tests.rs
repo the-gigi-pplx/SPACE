@@ -21,7 +21,7 @@ use pplx_space_test_env::TestResult;
 /// only the lifecycle, so the row keeps the node columns it had before the
 /// stamp, where the finalize would clear `active_node_id`.
 async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -> TestResult {
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
     pplx_space_sandbox_store::create::insert_unplaced(
         pool,
@@ -52,14 +52,14 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
     )
     .await?;
     let stamp = match lifecycle {
-        "started" => Some(ActionStamp::Resume),
-        "paused" => Some(ActionStamp::Pause),
-        "stopped" => Some(ActionStamp::Stop),
-        "suspended" | "restoring" => Some(ActionStamp::Suspend),
+        "started" => Some(Settle::Started),
+        "paused" => Some(Settle::Paused),
+        "stopped" => Some(Settle::Stopped),
+        "suspended" | "restoring" => Some(Settle::Suspended),
         _ => None,
     };
     if let Some(stamp) = stamp
-        && !stamp_action_lifecycle(pool, sandbox_id, stamp).await?
+        && !settle(pool, sandbox_id, stamp).await?
     {
         return Err(format!("the creating row {sandbox_id} takes {stamp:?}").into());
     }

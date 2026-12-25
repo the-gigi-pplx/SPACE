@@ -46,7 +46,7 @@ use crate::lifecycle_writer_test_support::{
     wait_until_blocked,
 };
 use crate::node_drain::PHASE_TERMINATING;
-use pplx_space_sandbox_store::action_stamp::ActionStamp;
+use pplx_space_sandbox_store::lifecycle_lease::Settle;
 
 mod restore_finalize;
 
@@ -588,12 +588,12 @@ async fn evacuation_after_the_suspend_handoff_leaves_the_handed_off_row() -> Tes
 #[tokio::test(flavor = "current_thread")]
 async fn evacuation_claim_waiting_on_a_row_lock_decides_on_the_committed_row() -> TestResult {
     enum Concurrent {
-        CommitLifecycle(ActionStamp),
+        CommitLifecycle(Settle),
         CommitResidencyElsewhere,
         Rollback,
     }
     let cases = [
-        Concurrent::CommitLifecycle(ActionStamp::Stop),
+        Concurrent::CommitLifecycle(Settle::Stopped),
         Concurrent::CommitResidencyElsewhere,
         Concurrent::Rollback,
     ];
@@ -611,13 +611,7 @@ async fn evacuation_claim_waiting_on_a_row_lock_decides_on_the_committed_row() -
             .await?;
         match concurrent {
             Concurrent::CommitLifecycle(stamp) => {
-                if !sandbox_store::action_stamp::stamp_action_lifecycle(
-                    &mut *writer,
-                    sandbox_id,
-                    stamp,
-                )
-                .await?
-                {
+                if !sandbox_store::lifecycle_lease::settle(&mut *writer, sandbox_id, stamp).await? {
                     return Err(format!("the {stamp:?} stamp must land").into());
                 }
             }

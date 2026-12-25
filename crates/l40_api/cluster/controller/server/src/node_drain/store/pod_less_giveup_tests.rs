@@ -16,11 +16,11 @@ use pplx_space_db_test_fixtures::{pg_test_db, pg_test_db_with_max_connections};
 use pplx_space_durations::PositiveDuration;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
 use pplx_space_sandbox_store::debug_reads;
 use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
 use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire, started_recovery};
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 use pplx_space_sandbox_store::row_locks::lock_id;
 use pplx_space_sandbox_teardown::direct::observed_publication::{
     PublishedObservedState, write_published_observed_states,
@@ -667,7 +667,7 @@ async fn each_guard_leaves_the_row_resident() -> TestResult {
                 insert_observed(&pool, sandbox_id, node_id, "failed", Some(4242)).await?;
             }
             _ => {
-                if !stamp_action_lifecycle(&pool, sandbox_id, ActionStamp::Pause).await? {
+                if !settle(&pool, sandbox_id, Settle::Paused).await? {
                     return Err("the pause stamp must land".into());
                 }
             }

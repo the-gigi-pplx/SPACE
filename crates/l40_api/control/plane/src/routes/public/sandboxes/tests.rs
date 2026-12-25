@@ -3110,10 +3110,10 @@ async fn insert_legacy_sandbox(
     {
         return Err(format!("sandbox {id}: the create's finalize was refused").into());
     }
-    pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+    pplx_space_sandbox_store::lifecycle_lease::settle(
         pool,
         id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
     )
     .await?
     .then_some(())

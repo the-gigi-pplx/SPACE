@@ -48,7 +48,7 @@ use crate::StoredSandboxLifecycle;
 /// Once committed, `deleting` fences some writers and not others. Fork
 /// admission, the API's wake-completion compare-and-set
 /// (`complete_wake_lifecycle`), its post-action stamps
-/// ([`crate::action_stamp`]) and its pooled post-wake update refuse the row.
+/// ([`crate::lifecycle_lease`]) and its pooled post-wake update refuse the row.
 /// Re-asserting `deleting` on a row already in `deleting` advances
 /// `lifecycle_changed_at` past any prior create-rollback delete claim
 /// ([`crate::create::CreateRollbackDeleteClaim`]) so rollback compensation

@@ -195,9 +195,7 @@ async fn insert_started_without_placement_clock(
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    use pplx_space_sandbox_store::action_stamp::{
-        ActionStamp, stamp_action_lifecycle, stamp_started_after_start,
-    };
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     use pplx_space_sandbox_store::restore_lease::{
         claim_user_restore, revert_restore_claim_clearing_placement_clock,
     };
@@ -225,7 +223,7 @@ async fn insert_started_without_placement_clock(
         Some(node_id),
     )
     .await?;
-    if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+    if !settle(pool, sandbox_id, Settle::Suspended).await? {
         return Err("the paused row takes the suspend stamp".into());
     }
     claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 30, None)
@@ -235,7 +233,7 @@ async fn insert_started_without_placement_clock(
     claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 30, None)
         .await?
         .ok_or("the reverted row takes a second restore claim")?;
-    if !stamp_started_after_start(pool, sandbox_id).await? {
+    if !settle(pool, sandbox_id, Settle::StartedOnNode).await? {
         return Err("the restoring row takes the start stamp".into());
     }
     Ok(())
@@ -463,10 +461,10 @@ async fn restoring_convergence_clears_fork_only_artifact_retention() -> TestResu
     let restore_lease_token = Uuid::now_v7();
     insert_restoring_create(&db.pool, &actor, sandbox_id, restore_lease_token).await?;
 
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(
         &db.pool,
         sandbox_id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
     )
     .await?
     {

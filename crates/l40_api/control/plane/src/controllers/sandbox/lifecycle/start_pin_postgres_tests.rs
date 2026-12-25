@@ -59,7 +59,7 @@ async fn insert_pinned(
     lifecycle: &str,
     pin: (LocalArtifactId, ArtifactKind, ArtifactOrigin),
 ) -> TestResult<SandboxId> {
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     let sandbox_id = SandboxId::new();
     let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
     pplx_space_sandbox_store::create::insert_unplaced(
@@ -91,12 +91,12 @@ async fn insert_pinned(
     )
     .await?;
     let stamped = match lifecycle {
-        "stopped" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Stop).await?,
-        "suspended" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await?,
+        "stopped" => settle(pool, sandbox_id, Settle::Stopped).await?,
+        "suspended" => settle(pool, sandbox_id, Settle::Suspended).await?,
         "failed" => {
             pplx_space_sandbox_store::create::record_created_placement(pool, sandbox_id, node_id)
                 .await?;
-            stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Stop).await?
+            settle(pool, sandbox_id, Settle::Stopped).await?
         }
         _ => return Err(format!("no pinned {lifecycle} seed").into()),
     };
@@ -171,7 +171,7 @@ async fn a_successful_start_drops_a_disk_pin_and_keeps_a_suspend_pin() -> TestRe
     .await?;
 
     for sandbox_id in [re_placed, suspended, failed] {
-        maybe_mark_started_after_start(&Db::from(pool.clone()), sandbox_id).await;
+        settle_best_effort(&Db::from(pool.clone()), sandbox_id, Settle::StartedOnNode).await;
     }
 
     assert_eq!(

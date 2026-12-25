@@ -14,7 +14,6 @@ use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
 use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_portability::eval_fresh_ready_snapshot_exists;
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::artifact_marker;
 use pplx_space_sandbox_store::drain::{
     abandon_stale_resident_sandboxes, adopt_remote_snapshot_for_drain,
@@ -25,6 +24,7 @@ use pplx_space_sandbox_store::drain::{
 use pplx_space_sandbox_store::ingest::{SuspendedFinalizationCandidate, finalize_suspended};
 use pplx_space_sandbox_store::k8s_executions::claim as k8s_claim;
 use pplx_space_sandbox_store::k8s_executions::materialize::record_node_name;
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 use pplx_space_sandbox_store::node_local_backup_pending;
 use pplx_space_sandbox_store::{restore_lease, suspend};
 use pplx_space_snapshot_store::SnapshotArtifact;
@@ -90,8 +90,8 @@ async fn insert_sandbox(
             seed::place_pod(pool, sandbox_id, node).await?;
             seed::finish_create_on(pool, sandbox_id, Some(node)).await?;
             match lifecycle {
-                "paused" => seed::stamp(pool, sandbox_id, ActionStamp::Pause).await?,
-                "stopped" => seed::stamp(pool, sandbox_id, ActionStamp::Stop).await?,
+                "paused" => seed::stamp(pool, sandbox_id, Settle::Paused).await?,
+                "stopped" => seed::stamp(pool, sandbox_id, Settle::Stopped).await?,
                 _ => {}
             }
         }
@@ -234,7 +234,7 @@ async fn evacuating(
     ensure_forced_drain(pool, node).await?;
     started_on(pool, sandbox_id, node).await?;
     if from == SandboxLifecycle::Paused {
-        seed::stamp(pool, sandbox_id, ActionStamp::Pause).await?;
+        seed::stamp(pool, sandbox_id, Settle::Paused).await?;
     }
     if !claim_evacuation_suspend(pool, sandbox_id, node, from).await? {
         return Err(format!("sandbox {sandbox_id}: the evacuation claim matched no row").into());
@@ -905,9 +905,9 @@ async fn adopt_remote_snapshot_refuses_when_newest_snapshot_unready() -> TestRes
 
 /// `restoring` → `started` through the lifecycle-only post-action stamp, so
 /// the row's triggers make the only other writes. (A user's real start goes
-/// through `stamp_started_after_start`, which also writes placement.)
+/// through `lifecycle_lease::settle(.., Settle::StartedOnNode)`, which also writes placement.)
 async fn user_start(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Start).await? {
+    if !settle(pool, sandbox_id, Settle::Started).await? {
         return Err(format!("sandbox {sandbox_id} must take the start's stamp").into());
     }
     Ok(())

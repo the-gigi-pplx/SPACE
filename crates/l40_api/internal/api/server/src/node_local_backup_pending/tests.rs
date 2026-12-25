@@ -10,7 +10,7 @@ use pplx_space_sandbox_model::{
     SandboxRouteIdentity,
 };
 use pplx_space_sandbox_store::SandboxCreate;
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 use pplx_space_snapshot_model::{ArtifactOrigin, SnapshotId, SnapshotKind, SnapshotState};
 use pplx_space_snapshot_store::{NewSnapshot, SnapshotArtifact};
 use uuid::Uuid;
@@ -135,7 +135,7 @@ impl Mirror {
     /// writes, then the Direct suspend's stamp.
     async fn direct_suspended_sandbox(&self) -> TestResult<SandboxId> {
         let sandbox_id = self.started_direct_sandbox().await?;
-        stamp_action_lifecycle(self.pool(), sandbox_id, ActionStamp::Suspend)
+        settle(self.pool(), sandbox_id, Settle::Suspended)
             .await?
             .then_some(sandbox_id)
             .ok_or_else(|| "a started sandbox admits the suspend stamp".into())

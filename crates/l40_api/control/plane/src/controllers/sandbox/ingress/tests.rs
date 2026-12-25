@@ -58,10 +58,10 @@ async fn seed_pooled(
     )
     .await?;
     if started
-        && !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        && !pplx_space_sandbox_store::lifecycle_lease::settle(
             pool,
             id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Resume,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
         )
         .await?
     {
@@ -504,10 +504,10 @@ async fn stored_ingress_access_resumes_paused_execution_before_reporting_ready()
         let observed = backend.observe(id).await?;
         if pause_after_observation {
             assert_eq!(observed.lifecycle, SandboxLifecycle::Started);
-            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            if !pplx_space_sandbox_store::lifecycle_lease::settle(
                 &db.pool,
                 id,
-                pplx_space_sandbox_store::action_stamp::ActionStamp::Pause,
+                pplx_space_sandbox_store::lifecycle_lease::Settle::Paused,
             )
             .await?
             {
@@ -673,10 +673,10 @@ async fn stored_ingress_access_to_a_suspended_sandbox_admits_its_access_wake()
             0,
         )
         .await?;
-        if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+        if !pplx_space_sandbox_store::lifecycle_lease::settle(
             &db.pool,
             id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Suspended,
         )
         .await?
         {
@@ -932,10 +932,10 @@ async fn direct_started_recovery_is_declined_as_unsupported_without_spending_a_s
         0,
     )
     .await?;
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(
         &db.pool,
         id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
     )
     .await?
     {

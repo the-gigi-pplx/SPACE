@@ -2066,10 +2066,10 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
             {
                 return Err("the placed create finalizes started".into());
             }
-            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            if !pplx_space_sandbox_store::lifecycle_lease::settle(
                 &db.pool,
                 id,
-                pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+                pplx_space_sandbox_store::lifecycle_lease::Settle::Suspended,
             )
             .await?
             {
@@ -2079,10 +2079,10 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
             // Inserted `creating` and unplaced, as a create does, then
             // suspended by a Direct suspend's stamp.
             pplx_space_sandbox_store::insert_unplaced(&db.pool, &create, false, None, 0).await?;
-            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            if !pplx_space_sandbox_store::lifecycle_lease::settle(
                 &db.pool,
                 id,
-                pplx_space_sandbox_store::action_stamp::ActionStamp::Suspend,
+                pplx_space_sandbox_store::lifecycle_lease::Settle::Suspended,
             )
             .await?
             {

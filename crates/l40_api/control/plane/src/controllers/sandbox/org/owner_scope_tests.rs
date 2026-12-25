@@ -76,7 +76,7 @@ async fn insert_owned_sandbox_as(
     owner: Owner,
     listed: &Listed,
 ) -> TestResult<SandboxId> {
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     let create = pplx_space_sandbox_store::SandboxCreate {
         id: sandbox_id,
         name: None,
@@ -104,8 +104,8 @@ async fn insert_owned_sandbox_as(
         .await?;
     let moved = match lifecycle {
         "paused" => true,
-        "started" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Resume).await?,
-        "suspended" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await?,
+        "started" => settle(pool, sandbox_id, Settle::Started).await?,
+        "suspended" => settle(pool, sandbox_id, Settle::Suspended).await?,
         "deleted" => {
             pplx_space_sandbox_store::ingest::prune_census_absent_sandboxes(
                 &mut *pool.acquire().await?,

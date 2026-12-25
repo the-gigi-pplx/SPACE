@@ -7,8 +7,8 @@ use sqlx::PgPool;
 use time::Duration;
 
 use super::{record_external_activated, record_external_stopped};
-use crate::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use crate::get;
+use crate::lifecycle_lease::{Settle, settle};
 
 async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
     let id = SandboxId::new();
@@ -43,8 +43,8 @@ async fn new_sandbox_starts_with_null_external_timestamps_and_internal_stamps_le
 
     // Internal action stamps (shared controller/campaign/drain paths) must not
     // touch either external lifecycle timestamp.
-    assert!(stamp_action_lifecycle(pool, id, ActionStamp::Stop).await?);
-    assert!(stamp_action_lifecycle(pool, id, ActionStamp::Start).await?);
+    assert!(settle(pool, id, Settle::Stopped).await?);
+    assert!(settle(pool, id, Settle::Started).await?);
 
     let after_internal = get(pool, id).await?.expect("sandbox still exists");
     assert_eq!(after_internal.last_external_stopped_at, None);

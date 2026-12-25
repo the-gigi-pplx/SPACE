@@ -773,10 +773,10 @@ pub(super) async fn a_restore_paused_after_activating_in_place_is_refused(
     let owner_token = owner_claims_restore_and_execution(&store, &fixture.pool, sandbox_id).await?;
     restore_pod_runs_on(&fixture.pool, sandbox_id, node_id).await?;
     node_publishes_started(&fixture.pool, sandbox_id, node_id).await?;
-    let paused = pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+    let paused = pplx_space_sandbox_store::lifecycle_lease::settle(
         &fixture.pool,
         sandbox_id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Pause,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Paused,
     )
     .await?;
     assert!(paused, "pausing a started sandbox must stamp paused");

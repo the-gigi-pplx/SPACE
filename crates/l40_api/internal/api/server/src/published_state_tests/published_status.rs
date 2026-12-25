@@ -461,7 +461,7 @@ async fn suspended_projection_reads_every_ascii_spelling_of_suspended() -> TestR
 
 /// `release_completed_activations`: completing a `started` or `paused`
 /// activation clears a stopped `disk` artifact pin so the cluster row matches
-/// the node's cold-boot clear (`action_stamp::stamp_started_after_start`),
+/// the node's cold-boot clear (`lifecycle_lease::settle` with `Settle::StartedOnNode`),
 /// while preserving `full` suspend pins and `created` materializations.
 #[tokio::test(flavor = "current_thread")]
 async fn activation_completion_clears_disk_artifact_pin_on_started_or_paused_and_keeps_full_pin()

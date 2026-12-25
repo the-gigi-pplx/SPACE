@@ -14,7 +14,6 @@ use pplx_space_sandbox_model::{SandboxQuarantineHistoryAction, SandboxQuarantine
 use pplx_space_sandbox_quarantine_store::{
     active_quarantine, published_quarantine, quarantine_history,
 };
-use pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake;
 use pplx_space_sandbox_store::create::{
     SandboxCreate, finalize_created, insert_pooled, insert_unplaced, record_created_placement,
 };
@@ -25,6 +24,7 @@ use pplx_space_sandbox_store::k8s_executions::{
     claim::insert_creating_claim, materialize::record_pod_metadata,
     pool_claim::insert_first_generation, retire::finish_generation, started_recovery,
 };
+use pplx_space_sandbox_store::lifecycle_lease::settle_pooled_wake;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_snapshot_model::{
     ArtifactKind, ArtifactOrigin, LocalArtifactId, SnapshotId, SnapshotKind, SnapshotState,
@@ -220,7 +220,7 @@ async fn seed(pool: &PgPool, history: History) -> TestResult<SandboxId> {
         Uuid::now_v7(),
     )
     .await?;
-    if !stamp_pooled_post_wake(&mut *tx, id, Some(node)).await? {
+    if !settle_pooled_wake(&mut *tx, id, Some(node)).await? {
         return Err("the wake stamp was refused".into());
     }
     tx.commit().await?;

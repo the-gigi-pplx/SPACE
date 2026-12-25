@@ -22,7 +22,7 @@ use pplx_space_node_registration_store::direct::registry;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
-use pplx_space_sandbox_store::action_stamp::ActionStamp;
+use pplx_space_sandbox_store::lifecycle_lease::Settle;
 use pplx_space_sandbox_store::test_support::{known_defects, stored_lifecycle_matrix};
 use pplx_space_sandbox_teardown::direct::observed_publication::{
     DegradedObservedState, write_degraded_observed_states,
@@ -161,16 +161,12 @@ async fn seed_sandbox(
         }
         "started" | "paused" | "stopped" | "suspended" => {
             let stamp = match lifecycle {
-                "started" => ActionStamp::Resume,
-                "paused" => ActionStamp::Pause,
-                "stopped" => ActionStamp::Stop,
-                _ => ActionStamp::Suspend,
+                "started" => Settle::Started,
+                "paused" => Settle::Paused,
+                "stopped" => Settle::Stopped,
+                _ => Settle::Suspended,
             };
-            if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
-                pool, sandbox_id, stamp,
-            )
-            .await?
-            {
+            if !pplx_space_sandbox_store::lifecycle_lease::settle(pool, sandbox_id, stamp).await? {
                 return Err(format!("the {inserted} row {sandbox_id} takes {stamp:?}").into());
             }
         }
@@ -267,12 +263,8 @@ async fn land_lifecycle(
             true
         }
         "suspended" if record.managed_by == SubstrateKind::Space && suspendable => {
-            pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
-                pool,
-                sandbox_id,
-                ActionStamp::Suspend,
-            )
-            .await?
+            pplx_space_sandbox_store::lifecycle_lease::settle(pool, sandbox_id, Settle::Suspended)
+                .await?
         }
         "suspending" if record.managed_by == SubstrateKind::Kubernetes && suspendable => {
             let execution = pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
@@ -813,29 +805,17 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 }
 
 /// Every runtime action that reports a resulting lifecycle (start, resume,
-/// pause, stop, kill, suspend) writes it through its in-flight guard: a
-/// terminal lifecycle, or a delete, stop or suspend's, that landed while the
-/// runtime call was in flight is kept, together with the placement, while the
-/// action itself still reports success. Suspend's own stamp writes over a
-/// landed `suspended`, which leaves the same row. A Direct start writes
-/// `started` over a landed `suspended` too: its node cold-boots a suspended
-/// sandbox as part of the start, and a Direct suspend writes no `suspending`
-/// claim, so the stamp cannot tell a concurrent suspend's `suspended` from
-/// one the start began on. Overwriting is wrong only if a suspend finishes
-/// between the start's node call and its stamp, and the node's `suspended`
-/// report does not project that back; refusing would leave a running sandbox
-/// reading `suspended` whenever a suspend finishes before the node call (the
-/// `action_stamp` module docs in `pplx-space-sandbox-store`). A landed
-/// `stopped`, a stop or kill that completed mid-flight, is kept by resume,
-/// pause and suspend, which cannot begin from it. A start begins from it and
-/// a stop or kill stamps it itself, so each of those writes its own result
-/// over it. A landed `restoring`, a restore lease or evacuation restore
-/// claim, is kept by resume, pause and suspend, which on direct neither claim
-/// nor drive a restore, so its owner's completion still matches; start, stop
-/// and kill write over it. Direct start reserves a route generation before
-/// calling the node and refuses a landed `deleting` row with a 409. Only start
-/// also writes the placement (`on_node`), so the row is seeded `unplaced` with
-/// its active node still assigned.
+/// pause, stop, kill, suspend) settles it with `lifecycle_lease::settle`.
+/// Here the action runs outside an operation, after another write moved the
+/// row: settle never brings back a terminal row (failed, quarantined,
+/// deleting or a retired stored value), which keeps its lifecycle and
+/// placement while the action still reports success. Any live lifecycle
+/// (`stopping`, `stopped`, `suspended`, `restoring`) is written over: inside
+/// an operation no other writer can land, and outside one nothing owns the
+/// row. Direct start reserves a route generation before calling the node and
+/// refuses a landed `deleting` row with a 409. Only start also writes the
+/// placement (`on_node`), so the row is seeded `unplaced` with its active
+/// node still assigned.
 #[rstest::rstest]
 #[case::start(SandboxAction::Start, "stopped", "stopped", "started")]
 #[case::resume(SandboxAction::Resume, "paused", "paused", "started")]
@@ -844,7 +824,7 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 #[case::kill(SandboxAction::Kill, "started", "running", "stopped")]
 #[case::suspend(SandboxAction::Suspend, "started", "running", "suspended")]
 #[tokio::test(flavor = "current_thread")]
-async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
+async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
     #[case] action: SandboxAction,
     #[case] prior: &str,
     #[case] resident: &str,
@@ -890,16 +870,7 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
             assert_eq!(result?, ok);
         }
         let expected = match landed {
-            None => Row::new(completed, completed_placement),
-            Some("suspended") if action == SandboxAction::Start => {
-                Row::new(completed, completed_placement)
-            }
-            Some("stopped" | "restoring")
-                if matches!(
-                    action,
-                    SandboxAction::Start | SandboxAction::Stop | SandboxAction::Kill
-                ) =>
-            {
+            None | Some("stopping" | "stopped" | "suspended" | "restoring") => {
                 Row::new(completed, completed_placement)
             }
             Some(lifecycle) => Row::new(lifecycle, "unplaced"),
@@ -917,7 +888,7 @@ async fn completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight(
 /// lands right after its stamp, standing in for another writer between two
 /// start writes, is kept rather than overwritten by a second, lifecycle-only
 /// write. The start runs as in
-/// [`completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight`].
+/// [`a_completed_action_never_brings_back_a_terminal_lifecycle`].
 #[tokio::test(flavor = "current_thread")]
 async fn a_start_keeps_a_rewrite_that_landed_after_its_stamp() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
@@ -1007,56 +978,47 @@ async fn a_start_keeps_a_rewrite_that_landed_after_its_stamp() -> TestResult {
     Ok(())
 }
 
-/// The two post-action stamps and the pooled post-wake update share one
-/// guard: they write only from the lifecycles an action can find the row in
-/// with no other intent owning it, and refuse `failed`, `quarantined`, the
-/// tombstones, the cross-intent lifecycles (`deleting`, `stopping`,
-/// `suspending`, `suspended`, however spelled) and any value outside the
-/// stored vocabulary. A pause also refuses `stopped`, which it does not
-/// begin from, and `restoring`, a restore its non-recovering runtime client
-/// never joins. Start's stamp writes over both: a start begins from
-/// `stopped`, and on Kubernetes a start of a `suspended` row claims
-/// `restoring`. Outside an operation it also writes over `suspended`, as a
-/// Direct start that leaves the row `suspended` does. The post-wake update takes a resume's decision: the pooled
-/// claim inserts the row `paused` and joins no restore, so it refuses
-/// `stopped`, a stop that completed while the wake was in flight, and
-/// `restoring`, another owner's restore claim. Swept here over
-/// every stored value, so a change to that guard fails this table. Columns: `stamp` is `maybe_update_sandbox_lifecycle`
-/// with the pause stamp `paused`; `state_stamp` is start's
-/// `maybe_mark_started_after_start`, which writes `started`/`on_node`, outside
-/// any operation, where a start can't tell its origin and writes over
-/// `suspended` as a Direct start does (inside its operation it writes over
-/// only the `suspended` it opened from; the store's tests cover that, and
-/// the Kubernetes characterization below covers a start that claimed
-/// `restoring`); `post_wake` is
-/// `update_and_fetch_post_wake_sandbox`. The store's `action_stamp` tests
-/// cover each stamp's own states, and the stamps that keep `suspended`.
-/// Whether a row is written is read from `xmin`, so a stamp that rewrites the
-/// value the row already holds still counts as applied. The post-wake
-/// update's returned row must show the row as it wrote it.
+/// The result writes made outside an operation, swept over every stored
+/// value. An operation's result write ([`settle_best_effort`]) outside an
+/// operation is decided by the lease, not by the lifecycle it finds: it lands
+/// over any live lifecycle, since nothing else writes while the lease is idle
+/// that it must not overwrite, and never brings back a terminal row
+/// (`failed`, `quarantined`, `deleting`, `deleted`) or an unknown value. The pooled
+/// post-wake update still checks the lifecycle, because a pooled create
+/// opens no operation: it writes only from the lifecycles its wake leaves (the
+/// pooled claim inserts the row `paused`, and a Kubernetes activation receipt
+/// can project `started` first), so it refuses `stopped`, a stop that
+/// completed while the wake was in flight, `restoring`, another owner's
+/// restore claim, and every terminal, cross-intent or unknown value. Columns:
+/// `stamp` is a pause's result `paused`; `state_stamp` is a start's
+/// ([`Settle::StartedOnNode`]), `started`/`on_node`; `post_wake` is
+/// `update_and_fetch_post_wake_sandbox`. Whether a row is written is read
+/// from `xmin`, so a write of the value the row already holds still counts as
+/// applied. The post-wake update's returned row must show the row as it
+/// wrote it.
 #[tokio::test(flavor = "current_thread")]
-async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResult {
+async fn results_outside_an_operation_write_over_any_live_lifecycle() -> TestResult {
     const EXPECTED: &[&str] = &[
         //              stamp  state_stamp  post_wake
         "created           A        A           A",
         "creating          A        A           A",
         "starting          A        A           A",
         "started           A        A           A",
-        "restoring         .        A           .",
+        "restoring         A        A           .",
         "pausing           A        A           A",
         "paused            A        A           A",
         "resuming          A        A           A",
-        "suspending        .        .           .",
-        "suspended         .        A           .",
-        "stopping          .        .           .",
-        "stopped           .        A           .",
+        "suspending        A        A           .",
+        "suspended         A        A           .",
+        "stopping          A        A           .",
+        "stopped           A        A           .",
         "deleting          .        .           .",
         "checkpointing     A        A           A",
         "quarantined       .        .           .",
         "failed            .        .           .",
         "deleted           .        .           .",
         "bogus             .        .           .",
-        "_Suspended_       .        A           .",
+        "_Suspended_       A        A           .",
     ];
     const KNOWN_DEFECTS: usize = 0;
 
@@ -1095,16 +1057,12 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
             let mut responded = None;
             let (moved_to, reported) = match writer {
                 Writer::Stamp => {
-                    maybe_update_sandbox_lifecycle(
-                        &Db::from(pool.clone()),
-                        sandbox_id,
-                        ActionStamp::Pause,
-                    )
-                    .await;
+                    settle_best_effort(&Db::from(pool.clone()), sandbox_id, Settle::Paused).await;
                     (Row::new("paused", "unplaced"), None)
                 }
                 Writer::StateStamp => {
-                    maybe_mark_started_after_start(&Db::from(pool.clone()), sandbox_id).await;
+                    settle_best_effort(&Db::from(pool.clone()), sandbox_id, Settle::StartedOnNode)
+                        .await;
                     (Row::new("started", "on_node"), None)
                 }
                 Writer::PostWake => {
@@ -1143,11 +1101,11 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
 
 /// A native start operation whose post-result write finds a `stopped` written
 /// while its runtime call was in flight writes `started` over it
-/// (`maybe_mark_started_after_start`, start's only post-result lifecycle
+/// (`settle_best_effort` with `Settle::StartedOnNode`, start's only post-result lifecycle
 /// write). The lifecycle operation executor reports
 /// success, without a retry, with the sandbox running. This pins today's
 /// start write, which has no CAS on the lifecycle it read (only its in-flight
-/// guard, pinned by `completed_actions_keep_a_terminal_lifecycle_that_landed_mid_flight`,
+/// guard, pinned by `a_completed_action_never_brings_back_a_terminal_lifecycle`,
 /// which admits `stopped` because a start may begin from it), not an
 /// invariant: the wake path makes the opposite choice for the same
 /// race, and its completion CAS refuses `started` over a mid-flight `stopped`

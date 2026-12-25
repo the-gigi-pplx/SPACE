@@ -548,10 +548,8 @@ pub(in crate::node_drain) mod seed {
         K8sNodeRegistration, K8sNodeRegistrationError, register_k8s_node,
     };
     use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
-    use pplx_space_sandbox_store::action_stamp::{
-        ActionStamp, stamp_action_lifecycle, stamp_pooled_post_wake,
-    };
     use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle, settle_pooled_wake};
     use pplx_space_sandbox_store::{
         SandboxCreate, create, ingest, insert_pooled, insert_unplaced, k8s_executions, suspend,
         wake,
@@ -756,9 +754,9 @@ pub(in crate::node_drain) mod seed {
     pub(in crate::node_drain) async fn stamp(
         pool: &PgPool,
         id: SandboxId,
-        stamp: ActionStamp,
+        stamp: Settle,
     ) -> TestResult {
-        if !stamp_action_lifecycle(pool, id, stamp).await? {
+        if !settle(pool, id, stamp).await? {
             return Err(format!("sandbox {id}: the {stamp:?} stamp was refused").into());
         }
         Ok(())
@@ -774,8 +772,8 @@ pub(in crate::node_drain) mod seed {
         let id = started_on(pool, node_id).await?;
         match lifecycle {
             SandboxLifecycle::Started => {}
-            SandboxLifecycle::Paused => stamp(pool, id, ActionStamp::Pause).await?,
-            SandboxLifecycle::Stopped => stamp(pool, id, ActionStamp::Stop).await?,
+            SandboxLifecycle::Paused => stamp(pool, id, Settle::Paused).await?,
+            SandboxLifecycle::Stopped => stamp(pool, id, Settle::Stopped).await?,
             other => return Err(format!("no action stamp leaves a row {other:?}").into()),
         }
         Ok(id)
@@ -833,7 +831,7 @@ pub(in crate::node_drain) mod seed {
         .await?;
         tx.commit().await?;
         let mut tx = pool.begin().await?;
-        if !stamp_pooled_post_wake(&mut *tx, id, woken_on).await? {
+        if !settle_pooled_wake(&mut *tx, id, woken_on).await? {
             return Err(format!("sandbox {id}: the pooled post-wake stamp was refused").into());
         }
         tx.commit().await?;

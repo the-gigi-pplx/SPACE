@@ -11,8 +11,8 @@ use pplx_space_sandbox_model::{
 };
 use pplx_space_sandbox_store::{
     SandboxMetadata,
-    action_stamp::{ActionStamp, stamp_action_lifecycle},
     create::{SandboxCreate, insert_unplaced},
+    lifecycle_lease::{Settle, settle},
     runtime_upgrade_dispatches::{
         self as store, NewRuntimeUpgradeDispatch as NewRow, RuntimeUpgradeAttemptId as AttemptId,
         RuntimeUpgradeDispatchRow as Row, RuntimeUpgradeDispatchTargetState as TargetState,
@@ -62,9 +62,9 @@ async fn seed_sandbox(
     let lease = (lc == Life::Restoring).then(Uuid::now_v7);
     insert_unplaced(pool, &req, false, lease, 300).await?;
     if lc == Life::Suspended {
-        assert!(stamp_action_lifecycle(pool, id, ActionStamp::Suspend).await?);
+        assert!(settle(pool, id, Settle::Suspended).await?);
     } else if lc == Life::Stopped {
-        assert!(stamp_action_lifecycle(pool, id, ActionStamp::Stop).await?);
+        assert!(settle(pool, id, Settle::Stopped).await?);
     }
     Ok(id)
 }
@@ -233,7 +233,7 @@ async fn dispatch_takeover_guards_active_and_stale_contexts() -> TestResult {
 
     // Stopped -> Started (`checkpoint_id = None, target_state = Started`) also holds on `ReachedTarget`
     // until `e1` publishes, preserving `fence_epoch`.
-    assert!(stamp_action_lifecycle(p, sbx, ActionStamp::Stop).await?);
+    assert!(settle(p, sbx, Settle::Stopped).await?);
     (d.operation_id, d.target_state, d.checkpoint_id) =
         (Uuid::now_v7(), TargetState::Started, None);
     let r_start = store::record_dispatch(p, &d).await?.unwrap();

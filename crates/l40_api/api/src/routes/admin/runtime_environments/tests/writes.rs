@@ -658,7 +658,7 @@ async fn blocking_needs_strand_while_work_may_be_bound_to_the_environment() -> T
     stamp(
         &h.db.pool,
         legacy,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
     )
     .await?;
     let e3 = environment(3);

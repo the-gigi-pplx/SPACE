@@ -20,8 +20,8 @@ use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node}
 use pplx_space_node_status_store::{
     EnvironmentRefsWrite, LocalBackupReportedAt, NodeStatusPublication, upsert_from_publish,
 };
-use pplx_space_sandbox_store::action_stamp::ActionStamp;
 use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
+use pplx_space_sandbox_store::lifecycle_lease::Settle;
 use pplx_space_sandbox_store::test_support::reads::{SandboxRowVersion, sandbox_row_version};
 use pplx_space_sandbox_store::{SandboxCreate, artifact_marker, insert_unplaced};
 use pplx_space_sandbox_test_fixtures::aged;
@@ -335,7 +335,7 @@ async fn started(pool: &PgPool, node: Option<NodeId>) -> TestResult<SandboxId> {
 }
 
 /// A [`started`] sandbox on `node` that `stamp`'s action then left there.
-async fn stamped(pool: &PgPool, node: NodeId, stamp: ActionStamp) -> TestResult<SandboxId> {
+async fn stamped(pool: &PgPool, node: NodeId, stamp: Settle) -> TestResult<SandboxId> {
     let id = started(pool, Some(node)).await?;
     seed::stamp(pool, id, stamp).await?;
     Ok(id)
@@ -687,7 +687,7 @@ async fn a_stopped_disk_or_an_unreadable_entry_is_never_recorded() -> TestResult
     };
     let pool = &db.pool;
     let (node, generation) = draining(pool).await?;
-    let id = stamped(pool, node, ActionStamp::Stop).await?;
+    let id = stamped(pool, node, Settle::Stopped).await?;
     let disk = Uuid::now_v7();
     catalog(pool, id, disk, "disk", "ready").await?;
     let before = row_version(pool, id).await?;
@@ -1329,7 +1329,7 @@ async fn the_terminate_transaction_fences_on_the_clean_report_alone() -> TestRes
                 holder = Some(id);
             }
             "fenced past a stopped row" => {
-                holder = Some(stamped(pool, node_id, ActionStamp::Stop).await?);
+                holder = Some(stamped(pool, node_id, Settle::Stopped).await?);
             }
             "fenced past a placed row" => {
                 // Only `active_node_id` names the node: no pod placement

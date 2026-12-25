@@ -1988,7 +1988,7 @@ async fn a_local_suspend_upload_settles_until_its_capture_is_durable(
         publish_sandbox_states,
     };
     use pplx_space_sandbox_model::SandboxId;
-    use pplx_space_sandbox_store::{action_stamp, get, k8s_executions};
+    use pplx_space_sandbox_store::{get, k8s_executions, lifecycle_lease};
     use pplx_space_sbx_mgr_client::proto::ArtifactOrigin;
     use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId, SnapshotState};
 
@@ -2013,10 +2013,7 @@ async fn a_local_suspend_upload_settles_until_its_capture_is_durable(
     let id = SandboxId::new();
     placed_running_resident(pool, node, "resident", id).await?;
     if lifecycle == "paused" {
-        assert!(
-            action_stamp::stamp_action_lifecycle(pool, id, action_stamp::ActionStamp::Pause)
-                .await?
-        );
+        assert!(lifecycle_lease::settle(pool, id, lifecycle_lease::Settle::Paused).await?);
     }
     let preview = async |receipt| {
         let mut state = harness.state.clone();

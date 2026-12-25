@@ -128,8 +128,8 @@ async fn seed_timeout_sandbox(
         sandbox_store::insert_unplaced(pool, &create, false, None, 0).await?;
         "creating"
     };
-    use sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
-    let stamp = |stamp| stamp_action_lifecycle(pool, id, stamp);
+    use sandbox_store::lifecycle_lease::{Settle, settle};
+    let stamp = |stamp| settle(pool, id, stamp);
     let moved = match (seeded, lifecycle) {
         (_, lifecycle) if lifecycle == seeded => true,
         ("creating", "created") => {
@@ -138,12 +138,12 @@ async fn seed_timeout_sandbox(
             )
             .await?
         }
-        ("creating" | "paused", "started") => stamp(ActionStamp::Resume).await?,
-        ("paused", "stopped") => stamp(ActionStamp::Stop).await?,
-        ("creating", "paused") => stamp(ActionStamp::Pause).await?,
-        ("creating", "stopped") => stamp(ActionStamp::Stop).await?,
+        ("creating" | "paused", "started") => stamp(Settle::Started).await?,
+        ("paused", "stopped") => stamp(Settle::Stopped).await?,
+        ("creating", "paused") => stamp(Settle::Paused).await?,
+        ("creating", "stopped") => stamp(Settle::Stopped).await?,
         ("creating", "suspended") if managed_by == pplx_space_node_model::SubstrateKind::Space => {
-            stamp(ActionStamp::Suspend).await?
+            stamp(Settle::Suspended).await?
         }
         ("creating", "deleting") => {
             sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, id).await?;

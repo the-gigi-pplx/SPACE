@@ -320,7 +320,7 @@ mod postgres {
         )
         .await?;
         tx.commit().await?;
-        pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(
+        pplx_space_sandbox_store::lifecycle_lease::settle_pooled_wake(
             &fixture.db.pool,
             sandbox_id,
             None,

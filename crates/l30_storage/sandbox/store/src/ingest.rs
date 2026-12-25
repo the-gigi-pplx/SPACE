@@ -94,7 +94,8 @@ pub async fn mark_published_quarantined(
     node_id: NodeId,
     claimed: JsonValue,
 ) -> Result<Vec<SandboxId>, DbError> {
-    Ok(sqlx::query_scalar::<_, SandboxId>(sql!(
+    Ok(sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
+sql!(
         "UPDATE sandboxes s
                  SET lifecycle = 'quarantined'
                  FROM jsonb_to_recordset($1::jsonb) AS input(
@@ -126,7 +127,7 @@ pub async fn mark_published_quarantined(
                        )
                    )
                  RETURNING s.id"
-    ))
+    ), "s")))
     .bind(Json(claimed))
     .bind(node_id)
     .bind(SubstrateKind::Kubernetes)
@@ -173,8 +174,10 @@ pub async fn mark_published_failed(
         tx.finish().await?;
         return Ok(Vec::new());
     }
-    let failed_sandboxes = sqlx::query_as::<_, (Uuid, String)>(sql!(
-        "WITH input AS (
+    let failed_sandboxes = sqlx::query_as::<_, (Uuid, String)>(sqlx::AssertSqlSafe(
+        crate::lifecycle_lease::idle_write(
+            sql!(
+                "WITH input AS (
              SELECT *
              FROM jsonb_to_recordset($2::jsonb) AS input(
                  sandbox_id UUID,
@@ -208,6 +211,9 @@ pub async fn mark_published_failed(
          FROM claimed
          WHERE s.id = claimed.id
          RETURNING s.id, claimed.lifecycle"
+            ),
+            "s",
+        ),
     ))
     .bind(node_id)
     .bind(Json(rows))
@@ -357,7 +363,9 @@ where
             "candidate.published_pod_uid",
             "candidate.published_pod_uid_was_missing",
         );
-        sql!(format!(
+        let idle = crate::idle_fence!("s");
+        crate::lifecycle_lease::idle_write(
+&sql!(format!(
             "WITH candidate AS (
              SELECT raw.*
                FROM UNNEST(
@@ -370,13 +378,17 @@ where
                    published_pod_uid_was_missing, captured_artifact_id
                )
                JOIN sandboxes s ON s.id = raw.id
-              WHERE LOWER(TRIM(s.lifecycle)) = 'quarantined'
-                 OR (
-                     SELECT 1
-                       FROM sandbox_runtime_upgrade_dispatches d
-                      WHERE d.sandbox_id = s.id
-                        AND d.settled_at IS NULL
-                 ) IS NULL
+              WHERE (
+                  LOWER(TRIM(s.lifecycle)) = 'quarantined'
+                  OR (
+                      SELECT 1
+                        FROM sandbox_runtime_upgrade_dispatches d
+                       WHERE d.sandbox_id = s.id
+                         AND d.settled_at IS NULL
+                  ) IS NULL
+              )
+                -- An open operation owns the row: nothing here retires it.
+                AND {idle}
          ),
          retired_execution AS (
              UPDATE sandbox_k8s_executions e
@@ -449,7 +461,7 @@ where
            FROM eligible_candidate candidate
           WHERE s.id = candidate.id
           RETURNING s.id, candidate.clear_marker"
-        ))
+        )), "s")
     });
     Ok(
         sqlx::query_as(sqlx::AssertSqlSafe(FINALIZATION_QUERY.as_str()))
@@ -537,8 +549,9 @@ pub async fn converge_published_restoring_to_started(
     static UPDATE_QUERY: LazyLock<String> = LazyLock::new(|| {
         let routable_execution =
             pplx_space_sandbox_routability::routable_execution_or_non_k8s("s", "$4");
-        sql!(format!(
-            "WITH input AS (
+        crate::lifecycle_lease::idle_write(
+            &sql!(format!(
+                "WITH input AS (
                  SELECT *
                  FROM jsonb_to_recordset($2::jsonb) AS input(
                      sandbox_id UUID,
@@ -564,7 +577,9 @@ pub async fn converge_published_restoring_to_started(
                       AND d.settled_at IS NULL
                ) IS NULL
              RETURNING s.id"
-        ))
+            )),
+            "s",
+        )
     });
     let mut tx = executor.begin_guard_tx().await?;
     // Acquire `FOR NO KEY UPDATE OF s` in a separate statement before checking
@@ -816,8 +831,10 @@ pub async fn converge_published_stopped(
         tx.finish().await?;
         return Ok(Vec::new());
     }
-    let converged = sqlx::query_scalar::<_, SandboxId>(sql!(
-        "WITH input AS (
+    let converged = sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(
+        crate::lifecycle_lease::idle_write(
+            sql!(
+                "WITH input AS (
              SELECT *
              FROM jsonb_to_recordset($2::jsonb) AS input(
                  sandbox_id UUID,
@@ -859,6 +876,9 @@ pub async fn converge_published_stopped(
                   AND d.settled_at IS NULL
            ) IS NULL
          RETURNING s.id"
+            ),
+            "s",
+        ),
     ))
     .bind(node_id)
     .bind(Json(rows))
@@ -892,7 +912,7 @@ pub async fn converge_published_stopped(
 /// is the evidence the marker was waiting for. A receipt that releases
 /// nothing leaves the marker to the data-plane confirmation. A projected
 /// `started` or `paused` target also clears a `disk` local-artifact pin (matching
-/// `action_stamp::stamp_started_after_start`), while preserving a `full`
+/// `lifecycle_lease::settle` with `Settle::StartedOnNode`), while preserving a `full`
 /// suspend pin for started-recovery until guest activity invalidates it.
 pub async fn release_completed_activations(
     executor: impl GuardedWriteHandle,
@@ -942,7 +962,9 @@ pub async fn release_completed_activations(
         tx.finish().await?;
         return Ok(Vec::new());
     }
-    let query = format!(
+    let idle = crate::idle_fence!("sandbox");
+    let query = crate::lifecycle_lease::idle_write(
+&format!(
         "WITH input AS (
              SELECT *
                FROM jsonb_to_recordset($2::jsonb) AS published({TRANSITION_RECEIPT_RECORD_COLUMNS})
@@ -981,6 +1003,7 @@ pub async fn release_completed_activations(
                      WHERE d.sandbox_id = sandbox.id
                        AND d.settled_at IS NULL
                 ) IS NULL
+                AND {idle}
               ORDER BY sandbox.id
               FOR NO KEY UPDATE OF sandbox
          ), released AS (
@@ -1043,7 +1066,7 @@ pub async fn release_completed_activations(
                 'suspending', 'suspended', 'quarantined', 'deleting', 'deleted'
             )
          RETURNING sandbox.id"
-    );
+    ), "sandbox");
     let projected = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(node_id)
         .bind(Json(rows))
@@ -1092,7 +1115,7 @@ where
 {
     let quarantine_source = PAUSE_FAILED_QUARANTINE_SOURCE.as_str();
     let quarantine_reason = PAUSE_FAILED_QUARANTINE_REASON.as_str();
-    let recovered = sqlx::query_scalar::<_, Uuid>(sql!(
+    let recovered = sqlx::query_scalar::<_, Uuid>(crate::lease_sql!(
         "WITH recovered AS (
                  UPDATE sandboxes
                     SET lifecycle = $1
@@ -1107,8 +1130,14 @@ where
                            AND source = $5
                            AND reason_code = $6
                     )
+                    AND ",
+        crate::idle_fence!("sandboxes"),
+        "
                  RETURNING id
              ),
+             ",
+        crate::idle_bump!("recovered", "id"),
+        ",
              observed AS (
                  UPDATE sandbox_observed_states observed
                     SET failure_reason = NULL
@@ -1194,9 +1223,10 @@ pub async fn census_prune_candidates(
 static PRUNE_ABSENT_NODE_SANDBOXES_QUERY: LazyLock<String> = LazyLock::new(|| {
     let released_with_durable_artifact =
         pplx_space_sandbox_portability::stopped_artifact_durable("s");
-    sql!(
-        format!(
-            "WITH removed AS (
+    let idle = crate::idle_fence!("s");
+    let bump = crate::idle_bump!("marked_deleted", "sandbox_id");
+    sql!(format!(
+        "WITH removed AS (
              DELETE FROM sandbox_observed_states sos
              WHERE sos.node_id = $1
                AND sos.sandbox_id = ANY($2)
@@ -1247,14 +1277,14 @@ static PRUNE_ABSENT_NODE_SANDBOXES_QUERY: LazyLock<String> = LazyLock::new(|| {
                AND s.lifecycle NOT IN ('deleted', 'deleting')
                AND NOT {released_with_durable_artifact}
                AND s.id = ANY($2)
+               AND {idle}
              RETURNING s.id AS sandbox_id
-         )
+         ),
+         {bump}
          DELETE FROM sandbox_snapshot_inventory
          WHERE sandbox_id IN (SELECT sandbox_id FROM removed)
             OR sandbox_id IN (SELECT sandbox_id FROM marked_deleted)"
-        )
-        .as_str()
-    )
+    ))
 });
 
 /// Reconcile a node's complete sandbox census: forget the observations of

@@ -88,8 +88,9 @@ pub async fn claim_evacuation_suspend(
     source_node_id: NodeId,
     pre_lifecycle: SandboxLifecycle,
 ) -> Result<bool, DbError> {
-    let claimed = sqlx::query(sql!(
-        "UPDATE sandboxes
+    let claimed = sqlx::query(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
+        sql!(
+            "UPDATE sandboxes
             SET lifecycle = 'suspending',
                 evacuation_restore_target = $2
           WHERE id = $1
@@ -109,7 +110,9 @@ pub async fn claim_evacuation_suspend(
                    AND n.drain_mode = $5
                    AND n.drain_engine IS NULL
             )"
-    ))
+        ),
+        "sandboxes",
+    )))
     .bind(sandbox_id)
     .bind(pre_lifecycle.as_str())
     .bind(source_node_id)
@@ -467,7 +470,7 @@ impl StoppedEvacuationClaim {
 /// forced drain resumes the evacuation rather than opening a new one. Once the
 /// owner starts the sandbox, the lifecycle change drops the marker, and the
 /// start's own post-start write drops this `disk` pin
-/// (`maybe_mark_started_after_start` in the API, and the transient sweeper's
+/// (`settle_best_effort` with `Settle::StartedOnNode` in the API, and the transient sweeper's
 /// repair of a start the node completed), so a later forced drain opens a
 /// fresh evacuation. Until then a start of the stopped row is pre-bound to the
 /// node holding its rootfs (`stopped_restore_plan`), never offered the artifact
@@ -543,8 +546,9 @@ pub async fn revert_evacuation_suspend_claim(
     sandbox_id: SandboxId,
     pre_lifecycle: SandboxLifecycle,
 ) -> Result<bool, DbError> {
-    let reverted = sqlx::query(sql!(
-        "UPDATE sandboxes s
+    let reverted = sqlx::query(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
+        sql!(
+            "UPDATE sandboxes s
             SET lifecycle = $2,
                 evacuation_restore_target = NULL
           WHERE s.id = $1
@@ -556,7 +560,9 @@ pub async fn revert_evacuation_suspend_claim(
                    AND e.active
                    AND e.state = 'suspended'
             )"
-    ))
+        ),
+        "s",
+    )))
     .bind(sandbox_id)
     .bind(pre_lifecycle.as_str())
     .execute(executor.into_sqlx())
@@ -575,10 +581,13 @@ pub async fn commit_evacuation_suspend(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<(), DbError> {
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended'
+    sqlx::query(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
+        sql!(
+            "UPDATE sandboxes SET lifecycle = 'suspended'
              WHERE id = $1 AND lifecycle = 'suspending'"
-    ))
+        ),
+        "sandboxes",
+    )))
     .bind(sandbox_id)
     .execute(executor.into_sqlx())
     .await?;
@@ -617,8 +626,9 @@ pub async fn finalize_evacuation_restore(
         tx.finish().await?;
         return Ok(false);
     }
-    let finalized = sqlx::query(sql!(
-        "UPDATE sandboxes
+    let finalized = sqlx::query(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
+        sql!(
+            "UPDATE sandboxes
                 SET lifecycle = $2,
                     placement = 'on_node',
                     evacuation_restore_target = NULL
@@ -630,7 +640,9 @@ pub async fn finalize_evacuation_restore(
                      WHERE d.sandbox_id = sandboxes.id
                        AND d.settled_at IS NULL
                 ) IS NULL"
-    ))
+        ),
+        "sandboxes",
+    )))
     .bind(sandbox_id)
     .bind(target_lifecycle.as_str())
     .execute(tx.as_sqlx())
@@ -712,8 +724,9 @@ pub async fn schedule_restore_retry(
 /// visible and block drain rather than risking two live executions.
 pub fn redrive_stranded_suspending_query() -> String {
     let snapshot_ready = current_suspend_snapshot_ready("s");
-    format!(
-        "UPDATE sandboxes AS s
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes AS s
             SET lifecycle = 'suspended'
           WHERE s.lifecycle = 'suspending'
             AND s.evacuation_restore_target IS NOT NULL
@@ -723,6 +736,8 @@ pub fn redrive_stranded_suspending_query() -> String {
                 OR (s.current_local_artifact_id IS NULL AND {snapshot_ready})
             )
         RETURNING s.id"
+        ),
+        "s",
     )
 }
 
@@ -760,14 +775,17 @@ pub fn mark_sandbox_lost_query() -> String {
     // `$2`-scoped check would miss an upload still in flight from the
     // original source after `target_node_id` drifted to `$2`.
     let inflight_upload = inflight_suspend_upload_exists("sandboxes");
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = 'failed'
           WHERE id = $1
             AND lifecycle = 'suspended'
             AND target_node_id = $2
             AND NOT {snapshot_exists}
             AND NOT {inflight_upload}"
+        ),
+        "sandboxes",
     )
 }
 
@@ -821,8 +839,9 @@ pub fn mark_sandbox_lost_on_gone_node_query() -> String {
     let inflight_upload = inflight_suspend_upload_exists("sandboxes");
     let bound_elsewhere = active_execution_bound_elsewhere("sandboxes", "$2");
     let identity_guards = gone_node_identity_guards("$2", "$3");
-    format!(
-        "UPDATE sandboxes
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "UPDATE sandboxes
             SET lifecycle = 'failed'
           WHERE id = $1
             AND lifecycle = 'suspended'
@@ -839,6 +858,8 @@ pub fn mark_sandbox_lost_on_gone_node_query() -> String {
             AND NOT {inflight_upload}
             AND NOT {bound_elsewhere}
             {identity_guards}"
+        ),
+        "sandboxes",
     )
 }
 
@@ -1014,9 +1035,10 @@ pub async fn adopt_remote_snapshot_on_gone_node(
 /// LOCKED` lets a concurrent completion CAS that already holds the row's lock
 /// be skipped this tick rather than fought over. Extracted as a builder so the
 /// guard is unit-testable against a live Postgres without a `KubernetesSubstrate`.
-pub fn mark_sandbox_failed_on_node_query() -> &'static str {
-    sql!(
-        "WITH claimed AS (
+pub fn mark_sandbox_failed_on_node_query() -> String {
+    crate::lifecycle_lease::idle_write(
+        sql!(
+            "WITH claimed AS (
          SELECT id, lifecycle
            FROM sandboxes
           WHERE id = $1
@@ -1030,6 +1052,8 @@ pub fn mark_sandbox_failed_on_node_query() -> &'static str {
        FROM claimed c
       WHERE s.id = c.id
       RETURNING c.lifecycle"
+        ),
+        "s",
     )
 }
 
@@ -1046,12 +1070,14 @@ pub async fn mark_sandbox_failed_on_node(
     source_node_id: NodeId,
     suspend_evacuable: &[&str],
 ) -> Result<Vec<String>, DbError> {
-    Ok(sqlx::query_scalar(mark_sandbox_failed_on_node_query())
-        .bind(sandbox_id)
-        .bind(source_node_id)
-        .bind(suspend_evacuable)
-        .fetch_all(executor.into_sqlx())
-        .await?)
+    Ok(
+        sqlx::query_scalar(sqlx::AssertSqlSafe(mark_sandbox_failed_on_node_query()))
+            .bind(sandbox_id)
+            .bind(source_node_id)
+            .bind(suspend_evacuable)
+            .fetch_all(executor.into_sqlx())
+            .await?,
+    )
 }
 
 /// `$1` = sandbox id, `$2` = source node id, `$3` = settle seconds (BIGINT).
@@ -1239,8 +1265,9 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
     // Marker-scoped: identical predicate to the transient sweeper's
     // `suspending` guard, so both age-out paths agree on the redrive-owned set.
     let pred = abandon_stale_resident_where(true);
-    format!(
-        "WITH claimed AS (
+    crate::lifecycle_lease::idle_write(
+        &format!(
+            "WITH claimed AS (
          SELECT id, lifecycle
            FROM sandboxes
           WHERE {pred}
@@ -1251,6 +1278,8 @@ pub fn abandon_stale_resident_sandboxes_query() -> String {
        FROM claimed c
       WHERE s.id = c.id
       RETURNING s.id, c.lifecycle"
+        ),
+        "s",
     )
 }
 
@@ -1311,14 +1340,17 @@ pub async fn abandon_stale_resident_sandboxes(
     });
     static UPDATE_QUERY: LazyLock<String> = LazyLock::new(|| {
         let pred = abandon_stale_resident_where(true);
-        sql!(format!(
-            "WITH claimed AS (
+        crate::lifecycle_lease::idle_write(
+            &sql!(format!(
+                "WITH claimed AS (
                  SELECT id, lifecycle FROM sandboxes WHERE id = ANY($4::uuid[]) AND {pred}
              )
              UPDATE sandboxes s SET lifecycle = 'failed'
                FROM claimed c WHERE s.id = c.id
               RETURNING s.id, c.lifecycle"
-        ))
+            )),
+            "s",
+        )
     });
     // Pool callers run this on every drain tick when 0 stale rows match; keep
     // empty misses to a single auto-commit read with no BEGIN/COMMIT overhead.
@@ -1420,7 +1452,8 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
     let recoverable = recoverable_suspend_snapshot_exists("sandboxes");
     let stopped_spared = gone_node_stopped_resident_spared("sandboxes", "$1", "$5");
     let bound_elsewhere = active_execution_bound_elsewhere("sandboxes", "$1");
-    format!(
+    crate::lifecycle_lease::idle_write(
+&format!(
         "UPDATE sandboxes
             SET lifecycle = 'failed', evacuation_restore_target = NULL
            FROM (SELECT id, lifecycle FROM sandboxes WHERE id = ANY($4)) prior
@@ -1441,7 +1474,7 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $6 AND drain_engine IS NULL AND managed_by = $7)
             AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $3)
           RETURNING sandboxes.id, prior.lifecycle"
-    )
+    ), "sandboxes")
 }
 
 pub(crate) static PRELOCK_FAILABLE_RESIDENTS_ON_GONE_NODE: LazyLock<String> = LazyLock::new(|| {
@@ -1586,7 +1619,8 @@ where
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let eligibility = failed_repair_capture_revert_eligibility("s");
         let k8s_agreed = newest_suspend_activity_capture_agreed("s");
-        sql!(format!(
+        crate::lifecycle_lease::idle_write(
+&sql!(format!(
             "WITH pre AS (
              SELECT id,
                     {clear_marker} AS clear_marker
@@ -1613,7 +1647,7 @@ where
             eligible = eligibility.eligible,
             loses_no_newer_bytes = pod_less_drain_revert_loses_no_newer_bytes("s"),
             unambiguous = newest_full_capture_unambiguous("s"),
-        ))
+        )), "s")
     });
     let reverted = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(sandbox_id)

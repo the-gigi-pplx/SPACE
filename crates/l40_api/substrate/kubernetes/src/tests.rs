@@ -4598,14 +4598,14 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &db.pool,
             sandbox_id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
         )
         .await?;
         // STOP may win immediately after publication, before lease release.
         stamp_test_lifecycle(
             &db.pool,
             sandbox_id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
         )
         .await?;
         substrate
@@ -4626,7 +4626,7 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &db.pool,
             sandbox_id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
         )
         .await?;
         substrate
@@ -15535,7 +15535,7 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &pool,
             stopped,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
         )
         .await?;
         // The drain's claim on it, and the disk it published.
@@ -15552,7 +15552,7 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &pool,
             cycled,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
         )
         .await?;
         insert_running_k8s_execution(&pool, cycled, 2, &cycled_pod, "uid-cycled", None, true)
@@ -15560,7 +15560,7 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &pool,
             cycled,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
         )
         .await?;
 
@@ -15681,7 +15681,7 @@ mod kubernetes_tests {
             stamp_test_lifecycle(
                 &pool,
                 sandbox_id,
-                pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+                pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
             )
             .await?;
             mark_stopped_evacuation(&pool, sandbox_id).await?;
@@ -15826,7 +15826,7 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &pool,
             settled,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
         )
         .await?;
 
@@ -15943,7 +15943,7 @@ mod kubernetes_tests {
             stamp_test_lifecycle(
                 &pool,
                 sandbox_id,
-                pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+                pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
             )
             .await?;
         }

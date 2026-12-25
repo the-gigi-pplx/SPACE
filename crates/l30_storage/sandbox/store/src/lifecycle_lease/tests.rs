@@ -19,11 +19,11 @@ use sqlx::PgPool;
 
 use super::{
     Acquired, LeaseError, acquire, assert_fence, census, clear_hold, close, close_at,
-    close_at_witnessed, expired, facts_of, facts_witnessed, fence_epoch, fenced, is_fence_refusal,
-    quarantine, read, take_over, write_lifecycle_fenced,
+    close_at_witnessed, expired, facts_of, facts_witnessed, fence_epoch, fenced, idle_write,
+    is_fence_refusal, quarantine, read, take_over, write_lifecycle_fenced,
 };
 use crate::k8s_executions::{claim, unclaimed_generation};
-use crate::{action_stamp, delete, row_locks};
+use crate::{delete, lifecycle_lease, row_locks};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -47,6 +47,7 @@ async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId>
 async fn observe(pool: &PgPool, id: SandboxId, status: &str) -> TestResult<()> {
     let node = NodeId::new();
     fix::insert_ready_worker_node(pool, node).await?;
+    place_on(pool, id, node).await?;
     sqlx::query(sql!(
         "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
          VALUES ($1, $2, $3)"
@@ -54,6 +55,18 @@ async fn observe(pool: &PgPool, id: SandboxId, status: &str) -> TestResult<()> {
     .bind(id)
     .bind(node)
     .bind(status)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Places the sandbox on `node`, so that node's report is current evidence.
+async fn place_on(pool: &PgPool, id: SandboxId, node: NodeId) -> TestResult<()> {
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(node)
     .execute(pool)
     .await?;
     Ok(())
@@ -613,6 +626,7 @@ async fn a_report_without_a_status_isnt_an_absence() -> TestResult {
     );
     let node = NodeId::new();
     fix::insert_ready_worker_node(pool, node).await?;
+    place_on(pool, id, node).await?;
     sqlx::query(sql!(
         "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
          VALUES ($1, $2, NULL)"
@@ -773,7 +787,7 @@ async fn in_operation_writes_refuse_a_stale_epoch() -> TestResult {
         .expect("expired");
 
     fenced(id, api, async {
-        assert!(!action_stamp::stamp_pooled_post_wake(pool, id, None).await?);
+        assert!(!lifecycle_lease::settle_pooled_wake(pool, id, None).await?);
         let refused = assert_fence(pool, id).await.expect_err("stale");
         assert!(is_fence_refusal(&refused), "{refused}");
         let mut tx = pool.begin().await?;
@@ -803,7 +817,7 @@ async fn in_operation_writes_refuse_a_stale_epoch() -> TestResult {
 
     fenced(id, reconciler, async {
         assert_fence(pool, id).await?;
-        assert!(action_stamp::stamp_pooled_post_wake(pool, id, None).await?);
+        assert!(lifecycle_lease::settle_pooled_wake(pool, id, None).await?);
         TestResult::Ok(())
     })
     .await?;
@@ -813,13 +827,13 @@ async fn in_operation_writes_refuse_a_stale_epoch() -> TestResult {
     let open = opened(&acquire(pool, idle, OperationKind::Stop, "api", None, MINUTE).await?)
         .expect("opens");
     assert!(
-        !action_stamp::stamp_pooled_post_wake(pool, idle, None).await?,
+        !lifecycle_lease::settle_pooled_wake(pool, idle, None).await?,
         "an idle write waits for the open operation"
     );
     let refused = assert_fence(pool, idle).await.expect_err("open");
     assert!(is_fence_refusal(&refused), "{refused}");
     assert!(close(pool, idle, open, Outcome::Completed).await?);
-    assert!(action_stamp::stamp_pooled_post_wake(pool, idle, None).await?);
+    assert!(lifecycle_lease::settle_pooled_wake(pool, idle, None).await?);
     Ok(())
 }
 
@@ -1294,4 +1308,39 @@ async fn a_sandboxs_first_execution_is_generation_one_whatever_the_epoch() -> Te
     assert_eq!(fenced(id, next, claim_execution(pool, id)).await?, 3);
     assert_eq!(generations_of(pool, id).await?, vec![1, 2, 3]);
     Ok(())
+}
+
+#[test]
+fn an_idle_write_keeps_the_filter_whole_and_joins_the_with_list() {
+    // Arrange.
+    let statement = "/*here*/ WITH gone AS (UPDATE sandbox_k8s_executions SET active = FALSE \
+                     WHERE sandbox_id = $1 RETURNING sandbox_id) \
+                     UPDATE sandboxes s SET lifecycle = 'failed' \
+                     WHERE s.id = (SELECT sandbox_id FROM gone WHERE TRUE) \
+                     OR s.lifecycle = 'deleting' -- don't (care)\n\
+                     RETURNING s.id";
+
+    // Act.
+    let rewritten = idle_write(statement, "s");
+
+    // Assert.
+    assert!(
+        rewritten.starts_with("/*here*/ WITH gone AS ("),
+        "{rewritten}"
+    );
+    assert_eq!(rewritten.matches("WITH").count(), 1, "{rewritten}");
+    assert!(
+        rewritten.contains(
+            "WHERE ( s.id = (SELECT sandbox_id FROM gone WHERE TRUE) OR s.lifecycle = 'deleting' -- don't (care)\n\n)\n AND EXISTS"
+        ),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.contains("RETURNING s.id, s.id AS bg_lease_sandbox_id)"),
+        "{rewritten}"
+    );
+    assert!(
+        rewritten.ends_with("SELECT * FROM bg_written"),
+        "{rewritten}"
+    );
 }

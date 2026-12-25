@@ -439,9 +439,8 @@ mod batch_body_limits {
     };
     use pplx_space_execution_spec::DiskIoLimits;
     use pplx_space_sandbox_store::{
-        SandboxCreate,
-        action_stamp::{ActionStamp, stamp_action_lifecycle},
-        insert_unplaced,
+        SandboxCreate, insert_unplaced,
+        lifecycle_lease::{Settle, settle},
     };
     use serde_json::{Value, json};
     use sqlx::PgPool;
@@ -565,7 +564,7 @@ mod batch_body_limits {
         {
             return Err(format!("sandbox {id}: the create's finalize was refused").into());
         }
-        if !stamp_action_lifecycle(pool, id, ActionStamp::Stop).await? {
+        if !settle(pool, id, Settle::Stopped).await? {
             return Err(format!("sandbox {id}: the stop stamp was refused").into());
         }
         Ok(id)
@@ -1005,7 +1004,7 @@ mod later_sends {
     use crate::controllers::sandbox::{fetch_sandbox, lifecycle::SandboxAction};
     use crate::controllers::substrate::ExecutionActivityKind;
     use pplx_space_db_test_fixtures::{TestDbResult, pg_test_db};
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 
     fn charges_a_wake(sandbox: &Sandbox) -> bool {
         SandboxAction::ImplicitWake(ExecutionActivityKind::Access)
@@ -1030,7 +1029,7 @@ mod later_sends {
 
         // The first send's wake started the sandbox; the request's row still
         // reads stopped.
-        if !stamp_action_lifecycle(&test_db.pool, id, ActionStamp::Start).await? {
+        if !settle(&test_db.pool, id, Settle::Started).await? {
             return Err("the stopped row takes the start stamp".into());
         }
         assert!(charges_a_wake(&authorized));

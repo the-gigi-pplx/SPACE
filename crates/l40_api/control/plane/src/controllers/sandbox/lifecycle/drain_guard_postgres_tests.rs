@@ -12,7 +12,7 @@ use pplx_space_node_registration_store::drain_v2::{
 };
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 
 use pplx_space_test_env::TestResult;
 
@@ -136,8 +136,8 @@ async fn create_sandbox(
 }
 
 /// End `stamp`'s action on `sandbox_id`; an error when the row refuses it.
-async fn stamp(pool: &PgPool, sandbox_id: SandboxId, stamp: ActionStamp) -> TestResult {
-    if !stamp_action_lifecycle(pool, sandbox_id, stamp).await? {
+async fn stamp(pool: &PgPool, sandbox_id: SandboxId, stamp: Settle) -> TestResult {
+    if !settle(pool, sandbox_id, stamp).await? {
         return Err(format!("{sandbox_id} takes {stamp:?}").into());
     }
     Ok(())
@@ -180,9 +180,9 @@ async fn insert_sandbox(
             create_sandbox(pool, sandbox_id, active, true).await?;
             match lifecycle {
                 "paused" => {}
-                "started" => stamp(pool, sandbox_id, ActionStamp::Resume).await?,
+                "started" => stamp(pool, sandbox_id, Settle::Started).await?,
                 "suspended" => suspend_keeping_nodes(pool, sandbox_id, active).await?,
-                "stopped" => stamp(pool, sandbox_id, ActionStamp::Stop).await?,
+                "stopped" => stamp(pool, sandbox_id, Settle::Stopped).await?,
                 other => return Err(format!("no seed for {other} on one node").into()),
             }
         }
@@ -204,7 +204,7 @@ async fn insert_sandbox(
             }
             match lifecycle {
                 "started" => {}
-                "suspended" => stamp(pool, sandbox_id, ActionStamp::Suspend).await?,
+                "suspended" => stamp(pool, sandbox_id, Settle::Suspended).await?,
                 other => return Err(format!("no seed for {other} on its active node").into()),
             }
         }
@@ -232,7 +232,7 @@ async fn insert_sandbox(
                     {
                         return Err(format!("{sandbox_id} takes the restore claim").into());
                     }
-                    stamp(pool, sandbox_id, ActionStamp::Start).await?;
+                    stamp(pool, sandbox_id, Settle::Started).await?;
                 }
                 other => return Err(format!("no seed for {other} on its target node").into()),
             }
@@ -952,10 +952,10 @@ async fn portable_suspended_sandbox_bypasses_a_forced_drain_in_one_read() -> Tes
 
     // The same snapshot does not release a live sandbox: its VM memory on the
     // node, not the snapshot, is canonical.
-    let started = sandbox_store::action_stamp::stamp_action_lifecycle(
+    let started = sandbox_store::lifecycle_lease::settle(
         &db.pool,
         sandbox_id,
-        sandbox_store::action_stamp::ActionStamp::Start,
+        sandbox_store::lifecycle_lease::Settle::Started,
     )
     .await?;
     if !started {

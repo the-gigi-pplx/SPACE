@@ -150,7 +150,7 @@ pub(super) async fn evacuate_off_node(
 ) -> TestResult {
     adopt_pooled(pool, id, node).await?;
     if lifecycle == SandboxLifecycle::Started
-        && !pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(pool, id, Some(node))
+        && !pplx_space_sandbox_store::lifecycle_lease::settle_pooled_wake(pool, id, Some(node))
             .await?
     {
         return Err(format!("the wake stamp was refused for {id}").into());

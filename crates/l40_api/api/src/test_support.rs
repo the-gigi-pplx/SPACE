@@ -419,7 +419,7 @@ where
         + pplx_space_sandbox_store::runtime_upgrade_dispatches::GuardedWriteHandle,
 {
     use pplx_space_sandbox_model::SandboxLifecycle as L;
-    use pplx_space_sandbox_store::{StoredSandboxLifecycle as Stored, action_stamp, create};
+    use pplx_space_sandbox_store::{StoredSandboxLifecycle as Stored, create, lifecycle_lease};
 
     let restores = seed.lifecycle == Stored::Live(L::Restoring);
     let no_env = std::collections::BTreeMap::new();
@@ -503,13 +503,13 @@ where
         return Err(format!("sandbox {}: the create did not finish", seed.id).into());
     }
     let stamp = match seed.lifecycle {
-        Stored::Live(L::Stopped) => Some(action_stamp::ActionStamp::Stop),
-        Stored::Live(L::Paused) => Some(action_stamp::ActionStamp::Pause),
-        Stored::Live(L::Suspended) => Some(action_stamp::ActionStamp::Suspend),
+        Stored::Live(L::Stopped) => Some(lifecycle_lease::Settle::Stopped),
+        Stored::Live(L::Paused) => Some(lifecycle_lease::Settle::Paused),
+        Stored::Live(L::Suspended) => Some(lifecycle_lease::Settle::Suspended),
         _ => None,
     };
     if let Some(stamp) = stamp {
-        if !action_stamp::stamp_action_lifecycle(&mut *connection, seed.id, stamp).await? {
+        if !lifecycle_lease::settle(&mut *connection, seed.id, stamp).await? {
             return Err(format!("sandbox {}: the {stamp:?} stamp was refused", seed.id).into());
         }
         return Ok(());

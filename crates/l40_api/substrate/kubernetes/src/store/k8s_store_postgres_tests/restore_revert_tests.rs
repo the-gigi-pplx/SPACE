@@ -8,7 +8,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
-use pplx_space_sandbox_store::action_stamp::ActionStamp;
+use pplx_space_sandbox_store::lifecycle_lease::Settle;
 use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::node_registration_tests::insert_node_row;
@@ -404,10 +404,10 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
         // after the pre-restore snapshot was taken.
         place_on_node(&fixture.pool, sandbox_id, node_id).await?;
         if case.converged_to_started
-            && !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+            && !pplx_space_sandbox_store::lifecycle_lease::settle(
                 &fixture.pool,
                 sandbox_id,
-                ActionStamp::Start,
+                Settle::Started,
             )
             .await?
         {

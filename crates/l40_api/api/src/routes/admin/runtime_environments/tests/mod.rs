@@ -787,11 +787,9 @@ async fn create_started_on(
 async fn stamp(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    stamp: pplx_space_sandbox_store::action_stamp::ActionStamp,
+    stamp: pplx_space_sandbox_store::lifecycle_lease::Settle,
 ) -> TestResult {
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp)
-        .await?
-    {
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(pool, sandbox_id, stamp).await? {
         return Err(format!("sandbox {sandbox_id}: the {stamp:?} stamp was refused").into());
     }
     Ok(())

@@ -126,7 +126,7 @@ async fn insert_sandbox_managed_by(
     managed_by: &str,
     node_id: Option<NodeId>,
 ) -> TestResult {
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     pplx_space_sandbox_store::insert_pooled(
         &mut *pool.acquire().await?,
         &pplx_space_sandbox_store::SandboxCreate {
@@ -155,9 +155,9 @@ async fn insert_sandbox_managed_by(
     .await?;
     let moved = match lifecycle {
         "paused" => true,
-        "started" => stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Resume).await?,
+        "started" => settle(pool, sandbox_id, Settle::Started).await?,
         "restoring" => {
-            if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+            if !settle(pool, sandbox_id, Settle::Suspended).await? {
                 return Err("the paused row takes the suspend stamp".into());
             }
             let token = Uuid::now_v7();

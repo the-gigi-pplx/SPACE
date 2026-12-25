@@ -3,15 +3,16 @@ SET LOCAL statement_timeout = '5s';
 
 -- One lifecycle lease per sandbox (docs/transmuter/c1-golden-lifecycle).
 -- pplx-space-sandbox-store owns it. It's the only serialization of the user
--- lifecycle operations (start, stop, suspend, restore and wake, delete): each
--- of their writes either carries the epoch of the operation that made it
--- (the owner's writes, including detached work that finishes after the
--- operation closed) or, made outside an operation (a pause's or a resume's
--- stamp), lands only while no operation is open and no hold is set. Both
+-- lifecycle operations (start, stop, pause, resume, suspend, restore and
+-- wake, delete): each of their writes carries the epoch of the operation that
+-- made it (the owner's writes, including detached work that finishes after
+-- the operation closed), and any other write lands only while no operation
+-- is open and no hold is set. Both
 -- conditions lock this row in the write's own statement, so an acquire or a
 -- takeover, which updates the row, waits for a write that passed and makes
--- a later one miss. The background writers (drain, sweepers, node reports)
--- keep their own guards for now; the README lists them.
+-- a later one miss. The background writers (drain, sweepers, node reports,
+-- repairs) are writes outside an operation too; each one that lands bumps
+-- `epoch`, so a late write of an operation that closed before it is stale.
 --
 -- Opening an operation is one conditional UPDATE that bumps `epoch` and
 -- fills the op_* columns; its final write clears them under the same epoch,

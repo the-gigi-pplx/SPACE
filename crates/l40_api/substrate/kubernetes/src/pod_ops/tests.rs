@@ -836,8 +836,8 @@ mod seed {
         DrainColumnsUpdate, update_drain_columns,
     };
     use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
     use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire};
+    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
     use pplx_space_test_env::TestResult;
     use sqlx::PgPool;
@@ -881,12 +881,8 @@ mod seed {
 
     /// Stamp `stamp`'s lifecycle onto the row, as the action's post-action
     /// stamp does.
-    pub(super) async fn stamp(
-        pool: &PgPool,
-        sandbox_id: SandboxId,
-        stamp: ActionStamp,
-    ) -> TestResult {
-        if !stamp_action_lifecycle(pool, sandbox_id, stamp).await? {
+    pub(super) async fn stamp(pool: &PgPool, sandbox_id: SandboxId, stamp: Settle) -> TestResult {
+        if !settle(pool, sandbox_id, stamp).await? {
             return Err(format!("the {stamp:?} stamp refused the row").into());
         }
         Ok(())
@@ -895,7 +891,7 @@ mod seed {
     /// A `stopped` sandbox: created, then stopped.
     pub(super) async fn stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
         creating_sandbox(pool, sandbox_id).await?;
-        stamp(pool, sandbox_id, ActionStamp::Stop).await
+        stamp(pool, sandbox_id, Settle::Stopped).await
     }
 
     /// Claim the sandbox's next execution, named `pod_name`, as an activation
@@ -957,7 +953,7 @@ mod seed {
         creating_sandbox(pool, sandbox_id).await?;
         let generation = claim_execution(pool, sandbox_id, pod_name).await?;
         record_pod(pool, sandbox_id, generation, pod_uid, Some("10.0.0.5")).await?;
-        stamp(pool, sandbox_id, ActionStamp::Start).await?;
+        stamp(pool, sandbox_id, Settle::Started).await?;
         let claimed = pplx_space_sandbox_store::suspend::claim(
             pool,
             sandbox_id,
@@ -1019,7 +1015,7 @@ mod seed {
         {
             return Err("the restore's completion refused the row".into());
         }
-        stamp(pool, sandbox_id, ActionStamp::Pause).await?;
+        stamp(pool, sandbox_id, Settle::Paused).await?;
         retire_active(pool, sandbox_id, "forgotten").await
     }
 
@@ -1103,7 +1099,7 @@ mod stopped_restore_plan_tests {
     use pplx_space_node_model::NodeRole;
     use pplx_space_node_test_fixtures::insert_ready_worker_node;
     use pplx_space_sandbox_model::SandboxId;
-    use pplx_space_sandbox_store::action_stamp::ActionStamp;
+    use pplx_space_sandbox_store::lifecycle_lease::Settle;
     use pplx_space_snapshot_model::LocalArtifactId;
     use pplx_space_substrate::fetch_sandbox;
     use pplx_space_test_env::TestResult;
@@ -1751,7 +1747,7 @@ mod stopped_restore_plan_tests {
         // claimed yet.
         let suspended_evacuation = SandboxId::new();
         seed::creating_sandbox(&pool, suspended_evacuation).await?;
-        seed::stamp(&pool, suspended_evacuation, ActionStamp::Pause).await?;
+        seed::stamp(&pool, suspended_evacuation, Settle::Paused).await?;
         let node_id = place_on_node(&pool, suspended_evacuation, "suspend-drained-node").await?;
         seed::force_drain(&pool, node_id).await?;
         if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
@@ -1843,8 +1839,8 @@ mod stopped_restore_plan_tests {
                 instance_id: None,
             })
             .await?;
-        seed::stamp(pool, sandbox_id, ActionStamp::Start).await?;
-        seed::stamp(pool, sandbox_id, ActionStamp::Stop).await?;
+        seed::stamp(pool, sandbox_id, Settle::Started).await?;
+        seed::stamp(pool, sandbox_id, Settle::Stopped).await?;
         // Then the drain claims the row, publishes its disk, retires the
         // execution that predates the stop, releases the node and claims the
         // re-placement.

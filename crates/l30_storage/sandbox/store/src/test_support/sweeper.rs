@@ -15,11 +15,12 @@ pub const LIST_COMMAND_READY_PENDING_SQL: &str = crate::sweeper::LIST_COMMAND_RE
 pub const HEAL_COMMAND_READY_PENDING_SQL: &str = crate::sweeper::HEAL_COMMAND_READY_PENDING_SQL;
 
 /// [`crate::sweeper::reap_command_ready_pending`]'s fail CAS.
-pub const REAP_COMMAND_READY_PENDING_SQL: &str = crate::sweeper::REAP_COMMAND_READY_PENDING_SQL;
+pub static REAP_COMMAND_READY_PENDING_SQL: &std::sync::LazyLock<String> =
+    &crate::sweeper::REAP_COMMAND_READY_PENDING_SQL;
 
 /// [`crate::sweeper::repair_failed_active_execution`]'s repair CAS.
-pub const REPAIR_FAILED_ACTIVE_EXECUTION_SQL: &str =
-    crate::sweeper::REPAIR_FAILED_ACTIVE_EXECUTION_SQL;
+pub static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: &std::sync::LazyLock<String> =
+    &crate::sweeper::REPAIR_FAILED_ACTIVE_EXECUTION_SQL;
 
 /// [`crate::sweeper::fail_aged_candidate`]'s per-row fail CAS.
 pub fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard) -> String {

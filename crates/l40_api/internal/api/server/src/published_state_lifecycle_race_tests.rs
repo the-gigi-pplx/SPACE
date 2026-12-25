@@ -17,10 +17,8 @@ use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sandbox_store::action_stamp::{
-    ActionStamp, stamp_action_lifecycle, stamp_pooled_post_wake,
-};
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle, settle_pooled_wake};
 use pplx_space_sandbox_store::{
     SandboxCreate, SandboxDesiredStatePatch, debug_reads, insert_pooled, update_desired_state,
 };
@@ -83,7 +81,7 @@ async fn insert_k8s_sandbox(
     match lifecycle {
         "paused" => {}
         "started" => {
-            if !stamp_pooled_post_wake(&mut *tx, sandbox_id, Some(node_id)).await? {
+            if !settle_pooled_wake(&mut *tx, sandbox_id, Some(node_id)).await? {
                 return Err(format!("sandbox {sandbox_id}: the wake stamp was refused").into());
             }
         }
@@ -167,14 +165,14 @@ impl FailedRace {
                 }
             }
             Self::SuspendUnplaced => {
-                if !stamp_action_lifecycle(&mut *holder, sandbox_id, ActionStamp::Suspend).await? {
+                if !settle(&mut *holder, sandbox_id, Settle::Suspended).await? {
                     return Err(format!("{self:?}: the suspend stamp was refused").into());
                 }
                 pplx_space_sandbox_store::sweeper::unplace_reverted_restore(holder, sandbox_id)
                     .await?;
             }
             Self::Pause => {
-                if !stamp_action_lifecycle(&mut *holder, sandbox_id, ActionStamp::Pause).await? {
+                if !settle(&mut *holder, sandbox_id, Settle::Paused).await? {
                     return Err(format!("{self:?}: the pause stamp was refused").into());
                 }
             }
@@ -269,7 +267,7 @@ impl AbsentStoppedRace {
         let holder = &mut **holder;
         match self {
             Self::Start => {
-                if !stamp_action_lifecycle(&mut *holder, sandbox_id, ActionStamp::Start).await? {
+                if !settle(&mut *holder, sandbox_id, Settle::Started).await? {
                     return Err(format!("{self:?}: the start stamp was refused").into());
                 }
             }
@@ -369,7 +367,7 @@ async fn insert_stopped_space_sandbox_with_snapshot(
         Some(node_id),
     )
     .await?;
-    if !stamp_action_lifecycle(&mut *tx, sandbox_id, ActionStamp::Stop).await? {
+    if !settle(&mut *tx, sandbox_id, Settle::Stopped).await? {
         return Err(format!("sandbox {sandbox_id}: the stop stamp was refused").into());
     }
     tx.commit().await?;

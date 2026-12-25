@@ -34,7 +34,7 @@
 //!   ([`DirectSubstrate::delete_created_execution`]) claims `deleting` under
 //!   the create's row, provenance, and route-identity witnesses, and
 //!   route-generation reservation refuses `deleting`.
-//! - The post-action stamps (`action_stamp` in `pplx-space-sandbox-store`)
+//! - The post-action stamps (`lifecycle_lease` in `pplx-space-sandbox-store`)
 //!   pass the lifecycle lease. Inside the action's operation a stamp lands
 //!   while the lease is at the operation's epoch and closes it; no other
 //!   writer can have moved the row meanwhile. Outside one (a pause, a resume,

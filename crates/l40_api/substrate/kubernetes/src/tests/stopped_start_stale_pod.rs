@@ -51,10 +51,10 @@ async fn a_start_that_meets_a_stale_pod_keeps_the_stopped_sandbox_on_its_node() 
     {
         return Err("no execution to record the pod on".into());
     }
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(
         &pool,
         sandbox_id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
     )
     .await?
     {

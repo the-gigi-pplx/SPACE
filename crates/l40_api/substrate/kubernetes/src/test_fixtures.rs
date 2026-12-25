@@ -887,12 +887,10 @@ pub async fn register_test_worker_node(
 pub async fn stamp_test_lifecycle(
     pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
-    stamp: pplx_space_sandbox_store::action_stamp::ActionStamp,
+    stamp: pplx_space_sandbox_store::lifecycle_lease::Settle,
 ) -> Result<(), BoxError> {
     let db: Db = pool.clone().into();
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(&db, sandbox_id, stamp)
-        .await?
-    {
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(&db, sandbox_id, stamp).await? {
         return Err(format!("sandbox {sandbox_id} refused the {stamp:?} stamp").into());
     }
     Ok(())
@@ -1860,7 +1858,7 @@ pub mod k8s_store_postgres_tests {
     use super::*;
 
     use pplx_space_sandbox_model::SandboxId;
-    use pplx_space_sandbox_store::action_stamp::{self, ActionStamp};
+    use pplx_space_sandbox_store::lifecycle_lease::{self, Settle};
 
     type TestResult = Result<(), BoxError>;
     pub const SEED_USER_ID: Uuid = Uuid::from_u128(0x10);
@@ -1913,14 +1911,14 @@ pub mod k8s_store_postgres_tests {
         .await?;
         let stamp = match lifecycle {
             SandboxLifecycle::Creating => None,
-            SandboxLifecycle::Started => Some(ActionStamp::Resume),
-            SandboxLifecycle::Paused => Some(ActionStamp::Pause),
-            SandboxLifecycle::Stopped => Some(ActionStamp::Stop),
-            SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => Some(ActionStamp::Suspend),
+            SandboxLifecycle::Started => Some(Settle::Started),
+            SandboxLifecycle::Paused => Some(Settle::Paused),
+            SandboxLifecycle::Stopped => Some(Settle::Stopped),
+            SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => Some(Settle::Suspended),
             other => return Err(format!("seed_sandbox does not reach {other}").into()),
         };
         if let Some(stamp) = stamp
-            && !action_stamp::stamp_action_lifecycle(&db, sandbox_id, stamp).await?
+            && !lifecycle_lease::settle(&db, sandbox_id, stamp).await?
         {
             return Err(format!("sandbox {sandbox_id}: the {stamp:?} stamp was refused").into());
         }

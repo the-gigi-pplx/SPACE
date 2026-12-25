@@ -215,6 +215,7 @@ where
                     current_local_artifact_origin = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_origin END
                FROM pre
               WHERE s.id = pre.id
+                AND {idle}
               RETURNING s.id,
                         pre.from_lifecycle,
                         pre.active_node_id,
@@ -245,9 +246,12 @@ where
               WHERE spe.sandbox_id = updated_sandbox.id\n\
                 AND spe.desired_state = 'open'\n\
               RETURNING spe.sandbox_id\n\
-         )
+         ),
+         {bump}
          SELECT from_lifecycle, active_node_id, clear_marker
-           FROM updated_sandbox"
+           FROM updated_sandbox",
+        idle = crate::idle_fence!("s"),
+        bump = crate::idle_bump!("updated_sandbox", "id"),
     );
     fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
 }
@@ -317,6 +321,7 @@ where
                     placement_changed_at = NULL
                FROM pre
               WHERE s.id = pre.id
+                AND {idle}
               RETURNING s.id,
                         pre.from_lifecycle,
                         pre.active_node_id,
@@ -347,9 +352,12 @@ where
               WHERE spe.sandbox_id = updated_sandbox.id\n\
                 AND spe.desired_state = 'open'\n\
               RETURNING spe.sandbox_id\n\
-         )
+         ),
+         {bump}
          SELECT from_lifecycle, active_node_id, clear_marker
-           FROM updated_sandbox"
+           FROM updated_sandbox",
+        idle = crate::idle_fence!("s"),
+        bump = crate::idle_bump!("updated_sandbox", "id"),
     );
     fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
 }
@@ -474,6 +482,7 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
                     placement_changed_at = NULL
                FROM pre
               WHERE s.id = pre.id
+                AND {idle}
               RETURNING s.id,
                         pre.from_lifecycle,
                         pre.active_node_id,
@@ -504,9 +513,12 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
               WHERE spe.sandbox_id = updated_sandbox.id\n\
                 AND spe.desired_state = 'open'\n\
               RETURNING spe.sandbox_id\n\
-         )
+         ),
+         {bump}
          SELECT from_lifecycle, active_node_id, clear_marker
-           FROM updated_sandbox"
+           FROM updated_sandbox",
+        idle = crate::idle_fence!("s"),
+        bump = crate::idle_bump!("updated_sandbox", "id"),
     )
 }
 

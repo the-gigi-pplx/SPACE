@@ -71,7 +71,7 @@ async fn stale_start_snapshot_cannot_bypass_admission_after_lifecycle_refresh()
     stamp_test_lifecycle(
         &pool,
         sandbox_id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
     )
     .await?;
     let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));

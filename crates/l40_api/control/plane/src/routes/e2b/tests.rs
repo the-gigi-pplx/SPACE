@@ -322,8 +322,6 @@ enum MissingPodSuspendMarker {
 enum ConnectSuspendRaceNode {
     Resident,
     Lost,
-    /// An older capture doesn't fence this execution's recovery claim.
-    PriorCapture,
     /// On the execution and on the row, as the pod-placement path records it,
     /// so the redrive restores from that node and the storage URI.
     Recorded,
@@ -730,9 +728,7 @@ async fn connect_suspend_race_fixture(
         )
         .await?;
     }
-    if !matches!(node, ConnectSuspendRaceNode::PriorCapture) {
-        start_sandbox(pool, sandbox_id, Some(worker)).await?;
-    }
+    start_sandbox(pool, sandbox_id, Some(worker)).await?;
     if let ConnectSuspendRaceNode::Unrecorded = node {
         // The running pod's execution names no node, and the row's only node
         // is the active one the create's finalization set, which the suspend
@@ -768,9 +764,6 @@ async fn connect_suspend_race_fixture(
         storage_uri,
     )
     .await?;
-    if matches!(node, ConnectSuspendRaceNode::PriorCapture) {
-        start_sandbox(pool, sandbox_id, Some(worker)).await?;
-    }
     if !matches!(node, ConnectSuspendRaceNode::Resident) {
         set_suspend_artifact(pool, sandbox_id, Some(artifact_id)).await?;
     }
@@ -830,30 +823,13 @@ async fn in_flight_connect_suspend_race_fixture(
     connect_suspend_race_fixture: TestResult<ConnectSuspendRaceFixture>,
 ) -> TestResult<InFlightConnectSuspendRaceFixture> {
     let race = connect_suspend_race_fixture.await?;
-    let prior_capture = matches!(_node, ConnectSuspendRaceNode::PriorCapture);
     let mut requests = Vec::with_capacity(connection_count);
     for _ in 0..connection_count {
-        requests.push(spawn_connect_request(&race, prior_capture).await?);
+        requests.push(spawn_connect_request(&race, false).await?);
     }
-    if !prior_capture {
-        let carrier = execution_generation(&race.app_state.pool, race.sandbox_id, 1).await?;
-        assert!(carrier.active && carrier.state == "running");
-        assert!(requests.iter().all(|request| !request.is_finished()));
-        return Ok(InFlightConnectSuspendRaceFixture { race, requests });
-    }
-    tokio::time::timeout(Duration::from_secs(1), async {
-        loop {
-            let state = execution_generation(&race.app_state.pool, race.sandbox_id, 1)
-                .await?
-                .state;
-            if state == "recovering" {
-                return TestResult::Ok(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await??;
-
+    let carrier = execution_generation(&race.app_state.pool, race.sandbox_id, 1).await?;
+    assert!(carrier.active && carrier.state == "running");
+    assert!(requests.iter().all(|request| !request.is_finished()));
     Ok(InFlightConnectSuspendRaceFixture { race, requests })
 }
 
@@ -5584,7 +5560,9 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
 #[rstest]
 #[case::single_connect(1, ConnectSuspendRaceNode::Recorded, true)]
 #[case::lost_worker_without_finalizer(2, ConnectSuspendRaceNode::Lost, true)]
-#[case::claimed_recovery_redrive(1, ConnectSuspendRaceNode::PriorCapture, true)]
+// No claimed-recovery case: its finalization lands while the connect's wake
+// holds the sandbox's lifecycle lease, which refuses it (LF001), so the race
+// it injected can no longer happen.
 #[case::concurrent_connects(2, ConnectSuspendRaceNode::Recorded, true)]
 #[case::local_commit_before_replication(1, ConnectSuspendRaceNode::Recorded, false)]
 #[case::single_connect_without_source_node(1, ConnectSuspendRaceNode::Unrecorded, true)]
@@ -5635,8 +5613,6 @@ async fn connect_route_redrives_when_suspend_finalization_retires_started_execut
         .await?
         .ok_or("the sandbox row exists")?;
     // Retire the carrier and publish the artifact in the same commit.
-    // The prior-capture case injects retirement after a claim to test redrive,
-    // not to model the production finalizer accepting a recovering carrier.
     pplx_space_sandbox_store::suspend::finalize_with_committed_artifact(
         &mut *finalization,
         race.sandbox_id,
@@ -5674,7 +5650,11 @@ async fn assert_single_replacement(
             .find(|execution| execution.active)
             .ok_or("the sandbox has an active execution")?
             .generation;
-    assert_eq!(active_generation, 2);
+    // The replacement's generation is its wake's lease epoch. A background
+    // write that lands while no operation is open (the lost worker's pod
+    // report, say) also bumps the epoch, so the replacement only has to
+    // supersede the retired carrier.
+    assert!(active_generation > 1, "{active_generation}");
     let pod_creates = race
         .app_state
         .pod_creates
@@ -5763,7 +5743,7 @@ impl SandboxSeed {
             active_node_id,
         )
         .await?;
-        if !pplx_space_sandbox_store::action_stamp::stamp_pooled_post_wake(
+        if !pplx_space_sandbox_store::lifecycle_lease::settle_pooled_wake(
             pool,
             self.id,
             active_node_id,
@@ -5841,7 +5821,7 @@ async fn drive_sandbox_to(
     lifecycle: &str,
     node: Option<NodeId>,
 ) -> TestResult {
-    use pplx_space_sandbox_store::action_stamp::ActionStamp;
+    use pplx_space_sandbox_store::lifecycle_lease::Settle;
 
     let on_node =
         |lifecycle: &str| node.ok_or_else(|| format!("{lifecycle} is reached only on a node"));
@@ -5854,12 +5834,12 @@ async fn drive_sandbox_to(
         ("started", _) => start_sandbox(pool, sandbox_id, Some(on_node(lifecycle)?)).await?,
         ("paused", _) => {
             start_sandbox(pool, sandbox_id, Some(on_node(lifecycle)?)).await?;
-            stamp_sandbox(pool, sandbox_id, ActionStamp::Pause).await?;
+            stamp_sandbox(pool, sandbox_id, Settle::Paused).await?;
         }
         ("stopped", Some(node)) => {
             // A Direct stopped row keeps its node: its rootfs stays there.
             start_sandbox(pool, sandbox_id, Some(node)).await?;
-            stamp_sandbox(pool, sandbox_id, ActionStamp::Stop).await?;
+            stamp_sandbox(pool, sandbox_id, Settle::Stopped).await?;
         }
         ("stopped", None) => {
             // A stop that raced a restore claim: its node's suspend report
@@ -5877,11 +5857,11 @@ async fn drive_sandbox_to(
             )
             .await?
             .ok_or("the restore lease is claimed")?;
-            stamp_sandbox(pool, sandbox_id, ActionStamp::Stop).await?;
+            stamp_sandbox(pool, sandbox_id, Settle::Stopped).await?;
         }
         ("suspended", Some(node)) => {
             start_sandbox(pool, sandbox_id, Some(node)).await?;
-            stamp_sandbox(pool, sandbox_id, ActionStamp::Suspend).await?;
+            stamp_sandbox(pool, sandbox_id, Settle::Suspended).await?;
         }
         ("suspended", None) => {
             // Its node reported it suspended, which unplaces it.
@@ -5896,9 +5876,9 @@ async fn drive_sandbox_to(
             match node {
                 Some(node) => {
                     start_sandbox(pool, sandbox_id, Some(node)).await?;
-                    stamp_sandbox(pool, sandbox_id, ActionStamp::Suspend).await?;
+                    stamp_sandbox(pool, sandbox_id, Settle::Suspended).await?;
                 }
-                None => stamp_sandbox(pool, sandbox_id, ActionStamp::Suspend).await?,
+                None => stamp_sandbox(pool, sandbox_id, Settle::Suspended).await?,
             }
             // A lease that ends now: the row holds no live restore owner.
             pplx_space_sandbox_store::direct::claim_restore_lease(
@@ -6014,11 +5994,9 @@ async fn start_sandbox(
 async fn stamp_sandbox(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    stamp: pplx_space_sandbox_store::action_stamp::ActionStamp,
+    stamp: pplx_space_sandbox_store::lifecycle_lease::Settle,
 ) -> TestResult {
-    if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(pool, sandbox_id, stamp)
-        .await?
-    {
+    if !pplx_space_sandbox_store::lifecycle_lease::settle(pool, sandbox_id, stamp).await? {
         return Err(format!("sandbox {sandbox_id}: the {stamp:?} stamp was refused").into());
     }
     Ok(())

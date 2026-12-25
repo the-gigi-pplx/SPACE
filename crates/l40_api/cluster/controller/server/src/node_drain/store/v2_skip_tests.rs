@@ -96,7 +96,7 @@ async fn marked_stopped_on(
     seed::stamp(
         pool,
         id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Stop,
+        pplx_space_sandbox_store::lifecycle_lease::Settle::Stopped,
     )
     .await?;
     let claim =

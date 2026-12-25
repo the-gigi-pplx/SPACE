@@ -12,8 +12,8 @@ use pplx_space_node_registration_store::{
     K8sNodeRegistration, drain_write, inventory, lookup, register_k8s_node, tombstone,
 };
 use pplx_space_sandbox_portability::eval_fresh_ready_snapshot_exists;
-use pplx_space_sandbox_store::action_stamp::{self, ActionStamp};
 use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow};
+use pplx_space_sandbox_store::lifecycle_lease::{self, Settle};
 use pplx_space_sandbox_store::test_support::reads::{
     stored_pod_uid, stored_restore_dispatch_fence_token,
 };
@@ -456,9 +456,8 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
     if !k8s_executions::materialize::record_node_name(&fixture.pool, sandbox_id, node_name).await? {
         return Err("the sandbox has no active execution to record its node on".into());
     }
-    if !action_stamp::stamp_pooled_post_wake(&fixture.pool, sandbox_id, Some(node_id)).await?
-        || !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Stop)
-            .await?
+    if !lifecycle_lease::settle_pooled_wake(&fixture.pool, sandbox_id, Some(node_id)).await?
+        || !lifecycle_lease::settle(&fixture.pool, sandbox_id, Settle::Stopped).await?
     {
         return Err("the sandbox was not started and stopped on its node".into());
     }
@@ -628,8 +627,8 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
 
     // Unmarked and unplaced: not this feature's business. A start's stamp
     // drops the marker with the lifecycle change; a stop's puts the row back.
-    for stamp in [ActionStamp::Start, ActionStamp::Stop] {
-        if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, stamp).await? {
+    for stamp in [Settle::Started, Settle::Stopped] {
+        if !lifecycle_lease::settle(&fixture.pool, sandbox_id, stamp).await? {
             return Err(format!("the {stamp:?} stamp was refused").into());
         }
     }
@@ -646,7 +645,7 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
     // rollback would be refused.
     let other_node_id = NodeId::new();
     let other_node_name = "ip-10-0-0-52.ec2.internal";
-    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Start).await? {
+    if !lifecycle_lease::settle(&fixture.pool, sandbox_id, Settle::Started).await? {
         return Err("the start stamp was refused".into());
     }
     fixture
@@ -862,7 +861,7 @@ async fn seed_started_on_active_node_idle_an_hour(
 ) -> TestResult {
     seed_ready_k8s_node(pool, active_node_id, "active-node", "10.0.0.14").await?;
     seed_sandbox(pool, sandbox_id, SandboxLifecycle::Creating).await?;
-    if !action_stamp::stamp_pooled_post_wake(pool, sandbox_id, Some(active_node_id)).await? {
+    if !lifecycle_lease::settle_pooled_wake(pool, sandbox_id, Some(active_node_id)).await? {
         return Err("the sandbox was not started on its node".into());
     }
     aged::last_command_an_hour_ago(pool, sandbox_id).await?;
@@ -1223,7 +1222,7 @@ async fn lapsed_memory_drop_seal(pool: &PgPool, sandbox_id: SandboxId) -> TestRe
 }
 
 /// Start the `creating` sandbox on a ready node with the pooled wake's stamp
-/// (`stamp_pooled_post_wake`, which admits `creating`; a pooled row itself
+/// (`settle_pooled_wake`, which admits `creating`; a pooled row itself
 /// starts `paused`), then put the node in a forced drain.
 async fn place_on_force_draining_node(
     pool: &PgPool,
@@ -1232,7 +1231,7 @@ async fn place_on_force_draining_node(
     node_name: &str,
 ) -> TestResult {
     seed_ready_k8s_node(pool, node_id, node_name, "10.0.0.61").await?;
-    if !action_stamp::stamp_pooled_post_wake(pool, sandbox_id, Some(node_id)).await? {
+    if !lifecycle_lease::settle_pooled_wake(pool, sandbox_id, Some(node_id)).await? {
         return Err("the sandbox was not started on its node".into());
     }
     force_drain(pool, node_id).await?;
@@ -1252,7 +1251,7 @@ async fn seed_evacuation_restore(
 ) -> TestResult {
     seed_sandbox(pool, sandbox_id, SandboxLifecycle::Creating).await?;
     place_on_force_draining_node(pool, sandbox_id, node_id, node_name).await?;
-    if !action_stamp::stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Pause).await? {
+    if !lifecycle_lease::settle(pool, sandbox_id, Settle::Paused).await? {
         return Err("the pause stamp was refused".into());
     }
     if !pplx_space_sandbox_store::drain::claim_evacuation_suspend(
@@ -1525,8 +1524,7 @@ async fn missing_k8s_inventory_demotes_only_stale_ready_nodes() -> TestResult {
     )
     .await?;
     tx.commit().await?;
-    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Resume).await?
-    {
+    if !lifecycle_lease::settle(&fixture.pool, sandbox_id, Settle::Started).await? {
         return Err("the start stamp was refused".into());
     }
 
@@ -4630,7 +4628,7 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
 
     // The lifecycle leaves the attempt's `started` target (a pause's
     // post-action stamp keeps the execution active), then comes back.
-    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Pause).await? {
+    if !lifecycle_lease::settle(&fixture.pool, sandbox_id, Settle::Paused).await? {
         return Err("the pause stamp was refused".into());
     }
     assert!(
@@ -4686,8 +4684,7 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
         Some(restoring_attempt)
     );
 
-    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Resume).await?
-    {
+    if !lifecycle_lease::settle(&fixture.pool, sandbox_id, Settle::Started).await? {
         return Err("the resume stamp was refused".into());
     }
     assert!(
@@ -5056,7 +5053,7 @@ async fn suspend_superseded_activation_abandons_only_the_canonical_attempt(
 /// the `Suspend` post-action stamp (which production writes only for a
 /// Direct suspend).
 async fn stamp_suspended(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    if !action_stamp::stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Suspend).await? {
+    if !lifecycle_lease::settle(pool, sandbox_id, Settle::Suspended).await? {
         return Err("the suspend stamp was refused".into());
     }
     Ok(())
@@ -5713,7 +5710,7 @@ async fn forget_pod_tracking_defers_to_suspend_finalization(fixture: &PostgresSt
     let stopped = SandboxId::new();
     seed_sandbox(&fixture.pool, stopped, SandboxLifecycle::Started).await?;
     let stopped_execution = fixture.store.ensure_active_execution_row(stopped).await?;
-    if !action_stamp::stamp_action_lifecycle(&fixture.pool, stopped, ActionStamp::Stop).await? {
+    if !lifecycle_lease::settle(&fixture.pool, stopped, Settle::Stopped).await? {
         return Err("the stop stamp was refused".into());
     }
     assert!(
@@ -6293,8 +6290,8 @@ async fn forget_pod_tracking_keeps_started_without_current_suspend_backup(
         None,
     )
     .await?;
-    for stamp in [ActionStamp::Pause, ActionStamp::Resume] {
-        if !action_stamp::stamp_action_lifecycle(&fixture.pool, stale_backup, stamp).await? {
+    for stamp in [Settle::Paused, Settle::Started] {
+        if !lifecycle_lease::settle(&fixture.pool, stale_backup, stamp).await? {
             return Err(format!("the {stamp:?} stamp was refused").into());
         }
     }
@@ -7410,7 +7407,7 @@ async fn durable_suspend_snapshot_artifact_requires_this_suspends_snapshot(
         // node and records no target node, so only a check against the
         // active node accepts this suspend's snapshot.
         seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Creating).await?;
-        if !action_stamp::stamp_pooled_post_wake(&fixture.pool, sandbox_id, Some(node)).await? {
+        if !lifecycle_lease::settle_pooled_wake(&fixture.pool, sandbox_id, Some(node)).await? {
             return Err(format!("{case}: the sandbox was not started on its node").into());
         }
         let execution = fixture
@@ -8647,9 +8644,7 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         .expect_err("started sandbox should not enter restore lifecycle");
     assert!(matches!(err, SubstrateError::Conflict { .. }));
 
-    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Suspend)
-        .await?
-    {
+    if !lifecycle_lease::settle(&fixture.pool, sandbox_id, Settle::Suspended).await? {
         return Err("the suspend stamp was refused".into());
     }
     let claim = fixture
@@ -10612,7 +10607,7 @@ async fn seed_stopped_re_placement(fixture: &PostgresStore, sandbox_id: SandboxI
         "10.0.0.10",
     )
     .await?;
-    if !action_stamp::stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Stop).await? {
+    if !lifecycle_lease::settle(pool, sandbox_id, Settle::Stopped).await? {
         return Err("the stop stamp was refused".into());
     }
     force_drain(pool, node_id).await?;

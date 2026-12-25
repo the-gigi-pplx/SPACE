@@ -44,10 +44,10 @@ async fn seed_started(
         node,
     )
     .await?;
-    if !sandbox_store::action_stamp::stamp_action_lifecycle(
+    if !sandbox_store::lifecycle_lease::settle(
         pool,
         id,
-        sandbox_store::action_stamp::ActionStamp::Resume,
+        sandbox_store::lifecycle_lease::Settle::Started,
     )
     .await?
     {

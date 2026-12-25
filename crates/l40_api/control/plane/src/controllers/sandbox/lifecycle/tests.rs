@@ -5,8 +5,8 @@ use sqlx::PgPool;
 
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::delete::delete_with_dependents;
+use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, SEED_USER_ID, pg_test_db_with_max_connections, raise_sqlstate,
@@ -39,7 +39,7 @@ async fn insert_pooled_sandbox(
     managed_by: &str,
     active_node_id: Option<NodeId>,
     network_policy_override_json: Option<&serde_json::Value>,
-    stamp: Option<ActionStamp>,
+    stamp: Option<Settle>,
 ) -> TestResult {
     let mut tx = pool.begin().await?;
     sandbox_store::insert_pooled(
@@ -68,7 +68,7 @@ async fn insert_pooled_sandbox(
     .await?;
     tx.commit().await?;
     if let Some(stamp) = stamp
-        && !stamp_action_lifecycle(pool, sandbox_id, stamp).await?
+        && !settle(pool, sandbox_id, stamp).await?
     {
         return Err(format!("the paused row takes {stamp:?}").into());
     }
@@ -348,7 +348,7 @@ async fn finalize_sandbox_db_delete_removes_live_sandbox() -> TestResult {
         "space",
         Some(node_id),
         Some(&serde_json::to_value(NetworkPolicyV1::default())?),
-        Some(ActionStamp::Resume),
+        Some(Settle::Started),
     )
     .await?;
 
@@ -471,7 +471,7 @@ async fn direct_start_restore_spends_deferred_admission_at_entry() -> TestResult
         "space",
         None,
         Some(&network_policy),
-        Some(ActionStamp::Suspend),
+        Some(Settle::Suspended),
     )
     .await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
@@ -522,7 +522,7 @@ async fn delete_fork_guard_persists_delete_intent_before_runtime_teardown() -> T
         "space",
         None,
         None,
-        Some(ActionStamp::Resume),
+        Some(Settle::Started),
     )
     .await?;
 
@@ -583,7 +583,7 @@ async fn observe_guarded_delete(
     queued_wake: bool,
 ) -> TestResult<(SandboxId, ClaimedPublicOperation)> {
     let id = SandboxId::new();
-    insert_pooled_sandbox(pool, id, managed_by, None, None, Some(ActionStamp::Suspend)).await?;
+    insert_pooled_sandbox(pool, id, managed_by, None, None, Some(Settle::Suspended)).await?;
     sandbox_store::set_auto_lifecycle_policy(
         pool,
         id,
@@ -649,8 +649,8 @@ async fn guarded_delete_refuses_an_ineligible_suspension() -> TestResult {
             observe_guarded_delete(pool, managed_by, change == "queued wake").await?;
         let expected = match change {
             "re-suspended" => {
-                assert!(stamp_action_lifecycle(pool, id, ActionStamp::Start).await?);
-                assert!(stamp_action_lifecycle(pool, id, ActionStamp::Suspend).await?);
+                assert!(settle(pool, id, Settle::Started).await?);
+                assert!(settle(pool, id, Settle::Suspended).await?);
                 "suspended"
             }
             "active execution" => {
@@ -807,7 +807,7 @@ async fn persisted_delete_intent_denies_later_fork_admission() -> TestResult {
         "space",
         None,
         None,
-        Some(ActionStamp::Resume),
+        Some(Settle::Started),
     )
     .await?;
 
@@ -1064,7 +1064,7 @@ async fn delete_guard_contention_is_retryable_not_internal() -> TestResult {
         "space",
         None,
         None,
-        Some(ActionStamp::Resume),
+        Some(Settle::Started),
     )
     .await?;
 
@@ -1133,7 +1133,7 @@ async fn exhausting_the_finalize_retry_budget_stays_retryable() -> TestResult {
         "space",
         None,
         None,
-        Some(ActionStamp::Stop),
+        Some(Settle::Stopped),
     )
     .await?;
 
@@ -1227,7 +1227,7 @@ async fn a_contended_delete_precheck_stays_retryable() -> TestResult {
         "space",
         None,
         None,
-        Some(ActionStamp::Stop),
+        Some(Settle::Stopped),
     )
     .await?;
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
