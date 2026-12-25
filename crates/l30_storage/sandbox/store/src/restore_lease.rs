@@ -43,32 +43,48 @@ use crate::lifecycle_lease;
 
 pub(crate) mod claim_handle {
     use pplx_space_postgres_pool::{Db, DbError, Executor, Tx};
+    use pplx_space_sandbox_model::SandboxId;
     use sqlx::{Acquire, Postgres};
     use std::pin::Pin;
     pub type ClaimFut<'a> = Pin<Box<dyn Future<Output = Result<ClaimTx<'a>, DbError>> + Send + 'a>>;
-    pub enum ClaimTx<'a> {
+    pub enum Inner<'a> {
         Pool(Tx<'a>),
         Sqlx(sqlx::Transaction<'a, Postgres>),
     }
-    impl ClaimTx<'_> {
+    /// A restore claim's transaction. `top` is whether committing it commits
+    /// (a transaction of its own, not a savepoint), and `opened` the
+    /// transaction an open that landed in it recorded.
+    pub struct ClaimTx<'a> {
+        tx: Inner<'a>,
+        top: bool,
+        opened: Option<(SandboxId, String)>,
+    }
+    impl<'a> ClaimTx<'a> {
+        pub(super) fn new(tx: Inner<'a>, top: bool) -> Self {
+            Self {
+                tx,
+                top,
+                opened: None,
+            }
+        }
         pub fn as_sqlx(&mut self) -> impl sqlx::PgExecutor<'_> {
-            match self {
-                Self::Pool(tx) => Executor::into_sqlx(&mut *tx),
-                Self::Sqlx(tx) => Executor::into_sqlx(&mut **tx),
+            match &mut self.tx {
+                Inner::Pool(tx) => Executor::into_sqlx(&mut *tx),
+                Inner::Sqlx(tx) => Executor::into_sqlx(&mut **tx),
             }
         }
         /// [`crate::lifecycle_lease::open_pending_from`] inside this
         /// transaction.
         pub async fn open_pending_from(
             &mut self,
-            sandbox_id: pplx_space_sandbox_model::SandboxId,
+            sandbox_id: SandboxId,
             lifecycles: &[&str],
         ) -> Result<(), DbError> {
-            match self {
-                Self::Pool(tx) => {
+            match &mut self.tx {
+                Inner::Pool(tx) => {
                     crate::lifecycle_lease::open_pending_from(tx, sandbox_id, lifecycles).await
                 }
-                Self::Sqlx(tx) => {
+                Inner::Sqlx(tx) => {
                     crate::lifecycle_lease::open_pending_from(&mut **tx, sandbox_id, lifecycles)
                         .await
                 }
@@ -79,35 +95,50 @@ pub(crate) mod claim_handle {
         pub async fn resolve_first(
             &mut self,
             first: crate::lifecycle_lease::first_write::FirstOpen,
-            sandbox_id: pplx_space_sandbox_model::SandboxId,
+            sandbox_id: SandboxId,
             opened: Result<Option<(i64, Option<String>)>, DbError>,
             from: Option<&[&str]>,
         ) -> Result<crate::lifecycle_lease::first_write::Resolved, DbError> {
-            match self {
-                Self::Pool(tx) => first.resolve_in(tx, sandbox_id, opened, from).await,
-                Self::Sqlx(tx) => first.resolve_in(&mut **tx, sandbox_id, opened, from).await,
+            let resolved = match &mut self.tx {
+                Inner::Pool(tx) => first.resolve_in(tx, sandbox_id, opened, from).await,
+                Inner::Sqlx(tx) => first.resolve_in(&mut **tx, sandbox_id, opened, from).await,
+            }?;
+            if matches!(resolved, crate::lifecycle_lease::first_write::Resolved::Opened) {
+                self.opened = crate::lifecycle_lease::fence_xact(sandbox_id)
+                    .map(|xact| (sandbox_id, xact));
             }
+            Ok(resolved)
         }
+        /// Commits (`ok`) or rolls back. A commit of a transaction of its
+        /// own that an open landed in tells the scope the open committed, so
+        /// its later writes don't ask the database.
         pub async fn end(self, ok: bool) -> Result<(), DbError> {
-            match (self, ok) {
-                (Self::Pool(tx), true) => tx.commit().await,
-                (Self::Pool(tx), false) => tx.rollback().await,
-                (Self::Sqlx(tx), true) => Ok(tx.commit().await?),
-                (Self::Sqlx(tx), false) => Ok(tx.rollback().await?),
+            let Self { tx, top, opened } = self;
+            match (tx, ok) {
+                (Inner::Pool(tx), true) => tx.commit().await?,
+                (Inner::Pool(tx), false) => return tx.rollback().await,
+                (Inner::Sqlx(tx), true) => tx.commit().await?,
+                (Inner::Sqlx(tx), false) => return Ok(tx.rollback().await?),
             }
+            if top && let Some((sandbox_id, xact)) = opened {
+                crate::lifecycle_lease::note_open_committed(sandbox_id, &xact);
+            }
+            Ok(())
         }
     }
     pub trait Sealed<'a>: Send {
         fn begin_claim(self) -> ClaimFut<'a>;
     }
     macro_rules! impl_claim {
-        ($v:ident, $m:ident : $($ty:ty),+) => { $(impl<'a> Sealed<'a> for $ty {
-            fn begin_claim(self) -> ClaimFut<'a> { Box::pin(async move { Ok(ClaimTx::$v(self.$m().await?)) }) }
+        ($v:ident, $m:ident, $top:literal : $($ty:ty),+) => { $(impl<'a> Sealed<'a> for $ty {
+            fn begin_claim(self) -> ClaimFut<'a> { Box::pin(async move { Ok(ClaimTx::new(Inner::$v(self.$m().await?), $top)) }) }
         })+ };
     }
-    impl_claim!(Sqlx, begin: &'a sqlx::PgPool, &'a mut sqlx::PgConnection, &'a mut sqlx::Transaction<'_, Postgres>);
-    impl_claim!(Pool, begin: &'a Db);
-    impl_claim!(Pool, savepoint: &'a mut Tx<'_>);
+    impl_claim!(Sqlx, begin, true: &'a sqlx::PgPool);
+    // A connection may already be in a transaction the claim can't see.
+    impl_claim!(Sqlx, begin, false: &'a mut sqlx::PgConnection, &'a mut sqlx::Transaction<'_, Postgres>);
+    impl_claim!(Pool, begin, true: &'a Db);
+    impl_claim!(Pool, savepoint, false: &'a mut Tx<'_>);
 }
 /// Handle (`&Db`, `&mut Tx`, or test pool/conn/tx) for atomic restore claims.
 pub trait RestoreClaimHandle<'a>: claim_handle::Sealed<'a> {}
@@ -774,12 +805,25 @@ pub async fn revert_restore_claim_retiring_placement_preserving_window<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
-    let q = sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1"
+    // The fence in the update's own predicate. No row is a refusal or a
+    // gone row, which the fence answers as before (`LF001`); a row the
+    // fence takes after all (it moved since) gets the update under the lock
+    // the fence now holds.
+    let q = crate::lease_sql!(
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
+        crate::fence_row!("sandboxes", "$3")
     );
-    let q = sqlx::query(q).bind(sandbox_id).bind(keep_restoring);
-    Ok(q.execute((&mut *tx).into_sqlx()).await.map(|_| ())?)
+    let revert = || {
+        sqlx::query(q)
+            .bind(sandbox_id)
+            .bind(keep_restoring)
+            .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    };
+    if revert().execute((&mut *tx).into_sqlx()).await?.rows_affected() == 0 {
+        lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
+        revert().execute((&mut *tx).into_sqlx()).await?;
+    }
+    Ok(())
 }
 
 /// Window-preserving variant of [`revert_restore_claim_clearing_placement_clock`].
@@ -791,12 +835,25 @@ pub async fn revert_restore_claim_clearing_placement_clock_preserving_window<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
-    let q = sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1"
+    // The fence in the update's own predicate. No row is a refusal or a
+    // gone row, which the fence answers as before (`LF001`); a row the
+    // fence takes after all (it moved since) gets the update under the lock
+    // the fence now holds.
+    let q = crate::lease_sql!(
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
+        crate::fence_row!("sandboxes", "$3")
     );
-    let q = sqlx::query(q).bind(sandbox_id).bind(keep_restoring);
-    Ok(q.execute((&mut *tx).into_sqlx()).await.map(|_| ())?)
+    let revert = || {
+        sqlx::query(q)
+            .bind(sandbox_id)
+            .bind(keep_restoring)
+            .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    };
+    if revert().execute((&mut *tx).into_sqlx()).await?.rows_affected() == 0 {
+        lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
+        revert().execute((&mut *tx).into_sqlx()).await?;
+    }
+    Ok(())
 }
 
 /// Window-preserving variant of [`revert_restore_claim_lifecycle`]. A row
@@ -810,12 +867,25 @@ pub async fn revert_restore_claim_lifecycle_preserving_window<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
-    let q = sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END WHERE id = $1"
+    // The fence in the update's own predicate. No row is a refusal or a
+    // gone row, which the fence answers as before (`LF001`); a row the
+    // fence takes after all (it moved since) gets the update under the lock
+    // the fence now holds.
+    let q = crate::lease_sql!(
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END WHERE id = $1 AND ",
+        crate::fence_row!("sandboxes", "$3")
     );
-    let q = sqlx::query(q).bind(sandbox_id).bind(keep_restoring);
-    Ok(q.execute((&mut *tx).into_sqlx()).await.map(|_| ())?)
+    let revert = || {
+        sqlx::query(q)
+            .bind(sandbox_id)
+            .bind(keep_restoring)
+            .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    };
+    if revert().execute((&mut *tx).into_sqlx()).await?.rows_affected() == 0 {
+        lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
+        revert().execute((&mut *tx).into_sqlx()).await?;
+    }
+    Ok(())
 }
 
 /// Lock the sandbox row `FOR UPDATE` while it is still `restoring`, until

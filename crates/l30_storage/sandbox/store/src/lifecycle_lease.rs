@@ -1601,6 +1601,31 @@ where
     Ok(())
 }
 
+/// [`open_pending`], answering whether the open landed in `conn`'s
+/// transaction, for a first write that folds the fence check into its own
+/// statement when it didn't ([`open_pending_fenced`] without the check).
+pub(crate) async fn open_pending_here<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    open_with(conn, sandbox_id, None).await
+}
+
+/// Records that transaction `xact`, which the [`deferred`] scope for
+/// `sandbox_id` opened in, committed: its later writes and the gate's close
+/// then don't check its status ([`open_landed`]). Only the open that `xact`
+/// recorded is marked.
+pub fn note_open_committed(sandbox_id: SandboxId, xact: &str) {
+    let Some(deferral) = deferral(sandbox_id) else {
+        return;
+    };
+    if let DeferredState::Opened { opened_in, .. } = &mut *deferral.state()
+        && opened_in.as_deref() == Some(xact)
+    {
+        *opened_in = None;
+    }
+}
+
 /// Whether the [`deferred`] scope for `sandbox_id` has opened.
 pub fn scope_opened(sandbox_id: SandboxId) -> bool {
     deferral(sandbox_id)
@@ -2722,5 +2747,7 @@ macro_rules! closing_write {
 
 pub mod first_write;
 
+#[cfg(test)]
+mod row_fence_tests;
 #[cfg(test)]
 mod tests;

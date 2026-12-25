@@ -99,8 +99,36 @@ where
             }
         }
     }
-    crate::lifecycle_lease::open_pending_fenced(&mut *conn, sandbox_id).await?;
+    let opened = crate::lifecycle_lease::open_pending_here(&mut *conn, sandbox_id).await?;
     let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
+    // An open that landed here set the epoch under this transaction's row
+    // lock, so only an operation opened earlier (or a scope fenced without
+    // opening) needs the fence: in this read's own predicate, rechecked on
+    // the row it locks, instead of a statement of its own.
+    if !opened && epoch.is_some() {
+        let minted = sqlx::query_scalar::<_, i64>(crate::lease_sql!(
+            "SELECT CASE
+                        WHEN execution_generation IS NULL THEN 1
+                        ELSE GREATEST(execution_generation + 1, COALESCE($2::BIGINT, 0))
+                    END
+                 FROM sandboxes
+                 WHERE id = $1
+                   AND ",
+            crate::fence_row!("sandboxes", "$2"),
+            "
+                 FOR NO KEY UPDATE"
+        ))
+        .bind(sandbox_id)
+        .bind(epoch)
+        .fetch_optional((&mut *conn).into_sqlx())
+        .await?;
+        if let Some(minted) = minted {
+            return Ok(minted);
+        }
+        // Refused, or gone: the fence answers both as it did before this
+        // read (`LF001`), unless the row moved back under it since.
+        crate::lifecycle_lease::assert_fence(&mut *conn, sandbox_id).await?;
+    }
     Ok(sqlx::query_scalar::<_, i64>(sql!(
         "SELECT CASE
                     WHEN execution_generation IS NULL THEN 1
