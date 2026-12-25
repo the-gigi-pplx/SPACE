@@ -352,11 +352,18 @@ impl SandboxController {
 /// What a wake does, for the gate's join: its action, and whether it waits
 /// for the guest's readiness. A blocking wake doesn't join one that returns
 /// before the guest is ready, nor the other way around.
+/// What a wake joins on: its action, the activity of an implicit one (each
+/// activity has its own wake policy, so an implicit wake only joins one for
+/// the same activity, never an explicit wake), and whether it blocks.
 fn join_key(action: SandboxAction, blocking: bool) -> String {
+    let what = match action {
+        SandboxAction::ImplicitWake(activity) => format!("{}/{activity:?}", action.as_str()),
+        _ => action.as_str().to_owned(),
+    };
     if blocking {
-        action.as_str().to_owned()
+        what
     } else {
-        format!("{}/nonblocking", action.as_str())
+        format!("{what}/nonblocking")
     }
 }
 

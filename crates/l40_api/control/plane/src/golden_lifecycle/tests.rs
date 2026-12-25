@@ -69,9 +69,16 @@ fn every_lifecycle_action_maps_to_one_operation() {
         Some(OperationKind::Restore)
     );
     assert_eq!(
-        operation_for(A::Wake, Some(L::Paused)),
+        operation_for(A::Resume, Some(L::Paused)),
         Some(OperationKind::Resume)
     );
+    for action in [A::Wake, A::Start] {
+        assert_eq!(
+            operation_for(action, Some(L::Paused)),
+            Some(OperationKind::Start),
+            "a wake or start of a paused row runs the start path, fenced: {action:?}"
+        );
+    }
     assert_eq!(
         operation_for(A::Start, Some(L::Stopped)),
         Some(OperationKind::Start)

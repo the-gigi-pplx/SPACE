@@ -431,6 +431,33 @@ fn generation_suspend_retries_only_transient_transport_failures() {
     ));
 }
 
+/// A tracked suspend's finalize closes the lifecycle operation inside the
+/// spawned task. The waiter carries that close back to its caller's scope, so
+/// the gate doesn't close the lease again and read the zero rows as a
+/// takeover.
+#[tokio::test]
+async fn a_tracked_suspend_carries_its_close_back_to_the_waiter() {
+    let task_tracker = TaskTracker::new();
+    let token = pplx_space_fencing_token::Token::new(uuid::Uuid::now_v7(), 3);
+    for closes in [true, false] {
+        let (result, released) = pplx_space_fencing_token::scope_releasing(
+            Some(token),
+            await_suspend_continuation(&task_tracker, async move {
+                assert_eq!(pplx_space_fencing_token::current(), Some(token));
+                if closes {
+                    pplx_space_fencing_token::mark_released();
+                }
+                Ok(())
+            }),
+        )
+        .await;
+        result.expect("the continuation succeeds");
+        assert_eq!(released, closes);
+    }
+    task_tracker.close();
+    task_tracker.wait().await;
+}
+
 #[tokio::test]
 async fn disconnected_suspend_waiter_does_not_cancel_continuation() {
     let task_tracker = TaskTracker::new();

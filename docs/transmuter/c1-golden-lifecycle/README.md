@@ -83,17 +83,31 @@ A wake that finds the same wake open (concurrent connects) joins it instead
 of failing. Once the joined wake lands, the joiner answers the same success
 body without running the operation again (`Gate::guard_joining`), so it
 makes no second node call or route reservation. Same wake means the same
-operation kind and the same action, which the opener records on the lease
-(`op_join`): on Direct a start of a suspended sandbox boots it without a
+operation kind, the same action (for an implicit wake, the same activity,
+since each activity has its own wake policy) and the same blocking mode,
+which the opener records on the lease (`op_join`): on Direct a start of a suspended sandbox boots it without a
 snapshot while a restore selects one, so neither joins the other. A
 takeover clears it, so nothing joins the reconciler's repair. Lands means
 `started` with nothing open, no hold, and a last outcome of `completed` or
 `converged`: a recovery of a sandbox that was already `started` leaves the
-row `started` when it fails, so its joiner runs its own. The joiner
+row `started` when it fails, so its joiner runs its own. A joiner only
+takes a landing at the epoch it saw open, so a later wake that opened and
+landed in between doesn't count. The joiner
 validates its activation options first, as the action does, and waits no
 longer than its own budget: the request's ready timeout, or a connect's 135
-seconds less what it has spent. It answers `503` when that runs out first.
+seconds less what it has spent. Its last poll sleeps only what's left, less
+a short reserve for one more read, and it answers `503` when the budget
+runs out first.
 Every other operation is refused while one is open.
+
+A wake opens an operation from every lifecycle: a `restoring` sandbox's
+wake opens (or joins) a restore, a `suspended` one's a restore, and every
+other lifecycle a start. That includes `paused`: the single-call resume is
+the `resume` action's, and a wake or a start of a paused row runs the start
+path (on Direct, a route reservation, a node call and a receipt), so it
+stays fenced. If an operation's body succeeds but its
+epoch was taken over before the closing write, the gate answers `409`
+rather than reporting a success the reconciler may be undoing.
 
 ## What's here
 
@@ -102,7 +116,7 @@ Every other operation is refused while one is open.
 | Domain (pure) | `crates/l20_domain/golden/lifecycle` | Golden states, each operation as a graph of sub-operations (`graph`), the lease vocabulary and a reference model (`lease`), and the classifier with its repair table (`classify`). No I/O. |
 | Schema | `db/postgres/20261224014306_sandbox_lifecycle_leases.*.sql` | The lease table, the insert trigger and backfill, `sandbox_lifecycle_fence_assert`, and `sandbox_lifecycle_generation_floor`. One migration. |
 | Store | `crates/l30_storage/sandbox/store/src/lifecycle_lease.rs` | `acquire`, `close`, `close_at`, `quarantine`, `take_over`, `clear_hold`, the reconciler's `census` and `expired` scans, and the check macros (`lease_allows!`, `closing_write!`). |
-| Hot-path writes | `action_stamp.rs`, `wake.rs`, `suspend.rs`, `restore_lease.rs`, `direct.rs` (the restore lease and the live adoption), `delete.rs`, `k8s_executions/claim.rs` in the same crate, the Kubernetes store's unsent-restore takeover, and the Direct substrate's route reservation, receipts and route clear | Each lifecycle write of the gated operations checks the lease in its own statement, or asserts the fence in its transaction. The stamps and the wake completion are closing writes. |
+| Hot-path writes | `action_stamp.rs`, `wake.rs`, `suspend.rs`, `restore_lease.rs`, `direct.rs` (the restore lease and the live adoption), `delete.rs`, `k8s_executions/claim.rs` in the same crate, the Kubernetes store's unsent-restore takeover and user restore dispatch confirm, and the Direct substrate's route reservation, receipts and route clear | Each lifecycle write of the gated operations checks the lease in its own statement, or asserts the fence in its transaction. The stamps and the wake completion are closing writes. |
 | API gate | `crates/l40_api/control/plane/src/golden_lifecycle.rs` | The action to operation mapping and `Gate::guard`, which opens the lease and runs the operation inside its fencing token. Always on. |
 | Reconciler | `crates/l40_api/control/plane/src/golden_lifecycle/reconciler.rs` | Classifies every leased sandbox, and takes over each expired operation to converge it, roll it back or quarantine it. |
 | Fencing token | `crates/l10_foundation/fencing/token` | A task-local `(sandbox, epoch)` token, with a flag the store sets when a closing write closed the lease (`scope_releasing`, `mark_released`). |
@@ -144,13 +158,13 @@ in a statement costs nothing extra. Main's counts come from a survey of
 | Verb | Main | This branch | Change |
 |---|---:|---:|---|
 | Pause, resident resume | 1 | 2 | +1: a lock-free primary-key read of the lease before the node call |
-| Wake or start of a sandbox already `started` (not running in place) | the wake's own writes | +2 | acquire, and the gate's close when no final write closed it |
+| Wake or start of a sandbox already `started` (not running in place) or `paused` | the wake's own writes | +2 | acquire, and the gate's close when no final write closed it |
 | Stop | 4 | 2 | acquire + closing stamp |
 | Start, result phase | 4 | 2 | acquire + closing stamp |
 | Direct suspend | stamp 1 + route clear + artifact write | +3 | acquire; the stamp closes; a fence assert in the route clear's and the artifact write's transactions |
 | Kubernetes suspend | claim + 2 transactions with 2 prelocks | +2 | acquire; finalize closes; a fence assert in the artifact write's transaction |
 | Restore and wake outer completion | 4 | 1 | closing write, no prelock |
-| Restore, whole path | claim, owner completion, outer completion and dispatch | about -2 | +1 acquire, -3 on the outer completion |
+| Restore, whole path | claim, owner completion, outer completion and dispatch | about -2 (Kubernetes about -1) | +1 acquire, -3 on the outer completion; on Kubernetes, +1 for a fence assert in the user dispatch confirm's transaction |
 | Direct activation route reservation and receipt, inside an operation | 2 transactions | +2 | a fence assert in each |
 | Delete | intent + finalize transactions | +1 | acquire; asserts inline, cascade closes |
 | Create | unchanged | unchanged | the trigger inserts the lease row inside the create's own `INSERT` |
@@ -317,6 +331,15 @@ floor migrations, now folded into one.
   `open_restore` test helper opens its restore with the `wake` join key, as
   a connect's wake would, so the Kubernetes joining-follower tests still
   join it.
+- New after the fourth review: `a_superseded_owner_doesnt_dispatch_its_wake`
+  (the Kubernetes user restore dispatch confirm refuses a superseded epoch
+  with `TakenOver`), `a_wake_opens_an_operation_from_every_lifecycle`, and
+  `an_operation_taken_over_before_it_completes_is_a_conflict`.
+- New after the fifth review: `a_tracked_suspend_carries_its_close_back_to_the_waiter`
+  (a Kubernetes suspend's finalize closes the operation inside a spawned
+  task, and the waiter carries that close back to the gate), and the
+  mapping test checks that a wake or a start of a `paused` row opens a
+  start.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes
@@ -354,7 +377,8 @@ covers the user lifecycle operations end to end; these are the next slice.
   `row_locks::lock_id` with the row locks that keep foreign keys and
   execution rows atomic.
 - The restore dispatch fence, which tells unsent node work from work that
-  may be running.
+  may be running. Its user dispatch confirm also asserts the lease fence
+  now, but the fence itself stays.
 - `restore_lease_token` and `restore_lease_expires_at`, which memory drop,
   evacuation claims and the runtime-upgrade producer still use.
 - `lifecycle_changed_at` as a compensation and rollback witness, and the

@@ -121,8 +121,9 @@ impl Config {
 
 /// The operation `action` opens on a sandbox stored as `lifecycle`, if it's a
 /// lifecycle operation. A wake (explicit, implicit, or a start) resolves to
-/// the start, resume or restore its lifecycle allows (a restoring row's to
-/// the restore). On a sandbox that's already started it resolves to a start
+/// the start or restore its lifecycle allows (a restoring row's to the
+/// restore, and a paused row's to a start, since it runs the start path, not
+/// the resume action's single call). On a sandbox that's already started it resolves to a start
 /// too: that wake isn't a no-op (a started-sandbox recovery redispatches its
 /// wake, and a Kubernetes start recreates a missing pod), so it mustn't run
 /// while another operation or a hold owns the sandbox. A connect that finds
@@ -149,6 +150,11 @@ pub fn operation_for(
         SandboxAction::Start | SandboxAction::Wake | SandboxAction::ImplicitWake(_) => {
             match lifecycle {
                 Some(SandboxLifecycle::Restoring) => Some(OperationKind::Restore),
+                // The single-call resume is the `Resume` action's. A wake or
+                // a start of a paused row runs the start path (a route
+                // reservation, a node call and a receipt on Direct), so it
+                // opens a start and stays fenced.
+                Some(SandboxLifecycle::Paused) => Some(OperationKind::Start),
                 Some(lifecycle) => {
                     Some(OperationKind::for_wake(lifecycle).unwrap_or(OperationKind::Start))
                 }
@@ -530,13 +536,18 @@ enum Joined {
 const CONTENDED_RETRIES: u32 = 3;
 const JOIN_POLL_FIRST: Duration = Duration::from_millis(50);
 const JOIN_POLL_MAX: Duration = Duration::from_millis(250);
+/// What a join keeps back from its last sleep for the read that follows it,
+/// so a wake that lands just before the deadline still answers the joiner.
+const JOIN_READ_RESERVE: Duration = Duration::from_millis(20);
 
 #[cfg(test)]
 pub(crate) static JOINING: std::sync::Mutex<Vec<SandboxId>> = std::sync::Mutex::new(Vec::new());
 
 /// Waits until the operation open at `epoch` closes, or `until`. Polls with
 /// a backoff from 50ms to 250ms: a restore takes about a second, so twenty
-/// joiners cost about eighty one-row reads a second while it runs.
+/// joiners cost about eighty one-row reads a second while it runs. The last
+/// sleep is cut to the time left, less a reserve for one more read, and every
+/// read is bounded by `until`.
 async fn join(
     db: &Db,
     sandbox_id: SandboxId,
@@ -558,10 +569,13 @@ async fn join(
             return Ok(Joined::Retry);
         };
         if view.epoch == epoch && view.open.is_some() {
-            if tokio::time::Instant::now() + poll > until {
+            let left = until
+                .saturating_duration_since(tokio::time::Instant::now())
+                .saturating_sub(JOIN_READ_RESERVE);
+            if left.is_zero() {
                 return Ok(Joined::TimedOut);
             }
-            tokio::time::sleep(poll).await;
+            tokio::time::sleep(poll.min(left)).await;
             poll = (poll * 2).min(JOIN_POLL_MAX);
             continue;
         }
@@ -575,7 +589,12 @@ async fn join(
             {
                 // Only the joined operation's own success answers: if
                 // another one ran since, the joiner goes back to the lease.
-                match lease::last_outcome(db, sandbox_id).await? {
+                let Ok(outcome) =
+                    tokio::time::timeout_at(until, lease::last_outcome(db, sandbox_id)).await
+                else {
+                    return Ok(Joined::TimedOut);
+                };
+                match outcome? {
                     Some((at, Some(Outcome::Completed | Outcome::Converged)))
                         if at == epoch && view.epoch == epoch =>
                     {
