@@ -52,6 +52,7 @@ use crate::lifecycle_lease;
 use crate::restore_lease::{RestoreClaimError, RestoreClaimHandle};
 
 pub mod adoption;
+pub(crate) mod epoch_floor;
 pub mod node_endpoints;
 pub mod restore_candidates;
 pub mod route_reads;

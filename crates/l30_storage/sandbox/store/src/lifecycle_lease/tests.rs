@@ -1331,12 +1331,10 @@ fn an_idle_write_keeps_the_filter_whole_and_bumps_in_its_own_set() {
     );
     assert_eq!(rewritten.matches("WITH").count(), 1, "{rewritten}");
     assert!(
-        rewritten.contains(
-            &format!(
-                "UPDATE sandboxes s SET lifecycle_epoch = {}, lifecycle = 'failed' WHERE",
-                crate::epoch_floor!("s")
-            )
-        ),
+        rewritten.contains(&format!(
+            "UPDATE sandboxes s SET lifecycle_epoch = {}, lifecycle = 'failed' WHERE",
+            crate::epoch_floor!("s")
+        )),
         "{rewritten}"
     );
     assert!(

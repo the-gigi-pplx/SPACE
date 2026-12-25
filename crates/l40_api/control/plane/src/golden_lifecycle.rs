@@ -353,8 +353,10 @@ impl Gate {
         F: Future<Output = Result<T, ControllerError>>,
         J: FnOnce() -> T,
     {
-        self.guard_joining_seen(db, sandbox_id, None, kind, join_key, operation, within, joined)
-            .await
+        self.guard_joining_seen(
+            db, sandbox_id, None, kind, join_key, operation, within, joined,
+        )
+        .await
     }
 
     /// [`Self::guard_joining`] with `seen`, as in [`Self::guard_seen`].
@@ -438,17 +440,18 @@ impl Gate {
         let again = |refusal: &str| ControllerError::conflict(refusal.to_owned());
         // The first check answers from the row the caller read, when it
         // read one; a check after a refusal reads the row again.
-        let mut seen = seen.map(|(columns, lifecycle)| {
-            lease::peeked_from(sandbox_id, columns, lifecycle)
-        });
+        let mut seen =
+            seen.map(|(columns, lifecycle)| lease::peeked_from(sandbox_id, columns, lifecycle));
         let refusal = loop {
             // A pause or a resume is one node call and one result write, as
             // on main: the write opens and closes in one statement, so it
-            // reads nothing first.
-            let peeked = if matches!(kind, OperationKind::Pause | OperationKind::Resume) {
-                Ok(lease::Peeked::Free)
-            } else if let Some(peeked) = seen.take() {
+            // reads nothing first. The row the caller read still refuses it
+            // before the node call when it shows a hold or an open
+            // operation.
+            let peeked = if let Some(peeked) = seen.take() {
                 peeked
+            } else if matches!(kind, OperationKind::Pause | OperationKind::Resume) {
+                Ok(lease::Peeked::Free)
             } else {
                 match caller_until {
                     Some(until) => {

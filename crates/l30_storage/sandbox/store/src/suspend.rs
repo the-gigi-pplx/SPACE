@@ -135,7 +135,9 @@ pub async fn claim_from(
     from.push(SandboxLifecycle::Suspending.as_str());
     loop {
         let row: Result<Option<OpenedClaim>, DbError> = first
-            .bind(sqlx::query_as(sqlx::AssertSqlSafe(OPEN_AND_CLAIM_SQL.as_str())))
+            .bind(sqlx::query_as(sqlx::AssertSqlSafe(
+                OPEN_AND_CLAIM_SQL.as_str(),
+            )))
             .bind(sandbox_id.as_uuid())
             .bind(generation.get())
             .bind(pod_uid.as_str())
@@ -143,7 +145,10 @@ pub async fn claim_from(
             .fetch_optional(db.into_sqlx())
             .await
             .map_err(DbError::from);
-        let claimed = row.as_ref().ok().and_then(|row| row.as_ref().map(|row| row.claimed));
+        let claimed = row
+            .as_ref()
+            .ok()
+            .and_then(|row| row.as_ref().map(|row| row.claimed));
         let opened = row.map(|row| row.map(|row| (row.opened_epoch, row.opened_in)));
         match first
             .resolve_on(db, sandbox_id, opened, Some(&from))

@@ -79,7 +79,9 @@ where
     if let Some(mut first) = crate::lifecycle_lease::first_write::take(sandbox_id) {
         loop {
             let row: Result<Option<OpenedMint>, DbError> = first
-                .bind(sqlx::query_as(sqlx::AssertSqlSafe(OPEN_AND_MINT_SQL.as_str())))
+                .bind(sqlx::query_as(sqlx::AssertSqlSafe(
+                    OPEN_AND_MINT_SQL.as_str(),
+                )))
                 .bind(sandbox_id)
                 .fetch_optional((&mut *conn).into_sqlx())
                 .await
@@ -89,7 +91,10 @@ where
                 .ok()
                 .and_then(|row| row.as_ref().map(|row| row.generation));
             let opened = row.map(|row| row.map(|row| (row.opened_epoch, row.opened_in)));
-            match first.resolve_in(&mut *conn, sandbox_id, opened, None).await? {
+            match first
+                .resolve_in(&mut *conn, sandbox_id, opened, None)
+                .await?
+            {
                 Resolved::Opened => {
                     return Ok(minted.expect("an open that landed returns its generation"));
                 }

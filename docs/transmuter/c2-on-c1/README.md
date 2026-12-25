@@ -97,7 +97,7 @@ that table onto the row and puts Direct on the operation epoch too.
 
 ## Tables and columns, before and after
 
-| Shape | Main at `a229e69e8f` | C1 at `47f5918569` | This branch |
+| Shape | Main at `a229e69e8f` | C1 at `5017deb49c` | This branch |
 |---|---|---|---|
 | Tables on a lifecycle write's path | `sandboxes`, `sandbox_k8s_executions` | `sandboxes`, `sandbox_k8s_executions`, `sandbox_lifecycle_leases` | `sandboxes` |
 | Lease state | none | 13 columns on its own table, an insert trigger, a batched backfill | 12 columns on `sandboxes` |
@@ -202,13 +202,50 @@ a perf run. Round trips are top-level calls; statements include nested ones
 Main is `a229e69e8f`. C1 is `cc47fd54a5` (its `5017deb49c` changes only a
 smoke scenario and docs). This branch is HEAD_PLACEHOLDER.
 
-TABLE_PLACEHOLDER
+| Verb | main round trips | C1 round trips | c2-on-c1 round trips | main statements | C1 statements | c2-on-c1 statements |
+|---|---:|---:|---:|---:|---:|---:|
+| create | 11 | 11 | 11 | 12 | 13 | 11 |
+| pause | 1 | 1 | 1 | 1 | 3 | 1 |
+| resume | 1 | 1 | 1 | 1 | 3 | 1 |
+| stop | 5 | 3 | 3 | 5 | 5 | 3 |
+| start | 12 | 11 | 10 | 13 | 14 | 10 |
+| restore | 18 | 19 | 15 | 19 | 23 | 15 |
+| suspend | 14 | 19 | 15 | 14 | 22 | 15 |
+| delete | 14 | 16 | 15 | 14 | 20 | 15 |
 
-The harness calls the gate without the row it loaded (`guard`), so every
-verb here pays the gate's peek (one primary-key read). The API's handlers
-pass the row they already loaded (`guard_seen`), which skips that read, so
-in the service every verb that peeks is one round trip lower than the table
-shows.
+The harness calls the gate without the row it loaded (`guard`), so stop,
+start, restore, suspend and delete here pay the gate's peek
+(`lifecycle_lease:1318`, one primary-key read). The API's handlers pass the
+row they already loaded (`guard_seen`), which skips that read, so in the
+service each of those verbs is one round trip lower than the table shows.
+That peek is the whole difference where this branch is above main: suspend
+(15 against 14) and delete (15 against 14) run main's statements one for
+one, folded onto `sandboxes`, plus the peek.
+
+Fewer statements doesn't mean less database time. The same profile's time
+in the database per operation (the sum of top-level `mean_ms` times calls)
+and the harness's p50 are:
+
+| Verb | main DB ms | C1 DB ms | c2-on-c1 DB ms | main p50 ms | C1 p50 ms | c2-on-c1 p50 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| create | 1.13 | 1.15 | 1.91 | 9.48 | 9.48 | 10.43 |
+| pause | 0.26 | 0.37 | 0.37 | 1.57 | 1.74 | 1.82 |
+| resume | 0.23 | 0.33 | 0.35 | 1.47 | 1.62 | 1.74 |
+| stop | 0.31 | 0.47 | 0.66 | 3.09 | 3.27 | 3.42 |
+| start | 0.66 | 0.78 | 1.66 | 6.63 | 6.98 | 7.90 |
+| restore | 1.40 | 1.62 | 2.32 | 10.57 | 11.16 | 11.46 |
+| suspend | 1.00 | 1.20 | 1.43 | 6.06 | 7.20 | 6.99 |
+| delete | 0.50 | 0.63 | 0.81 | 5.36 | 5.84 | 5.95 |
+
+Every write that used to land on the narrow execution or lease table now
+updates `sandboxes`, and each such update averages about 0.3 ms here
+against 0.09 to 0.17 ms for main's writes to `sandbox_k8s_executions`
+(`sandboxes` carries 20 indexes; main's execution table had seven). Create pays
+that on the three writes that moved (the mint and the two materialize
+writes), start on four (those plus the epoch bump). That's the tradeoff
+above, measured at one worker on an idle box; main and C1 were profiled in
+an earlier run on the same box, so the p50 columns carry run-to-run noise.
+The perf harness's concurrent runs are the numbers to judge it by.
 
 ### What pass 2 folded
 
@@ -228,8 +265,18 @@ shows.
    row lock that transaction holds.
 5. Where a row count can refuse, the fence is an inline own-row predicate
    (`fence_row!`) instead of a `sandbox_lifecycle_fence_assert()` call: the
-   delete's `DELETE`, and the suspend's two finalizing writes. No row means
+   delete's `DELETE`, the suspend's committed-artifact finalize (in its CTE
+   and its outer `UPDATE`) and its missing-pod finalize. No row means
    refused or gone, and `refuse_if_present` tells which.
+6. The mint's fence is in its generation read when the operation opened
+   earlier: `SELECT ... FOR NO KEY UPDATE` with `fence_row!`, and only on no
+   row does it call `assert_fence` to tell a refusal from a gone row.
+7. The restore's three window-preserving reverts fence on the row in their
+   `UPDATE`. On zero rows they call `assert_fence` and, if it passes, rerun
+   the update.
+8. A committed top-level restore-claim open records no transaction
+   (`note_open_committed`), so the operation's later writes and the gate's
+   close don't read that transaction's status (`open_landed`).
 
 Plus C1's raced-wake winner check, ported to the row: a wake that lost its
 open answers from the winner only if the winner's operation is the same wake
@@ -330,13 +377,20 @@ triggers exist for those. LOC is reported with and without it below.
 From `git diff --numstat`. Production is non-test Rust; test is Rust test
 files, fixtures and test support; migration is `db/`.
 
-| Category | Against main (`a229e69e8f`) | Against C1 (`47f5918569`) |
+| Category | Against main (`a229e69e8f`) | Against C1 (`5017deb49c`) |
 |---|---:|---:|
-| Production Rust | +9,845 −5,138 (net +4,707) | +2,587 −2,599 (net −12) |
-| Test Rust | +8,442 −6,947 (net +1,495) | +1,239 −2,162 (net −923) |
-| Migrations, with the view | +916 −0 (net +916) | +845 −227 (net +618) |
-| Migrations, without the view (179 up, 6 down) | net +731 | net +433 |
-| Smoke and admin scripts | +876 −20 (net +856) | +70 −44 (net +26) |
+| Production Rust | +10,982 −5,179 (net +5,803) | +3,706 −2,727 (net +979) |
+| Test Rust | +9,182 −6,947 (net +2,235) | +1,869 −2,165 (net −296) |
+| Migrations, with the view | +920 −0 (net +920) | +849 −227 (net +622) |
+| Migrations, without the view (179 up, 6 down) | net +735 | net +437 |
+| Smoke and admin scripts | +959 −68 (net +891) | +139 −90 (net +49) |
+
+The statement folds cost lines. Before pass 2 (`063289a511`), production
+Rust was net −12 against C1. Pass 2, the winner check and the row fences
+add production +1,128 −140 (net +988) and tests +634 −7. The fused
+statements sit beside the plain ones they replace on the first write (an
+operation that opened earlier still runs the plain statement), and
+`first_write.rs` (358 lines) builds and resolves them.
 
 Deleted against C1: 1,322 lines in six whole files (the two lease
 migrations, the schema-variant fixture and its 1,005-line test file), and
@@ -454,8 +508,9 @@ Class (a), transition driven:
 | `finalize_with_committed_artifact` | `suspend.rs` |
 | user restore dispatch writers | `restore_dispatch_fence.rs` |
 
-`retire_pool_reserved_generation` is gone: the epoch bump reserves the
-pooled claim's generation.
+`retire_pool_reserved_generation` stays (`k8s_executions/claim.rs`): a
+cold create under a pool-reserved ID marks generation 1 replaced on the
+row in one update, so the first execution mints generation 2.
 
 Class (b), loop or event driven:
 
@@ -507,7 +562,7 @@ Assertions dropped because they can't hold any more:
 
 ## Deleted
 
-Against C1 at `47f5918569`:
+Against C1 at `5017deb49c`:
 
 - Migrations `20261224014306_sandbox_lifecycle_leases` and
   `20261224014307_sandbox_lifecycle_leases_backfill` (the lease table, its
@@ -519,8 +574,8 @@ Against C1 at `47f5918569`:
 - History readers: `pod_names`, `pod_names_before_generation`,
   `inactive_pod_names`, `inactive_execution_pod_names`,
   `tracked_execution_pod_names*`. Cleanup lists pods by the sandbox-id label.
-- `claim_execution`, `retire_pool_reserved_generation`, `lock_active_nowait`,
-  `note_failed_cleanup_attempt`, every `MAX(generation)` read.
+- `lock_active_nowait`, `note_failed_cleanup_attempt`, every
+  `MAX(generation)` read.
 - C1's row-lock step in `open_with`.
 
 ## Teardown and label GC
@@ -547,3 +602,17 @@ Gates, the KinD golden scenarios and the review pass at this head are recorded h
   fixtures.
 - `sandbox_lifecycle_generation_floor` has no Rust callers. It stays in the
   schema for a mixed-version rollout, where old binaries still call it.
+- The migrations aren't a rolling-upgrade contract. C1's `20261224014308`
+  drops the restore lease columns main's binaries still name, and between
+  `20261224014309` (which drops `sandbox_k8s_executions`) and
+  `20261224014312` (which recreates it as the view) the relation is missing
+  while the concurrent index build of `20261224014311` runs. A real rollout
+  would ship the drops as a later contract migration and create the view in
+  the drop's transaction.
+- The fold's down migration recreates only the current execution, so a
+  rolled-back binary loses the residue nodes of earlier executions
+  (`stopped_residue_k8s_node_names`) that keep a stopped re-placement off
+  them.
+- The reconciler starts on every API replica with no switch, as in C1, and
+  quarantines an expired operation whose facts settle neither origin nor
+  target.

@@ -103,9 +103,12 @@ pub(crate) mod claim_handle {
                 Inner::Pool(tx) => first.resolve_in(tx, sandbox_id, opened, from).await,
                 Inner::Sqlx(tx) => first.resolve_in(&mut **tx, sandbox_id, opened, from).await,
             }?;
-            if matches!(resolved, crate::lifecycle_lease::first_write::Resolved::Opened) {
-                self.opened = crate::lifecycle_lease::fence_xact(sandbox_id)
-                    .map(|xact| (sandbox_id, xact));
+            if matches!(
+                resolved,
+                crate::lifecycle_lease::first_write::Resolved::Opened
+            ) {
+                self.opened =
+                    crate::lifecycle_lease::fence_xact(sandbox_id).map(|xact| (sandbox_id, xact));
             }
             Ok(resolved)
         }
@@ -452,22 +455,27 @@ pub async fn claim_user_restore_checked_with_policy(
         let from = ["suspended", "restoring"];
         loop {
             let row = first
-                .bind(sqlx::query_as::<_, OpenedRestoreClaim>(sqlx::AssertSqlSafe(
-                    OPEN_AND_CLAIM_USER_RESTORE_SQL.as_str(),
-                )))
+                .bind(sqlx::query_as::<_, OpenedRestoreClaim>(
+                    sqlx::AssertSqlSafe(OPEN_AND_CLAIM_USER_RESTORE_SQL.as_str()),
+                ))
                 .bind(sandbox_id)
                 .bind(execution_ownership_ttl_secs)
                 .fetch_optional(tx.as_sqlx())
                 .await
                 .map_err(DbError::from);
             let claimed = row.as_ref().ok().and_then(|row| {
-                row.as_ref().filter(|row| row.claimed).map(|row| RestoreClaimRow {
-                    lifecycle: row.lifecycle.clone(),
-                    restore_epoch: Some(row.opened_epoch),
-                })
+                row.as_ref()
+                    .filter(|row| row.claimed)
+                    .map(|row| RestoreClaimRow {
+                        lifecycle: row.lifecycle.clone(),
+                        restore_epoch: Some(row.opened_epoch),
+                    })
             });
             let opened = row.map(|row| row.map(|row| (row.opened_epoch, row.opened_in)));
-            match tx.resolve_first(first, sandbox_id, opened, Some(&from)).await? {
+            match tx
+                .resolve_first(first, sandbox_id, opened, Some(&from))
+                .await?
+            {
                 lifecycle_lease::first_write::Resolved::Opened => {
                     return finish_user_restore_claim(tx, sandbox_id, claimed).await;
                 }
@@ -557,15 +565,33 @@ async fn finish_user_restore_claim(
 macro_rules! user_restore_claimable {
     ($row:literal) => {
         concat!(
-            "(LOWER(TRIM(", $row, ".lifecycle)) = 'suspended' OR ", $row, ".evacuation_restore_target IS NULL)
-             AND NOT (", $row, ".execution_generation IS NOT NULL
-                  AND ", $row, ".execution_active
-                  AND ", $row, ".execution_state IN ('creating', 'created', 'recovering', 'running')
-                  AND ", $row, ".execution_updated_at > NOW() - make_interval(secs => $9))
-             AND NOT (LOWER(TRIM(", $row, ".lifecycle)) = 'suspended'
-                  AND ", $row, ".current_local_artifact_kind IS NOT DISTINCT FROM 'disk')
+            "(LOWER(TRIM(",
+            $row,
+            ".lifecycle)) = 'suspended' OR ",
+            $row,
+            ".evacuation_restore_target IS NULL)
+             AND NOT (",
+            $row,
+            ".execution_generation IS NOT NULL
+                  AND ",
+            $row,
+            ".execution_active
+                  AND ",
+            $row,
+            ".execution_state IN ('creating', 'created', 'recovering', 'running')
+                  AND ",
+            $row,
+            ".execution_updated_at > NOW() - make_interval(secs => $9))
+             AND NOT (LOWER(TRIM(",
+            $row,
+            ".lifecycle)) = 'suspended'
+                  AND ",
+            $row,
+            ".current_local_artifact_kind IS NOT DISTINCT FROM 'disk')
              AND (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d
-                   WHERE d.sandbox_id = ", $row, ".id AND d.settled_at IS NULL) IS NULL"
+                   WHERE d.sandbox_id = ",
+            $row,
+            ".id AND d.settled_at IS NULL) IS NULL"
         )
     };
 }
@@ -819,7 +845,12 @@ where
             .bind(keep_restoring)
             .bind(lifecycle_lease::fence_epoch(sandbox_id))
     };
-    if revert().execute((&mut *tx).into_sqlx()).await?.rows_affected() == 0 {
+    if revert()
+        .execute((&mut *tx).into_sqlx())
+        .await?
+        .rows_affected()
+        == 0
+    {
         lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
         revert().execute((&mut *tx).into_sqlx()).await?;
     }
@@ -849,7 +880,12 @@ where
             .bind(keep_restoring)
             .bind(lifecycle_lease::fence_epoch(sandbox_id))
     };
-    if revert().execute((&mut *tx).into_sqlx()).await?.rows_affected() == 0 {
+    if revert()
+        .execute((&mut *tx).into_sqlx())
+        .await?
+        .rows_affected()
+        == 0
+    {
         lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
         revert().execute((&mut *tx).into_sqlx()).await?;
     }
@@ -881,7 +917,12 @@ where
             .bind(keep_restoring)
             .bind(lifecycle_lease::fence_epoch(sandbox_id))
     };
-    if revert().execute((&mut *tx).into_sqlx()).await?.rows_affected() == 0 {
+    if revert()
+        .execute((&mut *tx).into_sqlx())
+        .await?
+        .rows_affected()
+        == 0
+    {
         lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
         revert().execute((&mut *tx).into_sqlx()).await?;
     }

@@ -275,7 +275,10 @@ impl FirstOpen {
                 value,
             ));
         }
-        let open = self.open.take().expect("an unresolved open holds its pending open");
+        let open = self
+            .open
+            .take()
+            .expect("an unresolved open holds its pending open");
         *self.deferral.state() = DeferredState::Opened {
             epoch,
             opened_in,

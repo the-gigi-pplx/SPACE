@@ -3,8 +3,11 @@
 //! start's generation mint, the restore claim and the delete intent. Each
 //! case checks what landed and how the gate's scope ended.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_golden_lifecycle::graph::OperationKind;
 use pplx_space_golden_lifecycle::lease::Epoch;
@@ -114,8 +117,15 @@ async fn a_suspend_claim_opens_and_claims_in_one_statement() -> TestResult {
     let (claimed, fenced) = claimed;
     assert!(claimed?, "the claim flipped the row");
     let epoch = opened_at(&end);
-    assert_eq!(fenced, Some(epoch), "the scope is fenced at the opened epoch");
-    assert!(epoch > before && epoch > 1, "{epoch} past {before} and generation 1");
+    assert_eq!(
+        fenced,
+        Some(epoch),
+        "the scope is fenced at the opened epoch"
+    );
+    assert!(
+        epoch > before && epoch > 1,
+        "{epoch} past {before} and generation 1"
+    );
     assert_eq!(
         row(pool, id).await?,
         (
@@ -434,4 +444,78 @@ fn the_gates_first_check_answers_from_the_callers_row() {
         lease::peeked_from(id, &free, "deleted"),
         Ok(lease::Peeked::Refused(Acquired::NotFound))
     ));
+}
+
+/// A pause or a resume whose caller read a row with another operation open
+/// or a hold set is refused before its node call, as its result write would
+/// be refused after it.
+#[tokio::test]
+async fn a_pause_or_a_resume_is_refused_before_its_node_call_by_the_callers_row() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let gate = super::Gate::new(super::Config::default());
+    let open = insert_sandbox(pool, "started").await?;
+    assert!(matches!(
+        lease::acquire(
+            &db,
+            open,
+            OperationKind::Suspend,
+            "other",
+            None,
+            Duration::from_secs(60)
+        )
+        .await?,
+        Acquired::Opened { .. }
+    ));
+    let held = insert_sandbox(pool, "started").await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET hold_reason = 'operator' WHERE id = $1"
+    ))
+    .bind(held)
+    .execute(pool)
+    .await?;
+    for id in [open, held] {
+        let (epoch, op_kind, hold_reason): (i64, Option<String>, Option<String>) = sqlx::query_as(
+            sql!("SELECT lifecycle_epoch, op_kind, hold_reason FROM sandboxes WHERE id = $1"),
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        let columns = lease::LeaseColumns {
+            epoch,
+            op_kind,
+            op_join: None,
+            hold_reason,
+        };
+        for kind in [OperationKind::Pause, OperationKind::Resume] {
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_op = Arc::clone(&ran);
+            let refused = gate
+                .guard_seen(
+                    &db,
+                    id,
+                    Some((&columns, "started")),
+                    Some(kind),
+                    async move {
+                        ran_op.store(true, Ordering::SeqCst);
+                        Ok(())
+                    },
+                )
+                .await
+                .expect_err("refused");
+            assert!(!ran.load(Ordering::SeqCst), "{kind:?}: the node call ran");
+            // A wake refused by an open suspend answers retry-shortly.
+            let expected = if (id, kind) == (open, OperationKind::Resume) {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            };
+            assert_eq!(refused.status(), expected, "{kind:?}");
+        }
+        assert_eq!(row(pool, id).await?.3, "started", "nothing landed");
+    }
+    Ok(())
 }

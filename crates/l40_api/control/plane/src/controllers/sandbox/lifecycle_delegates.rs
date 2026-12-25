@@ -43,7 +43,13 @@ impl SandboxController {
     ) -> Result<(), ControllerError> {
         let delete = self.lifecycle.delete(db, id, sandbox);
         self.golden_lifecycle
-            .guard_seen(db, id, sandbox.and_then(|s| s.seen_lease(id)), Some(OperationKind::Delete), delete)
+            .guard_seen(
+                db,
+                id,
+                sandbox.and_then(|s| s.seen_lease(id)),
+                Some(OperationKind::Delete),
+                delete,
+            )
             .await
     }
 
@@ -56,7 +62,13 @@ impl SandboxController {
     ) -> Result<(), ControllerError> {
         let delete = self.lifecycle.delete_control_plane(db, id, sandbox);
         self.golden_lifecycle
-            .guard_seen(db, id, sandbox.and_then(|s| s.seen_lease(id)), Some(OperationKind::Delete), delete)
+            .guard_seen(
+                db,
+                id,
+                sandbox.and_then(|s| s.seen_lease(id)),
+                Some(OperationKind::Delete),
+                delete,
+            )
             .await
     }
 
@@ -72,7 +84,13 @@ impl SandboxController {
             .lifecycle
             .delete_control_plane_with_guard(db, id, sandbox, idle_guard);
         self.golden_lifecycle
-            .guard_seen(db, id, sandbox.and_then(|s| s.seen_lease(id)), Some(OperationKind::Delete), delete)
+            .guard_seen(
+                db,
+                id,
+                sandbox.and_then(|s| s.seen_lease(id)),
+                Some(OperationKind::Delete),
+                delete,
+            )
             .await
     }
 
@@ -118,7 +136,13 @@ impl SandboxController {
         if !kind.is_some_and(crate::golden_lifecycle::is_wake) {
             return self
                 .golden_lifecycle
-                .guard_seen(db, id, sandbox.and_then(|s| s.seen_lease(id)), kind, run(activation, std::time::Duration::ZERO))
+                .guard_seen(
+                    db,
+                    id,
+                    sandbox.and_then(|s| s.seen_lease(id)),
+                    kind,
+                    run(activation, std::time::Duration::ZERO),
+                )
                 .await;
         }
         self.golden_lifecycle

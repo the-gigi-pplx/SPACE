@@ -97,7 +97,10 @@ async fn a_restore_revert_at_the_current_epoch_writes() -> TestResult {
     .await?;
     tx.commit().await?;
 
-    assert_eq!(row(pool, id).await?, ("suspended".into(), "unplaced".into()));
+    assert_eq!(
+        row(pool, id).await?,
+        ("suspended".into(), "unplaced".into())
+    );
     Ok(())
 }
 
@@ -140,7 +143,10 @@ async fn a_missing_pod_finalize_at_a_stale_epoch_is_refused_and_writes_nothing()
     .expect_err("a stale epoch is refused");
     assert!(is_fence_refusal(&refused), "{refused}");
     drop(tx);
-    assert_eq!(row(pool, id).await?, ("suspending".into(), "on_node".into()));
+    assert_eq!(
+        row(pool, id).await?,
+        ("suspending".into(), "on_node".into())
+    );
 
     let mut tx = pool.begin().await?;
     fenced(
@@ -150,7 +156,10 @@ async fn a_missing_pod_finalize_at_a_stale_epoch_is_refused_and_writes_nothing()
     )
     .await?;
     tx.commit().await?;
-    assert_eq!(row(pool, id).await?, ("suspended".into(), "unplaced".into()));
+    assert_eq!(
+        row(pool, id).await?,
+        ("suspended".into(), "unplaced".into())
+    );
     Ok(())
 }
 

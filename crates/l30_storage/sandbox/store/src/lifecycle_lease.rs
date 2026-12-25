@@ -1326,7 +1326,10 @@ async fn peek_lifecycle(
     let Some((epoch, open_kind, join, hold, lifecycle)) = row else {
         return Ok((Peeked::Refused(Acquired::NotFound), None));
     };
-    Ok((peeked(sandbox_id, epoch, open_kind, join, hold, &lifecycle)?, Some(lifecycle)))
+    Ok((
+        peeked(sandbox_id, epoch, open_kind, join, hold, &lifecycle)?,
+        Some(lifecycle),
+    ))
 }
 
 fn peeked(
@@ -1604,7 +1607,10 @@ where
 /// [`open_pending`], answering whether the open landed in `conn`'s
 /// transaction, for a first write that folds the fence check into its own
 /// statement when it didn't ([`open_pending_fenced`] without the check).
-pub(crate) async fn open_pending_here<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<bool, DbError>
+pub(crate) async fn open_pending_here<C>(
+    conn: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -1640,7 +1646,6 @@ pub async fn open_pending_locked<C>(conn: &mut C, sandbox_id: SandboxId) -> Resu
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    
     open_with(conn, sandbox_id, None).await.map(|_| ())
 }
 
@@ -1658,7 +1663,6 @@ pub async fn open_pending_from<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    
     open_with(conn, sandbox_id, Some(lifecycles))
         .await
         .map(|_| ())
@@ -2651,44 +2655,7 @@ macro_rules! idle_bump {
     };
 }
 
-/// The epoch an open or a background write bumps sandbox row `$row` to, as
-/// SQL: past the row's own epoch and execution generation and Direct's route
-/// provenance (generations and epochs are one clock). Inline in the
-/// statement that writes the row, so no function call or second lock: the
-/// row's own columns are read from the version the statement locked
-/// (Postgres rereads them after a lock wait), and the provenance row by
-/// primary key on the statement's snapshot. A provenance write is made
-/// under an open operation on the sandbox (a Direct activation's
-/// reservation), which refuses this write, or as a statement of its own
-/// that takes no sandbox row lock, so the lock wait never hides one that
-/// committed behind it. [`epoch_floor`] builds the same text for a row
-/// name known only at run time.
-#[macro_export]
-macro_rules! epoch_floor {
-    ($row:literal) => {
-        concat!(
-            "GREATEST(",
-            $row,
-            ".lifecycle_epoch + 1, COALESCE(",
-            $row,
-            ".execution_generation, 0) + 1, (SELECT COALESCE(GREATEST(floor_p.last_route_generation, \
-             floor_p.last_execution_generation), 0) + 1 FROM sandbox_direct_route_provenance floor_p \
-             WHERE floor_p.sandbox_id = ",
-            $row,
-            ".id))"
-        )
-    };
-}
-
-/// [`epoch_floor!`] for sandbox row `row`.
-pub(crate) fn epoch_floor(row: &str) -> String {
-    format!(
-        "GREATEST({row}.lifecycle_epoch + 1, COALESCE({row}.execution_generation, 0) + 1, \
-         (SELECT COALESCE(GREATEST(floor_p.last_route_generation, \
-         floor_p.last_execution_generation), 0) + 1 FROM sandbox_direct_route_provenance floor_p \
-         WHERE floor_p.sandbox_id = {row}.id))"
-    )
-}
+pub(crate) use crate::direct::epoch_floor::epoch_floor;
 
 /// The `SET` items that close the open operation of sandbox row `$row` as
 /// `completed`, for a final write that lands under its epoch. A row with no
