@@ -197,13 +197,18 @@ impl EpochFloors {
         })
     }
 
-    /// Ends `admission` with the handler's `result`: a call the handler
-    /// refused itself (`UNAUTHENTICATED` or `PERMISSION_DENIED`) leaves the
-    /// floor where authorized calls put it, whatever ran alongside it.
+    /// Ends `admission` with the handler's `result`. A call the handler
+    /// refused before acting leaves the floor where the calls that acted put
+    /// it, whatever ran alongside it: one it didn't authorize
+    /// (`UNAUTHENTICATED`, `PERMISSION_DENIED`) and one it turned down on
+    /// validation (`INVALID_ARGUMENT`, `FAILED_PRECONDITION`, `NOT_FOUND`),
+    /// in whichever order the handler checks them. Any other
+    /// result, a failure included, may have reached the runtime, so it
+    /// commits.
     pub(crate) fn settle<R>(&self, mut admission: Admission<'_>, result: &Result<R, Status>) {
         admission.commit = !matches!(
             result,
-            Err(status) if matches!(status.code(), Code::Unauthenticated | Code::PermissionDenied)
+            Err(status) if refused_before_acting(status.code())
         );
     }
 
@@ -212,6 +217,19 @@ impl EpochFloors {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+}
+
+/// Whether a handler answers `code` only for a call it turned down before
+/// acting on the runtime.
+fn refused_before_acting(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Unauthenticated
+            | Code::PermissionDenied
+            | Code::InvalidArgument
+            | Code::FailedPrecondition
+            | Code::NotFound
+    )
 }
 
 /// The token `metadata` carries for `sandbox_id`, if any.

@@ -40,11 +40,12 @@ pub enum ObservedFact {
     Reported(SandboxLifecycle),
     Unknown(String),
     /// A report from a node other than the sandbox's current placement (the
-    /// source of a cross-node move, say), or any report once the sandbox has
-    /// no placement. It's evidence of nothing about the
-    /// placed runtime, so it never agrees with a state, and an expired
-    /// operation waits for a report from the current placement, up to the
-    /// lag bound, before a repair reads it.
+    /// source of a cross-node move, say), any report once the sandbox has
+    /// no placement, or, for an expired operation, a report older than its
+    /// deadline (which may predate the operation's effect). It's evidence of
+    /// nothing about the placed runtime, so it never agrees with a state,
+    /// and an expired operation waits for a fresh report from the current
+    /// placement, up to the lag bound, before a repair reads it.
     Stale,
 }
 

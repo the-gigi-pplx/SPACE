@@ -107,6 +107,28 @@ fn a_refused_caller_gives_back_the_floor_it_raised() {
 }
 
 #[test]
+fn a_call_turned_down_on_validation_leaves_no_floor() {
+    let floors = EpochFloors::default();
+    let applied = floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 3))
+        .expect("fenced");
+    floors.settle(applied, &Ok::<(), Status>(()));
+    for status in [
+        Status::invalid_argument("malformed"),
+        Status::failed_precondition("not in a wakeable state"),
+        Status::not_found("no such sandbox"),
+    ] {
+        let malformed = floors
+            .admit("Wake", SANDBOX, &at(SANDBOX, 50))
+            .expect("admitted before the handler validates");
+        floors.settle(malformed, &Err::<(), _>(status));
+    }
+    let _ = floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 4))
+        .expect("the calls turned down left no floor");
+}
+
+#[test]
 fn idle_floors_are_swept_as_new_ones_arrive() {
     let floors = EpochFloors::default();
     let start = Instant::now();

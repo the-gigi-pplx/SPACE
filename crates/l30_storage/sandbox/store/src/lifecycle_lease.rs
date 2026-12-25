@@ -674,7 +674,9 @@ async fn scan(executor: impl Executor<'_> + Copy, rows: Vec<FactsRow>) -> Result
 pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
-                (o.sandbox_id IS NOT NULL AND o.node_id IS DISTINCT FROM s.active_node_id) AS observed_stale,
+                (o.sandbox_id IS NOT NULL
+                 AND (o.node_id IS DISTINCT FROM s.active_node_id
+                      OR (l.op_deadline < now() AND o.observed_at < l.op_deadline))) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
@@ -697,7 +699,9 @@ pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Sc
 pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
-                (o.sandbox_id IS NOT NULL AND o.node_id IS DISTINCT FROM s.active_node_id) AS observed_stale,
+                (o.sandbox_id IS NOT NULL
+                 AND (o.node_id IS DISTINCT FROM s.active_node_id
+                      OR (l.op_deadline < now() AND o.observed_at < l.op_deadline))) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
@@ -774,7 +778,9 @@ pub async fn facts_witnessed(
 ) -> Result<Option<(Facts, Witness)>, LeaseError> {
     let row: Option<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
-                (o.sandbox_id IS NOT NULL AND o.node_id IS DISTINCT FROM s.active_node_id) AS observed_stale,
+                (o.sandbox_id IS NOT NULL
+                 AND (o.node_id IS DISTINCT FROM s.active_node_id
+                      OR (l.op_deadline < now() AND o.observed_at < l.op_deadline))) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason

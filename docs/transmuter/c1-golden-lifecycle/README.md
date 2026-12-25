@@ -280,9 +280,16 @@ An older binary against the expanded schema:
   overwriting it.
 - Its execution mints take `MAX + 1`, which can run ahead of the epoch. The
   next new acquire jumps past it, so generations stay monotonic.
-- Rolling back to it is safe: it ignores the lease rows, and a later
-  roll-forward finds them with whatever epoch they had, which only moves
-  forward.
+- Rolling back to it is safe for the rows it touches: it ignores the
+  lease rows, and a later roll-forward finds them with whatever epoch they
+  had, which only moves forward. The gap: an operation a new replica left
+  open, which an old replica then moved past (a stop left open from
+  `started` while an old replica suspends the sandbox), reads after the
+  roll-forward as neither the operation's origin nor its target, and the
+  reconciler quarantines a healthy sandbox. A real rollout needs a
+  rollout-aware repair (converge to any settled state the facts agree on
+  while old binaries may have run) and mixed-version tests for it; this
+  prototype doesn't have them.
 
 Contract, once no old binary runs: bring the background writers under the
 lease (below), then drop the per-path guards that remain only for them, in
@@ -421,6 +428,12 @@ floor migrations, now folded into one.
   lapsed-restore reclaim on access) checks the lifecycle lease like the
   suspended one; and an acquisition that finishes past a wake caller's
   deadline is closed as failed rather than run.
+- After the fifteenth review: a node report older than an expired
+  operation's deadline is stale evidence, so a repair waits (up to the lag
+  bound) for a report that can show the operation's effect; and the
+  worker's epoch floor commits only for calls that may have reached the
+  runtime, not ones turned down on validation (`INVALID_ARGUMENT`,
+  `FAILED_PRECONDITION`, `NOT_FOUND`).
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes
