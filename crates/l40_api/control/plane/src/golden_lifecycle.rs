@@ -298,9 +298,11 @@ impl Gate {
     /// Acquires `kind`'s lease, or gives up at `until` (`None`). An
     /// acquisition is one autocommit statement, which dropping its future
     /// doesn't cancel: a statement blocked on the lease row can still open
-    /// the operation after the caller gave up. So the gate never drops it;
-    /// past `until` it hands the statement to a task that closes whatever
-    /// it opens as failed, and answers at once.
+    /// the operation after its caller gave up or went away. So the statement
+    /// runs in a task of its own, and an opened operation travels back in an
+    /// [`Abandonable`], which closes it as failed unless the caller takes it
+    /// in time: past `until`, or once the caller's future is dropped, it
+    /// lands nowhere and is closed.
     async fn acquire_within(
         &self,
         db: &Db,
@@ -308,12 +310,13 @@ impl Gate {
         kind: OperationKind,
         key: Option<String>,
         join_key: Option<String>,
-        until: tokio::time::Instant,
+        until: Option<tokio::time::Instant>,
     ) -> Option<Result<Acquired, lease::LeaseError>> {
         let db = db.clone();
         let owner = self.owner.clone();
         let deadline = self.config.deadline_for(kind);
-        let mut acquiring = Box::pin(async move {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
             let acquired = lease::acquire_joinable(
                 &db,
                 sandbox_id,
@@ -324,29 +327,30 @@ impl Gate {
                 join_key.as_deref().filter(|_| is_wake(kind)),
             )
             .await;
-            (db, acquired)
+            // A refused send drops the acquisition, which closes it.
+            let _ = sender.send(Abandonable {
+                db,
+                sandbox_id,
+                kind,
+                acquired: Some(acquired),
+            });
         });
-        let finished = tokio::select! {
-            finished = &mut acquiring => Some(finished),
-            () = tokio::time::sleep_until(until) => None,
+        let received = match until {
+            Some(until) => tokio::time::timeout_at(until, receiver).await.ok()?,
+            None => receiver.await,
         };
-        match finished {
-            // In time: the caller runs the operation.
-            Some((_, acquired)) if tokio::time::Instant::now() < until => Some(acquired),
-            // Done, but past the deadline (both were ready): the caller
-            // answers as if the deadline won, and what opened is closed.
-            Some((db, acquired)) => {
-                tokio::spawn(close_abandoned(db, sandbox_id, kind, acquired));
-                None
-            }
-            None => {
-                tokio::spawn(async move {
-                    let (db, acquired) = acquiring.await;
-                    close_abandoned(db, sandbox_id, kind, acquired).await;
-                });
-                None
-            }
+        let Ok(acquisition) = received else {
+            // The task panicked before it sent anything: answer as
+            // unavailable, as a lost acquisition would.
+            tracing::warn!(%sandbox_id, op = kind.as_str(), "golden lifecycle: acquisition task failed");
+            return None;
+        };
+        // Done, but past the deadline (both were ready): answer as if the
+        // deadline won, and the drop closes what opened.
+        if until.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            return None;
         }
+        Some(acquisition.take())
     }
 
     async fn run<T, O, F, J>(
@@ -411,32 +415,19 @@ impl Gate {
         let elapsed =
             || ControllerError::service_unavailable("the caller's lifecycle deadline elapsed");
         let refusal = loop {
-            let acquired = if caller_bounded {
-                match self
-                    .acquire_within(
-                        db,
-                        sandbox_id,
-                        kind,
-                        key.clone(),
-                        join_key.clone(),
-                        caller_until,
-                    )
-                    .await
-                {
-                    Some(acquired) => acquired,
-                    None => return Err(elapsed()),
-                }
-            } else {
-                lease::acquire_joinable(
+            let acquired = match self
+                .acquire_within(
                     db,
                     sandbox_id,
                     kind,
-                    &self.owner,
-                    key.as_deref(),
-                    self.config.deadline_for(kind),
-                    join_key.as_deref().filter(|_| is_wake(kind)),
+                    key.clone(),
+                    join_key.clone(),
+                    caller_bounded.then_some(caller_until),
                 )
                 .await
+            {
+                Some(acquired) => acquired,
+                None => return Err(elapsed()),
             };
             break match acquired {
                 Ok(Acquired::Opened {
@@ -597,26 +588,45 @@ impl Gate {
     }
 }
 
-/// Close an operation an acquisition opened after its caller gave up, as
-/// failed: nothing ran under it.
-async fn close_abandoned(
+/// An acquisition on its way to the caller that asked for it. Dropped
+/// before [`Abandonable::take`], with an operation opened, it closes that
+/// operation as failed: nothing ran under it.
+struct Abandonable {
     db: Db,
     sandbox_id: SandboxId,
     kind: OperationKind,
-    acquired: Result<Acquired, lease::LeaseError>,
-) {
-    let Ok(Acquired::Opened { epoch, .. }) = acquired else {
-        return;
-    };
-    tracing::info!(
-        %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-        "golden lifecycle: closing an operation its caller gave up on"
-    );
-    if let Err(error) = lease::close(&db, sandbox_id, epoch, Outcome::Failed).await {
-        tracing::warn!(
-            %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
-            "golden lifecycle: lease close failed"
-        );
+    acquired: Option<Result<Acquired, lease::LeaseError>>,
+}
+
+impl Abandonable {
+    fn take(mut self) -> Result<Acquired, lease::LeaseError> {
+        self.acquired
+            .take()
+            .expect("an acquisition is taken at most once")
+    }
+}
+
+impl Drop for Abandonable {
+    fn drop(&mut self) {
+        let Some(Ok(Acquired::Opened { epoch, .. })) = self.acquired.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (db, sandbox_id, kind) = (self.db.clone(), self.sandbox_id, self.kind);
+        runtime.spawn(async move {
+            tracing::info!(
+                %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                "golden lifecycle: closing an operation its caller gave up on"
+            );
+            if let Err(error) = lease::close(&db, sandbox_id, epoch, Outcome::Failed).await {
+                tracing::warn!(
+                    %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
+                    "golden lifecycle: lease close failed"
+                );
+            }
+        });
     }
 }
 

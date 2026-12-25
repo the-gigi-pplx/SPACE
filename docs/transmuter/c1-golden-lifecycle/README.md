@@ -437,6 +437,10 @@ floor migrations, now folded into one.
 - After the sixteenth review: the staleness test can't be NULL for an idle
   sandbox, and a repair judges the node report against the deadline it took
   over, not the one its takeover set.
+- After the seventeenth review: every acquisition runs in a task of its
+  own and hands an opened operation back in a guard that closes it as
+  failed unless the caller takes it, so a caller that goes away mid-acquire
+  (not just one whose deadline passed) leaves nothing open.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes
