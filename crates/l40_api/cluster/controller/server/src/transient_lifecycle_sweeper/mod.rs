@@ -198,8 +198,7 @@ use std::time::{Duration, Instant};
 
 use crate::metrics::cluster_reconciler::{
     self as metrics, AgedTransientOutcome, CleanupOutcome, CommandReadyOutcome,
-    FailedCleanupOutcome, Loop, OutcomeEvent, UnrestorableOutcome, VERDICT_NOT_PROBED,
-    WakeLifecycle,
+    FailedCleanupOutcome, Loop, OutcomeEvent, UnrestorableOutcome, WakeLifecycle,
 };
 use pplx_space_control_plane::controllers::substrate::{
     AbandonedRestoreRetirement, CommandReadyProbe, PodFenceMismatch, RetireExecutionOutcome,
@@ -1356,9 +1355,11 @@ pub trait SweepSink: Send + Sync + 'static {
 
     /// List authoritative failed k8s sandboxes that still have active
     /// execution rows and need substrate cleanup retried, each with the
-    /// node its execution points at (for the probe gate).
+    /// node its execution points at (for the probe gate), in sandbox id
+    /// order after `after` (from the first when `None`).
     fn list_failed_active_executions(
         &self,
+        after: Option<SandboxId>,
         batch_size: i64,
     ) -> impl std::future::Future<Output = Result<Vec<FailedCleanupCandidate>, DbError>> + Send;
 
@@ -1369,19 +1370,6 @@ pub trait SweepSink: Send + Sync + 'static {
         &self,
         sandbox_id: SandboxId,
     ) -> impl std::future::Future<Output = Result<Option<FirstActivation>, DbError>> + Send;
-
-    /// Rotate the cleanup candidate before attempting deletion so repeated
-    /// failures do not monopolize every tick.
-    ///
-    /// The column it bumps, `updated_at`, is also where the age of a
-    /// materialization attempt comes from. That is safe only because a
-    /// `failed` sandbox cannot have a create in flight, so nothing reads that
-    /// age here; were it read, every rotation would refresh it and an
-    /// abandoned create would defer forever.
-    fn note_failed_cleanup_attempt(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> impl std::future::Future<Output = Result<(), DbError>> + Send;
 
     /// Same contract as [`Self::cleanup_after_sweep`], for the failed-cleanup
     /// pass's own candidates, with `stop_route` naming where the retire sends
@@ -1475,7 +1463,7 @@ pub struct TickReport {
     pub failed_cleanup_deferred: usize,
     /// Failed-row cleanups not attempted because the sandbox's last retire
     /// failed and its retry wait has not passed. They are neither probed
-    /// nor retired, only rotated.
+    /// nor retired; the cursor still moves past them.
     pub failed_cleanup_backed_off: usize,
     /// Failed rows repaired back to `started` because the node already
     /// reported a live started sandbox.
@@ -1494,6 +1482,11 @@ pub struct Reconciler<S: SweepSink> {
     sink: Arc<S>,
     /// Held only between awaits, never across one.
     failed_cleanup_backoff: Mutex<FailedCleanupBackoff>,
+    /// The last sandbox id the failed-cleanup pass listed, when its batch
+    /// was full: the next tick lists after it, so persistent failures at
+    /// the front can't monopolize every tick, and the rotation costs no
+    /// write. `None` starts from the first id.
+    failed_cleanup_cursor: Mutex<Option<SandboxId>>,
 }
 
 impl<S: SweepSink> Reconciler<S> {
@@ -1502,7 +1495,15 @@ impl<S: SweepSink> Reconciler<S> {
             config,
             sink: Arc::new(sink),
             failed_cleanup_backoff: Mutex::default(),
+            failed_cleanup_cursor: Mutex::default(),
         }
+    }
+
+    fn failed_cleanup_cursor(&self) -> MutexGuard<'_, Option<SandboxId>> {
+        // A cursor a panic left behind still names a row to list after.
+        self.failed_cleanup_cursor
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn failed_cleanup_backoff(&self) -> MutexGuard<'_, FailedCleanupBackoff> {
@@ -2807,15 +2808,36 @@ impl<S: SweepSink> Reconciler<S> {
         shutdown_token: &CancellationToken,
     ) {
         self.failed_cleanup_backoff().start_tick();
+        let batch_size = self.config.failed_cleanup_batch_size;
+        let after = *self.failed_cleanup_cursor();
         let Some(listed) = shutdown_token
-            .run_until_cancelled(
-                self.sink
-                    .list_failed_active_executions(self.config.failed_cleanup_batch_size),
-            )
+            .run_until_cancelled(async {
+                let listed = self
+                    .sink
+                    .list_failed_active_executions(after, batch_size)
+                    .await;
+                // A full batch that ended the id range leaves the next tick
+                // past the last row: wrap to the first instead of an empty
+                // tick.
+                match listed {
+                    Ok(candidates) if candidates.is_empty() && after.is_some() => {
+                        self.sink
+                            .list_failed_active_executions(None, batch_size)
+                            .await
+                    }
+                    listed => listed,
+                }
+            })
             .await
         else {
             return;
         };
+        if let Ok(candidates) = &listed {
+            *self.failed_cleanup_cursor() = candidates
+                .last()
+                .filter(|_| i64::try_from(candidates.len()).is_ok_and(|len| len >= batch_size))
+                .map(|candidate| candidate.sandbox_id);
+        }
         let candidates = match listed {
             Ok(candidates) => candidates,
             Err(error) => {
@@ -2895,23 +2917,6 @@ impl<S: SweepSink> Reconciler<S> {
                 .unwrap_or_else(ProbeObservation::inconclusive);
             let verdict = observation.verdict;
 
-            // Rotate before acting either way, so a persistently deferred
-            // candidate cannot monopolize the front of the batch.
-            if let Err(error) = self.sink.note_failed_cleanup_attempt(sandbox_id).await {
-                // A waiting candidate was not probed, so it has no verdict.
-                let event = if waiting.contains(&sandbox_id) {
-                    OutcomeEvent::failed_cleanup(FailedCleanupOutcome::Error, VERDICT_NOT_PROBED)
-                } else {
-                    OutcomeEvent::failed_cleanup(FailedCleanupOutcome::Error, verdict.as_str())
-                        .detail(node_status_label(observation))
-                };
-                event
-                    .reason("rotate_write_failed")
-                    .sandbox_id(sandbox_id)
-                    .error(&error)
-                    .warn();
-                continue;
-            }
             if waiting.contains(&sandbox_id) {
                 report.failed_cleanup_backed_off += 1;
                 continue;

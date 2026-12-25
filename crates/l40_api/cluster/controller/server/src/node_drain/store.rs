@@ -4114,7 +4114,22 @@ impl NodeDrainSink for SubstrateSink {
             Ok(generation) => generation,
             Err(hold) => return Ok(PodLessRecovery::NotEligible(hold)),
         };
-        let refs = pod_less_giveup::pod_refs(&self.pool, sandbox_id).await?;
+        let mut refs = pod_less_giveup::pod_refs(&self.pool, sandbox_id).await?;
+        // The row records only the current execution's pod; the pods of the
+        // generations before it are found by label.
+        match self.substrate.kubernetes().labeled_pods(sandbox_id).await {
+            Ok(labeled) => pod_less_giveup::add_labeled_pods(&mut refs, generation, labeled),
+            Err(err) => {
+                tracing::debug!(
+                    %sandbox_id,
+                    error = %err,
+                    "node_drain: could not list the pods for the pod-less give-up"
+                );
+                return Ok(PodLessRecovery::NotEligible(
+                    pod_less_giveup::PodLessHold::PodUnreadable,
+                ));
+            }
+        }
         if let Err(hold) =
             pod_less_giveup::pods_proven_absent(self.substrate.kubernetes(), &refs).await
         {

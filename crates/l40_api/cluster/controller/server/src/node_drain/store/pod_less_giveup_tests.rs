@@ -36,7 +36,8 @@ use uuid::Uuid;
 
 use super::pod_less_giveup::{
     GenerationTeardownObserver, POD_READ_CONCURRENCY, PodAbsenceProber, PodLessCandidate, PodRef,
-    is_deadlock, node_vouches, pod_refs, pods_proven_absent, precheck, recover_pod_less_sandbox_tx,
+    add_labeled_pods, is_deadlock, node_vouches, pod_refs, pods_proven_absent, precheck,
+    recover_pod_less_sandbox_tx,
 };
 use super::*;
 use crate::lifecycle_writer_test_support::{
@@ -1310,7 +1311,8 @@ async fn pod_refs_name_the_current_generation_in_its_recorded_namespace() -> Tes
     let pool = db.pool.clone();
     // The current execution was created before the deployment moved its
     // sandboxes to another namespace. The row holds only the current
-    // execution, so the one it replaced isn't named.
+    // execution, so the one it replaced isn't named here: its pod is found
+    // by label (`add_labeled_pods`).
     let (_node_id, sandbox_id) = resident_with(
         &pool,
         &[
@@ -1330,6 +1332,40 @@ async fn pod_refs_name_the_current_generation_in_its_recorded_namespace() -> Tes
             pod_namespace: "sandboxes-previous".to_owned(),
             pod_name: pod_name(sandbox_id, 2),
         }]
+    );
+    Ok(())
+}
+
+/// The labeled pods the recorded refs don't name follow them, newest
+/// generation first; a pod without a generation label is still read.
+#[test]
+fn labeled_pods_the_row_no_longer_records_are_read_after_it() -> TestResult {
+    let mut refs = vec![pod("space-sbx-a-g3")];
+    refs[0].generation = ExecutionGeneration::new(3)?;
+    let labeled =
+        |generation: Option<i64>, name: &str| (generation, "sandboxes".to_owned(), name.to_owned());
+    add_labeled_pods(
+        &mut refs,
+        ExecutionGeneration::new(3)?,
+        vec![
+            labeled(Some(1), "space-sbx-a-g1"),
+            labeled(Some(3), "space-sbx-a-g3"),
+            labeled(None, "unlabeled"),
+            labeled(Some(2), "space-sbx-a-g2"),
+        ],
+    );
+    let named: Vec<(i64, &str)> = refs
+        .iter()
+        .map(|r| (r.generation.get(), r.pod_name.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (3, "space-sbx-a-g3"),
+            (3, "unlabeled"),
+            (2, "space-sbx-a-g2"),
+            (1, "space-sbx-a-g1"),
+        ]
     );
     Ok(())
 }

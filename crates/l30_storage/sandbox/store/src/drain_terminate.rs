@@ -453,4 +453,6 @@ fn activation_in_flight() -> String {
 }
 
 #[cfg(test)]
+mod node_index_plan_tests;
+#[cfg(test)]
 mod tests;

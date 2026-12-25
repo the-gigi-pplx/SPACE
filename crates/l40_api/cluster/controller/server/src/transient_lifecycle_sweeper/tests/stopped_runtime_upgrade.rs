@@ -40,7 +40,7 @@ async fn no_sweep_pass_takes_a_stopped_runtime_upgrade_execution() -> TestResult
         }
         let unrestorable = sink.list_unrestorable_restoring(age()).await?;
         assert!(unrestorable.iter().all(|(c, _)| *c != id));
-        let failed = sink.list_failed_active_executions(1000).await?;
+        let failed = sink.list_failed_active_executions(None, 1000).await?;
         assert!(failed.iter().all(|c| c.sandbox_id != id));
         let pending = sink.list_command_ready_pending(age()).await?;
         assert!(pending.iter().all(|c| c.sandbox_id != id));

@@ -19,8 +19,8 @@ use pplx_space_sql_locator::sql;
 /// only while the complete selected route still owns it: the row names
 /// `pod_name`, its route activation (or, before one is published, its
 /// activation attempt) is `route_activation_id`, and it tracks `pod_uid`. A
-/// `created` row becomes `running`; every other state is kept, and
-/// `updated_at` moves only when the address or the state changes.
+/// `created` row becomes `running`; every other state is kept, and the row
+/// is written only when the address or the state changes.
 ///
 /// `false` when the route no longer owns the row, and nothing changes.
 pub async fn refresh_selected_route_pod_ip(
@@ -32,22 +32,42 @@ pub async fn refresh_selected_route_pod_ip(
     pod_uid: &str,
     pod_ip: &str,
 ) -> Result<bool, DbError> {
+    // The UPDATE runs only when the address or the state changes, so a
+    // refresh that finds both current writes no tuple. Its own guards are
+    // rechecked under the row lock; the answer is the snapshot's match when
+    // nothing changes, and the write's otherwise.
     let result = sqlx::query(sql!(
-        "UPDATE sandboxes
-             SET execution_pod_ip = $1::INET,
-                 execution_state = CASE WHEN execution_state = 'created' THEN 'running' ELSE execution_state END,
-                 execution_updated_at = CASE
-                     WHEN execution_pod_ip IS DISTINCT FROM $1::INET OR execution_state = 'created' THEN
-                         GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
-                     ELSE execution_updated_at
-                 END
+        "WITH target AS (
+             SELECT execution_pod_ip IS DISTINCT FROM $1::INET OR execution_state = 'created' AS changes
+             FROM sandboxes
              WHERE id = $2
-               AND execution_generation = $3
-               AND execution_active
-               AND execution_pod_name = $4
-               AND COALESCE(execution_route_activation_id, execution_activation_attempt_id) = $5
-               AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $6
-             RETURNING 1"
+                   AND execution_generation = $3
+                   AND execution_active
+                   AND execution_pod_name = $4
+                   AND COALESCE(execution_route_activation_id, execution_activation_attempt_id) = $5
+                   AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $6
+         ),
+         written AS (
+             UPDATE sandboxes
+                 SET execution_pod_ip = $1::INET,
+                     execution_state = CASE WHEN execution_state = 'created' THEN 'running' ELSE execution_state END,
+                     execution_updated_at = CASE
+                         WHEN execution_pod_ip IS DISTINCT FROM $1::INET OR execution_state = 'created' THEN
+                             GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+                         ELSE execution_updated_at
+                     END
+                 WHERE id = $2
+                   AND execution_generation = $3
+                   AND execution_active
+                   AND execution_pod_name = $4
+                   AND COALESCE(execution_route_activation_id, execution_activation_attempt_id) = $5
+                   AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $6
+                   AND EXISTS (SELECT 1 FROM target WHERE target.changes)
+                 RETURNING 1
+         )
+         SELECT 1 FROM target WHERE NOT target.changes
+         UNION ALL
+         SELECT 1 FROM written"
     ))
     .bind(pod_ip)
     .bind(sandbox_id)
@@ -65,7 +85,7 @@ pub async fn refresh_selected_route_pod_ip(
 /// `sandbox_id` at `generation`. Only a `created` row that tracks `pod_uid`
 /// and records no address takes it, becoming `running` with `updated_at`
 /// moved; a `running` row that already records `pod_ip` for `pod_uid`
-/// matches and keeps `updated_at`.
+/// matches without a write.
 ///
 /// `false` when no row matches, such as one a suspend or retire has moved
 /// on, and nothing changes.
@@ -76,20 +96,41 @@ pub async fn record_confirmed_pod_ip(
     pod_uid: &str,
     pod_ip: &str,
 ) -> Result<bool, DbError> {
+    // Only a `created` row changes; a `running` row that already records
+    // the address matches without a write. The guards are rechecked under
+    // the row lock, as in [`refresh_selected_route_pod_ip`].
     let recorded = sqlx::query(sql!(
-        "UPDATE sandboxes
-             SET execution_pod_ip = $1::INET,
-                 execution_state = 'running',
-                 execution_updated_at = CASE WHEN execution_state = 'created' THEN GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') ELSE execution_updated_at END
+        "WITH target AS (
+             SELECT execution_state = 'created' AS changes
+             FROM sandboxes
              WHERE id = $2
-               AND execution_generation = $3
-               AND execution_active
-               AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $4
-               AND (
-                   (execution_state = 'created' AND execution_pod_ip IS NULL)
-                   OR (execution_state = 'running' AND execution_pod_ip = $1::INET)
-               )
-             RETURNING 1"
+                   AND execution_generation = $3
+                   AND execution_active
+                   AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $4
+                   AND (
+                       (execution_state = 'created' AND execution_pod_ip IS NULL)
+                       OR (execution_state = 'running' AND execution_pod_ip = $1::INET)
+                   )
+         ),
+         written AS (
+             UPDATE sandboxes
+                 SET execution_pod_ip = $1::INET,
+                     execution_state = 'running',
+                     execution_updated_at = CASE WHEN execution_state = 'created' THEN GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') ELSE execution_updated_at END
+                 WHERE id = $2
+                   AND execution_generation = $3
+                   AND execution_active
+                   AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $4
+                   AND (
+                       (execution_state = 'created' AND execution_pod_ip IS NULL)
+                       OR (execution_state = 'running' AND execution_pod_ip = $1::INET)
+                   )
+                   AND EXISTS (SELECT 1 FROM target WHERE target.changes)
+                 RETURNING 1
+         )
+         SELECT 1 FROM target WHERE NOT target.changes
+         UNION ALL
+         SELECT 1 FROM written"
     ))
     .bind(pod_ip)
     .bind(sandbox_id)

@@ -9,7 +9,10 @@
 -- execution_active become indexed columns of sandboxes, so an update that
 -- changes either isn't HOT.
 --
--- CONCURRENTLY for the reason 20261224014310 gives.
+-- CONCURRENTLY because sandboxes takes writes on every lifecycle change, so
+-- this is a single-statement migration under the session's timeouts; see
+-- 20261202150839_sandbox_k8s_executions_node_active_index for recovering from
+-- a failed build.
 -- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
 CREATE INDEX CONCURRENTLY idx_sandboxes_execution_node_active
     ON public.sandboxes USING btree (execution_k8s_node_name, execution_active, id);

@@ -227,6 +227,7 @@ space_rust_test(
         "src/drain_terminate.rs",
         "src/drain_terminate/evacuation_verdict.rs",
         "src/drain_terminate/evacuation_verdict/tests.rs",
+        "src/drain_terminate/node_index_plan_tests.rs",
         "src/drain_terminate/pin_repair.rs",
         "src/drain_terminate/pin_repair/plan_tests.rs",
         "src/drain_terminate/pin_repair/tests.rs",

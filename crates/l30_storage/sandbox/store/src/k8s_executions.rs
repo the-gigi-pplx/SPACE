@@ -282,7 +282,9 @@ pub struct FailedActiveExecutionRecord {
 /// Failed-cleanup candidates for the transient lifecycle sweeper: up to
 /// `limit` `failed` rows managed by `managed_by` (the sweeper passes
 /// [`SubstrateKind::Kubernetes`] only) that still carry an active execution,
-/// oldest attempt first. The sweeper captures each row's pod fence here,
+/// in sandbox id order after `after` (from the first when `None`): the
+/// sweeper keeps the cursor, so rotating past a persistent failure is a read,
+/// not a write on the sandbox row. The sweeper captures each row's pod fence here,
 /// before it probes the pod, and the retire after the probe fences on that
 /// capture.
 ///
@@ -318,6 +320,7 @@ pub struct FailedActiveExecutionRecord {
 pub async fn list_failed_active_executions(
     executor: impl Executor<'_>,
     managed_by: SubstrateKind,
+    after: Option<SandboxId>,
     limit: i64,
 ) -> Result<Vec<FailedActiveExecutionRecord>, DbError> {
     Ok(sqlx::query_as::<_, FailedActiveExecutionRecord>(sql!(
@@ -340,10 +343,12 @@ pub async fn list_failed_active_executions(
          WHERE s.execution_generation IS NOT NULL AND s.managed_by = $1
            AND s.lifecycle = 'failed'
            AND s.execution_active
-         ORDER BY s.execution_updated_at ASC, s.id
-         LIMIT $2"
+           AND ($2::uuid IS NULL OR s.id > $2)
+         ORDER BY s.id
+         LIMIT $3"
     ))
     .bind(managed_by)
+    .bind(after)
     .bind(limit)
     .fetch_all(executor.into_sqlx())
     .await?)

@@ -1,5 +1,4 @@
 use pplx_space_db_test_fixtures::try_pg_test_db;
-use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -7,10 +6,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::super::ownership_test_fixture::{
-    execution_key_share_blocked, execution_state, execution_version, hold_execution,
-    insert_execution, insert_sandbox, is_lock_not_available,
+    execution_state, execution_version, insert_execution, insert_sandbox,
 };
-use super::{lock_active_nowait, note_failed_cleanup_attempt, retire_reverted_restore_execution};
+use super::retire_reverted_restore_execution;
 
 /// Runs [`retire_reverted_restore_execution`] in a transaction of its own and
 /// commits it.
@@ -36,59 +34,6 @@ async fn retire(
     .await?;
     tx.commit().await?;
     Ok(retired)
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn note_failed_cleanup_attempt_bumps_only_a_failed_kubernetes_rows_active_execution()
--> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let failed = insert_sandbox(pool, "failed").await?;
-    let failed_execution = insert_execution(pool, failed, 1, "running", true, None).await?;
-    let started = insert_sandbox(pool, "started").await?;
-    let started_execution = insert_execution(pool, started, 1, "running", true, None).await?;
-    let retired = insert_sandbox(pool, "failed").await?;
-    let retired_execution = insert_execution(pool, retired, 1, "failed", false, None).await?;
-    let versions = [
-        execution_version(pool, failed_execution.id).await?,
-        execution_version(pool, started_execution.id).await?,
-        execution_version(pool, retired_execution.id).await?,
-    ];
-
-    // The losing cases: another substrate, a lifecycle other than `failed`,
-    // no active execution. Nothing changes.
-    assert_eq!(
-        note_failed_cleanup_attempt(pool, failed, SubstrateKind::Space).await?,
-        0
-    );
-    assert_eq!(
-        note_failed_cleanup_attempt(pool, started, SubstrateKind::Kubernetes).await?,
-        0
-    );
-    assert_eq!(
-        note_failed_cleanup_attempt(pool, retired, SubstrateKind::Kubernetes).await?,
-        0
-    );
-    assert_eq!(
-        [
-            execution_version(pool, failed_execution.id).await?,
-            execution_version(pool, started_execution.id).await?,
-            execution_version(pool, retired_execution.id).await?,
-        ],
-        versions
-    );
-
-    assert_eq!(
-        note_failed_cleanup_attempt(pool, failed, SubstrateKind::Kubernetes).await?,
-        1
-    );
-    assert_ne!(
-        execution_version(pool, failed_execution.id).await?,
-        versions[0]
-    );
-    Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -180,42 +125,5 @@ async fn retire_reverted_restore_execution_fences_on_the_recorded_identity() -> 
         .await?
     );
     assert_eq!(execution_version(pool, execution.id).await?, retired);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn lock_active_nowait_locks_the_active_execution_for_update_or_fails_fast() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let sandbox_id = insert_sandbox(pool, "restoring").await?;
-    insert_execution(pool, sandbox_id, 1, "replaced", false, None).await?;
-    let active = insert_execution(pool, sandbox_id, 2, "running", true, None).await?;
-
-    let mut tx = pool.begin().await?;
-    lock_active_nowait(&mut *tx, sandbox_id).await?;
-    // `FOR UPDATE`: even a key-share lock waits, until the transaction ends.
-    assert!(execution_key_share_blocked(pool, active.id).await?);
-    tx.commit().await?;
-    assert!(!execution_key_share_blocked(pool, active.id).await?);
-
-    // `NOWAIT`: a held row fails the read at once with `lock_not_available`.
-    let holder = hold_execution(pool, active.id).await?;
-    let mut tx = pool.begin().await?;
-    let error = sqlx::Error::from(
-        lock_active_nowait(&mut *tx, sandbox_id)
-            .await
-            .expect_err("a held execution fails the lock"),
-    );
-    assert!(is_lock_not_available(&error), "{error}");
-    tx.rollback().await?;
-    holder.rollback().await?;
-
-    // No active execution: nothing to lock, and no error.
-    let bare = insert_sandbox(pool, "restoring").await?;
-    let mut tx = pool.begin().await?;
-    lock_active_nowait(&mut *tx, bare).await?;
-    tx.rollback().await?;
     Ok(())
 }

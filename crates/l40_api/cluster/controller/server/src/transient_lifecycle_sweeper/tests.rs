@@ -184,7 +184,8 @@ struct FakeSinkState {
     /// the same order. Kept beside `cleanup_calls` so the many existing
     /// id-only assertions stay unchanged.
     cleanup_fences: Vec<RetireFence>,
-    /// All failed active execution rotation calls, in order.
+    /// Every failed active execution the failed-cleanup pass listed, in
+    /// order.
     failed_cleanup_attempts: Vec<SandboxId>,
     /// Failed active execution IDs cleaned successfully, in order.
     failed_execution_cleanup_calls: Vec<SandboxId>,
@@ -699,18 +700,35 @@ impl SweepSink for FakeSink {
         Ok(RetireExecutionOutcome::Retired)
     }
 
+    /// Lists in queue order, the fake's stand-in for id order, after
+    /// `after`'s place in the queue (from the front when `None` or when
+    /// `after` has left the queue), and records each listed id.
     async fn list_failed_active_executions(
         &self,
+        after: Option<SandboxId>,
         batch_size: i64,
     ) -> Result<Vec<FailedCleanupCandidate>, DbError> {
-        let state = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
         let limit = usize::try_from(batch_size).unwrap_or(0);
-        Ok(state
+        let start = after
+            .and_then(|after| {
+                state
+                    .failed_cleanup_queue
+                    .iter()
+                    .position(|candidate| candidate.sandbox_id == after)
+            })
+            .map_or(0, |position| position + 1);
+        let listed: Vec<FailedCleanupCandidate> = state
             .failed_cleanup_queue
             .iter()
+            .skip(start)
             .take(limit)
             .cloned()
-            .collect())
+            .collect();
+        state
+            .failed_cleanup_attempts
+            .extend(listed.iter().map(|candidate| candidate.sandbox_id));
+        Ok(listed)
     }
 
     async fn first_activation(
@@ -726,20 +744,6 @@ impl SweepSink for FakeSink {
             .iter()
             .find(|candidate| candidate.sandbox_id == sandbox_id)
             .map(|candidate| candidate.first_activation))
-    }
-
-    async fn note_failed_cleanup_attempt(&self, sandbox_id: SandboxId) -> Result<(), DbError> {
-        let mut state = self.0.lock().unwrap();
-        if let Some(idx) = state
-            .failed_cleanup_queue
-            .iter()
-            .position(|candidate| candidate.sandbox_id == sandbox_id)
-        {
-            let candidate = state.failed_cleanup_queue.remove(idx);
-            state.failed_cleanup_queue.push(candidate);
-        }
-        state.failed_cleanup_attempts.push(sandbox_id);
-        Ok(())
     }
 
     async fn cleanup_failed_execution(
@@ -2907,7 +2911,6 @@ mod postgres_backed {
     };
     use pplx_space_sandbox_store::k8s_executions::retire::{finish_active, finish_generation};
     use pplx_space_sandbox_store::k8s_executions::started_recovery;
-    use pplx_space_sandbox_store::k8s_executions::transient_sweeper::note_failed_cleanup_attempt;
     use pplx_space_sandbox_store::k8s_executions::{
         active_execution, list_failed_active_executions,
     };
@@ -3472,12 +3475,15 @@ mod postgres_backed {
         Ok(())
     }
 
-    /// The failed-cleanup scan's sandbox ids and execution nodes, at most ten.
+    /// The failed-cleanup scan's sandbox ids and execution nodes after
+    /// `after`, at most `limit`.
     async fn failed_active_executions(
         pool: &PgPool,
+        after: Option<SandboxId>,
+        limit: i64,
     ) -> TestResult<Vec<(SandboxId, Option<String>)>> {
         Ok(
-            list_failed_active_executions(pool, SubstrateKind::Kubernetes, 10)
+            list_failed_active_executions(pool, SubstrateKind::Kubernetes, after, limit)
                 .await?
                 .into_iter()
                 .map(|row| (row.id, row.k8s_node_name))
@@ -3486,7 +3492,8 @@ mod postgres_backed {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn r5_failed_cleanup_scans_only_k8s_failed_active_executions_and_rotates() -> TestResult {
+    async fn r5_failed_cleanup_scans_only_k8s_failed_active_executions_after_a_cursor() -> TestResult
+    {
         let Some(db) = try_pg_test_db().await? else {
             return Ok(());
         };
@@ -3542,21 +3549,31 @@ mod postgres_backed {
         .await?;
         insert_execution(&db.pool, inactive, false, 600, Some("node-1")).await?;
 
-        let listed: Vec<(SandboxId, Option<String>)> = failed_active_executions(&db.pool).await?;
+        let mut eligible = [
+            (oldest_eligible, Some("node-1".to_string())),
+            (newer_eligible, None),
+        ];
+        eligible.sort_by_key(|(id, _)| *id);
         assert_eq!(
-            listed,
-            vec![
-                (oldest_eligible, Some("node-1".to_string())),
-                (newer_eligible, None),
-            ],
-            "eligible rows come back oldest-first, each with its execution's node"
+            failed_active_executions(&db.pool, None, 10).await?,
+            eligible.to_vec(),
+            "eligible rows come back in id order, each with its execution's node"
         );
 
-        note_failed_cleanup_attempt(&db.pool, oldest_eligible, SubstrateKind::Kubernetes).await?;
-
-        let relisted: Vec<(SandboxId, Option<String>)> = failed_active_executions(&db.pool).await?;
-        let relisted_ids: Vec<SandboxId> = relisted.into_iter().map(|(id, _)| id).collect();
-        assert_eq!(relisted_ids, vec![newer_eligible, oldest_eligible]);
+        // The sweeper's cursor rotates past the first row with a read.
+        assert_eq!(
+            failed_active_executions(&db.pool, Some(eligible[0].0), 10).await?,
+            eligible[1..].to_vec()
+        );
+        assert_eq!(
+            failed_active_executions(&db.pool, None, 1).await?,
+            eligible[..1].to_vec()
+        );
+        assert!(
+            failed_active_executions(&db.pool, Some(eligible[1].0), 10)
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -5388,7 +5405,7 @@ mod postgres_backed {
 
         let listed: Vec<SandboxId> =
             pplx_space_sandbox_store::k8s_executions::list_failed_active_executions(
-                pool, kubernetes, 10,
+                pool, kubernetes, None, 10,
             )
             .await?
             .into_iter()

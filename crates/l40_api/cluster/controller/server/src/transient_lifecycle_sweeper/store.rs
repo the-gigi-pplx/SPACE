@@ -637,19 +637,9 @@ impl SweepSink for SubstrateSweepSink {
             tx.rollback().await?;
             return Ok(None);
         };
-        // The execution is on the same row, so the pod-IP writers' lock is
-        // this one: the CAS's "no pod IP" check reads a committed IP rather
-        // than racing one. The active execution's lock below is then already
-        // held, and its defer arm is unreachable.
-        let execution_locked = transient_sweeper::lock_active_nowait(&mut tx, sandbox_id).await;
-        match execution_locked {
-            Ok(_) => {}
-            Err(error) if crate::node_drain::store::is_lock_timeout(&error) => {
-                tx.rollback().await?;
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        }
+        // The execution is on the same row, so this lock is also the pod-IP
+        // writers' lock: the CAS's "no pod IP" check reads a committed IP
+        // rather than racing one.
         let retire = self.abandoned_restore_retirement.is_enabled();
         let deadline = self.restoring_episode_deadline;
         let claimed = if retire {
@@ -795,13 +785,14 @@ impl SweepSink for SubstrateSweepSink {
 
     async fn list_failed_active_executions(
         &self,
+        after: Option<SandboxId>,
         batch_size: i64,
     ) -> Result<Vec<FailedCleanupCandidate>, DbError> {
         let Some(managed_by) = failed_active_execution_scope(self.substrate.managed_by()) else {
             return Ok(Vec::new());
         };
         let rows = pplx_space_sandbox_store::k8s_executions::list_failed_active_executions(
-            &self.pool, managed_by, batch_size,
+            &self.pool, managed_by, after, batch_size,
         )
         .await?;
         let observed = observe_candidate_pods(
@@ -848,19 +839,6 @@ impl SweepSink for SubstrateSweepSink {
                 columns.first_activation_abandoned,
             )
         }))
-    }
-
-    async fn note_failed_cleanup_attempt(&self, sandbox_id: SandboxId) -> Result<(), DbError> {
-        let Some(managed_by) = failed_active_execution_scope(self.substrate.managed_by()) else {
-            return Ok(());
-        };
-        // This bumps `updated_at`, which is also where the age of a
-        // materialization attempt comes from. That overlap is safe only
-        // because a `failed` sandbox cannot have a create in flight, so
-        // nothing reads that age for these rows; were it read, every rotation
-        // would refresh it and an abandoned create would defer forever.
-        transient_sweeper::note_failed_cleanup_attempt(&self.pool, sandbox_id, managed_by).await?;
-        Ok(())
     }
 
     async fn cleanup_failed_execution(

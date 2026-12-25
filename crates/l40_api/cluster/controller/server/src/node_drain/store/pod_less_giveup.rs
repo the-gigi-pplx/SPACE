@@ -354,13 +354,46 @@ pub(crate) async fn pods_proven_absent<P: PodAbsenceProber>(
     Ok(())
 }
 
-/// Every pod name the sandbox's execution rows recorded, newest first: a
-/// live pod is likeliest under the newest name, so its answer comes first.
+/// The pod the sandbox's current execution recorded, if it has one. The pods
+/// of earlier generations are added by label ([`add_labeled_pods`]).
 pub(crate) async fn pod_refs(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> Result<Vec<PodRef>, sqlx::Error> {
     Ok(pplx_space_sandbox_store::k8s_executions::newest_first(pool, sandbox_id).await?)
+}
+
+/// Add the labeled pods `refs` doesn't already name, newest generation first
+/// after the recorded ones: a live pod is likeliest under the newest name, so
+/// its answer comes first. A labeled pod without a generation label, or with
+/// one the label can't name, is read too, attributed to `current`: nothing
+/// proves it gone.
+pub(crate) fn add_labeled_pods(
+    refs: &mut Vec<PodRef>,
+    current: ExecutionGeneration,
+    labeled: Vec<(Option<i64>, String, String)>,
+) {
+    let mut extra: Vec<PodRef> = labeled
+        .into_iter()
+        .filter(|(_, namespace, name)| {
+            !refs
+                .iter()
+                .any(|known| known.pod_name == *name && known.pod_namespace == *namespace)
+        })
+        .map(|(generation, pod_namespace, pod_name)| PodRef {
+            generation: generation
+                .and_then(|generation| ExecutionGeneration::new(generation).ok())
+                .unwrap_or(current),
+            pod_namespace,
+            pod_name,
+        })
+        .collect();
+    extra.sort_by(|a, b| {
+        b.generation
+            .cmp(&a.generation)
+            .then_with(|| a.pod_name.cmp(&b.pod_name))
+    });
+    refs.extend(extra);
 }
 
 /// The newest generation, which the transaction must still see and the node

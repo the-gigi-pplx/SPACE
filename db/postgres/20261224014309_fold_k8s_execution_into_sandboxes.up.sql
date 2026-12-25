@@ -33,6 +33,10 @@ SET LOCAL statement_timeout = '30s';
 --   superseded), and replaced_generations, the replaced executions retired as
 --   'replaced' at or above it. Older entries add nothing, so it stays short.
 --
+-- Indexes: the node index moves over (20261224014311). The table's pod-IP
+-- index doesn't: no statement in the tree looks an execution up by its pod
+-- IP, and leaving execution_pod_ip unindexed keeps the address writes HOT.
+--
 -- Nullable columns without a default and a boolean with a constant default
 -- change only the catalog. The CHECKs go in NOT VALID and are validated after
 -- the copy, under the same lock.

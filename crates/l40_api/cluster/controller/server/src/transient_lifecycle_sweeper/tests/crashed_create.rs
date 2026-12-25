@@ -668,7 +668,7 @@ mod postgres_backed {
             .0;
 
         let listed = sink
-            .list_failed_active_executions(10_000)
+            .list_failed_active_executions(None, 10_000)
             .await?
             .into_iter()
             .find(|candidate| candidate.sandbox_id == id)
@@ -788,6 +788,7 @@ mod postgres_backed {
             let listed = pplx_space_sandbox_store::k8s_executions::list_failed_active_executions(
                 pool,
                 SubstrateKind::Kubernetes,
+                None,
                 10_000,
             )
             .await?;
@@ -804,7 +805,7 @@ mod postgres_backed {
                 (false, false) => FirstActivation::Finished,
             };
             let candidate = sink
-                .list_failed_active_executions(10_000)
+                .list_failed_active_executions(None, 10_000)
                 .await?
                 .into_iter()
                 .find(|candidate| candidate.sandbox_id == id)

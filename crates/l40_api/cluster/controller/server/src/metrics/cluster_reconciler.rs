@@ -295,17 +295,11 @@ pub enum FailedCleanupOutcome {
     /// `reason:probe_verdict_forbids_retire`).
     Deferred,
     CasLost,
-    /// The repair write failed (`reason:repair_write_failed`), the rotation
-    /// that precedes the probe gate did (`reason:rotate_write_failed`;
-    /// [`VERDICT_NOT_PROBED`] when the candidate was waiting out a retry), or
-    /// the re-read before retiring a live abandoned create did
+    /// The repair write failed (`reason:repair_write_failed`), or the
+    /// re-read before retiring a live abandoned create did
     /// (`reason:first_activation_read_failed`).
     Error,
 }
-
-/// `verdict` for a failed-cleanup candidate the sweep did not probe because
-/// it was waiting out a failed retire.
-pub const VERDICT_NOT_PROBED: &str = "not_probed";
 
 impl FailedCleanupOutcome {
     pub fn as_str(self) -> &'static str {

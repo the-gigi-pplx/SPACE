@@ -560,7 +560,7 @@ async fn a_failed_row_its_owner_gave_up_on_is_never_repaired() -> TestResult {
             insert_row_with(pool, "failed", kubernetes.as_str(), execution_state, lease).await?;
 
         let listed = pplx_space_sandbox_store::k8s_executions::list_failed_active_executions(
-            pool, kubernetes, 10_000,
+            pool, kubernetes, None, 10_000,
         )
         .await?;
         let reported = listed

@@ -1207,6 +1207,28 @@ impl KubernetesSubstrate {
             })
     }
 
+    /// Every pod of `sandbox_id` its sandbox-id label finds, in the sandbox
+    /// namespace, as `(namespace, name)`, with its generation label when that
+    /// parses. A sandbox's row holds only its current execution, so this is
+    /// how a reader proves the absence of pods it no longer records.
+    pub async fn labeled_pods(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<Vec<(Option<i64>, String, String)>, SubstrateError> {
+        labeled_sandbox_pods(&self.k8s, sandbox_id)
+            .await
+            .map(|pods| {
+                pods.into_iter()
+                    .map(|(generation, name)| {
+                        (generation, self.k8s.sandbox_namespace.clone(), name)
+                    })
+                    .collect()
+            })
+            .map_err(|err| SubstrateError::Failed {
+                message: format!("failed to list the pods of sandbox {sandbox_id}: {err}"),
+            })
+    }
+
     /// The pods [`Self::labeled_pod_names`] finds for the generations `keep`
     /// accepts, given the current execution, plus the current execution's
     /// recorded pod name when `keep` accepts its generation: a pod whose

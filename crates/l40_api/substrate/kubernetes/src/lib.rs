@@ -822,6 +822,20 @@ async fn labeled_sandbox_pod_names(
     sandbox_id: SandboxId,
     keep: impl Fn(i64) -> bool,
 ) -> Result<Vec<String>, KubeError> {
+    Ok(labeled_sandbox_pods(k8s, sandbox_id)
+        .await?
+        .into_iter()
+        .filter_map(|(generation, name)| keep(generation?).then_some(name))
+        .collect())
+}
+
+/// Every pod of `sandbox_id` its sandbox-id label finds, by name, with its
+/// execution-generation label when that parses. A missing namespace holds no
+/// pods.
+async fn labeled_sandbox_pods(
+    k8s: &KubernetesState,
+    sandbox_id: SandboxId,
+) -> Result<Vec<(Option<i64>, String)>, KubeError> {
     let pods: Api<Pod> = Api::namespaced(k8s.client.clone(), &k8s.sandbox_namespace);
     let listed = match pods
         .list(&ListParams::default().labels(&format!("{SANDBOX_ID_ANNOTATION}={sandbox_id}")))
@@ -838,11 +852,10 @@ async fn labeled_sandbox_pod_names(
             let generation = pod
                 .metadata
                 .labels
-                .as_ref()?
-                .get(SANDBOX_EXECUTION_GENERATION_ANNOTATION)?
-                .parse::<i64>()
-                .ok()?;
-            keep(generation).then_some(pod.metadata.name).flatten()
+                .as_ref()
+                .and_then(|labels| labels.get(SANDBOX_EXECUTION_GENERATION_ANNOTATION))
+                .and_then(|generation| generation.parse::<i64>().ok());
+            Some((generation, pod.metadata.name?))
         })
         .collect())
 }

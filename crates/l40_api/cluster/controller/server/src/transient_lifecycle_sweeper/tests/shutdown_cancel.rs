@@ -66,6 +66,8 @@ async fn tick_until_aborts_inflight_failed_cleanup_probe_on_shutdown() {
     .await;
 
     assert_eq!(report.failed_cleanup_attempts, 0);
-    assert!(reconciler.sink.failed_cleanup_attempts().is_empty());
+    // The row was listed, and the short page leaves no cursor behind.
+    assert_eq!(reconciler.sink.failed_cleanup_attempts().len(), 1);
+    assert!(reconciler.failed_cleanup_cursor().is_none());
     assert!(reconciler.sink.failed_execution_cleanup_calls().is_empty());
 }

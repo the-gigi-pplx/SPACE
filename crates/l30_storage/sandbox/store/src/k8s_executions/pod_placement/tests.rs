@@ -86,6 +86,17 @@ async fn read_execution(
     .await?)
 }
 
+/// The sandbox row's tuple version: a write that changes nothing still
+/// moves it.
+async fn row_version(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
+    Ok(
+        sqlx::query_scalar::<_, String>(sql!("SELECT xmin::TEXT FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
 /// Whether `sandbox_id` holds no execution at `generation`: its row keeps only
 /// the current one.
 async fn no_execution(pool: &PgPool, sandbox_id: SandboxId, generation: i64) -> TestResult<bool> {
@@ -165,11 +176,24 @@ async fn refresh_selected_route_pod_ip_writes_only_under_the_whole_route() -> Te
     assert_eq!(pod_ip.as_deref(), Some("10.1.0.9"));
     assert!(updated_at > before.4);
 
-    // The same address on a `running` row matches but leaves `updated_at`.
+    // The same address on a `running` row matches without a write.
+    let version = row_version(pool, sandbox).await?;
     assert!(
         refresh_selected_route_pod_ip(pool, sandbox, 2, &name, route, "uid-a", "10.1.0.9").await?
     );
     assert_eq!(read_execution(pool, sandbox, 2).await?.4, updated_at);
+    assert_eq!(row_version(pool, sandbox).await?, version);
+
+    // A new address on a `running` row is written, and moves `updated_at`.
+    assert!(
+        refresh_selected_route_pod_ip(pool, sandbox, 2, &name, route, "uid-a", "10.1.0.11").await?
+    );
+    let (state, _, pod_ip, _, moved) = read_execution(pool, sandbox, 2).await?;
+    assert_eq!(
+        (state.as_str(), pod_ip.as_deref()),
+        ("running", Some("10.1.0.11"))
+    );
+    assert!(moved > updated_at);
 
     // Before a route is published, the activation attempt is the route.
     let unpublished = insert_sandbox(pool).await?;
@@ -231,11 +255,13 @@ async fn record_confirmed_pod_ip_takes_only_an_unaddressed_created_row_of_the_po
     assert_eq!(pod_ip.as_deref(), Some("10.1.0.9"));
     assert!(updated_at > before.4);
 
-    // The `running` row that records the address matches and keeps
-    // `updated_at`; another address does not.
+    // The `running` row that records the address matches without a write;
+    // another address does not.
+    let version = row_version(pool, sandbox).await?;
     assert!(record_confirmed_pod_ip(pool, sandbox, 2, "uid-a", "10.1.0.9").await?);
     let running = read_execution(pool, sandbox, 2).await?;
     assert_eq!(running.4, updated_at);
+    assert_eq!(row_version(pool, sandbox).await?, version);
     assert!(!record_confirmed_pod_ip(pool, sandbox, 2, "uid-a", "10.1.0.10").await?);
     assert_eq!(read_execution(pool, sandbox, 2).await?, running);
 
