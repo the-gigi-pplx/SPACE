@@ -485,7 +485,8 @@ pub async fn unclaimed_generation(
     Ok(sqlx::query_scalar::<_, Option<i64>>(sql!(
         "SELECT CASE
                         WHEN BOOL_OR(active) THEN NULL
-                        ELSE GREATEST(COALESCE(MAX(generation), 0) + 1, COALESCE($2::BIGINT, 0))
+                        WHEN MAX(generation) IS NULL THEN 1
+                        ELSE GREATEST(MAX(generation) + 1, COALESCE($2::BIGINT, 0))
                     END
              FROM sandbox_k8s_executions
              WHERE sandbox_id = $1"

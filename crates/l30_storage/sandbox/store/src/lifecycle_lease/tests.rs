@@ -868,21 +868,28 @@ async fn an_executions_generation_is_the_epoch_that_created_it() -> TestResult {
     };
     let pool = &db.pool;
     let id = insert_sandbox(pool, "suspended").await?;
+    // The create's execution, unfenced.
+    assert_eq!(claim_execution(pool, id).await?, 1);
 
     let stop = open(pool, id, OperationKind::Stop).await?;
+    assert_eq!(
+        stop,
+        Epoch::new(2),
+        "the first epoch jumps past generation 1"
+    );
     assert!(close(pool, id, stop, Outcome::Failed).await?);
     let restore = open(pool, id, OperationKind::Restore).await?;
-    assert_eq!(restore, Epoch::new(2));
+    assert_eq!(restore, Epoch::new(3));
     let hint = fenced(id, restore, unclaimed_generation(pool, id)).await?;
-    assert_eq!(hint, Some(2), "the hint mirrors the mint");
-    assert_eq!(fenced(id, restore, claim_execution(pool, id)).await?, 2);
-    // A replacement inside the same operation can't reuse 2.
+    assert_eq!(hint, Some(3), "the hint mirrors the mint");
     assert_eq!(fenced(id, restore, claim_execution(pool, id)).await?, 3);
+    // A replacement inside the same operation can't reuse 3.
+    assert_eq!(fenced(id, restore, claim_execution(pool, id)).await?, 4);
     assert!(close(pool, id, restore, Outcome::Completed).await?);
 
     let next = open(pool, id, OperationKind::Restore).await?;
-    assert_eq!(next, Epoch::new(4), "jumps past generation 3, not to 3");
-    assert_eq!(fenced(id, next, claim_execution(pool, id)).await?, 4);
+    assert_eq!(next, Epoch::new(5), "jumps past generation 4, not to 4");
+    assert_eq!(fenced(id, next, claim_execution(pool, id)).await?, 5);
     assert!(close(pool, id, next, Outcome::Completed).await?);
 
     // An operation that mints nothing still moves the clock, and the gap
@@ -894,7 +901,7 @@ async fn an_executions_generation_is_the_epoch_that_created_it() -> TestResult {
         fenced(id, wake, claim_execution(pool, id)).await?,
         wake.get()
     );
-    assert_eq!(generations_of(pool, id).await?, vec![2, 3, 4, 6]);
+    assert_eq!(generations_of(pool, id).await?, vec![1, 3, 4, 5, 7]);
 
     // The direct substrate's reservations count too.
     let direct = insert_sandbox(pool, "started").await?;
@@ -1001,6 +1008,7 @@ async fn a_late_actors_mint_under_a_stale_epoch_is_refused() -> TestResult {
     };
     let pool = &db.pool;
     let id = insert_sandbox(pool, "suspended").await?;
+    assert_eq!(claim_execution(pool, id).await?, 1);
     let Acquired::Opened { epoch: api, .. } = acquire(
         pool,
         id,
@@ -1023,7 +1031,7 @@ async fn a_late_actors_mint_under_a_stale_epoch_is_refused() -> TestResult {
         .await
         .expect_err("the superseded actor's mint is refused");
     assert!(is_fence_refusal(&refused), "{refused}");
-    assert_eq!(generations_of(pool, id).await?, Vec::<i64>::new());
+    assert_eq!(generations_of(pool, id).await?, vec![1]);
 
     assert_eq!(
         fenced(id, reconciler, claim_execution(pool, id)).await?,
@@ -1189,5 +1197,34 @@ async fn a_first_acquire_that_loses_the_insert_jumps_past_the_winners_mints() ->
     let late = opened(&late.await??).expect("opens after the racer closed");
     assert_eq!(late.get(), 3, "the bump clears the racer's mints");
     assert_eq!(fenced(id, late, claim_execution(&pool, id)).await?, 3);
+    Ok(())
+}
+
+/// A sandbox's first execution is generation 1 even when the lease epoch has
+/// already moved (a stop, a failed start, a takeover): generation 1 is what
+/// the pod create context, the shim's teardown and the orphaned restore pod
+/// GC read as "first". The next one in that epoch takes the epoch again.
+#[tokio::test]
+async fn a_sandboxs_first_execution_is_generation_one_whatever_the_epoch() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "stopped").await?;
+    let stop = open(pool, id, OperationKind::Stop).await?;
+    assert!(close(pool, id, stop, Outcome::Failed).await?);
+    let start = open(pool, id, OperationKind::Start).await?;
+    assert_eq!(start, Epoch::new(2));
+
+    let hint = fenced(id, start, unclaimed_generation(pool, id)).await?;
+    assert_eq!(hint, Some(1), "the hint mirrors the mint");
+    assert_eq!(fenced(id, start, claim_execution(pool, id)).await?, 1);
+    assert_eq!(fenced(id, start, claim_execution(pool, id)).await?, 2);
+    assert!(close(pool, id, start, Outcome::Completed).await?);
+
+    let next = open(pool, id, OperationKind::Start).await?;
+    assert_eq!(next, Epoch::new(3));
+    assert_eq!(fenced(id, next, claim_execution(pool, id)).await?, 3);
+    assert_eq!(generations_of(pool, id).await?, vec![1, 2, 3]);
     Ok(())
 }

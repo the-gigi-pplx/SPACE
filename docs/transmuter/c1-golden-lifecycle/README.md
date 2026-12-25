@@ -546,6 +546,18 @@ the operation that created it. It's still monotonic, but with gaps.
   `[its epoch, the next epoch)`. That's why the existing fence doubles as the
   stale generation and epoch check, and why there's no `created_epoch`
   column.
+- The one exception is a sandbox's first execution, which is always
+  generation 1, as on main. Three places read 1 as "first":
+  `parse_pod_create_context` (`generation <= 1` makes a fresh on-demand pod
+  even when prior state exists), the shim's `requiresGenerationTeardown`
+  (above 1 means a generation-fenced capture on teardown, not a release),
+  and the orphaned restore pod GC's suspended warm pods (only generation 1).
+  Creates and warm-pool claims mint 1 unfenced, at create, so they never
+  meet the rule. But a gated start on a `created` or `stopped` sandbox with
+  no executions can run after the epoch has moved (a stop, a failed start,
+  a takeover), and it would otherwise mint its first execution above 1.
+  The direct substrate's first generation comes from `initialize` (1), and
+  its advances are always above 1, as on main.
 
 Nothing on main needs contiguous generations. Pod names (`-g<N>`), the
 orphaned restore pod GC, superseded receipts, the snapshot store, and the
@@ -563,7 +575,8 @@ backfill: an existing sandbox's first `enforce` acquire jumps to
 
 | Test | What it shows |
 | --- | --- |
-| `an_executions_generation_is_the_epoch_that_created_it` | Generations 2, 3, 4, 6 for epochs 2 (two executions), 4 and 6. The lock-free hint agrees with the mint, and a direct sandbox at generation 7 opens at epoch 8. |
+| `an_executions_generation_is_the_epoch_that_created_it` | After the create's generation 1: generations 3, 4, 5, 7 for epochs 3 (two executions), 5 and 7. The lock-free hint agrees with the mint, and a direct sandbox at generation 7 opens at epoch 8. |
+| `a_sandboxs_first_execution_is_generation_one_whatever_the_epoch` | A first execution minted at epoch 2 is generation 1, the next one in that epoch is 2, and the next operation's is its epoch (3). |
 | `generations_stay_monotonic_across_old_new_old_flips` | The previous release's acquire and the base mint, interleaved with the new ones, give generations 1 through 8 with no reuse. A sandbox with 9 generations and a lease at 4 opens at 10 and mints 10. |
 | `a_late_actors_mint_under_a_stale_epoch_is_refused` | After a takeover, the superseded actor's mint fails with `LF001` and leaves no row. The reconciler mints its own epoch. |
 | `a_takeover_jumps_past_a_mint_it_waited_out` | A takeover parked on a mint in flight takes the epoch past that mint's generation. |
@@ -573,11 +586,13 @@ backfill: an existing sandbox's first `enforce` acquire jumps to
 A Codex review found the takeover race (the inlined floor was read before
 the takeover waited on the mint's lock), and a second review found the
 first-acquire case. Both race tests wait until Postgres shows the racer
-blocked before they commit. `pplx-space-sandbox-store` and
-`pplx-space-direct-store` pass in full (312 tests), as do
-`pplx-space-substrate-direct` (159) and `pplx-space-control-plane` (1,265).
-Clippy with `-D warnings` and `cargo fmt --check` are clean on the touched
-crates.
+blocked before they commit. A cross-check of the three generation 1 readers
+found the gated first start, and a third review of that fix found nothing
+above Low. `pplx-space-sandbox-store`, `pplx-space-direct-store` and
+`pplx-space-control-plane` pass in full (1,578 tests, 1 skipped), as does
+`pplx-space-substrate-direct` (159). Clippy with `-D warnings` and
+`cargo fmt --check` are clean on the touched crates, and the smoke inventory
+check and the golden lifecycle smoke unit tests pass.
 
 ## Simplification scorecard
 
@@ -597,14 +612,14 @@ The first scorecard counted 8 lock mechanisms and 5 tables with a looser definit
 
 | Category | Added | Removed | Net |
 | --- | ---: | ---: | ---: |
-| Prod (Rust, non-test files) | 3,148 | 81 | +3,067 |
-| Test (Rust, sibling `tests.rs` and `*_tests.rs`) | 3,032 | 8 | +3,024 |
+| Prod (Rust, non-test files) | 3,156 | 81 | +3,075 |
+| Test (Rust, sibling `tests.rs` and `*_tests.rs`) | 3,069 | 8 | +3,061 |
 | Migration | 192 | 0 | +192 |
-| Build (`BUILD.bazel`, `Cargo.toml`, `Cargo.lock`) | 208 | 0 | +208 |
-| Smoke scenarios and harness (Python) | 622 | 0 | +622 |
+| Build (`BUILD.bazel`, `Cargo.toml`, `Cargo.lock`) | 209 | 0 | +209 |
+| Smoke scenarios and harness (Python) | 707 | 0 | +707 |
 | Smoke tests (Python) | 138 | 0 | +138 |
-| Docs | 712 | 0 | +712 |
-| Total | 8,052 | 89 | +7,963 |
+| Docs | 727 | 0 | +727 |
+| Total | 8,198 | 89 | +8,109 |
 
 The first scorecard stood at +2,396 prod and +1,670 test. The hardening adds
 about 630 prod lines: the fencing-token crate, the fence on 20 store write
@@ -612,9 +627,9 @@ sites in 7 files, the node API interceptor, the worker floor and the
 same-wake join. The 64 removed prod lines are the call sites in
 `lifecycle_delegates.rs` that the gate wraps, plus the store statements
 whose `WHERE` gained the fence.
-The one clock adds 42 prod lines net (the mint, the acquire and takeover
-floors, and the direct counter's floor), 431 test lines and one
-44-line migration.
+The one clock adds 50 prod lines net (the mint, the acquire and takeover
+floors, the direct counter's floor and the first-execution exception),
+468 test lines, one 44-line migration and one 85-line KinD scenario.
 
 ### Deletion projection
 
@@ -667,7 +682,7 @@ locks.
 10. In `enforce`, a superseded actor's in-operation lifecycle write never lands, and a write that passed the fence commits before a takeover. It's enforced by `sandbox_lifecycle_fence_holds` and `_assert` on the gated writes, and checked by `in_operation_writes_refuse_a_stale_epoch`, `a_passed_fence_holds_off_a_takeover_until_commit` and `enforce_refuses_a_late_actors_in_operation_write`.
 11. A worker never runs a lifecycle RPC from an epoch below one it already admitted for that sandbox, checked by `a_call_from_a_superseded_epoch_is_refused`.
 12. An engine retry reuses only the epoch its own operation opened, checked by `a_failed_operations_retry_reuses_its_epoch` and `a_retry_never_reuses_an_epoch_an_older_release_opened`.
-13. In `enforce`, an operation's first execution's generation is its epoch, and generations never go backwards across release and flag flips. It's checked by `an_executions_generation_is_the_epoch_that_created_it`, `generations_stay_monotonic_across_old_new_old_flips`, `a_takeover_jumps_past_a_mint_it_waited_out` and `a_first_acquire_that_loses_the_insert_jumps_past_the_winners_mints`.
+13. In `enforce`, an operation's first execution's generation is its epoch, and generations never go backwards across release and flag flips. It's checked by `an_executions_generation_is_the_epoch_that_created_it`, `generations_stay_monotonic_across_old_new_old_flips`, `a_takeover_jumps_past_a_mint_it_waited_out` and `a_first_acquire_that_loses_the_insert_jumps_past_the_winners_mints`. A sandbox's first execution is still generation 1, checked by `a_sandboxs_first_execution_is_generation_one_whatever_the_epoch`.
 
 ## Limitations
 

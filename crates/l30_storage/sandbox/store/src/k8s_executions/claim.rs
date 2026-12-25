@@ -51,8 +51,11 @@ pub async fn retire_pool_reserved_generation(
 /// Under a golden-lifecycle fencing token for the sandbox (the prototype in
 /// `enforce`, `docs/transmuter/c1-golden-lifecycle`), the generation is the
 /// lease epoch that creates it, `GREATEST(epoch, MAX + 1)`, so it never goes
-/// below a generation an unfenced or older minter took. A token the lease has
-/// moved past is refused first, with
+/// below a generation an unfenced or older minter took. The exception is a
+/// sandbox's first execution, which stays `1` whatever the epoch: generation 1
+/// means "first" to the pod create context (a fresh on-demand pod), the shim's
+/// teardown (release, not a generation-fenced capture) and the orphaned
+/// restore pod GC. A token the lease has moved past is refused first, with
 /// [`crate::lifecycle_lease::FENCE_REFUSED_SQLSTATE`], and nothing is minted.
 ///
 /// Correct only under the caller's `FOR UPDATE` lock on the sandbox's
@@ -71,7 +74,10 @@ where
         crate::lifecycle_lease::assert_fence(&mut *conn, sandbox_id).await?;
     }
     Ok(sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT GREATEST(COALESCE(MAX(generation), 0) + 1, COALESCE($2::BIGINT, 0))
+        "SELECT CASE
+                    WHEN MAX(generation) IS NULL THEN 1
+                    ELSE GREATEST(MAX(generation) + 1, COALESCE($2::BIGINT, 0))
+                END
              FROM sandbox_k8s_executions
              WHERE sandbox_id = $1"
     ))

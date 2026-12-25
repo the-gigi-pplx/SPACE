@@ -159,7 +159,8 @@ fn secs(duration: Duration) -> f64 {
 /// created it ([`crate::k8s_executions::claim::mint_generation`]). So the
 /// operation's first execution takes exactly its epoch, even after an
 /// unfenced or older minter got ahead, and a generation below the current
-/// epoch was always created by an earlier operation. The floor
+/// epoch was created by an earlier operation, except generation 1: a
+/// sandbox's first execution is always 1, whichever epoch mints it. The floor
 /// (`sandbox_lifecycle_generation_floor`) locks the lease row before it reads
 /// the generations, so a mint still in flight under the current epoch commits
 /// first and the jump clears it too. A bump recomputes it under the conflict
