@@ -796,7 +796,7 @@ pub async fn update_desired_state(
 mod tests;
 
 /// Observe restore ownership using the database clock: whether an operation
-/// is open on the sandbox's lifecycle lease inside its deadline. This never
+/// is open on the sandbox row inside its deadline. This never
 /// claims work.
 pub async fn restore_owner_active(
     executor: impl Executor<'_>,
@@ -804,7 +804,7 @@ pub async fn restore_owner_active(
 ) -> Result<bool, SandboxStoreError> {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT COALESCE(op_kind IS NOT NULL AND op_deadline > NOW(), false)
-           FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+           FROM sandboxes WHERE id = $1"
     ))
     .bind(id)
     .fetch_optional(executor.into_sqlx())
@@ -952,8 +952,7 @@ pub async fn auto_lifecycle_execution(
                 s.active_node_id, s.target_node_id,
                 COALESCE(e.generation, r.execution_generation) AS execution_generation,
                 r.sandbox_id IS NOT NULL AS has_direct_route,
-                EXISTS (SELECT 1 FROM sandbox_lifecycle_leases l
-                         WHERE l.sandbox_id = s.id AND l.op_kind IS NOT NULL) AS has_activation_lease,
+                s.op_kind IS NOT NULL AS has_activation_lease,
                 s.auto_lifecycle_json AS policy
          FROM sandboxes s
          LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active

@@ -106,7 +106,7 @@ where
                 AND s.active_node_id IS NULL
                 AND LOWER(TRIM(s.lifecycle)) = $3
                 AND ",
-            crate::no_foreign_live_op!("s.id", "$6"),
+            crate::no_foreign_live_op!("s", "$6"),
             "
                 AND route.current_node_id = $4
                 AND route.execution_generation <= $5

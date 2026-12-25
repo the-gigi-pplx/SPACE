@@ -53,11 +53,11 @@ pub async fn suspended_row_sealed_beside_its_active_execution(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_lifecycle_leases
-                SET epoch = epoch + 1, op_kind = 'suspend',
+            "UPDATE sandboxes
+                SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = 'suspend',
                     op_owner = 'memory-drop:' || $2::TEXT, op_origin = 'suspended',
                     op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '60 seconds'
-              WHERE sandbox_id = $1"
+              WHERE id = $1"
         ))
         .bind(sandbox_id)
         .bind(token)

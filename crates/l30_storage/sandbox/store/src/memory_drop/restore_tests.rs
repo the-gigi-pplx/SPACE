@@ -101,7 +101,7 @@ async fn open_for(p: &Pool, id: SandboxId, deadline: Duration) -> TestResult<i64
 
 async fn lease_state(pool: &Pool, id: SandboxId) -> Result<LeaseRow, sqlx::Error> {
     let q = sql!(
-        "SELECT s.lifecycle, s.current_local_artifact_kind, l.op_kind, l.op_deadline FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id WHERE s.id = $1"
+        "SELECT s.lifecycle, s.current_local_artifact_kind, s.op_kind, s.op_deadline FROM sandboxes s WHERE s.id = $1"
     );
     sqlx::query_as(q).bind(id).fetch_one(pool).await
 }
@@ -149,13 +149,13 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
     assert!(lease_state(p, id).await?.3.unwrap() > before);
 
     let (disk_art, disk_snap) = insert_ready_disk_stop(p, id).await?;
-    exec! { p, "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1", id };
+    exec! { p, "UPDATE sandboxes SET op_deadline = NOW() - INTERVAL '1 second' WHERE id = $1", id };
     assert!(!renew_for_restore(p, id, tok, Duration::from_secs(60)).await?);
     assert!(!commit_tx(p, id, tok, &cand, disk_art).await? && !dropped(p, id).await?);
     let (lc, kind, _, _) = lease_state(p, id).await?;
     assert_eq!((lc.as_str(), kind.as_deref()), ("restoring", Some("full")));
 
-    exec! { p, "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() + INTERVAL '5 minutes' WHERE sandbox_id = $1", id };
+    exec! { p, "UPDATE sandboxes SET op_deadline = NOW() + INTERVAL '5 minutes' WHERE id = $1", id };
     assert!(!commit_tx(p, id, other, &cand, disk_art).await?);
     assert!(!commit_tx(p, id, tok, &cand, ArtId::new()).await?);
     exec! { p, "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1", disk_snap };
@@ -281,7 +281,7 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
     };
     let (ow_disk, _) = insert_ready_disk_stop(p, ow.sandbox_id).await?;
     assert!(!commit_tx(p, ow.sandbox_id, ow_tok, &synth, ow_disk).await?);
-    exec! { p, "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1", ow.sandbox_id };
+    exec! { p, "UPDATE sandboxes SET op_deadline = NOW() - INTERVAL '1 second' WHERE id = $1", ow.sandbox_id };
 
     let uri_m = json!({"e": 4});
     let uf = insert_with_meta(p, &uri_m).await?;
@@ -332,7 +332,7 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
     open_for(p, probe.sandbox_id, Duration::from_millis(50)).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let q = sql!(
-        "SELECT transaction_timestamp() < op_deadline, statement_timestamp() > op_deadline FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+        "SELECT transaction_timestamp() < op_deadline, statement_timestamp() > op_deadline FROM sandboxes WHERE id = $1"
     );
     loop {
         let (tx_ok, stmt_exp): (bool, bool) = sqlx::query_as(q)
@@ -371,7 +371,7 @@ async fn renew_and_lock_candidate_refuse_lease_expired_under_row_lock() -> TestR
         return Ok(());
     };
     let poll_q = sql!(
-        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))), clock_timestamp() > op_deadline FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))), clock_timestamp() > op_deadline FROM sandboxes WHERE id = $1"
     );
     for check_cand in [false, true] {
         let f = Fixture::insert(&db.pool).await?;

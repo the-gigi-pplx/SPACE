@@ -5,8 +5,8 @@
 //! clock, as the code under test measures it, on a row the test built
 //! through the verbs, or, in the `restore_lease_taken_over` functions, moves
 //! the lease to the epoch a takeover writes once those timestamps have run
-//! out. A restore lease is the open operation on the sandbox's lifecycle
-//! lease (`sandbox_lifecycle_leases`), and its expiry is `op_deadline`.
+//! out. A restore lease is the open `restore` operation on the sandbox row
+//! (its `op_*` columns), and its expiry is `op_deadline`.
 //! `restore_lease_running_out_on_node` and `restore_lease_lapsed_on_node`
 //! also put the row on an active node, a write that is not time passing:
 //! the claim they stand in for leaves the active node as it found it, and
@@ -159,10 +159,10 @@ pub async fn restore_lease_nearly_lapsed(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_lifecycle_leases
+            "UPDATE sandboxes
                 SET op_deadline = CASE WHEN op_kind IS NOT NULL
                     THEN NOW() + INTERVAL '300 milliseconds' END
-              WHERE sandbox_id = $1"
+              WHERE id = $1"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -188,12 +188,12 @@ pub async fn restore_lease_taken_over(
     token: Uuid,
 ) -> Result<i64, DbError> {
     sqlx::query_scalar(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1,
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1,
                 op_owner = CASE WHEN op_owner LIKE 'memory-drop:%'
                     THEN 'memory-drop:' || $2::TEXT ELSE 'takeover:' || $2::TEXT END
-          WHERE sandbox_id = $1 AND op_kind IS NOT NULL
-      RETURNING epoch"
+          WHERE id = $1 AND op_kind IS NOT NULL
+      RETURNING lifecycle_epoch"
     ))
     .bind(sandbox_id)
     .bind(token)
@@ -218,10 +218,10 @@ pub async fn restore_lease_lapsed(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_lifecycle_leases
+            "UPDATE sandboxes
                 SET op_deadline = CASE WHEN op_kind IS NOT NULL
                     THEN NOW() - INTERVAL '1 second' END
-              WHERE sandbox_id = $1"
+              WHERE id = $1"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -462,12 +462,10 @@ pub async fn lifecycle_changed_ago_with_lease_lapsed_an_hour_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "WITH lease AS (
-                 UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 hour'
-                  WHERE sandbox_id = $1 AND op_kind IS NOT NULL
-             )
-             UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT)
+            "UPDATE sandboxes
+                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
+                    op_deadline = CASE WHEN op_kind IS NOT NULL
+                        THEN NOW() - INTERVAL '1 hour' END
               WHERE id = $1"
         ))
         .bind(sandbox_id)
@@ -494,14 +492,12 @@ pub async fn settled_with_lease_lapsed_an_hour_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "WITH lease AS (
-                 UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 hour'
-                  WHERE sandbox_id = $1 AND op_kind IS NOT NULL
-             )
-             UPDATE sandboxes
-            SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
-                placement_changed_at = NOW() - make_interval(secs => $2::BIGINT + 3600)
-          WHERE id = $1"
+            "UPDATE sandboxes
+                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
+                    placement_changed_at = NOW() - make_interval(secs => $2::BIGINT + 3600),
+                    op_deadline = CASE WHEN op_kind IS NOT NULL
+                        THEN NOW() - INTERVAL '1 hour' END
+              WHERE id = $1"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(lifecycle_age))
@@ -695,10 +691,10 @@ pub async fn restore_lease_ended_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_lifecycle_leases
+            "UPDATE sandboxes
                 SET op_deadline = CASE WHEN op_kind IS NOT NULL
                     THEN NOW() - make_interval(secs => $2::BIGINT) END
-              WHERE sandbox_id = $1"
+              WHERE id = $1"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(age))
@@ -722,10 +718,10 @@ pub async fn restore_lease_lapsed_an_hour_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_lifecycle_leases
+            "UPDATE sandboxes
             SET op_deadline = CASE WHEN op_kind IS NOT NULL
                 THEN NOW() - INTERVAL '1 hour' END
-          WHERE sandbox_id = $1"
+          WHERE id = $1"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1590,14 +1586,14 @@ pub async fn restore_lease_taken_over_for_two_minutes(
     sandbox_id: SandboxId,
 ) -> Result<i64, DbError> {
     sqlx::query_scalar(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = COALESCE(op_kind, 'restore'),
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = COALESCE(op_kind, 'restore'),
                 op_owner = 'takeover:' || gen_random_uuid()::TEXT,
                 op_origin = COALESCE(op_origin, 'restoring'),
                 op_opened_at = COALESCE(op_opened_at, NOW()),
                 op_deadline = NOW() + INTERVAL '120 seconds'
-          WHERE sandbox_id = $1
-      RETURNING epoch"
+          WHERE id = $1
+      RETURNING lifecycle_epoch"
     ))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
@@ -1618,10 +1614,10 @@ pub async fn lease_moved_on(
     sandbox_id: SandboxId,
 ) -> Result<i64, DbError> {
     sqlx::query_scalar(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1
-          WHERE sandbox_id = $1 AND op_kind IS NULL
-      RETURNING epoch"
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1
+          WHERE id = $1 AND op_kind IS NULL
+      RETURNING lifecycle_epoch"
     ))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
@@ -1667,19 +1663,16 @@ async fn restore_open_on_node(
     deadline_ms: i64,
 ) -> Result<i64, DbError> {
     sqlx::query_scalar(sql!(
-        "WITH placed AS (
-             UPDATE sandboxes SET active_node_id = $2 WHERE id = $1 RETURNING id
-         )
-         UPDATE sandbox_lifecycle_leases l
-            SET epoch = CASE WHEN l.op_kind IS NULL THEN l.epoch + 1 ELSE l.epoch END,
+        "UPDATE sandboxes l
+            SET active_node_id = $2,
+                lifecycle_epoch = CASE WHEN l.op_kind IS NULL THEN l.lifecycle_epoch + 1 ELSE l.lifecycle_epoch END,
                 op_kind = COALESCE(l.op_kind, 'restore'),
                 op_owner = COALESCE(l.op_owner, 'fixture:' || gen_random_uuid()::TEXT),
                 op_origin = COALESCE(l.op_origin, 'suspended'),
                 op_opened_at = COALESCE(l.op_opened_at, NOW()),
                 op_deadline = NOW() + ($3::bigint * INTERVAL '1 millisecond')
-           FROM placed
-          WHERE l.sandbox_id = placed.id
-      RETURNING l.epoch"
+          WHERE l.id = $1
+      RETURNING l.lifecycle_epoch"
     ))
     .bind(sandbox_id)
     .bind(active_node_id)

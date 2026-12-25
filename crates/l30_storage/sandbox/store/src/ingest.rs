@@ -1118,7 +1118,9 @@ where
     let recovered = sqlx::query_scalar::<_, Uuid>(crate::lease_sql!(
         "WITH recovered AS (
                  UPDATE sandboxes
-                    SET lifecycle = $1
+                    SET lifecycle = $1, ",
+        crate::idle_bump!("sandboxes"),
+        "
                   WHERE id = $2
                     AND active_node_id = $3
                     AND lifecycle = 'quarantined'
@@ -1135,9 +1137,6 @@ where
         "
                  RETURNING id
              ),
-             ",
-        crate::idle_bump!("recovered", "id"),
-        ",
              observed AS (
                  UPDATE sandbox_observed_states observed
                     SET failure_reason = NULL
@@ -1224,7 +1223,7 @@ static PRUNE_ABSENT_NODE_SANDBOXES_QUERY: LazyLock<String> = LazyLock::new(|| {
     let released_with_durable_artifact =
         pplx_space_sandbox_portability::stopped_artifact_durable("s");
     let idle = crate::idle_fence!("s");
-    let bump = crate::idle_bump!("marked_deleted", "sandbox_id");
+    let bump = crate::idle_bump!("s");
     sql!(format!(
         "WITH removed AS (
              DELETE FROM sandbox_observed_states sos
@@ -1269,7 +1268,8 @@ static PRUNE_ABSENT_NODE_SANDBOXES_QUERY: LazyLock<String> = LazyLock::new(|| {
                  placement_changed_at = NOW(),
                  lifecycle_changed_at = NOW(),
                  updated_at = NOW(),
-                 command_ready_pending = FALSE
+                 command_ready_pending = FALSE,
+                 {bump}
              WHERE s.active_node_id = $1
                AND s.managed_by = $4
                AND s.lifecycle NOT IN ('deleted', 'deleting')
@@ -1277,8 +1277,7 @@ static PRUNE_ABSENT_NODE_SANDBOXES_QUERY: LazyLock<String> = LazyLock::new(|| {
                AND s.id = ANY($2)
                AND {idle}
              RETURNING s.id AS sandbox_id
-         ),
-         {bump}
+         )
          DELETE FROM sandbox_snapshot_inventory
          WHERE sandbox_id IN (SELECT sandbox_id FROM removed)
             OR sandbox_id IN (SELECT sandbox_id FROM marked_deleted)"

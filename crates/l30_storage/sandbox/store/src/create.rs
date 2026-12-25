@@ -338,7 +338,7 @@ pub async fn insert_unplaced_at(
     restore_lease_seconds: i64,
 ) -> Result<time::OffsetDateTime, SandboxStoreError> {
     Ok(sqlx::query_scalar(sql!(
-        "WITH inserted AS (INSERT INTO sandboxes (
+        "INSERT INTO sandboxes (
             id, name, user_id, org_id, managed_by, lifecycle, placement,
             template_id, content_hash, vcpu, memory_mib, disk_mib,
             disk_io_max_operations_per_sec,
@@ -346,21 +346,22 @@ pub async fn insert_unplaced_at(
             metadata, auto_lifecycle_json, network_policy_override_json,
             network_policy_generation, volume_encryption,
             preserve_local_artifact_on_restore_failure, egress_profiles,
-            activating_client_id, tenant_id
+            activating_client_id, tenant_id,
+            lifecycle_epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline
         ) VALUES (
             $1, $2, $3, $4, $5,
             CASE WHEN $18::uuid IS NULL THEN 'creating' ELSE 'restoring' END,
             'unplaced', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17,
-            $18::uuid IS NOT NULL, $20, $21, $22
+            $18::uuid IS NOT NULL, $20, $21, $22,
+            CASE WHEN $18::uuid IS NULL THEN 0 ELSE $23 END,
+            CASE WHEN $18::uuid IS NULL THEN NULL ELSE 'restore' END,
+            'create:' || $18::uuid::text,
+            CASE WHEN $18::uuid IS NULL THEN NULL ELSE 'restoring' END,
+            CASE WHEN $18::uuid IS NULL THEN NULL ELSE now() END,
+            CASE WHEN $18::uuid IS NULL THEN NULL
+                 ELSE now() + make_interval(secs => $19::double precision) END
         )
-        RETURNING id, created_at),
-        opened AS (INSERT INTO sandbox_lifecycle_leases
-                       (sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline)
-                   SELECT id, $23, 'restore', 'create:' || $18::uuid::text, 'restoring', now(),
-                          now() + make_interval(secs => $19::double precision)
-                     FROM inserted
-                    WHERE $18::uuid IS NOT NULL)
-        SELECT created_at FROM inserted"
+        RETURNING created_at"
     ))
     .bind(input.id)
     .bind(input.name)
@@ -542,7 +543,7 @@ pub async fn finalize_created(
                    $6::bigint IS NOT NULL
                    AND lifecycle = 'restoring'
                    AND ",
-        crate::epoch_owns!("$4", "$6"),
+        crate::epoch_owns!("sandboxes", "$6"),
         "
                    AND $1 IN ('started', 'failed')
                )
@@ -660,7 +661,7 @@ where
            AND (
                ($2::bigint IS NULL AND s.lifecycle = 'creating')
                OR ($2::bigint IS NOT NULL AND s.lifecycle = 'restoring' AND ",
-        crate::epoch_owns!("s.id", "$2"),
+        crate::epoch_owns!("s", "$2"),
         ")
            )
            AND NOT EXISTS (
@@ -692,7 +693,7 @@ macro_rules! rollback_ownership_where {
                      AND op.kind = 'delete_sandbox' AND op.state = 'running')))
              OR ($6::text IS NULL AND (
                  (s.lifecycle = 'restoring' AND NOT $5::bool AND $4::bigint IS NOT NULL AND ",
-        crate::epoch_owns!("s.id", "$4"),
+        crate::epoch_owns!("s", "$4"),
         ")
                  OR s.lifecycle = 'failed'
                  OR (NOT $5::bool AND (s.lifecycle = 'started' OR ($4::bigint IS NULL AND s.lifecycle = 'creating')))))

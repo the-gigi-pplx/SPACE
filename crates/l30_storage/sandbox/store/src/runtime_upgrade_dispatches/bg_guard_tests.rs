@@ -360,7 +360,7 @@ async fn r1b_w1_producer_contract_and_epq_wait_recheck() -> TestResult {
             if $mutate {
                 let q = sql!("UPDATE sandboxes SET lifecycle = 'restoring', lifecycle_changed_at = NOW(), updated_at = NOW() WHERE id = $1");
                 sqlx::query(q).bind($id).execute(&mut *tx).await?;
-                let q = sql!("UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'test', op_origin = 'suspended', op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes' WHERE sandbox_id = $1");
+                let q = sql!("UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = 'restore', op_owner = 'test', op_origin = 'suspended', op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes' WHERE id = $1");
                 sqlx::query(q).bind($id).execute(&mut *tx).await?;
             }
             assert!(record_dispatch(&mut *tx, &new_disp($id, n, 1).2).await?.is_some());
@@ -505,7 +505,7 @@ async fn r1b_tx1_tx2_ordering_rollback_and_crash_across_both_reader_snapshots() 
     let id_g = seed_sbx(p, Sub::Kubernetes, "restoring", Some(na)).await?;
     let (mut tx_g, pid_g) = lock_row_tx(p, id_g).await?;
     let ql = sql!(
-        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'test', op_origin = 'restoring', op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes' WHERE sandbox_id = $1"
+        "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = 'restore', op_owner = 'test', op_origin = 'restoring', op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes' WHERE id = $1"
     );
     sqlx::query(ql).bind(id_g).execute(&mut *tx_g).await?;
     let (op_g, pre_g) = unplace_disp(&mut tx_g, id_g, nb).await?;

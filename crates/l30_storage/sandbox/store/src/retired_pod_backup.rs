@@ -74,7 +74,7 @@ where
 /// than for every other snapshot of the sandbox.
 pub(super) fn evidence_query() -> &'static str {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
-        let no_open_op = crate::no_open_op!("s.id");
+        let no_open_op = crate::no_open_op!("s");
         let captured = capture_registered_at("sn");
         sql!(format!(
             "SELECT EXISTS (

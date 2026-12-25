@@ -538,12 +538,11 @@ async fn a_suspended_sandbox_off_a_gone_node_keeps_its_disk_and_retains_its_full
         before,
         "the drop doesn't move the lifecycle clock"
     );
-    let lease: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT op_kind FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
-    ))
-    .bind(fixture.sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
+    let lease: Option<String> =
+        sqlx::query_scalar(sql!("SELECT op_kind FROM sandboxes WHERE id = $1"))
+            .bind(fixture.sandbox_id)
+            .fetch_one(&db.pool)
+            .await?;
     assert_eq!(lease, None, "the commit lifted the seal");
 
     type DiskRow = (
@@ -1667,8 +1666,8 @@ async fn copy_past_the_seal_ttl(
                         "SELECT COALESCE(op_kind IS NOT NULL AND op_deadline > read.at, false),
                                 COALESCE(EXTRACT(EPOCH FROM op_deadline)::float8, 0),
                                 EXTRACT(EPOCH FROM read.at)::float8
-                           FROM sandbox_lifecycle_leases, (SELECT clock_timestamp() AS at) AS read
-                          WHERE sandbox_id = $1"
+                           FROM sandboxes, (SELECT clock_timestamp() AS at) AS read
+                          WHERE id = $1"
                     ))
                     .bind(sandbox_id)
                     .fetch_one(&pool)

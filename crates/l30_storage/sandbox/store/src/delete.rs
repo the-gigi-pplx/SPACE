@@ -160,7 +160,7 @@ pub async fn restore_lifecycle_from_deleting(
                   AND d.settled_at IS NULL
            ) IS NULL
            AND ",
-        crate::lease_allows!("$1", "$3")
+        crate::fence_row!("sandboxes", "$3")
     ))
     .bind(sandbox_id)
     .bind(lifecycle.as_str())
@@ -238,7 +238,7 @@ where
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(tx.into_sqlx())
     .await?;
-    // The lease goes with the row (`ON DELETE CASCADE`): the delete closed it.
+    // The lease is the row's own columns, so the delete closed it.
     lifecycle_lease::note_closed(sandbox_id, true);
     Ok(())
 }

@@ -551,7 +551,7 @@ async fn drop_for_restore_lease_loss_aborts_and_joins_copy_before_retiring_stage
     .await
     .expect("copy must start before the deadline");
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1 WHERE sandbox_id = $1"
+        "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1 WHERE id = $1"
     ))
     .bind(fixture.sandbox_id)
     .execute(&db.pool)
@@ -629,8 +629,8 @@ async fn restore_memory_drop_trait_maps_outcomes_and_retryability() -> TestResul
     .execute(&db.pool)
     .await?;
     let disk_tok: i64 = sqlx::query_scalar(sql!(
-        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1 WHERE sandbox_id = $1
-         RETURNING epoch"
+        "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1 WHERE id = $1
+         RETURNING lifecycle_epoch"
     ))
     .bind(f1.sandbox_id)
     .fetch_one(&db.pool)

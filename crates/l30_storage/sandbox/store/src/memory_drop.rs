@@ -154,10 +154,10 @@ pub(super) const UNENCRYPTED: &str = "NOT COALESCE(s.volume_encryption, FALSE)";
 pub(super) const FULL_SUSPEND_PIN: &str = "s.current_local_artifact_kind = 'full'
             AND s.current_local_artifact_origin = 'suspend'";
 
-/// No operation open on `s`'s lease and no hold, other than a seal past its
+/// No operation open on `s` and no hold, other than a seal past its
 /// deadline on the database wall clock (`clock_timestamp()`, matching
 /// [`seal`], [`renew`], and [`sealed`]), which a retry replaces.
-pub(super) const LEASE_EXPIRED: &str = crate::seal_free!("s.id");
+pub(super) const LEASE_EXPIRED: &str = crate::seal_free!("s");
 
 /// The node checks: neither the placement's node nor the node of the newest
 /// execution that names one has a `node_k8s` mapping, and an execution names a
@@ -297,12 +297,11 @@ static SEAL_UPDATE_SQL: LazyLock<String> = LazyLock::new(|| {
 
 static COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
     sql!(crate::lifecycle_lease::seal_closing_statement(
-        &format!(
-            "UPDATE sandboxes s
-            SET current_local_artifact_id = $2,
+        "current_local_artifact_id = $2,
                 current_local_artifact_kind = 'disk',
-                current_local_artifact_origin = 'stop'
-          WHERE s.id = $1
+                current_local_artifact_origin = 'stop'",
+        &format!(
+            "s.id = $1
             AND s.lifecycle = 'suspended'
             AND {UNPLACED}
             AND s.current_local_artifact_id = $3
@@ -596,7 +595,7 @@ pub async fn sealed(executor: impl Executor<'_>, sandbox_id: SandboxId) -> Resul
               WHERE id = $1
                 AND lifecycle = 'suspended'
                 AND ",
-        crate::sealed_by_drop!("sandboxes.id"),
+        crate::sealed_by_drop!("sandboxes"),
         "
          )"
     ))

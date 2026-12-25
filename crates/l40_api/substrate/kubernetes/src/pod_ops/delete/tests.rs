@@ -569,7 +569,7 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         async move {
             if req.method == Method::DELETE {
                 sqlx::query(sql!(
-                    "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1 WHERE sandbox_id = $1"
+                    "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1 WHERE id = $1"
                 ))
                 .bind(sid_l)
                 .execute(&pool_svc)

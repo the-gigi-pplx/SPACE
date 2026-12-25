@@ -98,7 +98,7 @@ pub async fn activation_record(
     .await?)
 }
 
-/// Seconds left on the operation open on `sandbox_id`'s lifecycle lease by
+/// Seconds left on the operation open on `sandbox_id`'s row by
 /// the database clock: `0.0` once its deadline passed or when none is open
 /// (`GREATEST` skips the NULL). Fails with a [`DbError`] of kind `NotFound`
 /// (the driver's `RowNotFound`) when the row is gone.
@@ -111,8 +111,8 @@ pub async fn restore_lease_remaining_secs(
                                 EXTRACT(EPOCH FROM (op_deadline - NOW())),
                                 0.0
                             )::float8
-                       FROM sandbox_lifecycle_leases
-                      WHERE sandbox_id = $1"
+                       FROM sandboxes
+                      WHERE id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(executor.into_sqlx())

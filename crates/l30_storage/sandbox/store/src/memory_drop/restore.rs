@@ -68,7 +68,7 @@ use super::{
 
 const LIVE_RESTORE_LEASE: &str = concat!(
     "s.lifecycle = 'restoring' AND ",
-    crate::restore_live!("s.id", "$3")
+    crate::restore_live!("s", "$3")
 );
 
 /// Why a `restoring` row can't have its memory dropped under `restore_epoch`.
@@ -177,7 +177,7 @@ static COMMIT_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
             )
             AND {NODE_GONE}
             AND {safe_revert}",
-        live = crate::restore_live!("s.id", "$4"),
+        live = crate::restore_live!("s", "$4"),
     ))
 });
 
@@ -211,7 +211,7 @@ static PARK_UNPLACED_RESTORE_AS_SUSPENDED_SQL: LazyLock<String> = LazyLock::new(
                     )
                 )
             )",
-        owns = crate::epoch_owns!("s.id", "$2"),
+        owns = crate::epoch_owns!("s", "$2"),
     ))
 });
 
@@ -326,7 +326,7 @@ pub async fn refusal_for_restore(
 /// `restoring` by at least `ttl` from now while the disk copy runs, never
 /// shortening its deadline. Returns `false` when the row is no longer
 /// `restoring` under a live operation at `restore_epoch`. The row lock comes
-/// first (the subquery runs once, ahead of the lease scan), so a renewal that
+/// first (the subquery runs once, ahead of the scan), so a renewal that
 /// waited on it checks the deadline against the clock after the wait.
 pub async fn renew_for_restore(
     executor: impl Executor<'_>,
@@ -335,18 +335,19 @@ pub async fn renew_for_restore(
     ttl: Duration,
 ) -> Result<bool, DbError> {
     let renewed: Option<bool> = sqlx::query_scalar(crate::lease_sql!(
-        "UPDATE sandbox_lifecycle_leases l
-            SET op_deadline = GREATEST(l.op_deadline, clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond'))
-          WHERE l.sandbox_id = (
+        "UPDATE sandboxes
+            SET op_deadline = GREATEST(op_deadline, clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond'))
+          WHERE id = (
                     SELECT id
                       FROM sandboxes
                      WHERE id = $1
                        AND lifecycle = 'restoring'
                        FOR UPDATE
                 )
-            AND l.epoch = $2
-            AND l.op_kind IS NOT NULL
-            AND l.op_deadline > clock_timestamp()
+            AND lifecycle = 'restoring'
+            AND lifecycle_epoch = $2
+            AND op_kind IS NOT NULL
+            AND op_deadline > clock_timestamp()
          RETURNING TRUE"
     ))
     .bind(sandbox_id)

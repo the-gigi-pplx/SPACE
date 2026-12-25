@@ -402,10 +402,10 @@ async fn census_and_expired_scan_feed_the_classifier() -> TestResult {
     // the oldest expired lease.
     let foreign = insert_sandbox(pool, "started").await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = 1, op_kind = 'hibernate', op_owner = 'api', op_origin = 'started',
+        "UPDATE sandboxes
+            SET lifecycle_epoch = 1, op_kind = 'hibernate', op_owner = 'api', op_origin = 'started',
                 op_opened_at = now(), op_deadline = now() - interval '1 hour'
-          WHERE sandbox_id = $1"
+          WHERE id = $1"
     ))
     .bind(foreign)
     .execute(pool)
@@ -748,12 +748,12 @@ fn pick(rng: &mut XorShift, handed: &[Epoch]) -> Option<Epoch> {
 }
 
 async fn epoch_of(pool: &PgPool, id: SandboxId) -> TestResult<i64> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
-    ))
-    .bind(id)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        sqlx::query_scalar(sql!("SELECT lifecycle_epoch FROM sandboxes WHERE id = $1"))
+            .bind(id)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 #[tokio::test]
@@ -1081,7 +1081,7 @@ async fn generations_stay_monotonic_across_old_new_old_flips() -> TestResult {
         claim_execution(pool, ahead).await?;
     }
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET epoch = 4 WHERE sandbox_id = $1"
+        "UPDATE sandboxes SET lifecycle_epoch = 4 WHERE id = $1"
     ))
     .bind(ahead)
     .execute(pool)
@@ -1237,7 +1237,7 @@ async fn wait_until_blocked_by(pool: &PgPool, holder: i32) -> TestResult {
 
 /// A refusal matches no row, so it waits on no lock and writes nothing: an
 /// acquire against an open operation whose owner is mid-write (holding the
-/// lease row `FOR SHARE`) answers at once, and the row's version is
+/// sandbox row `FOR NO KEY UPDATE`) answers at once, and the row's version is
 /// unchanged.
 #[tokio::test]
 async fn a_refusal_waits_on_no_lock_and_writes_nothing() -> TestResult {
@@ -1250,12 +1250,10 @@ async fn a_refusal_waits_on_no_lock_and_writes_nothing() -> TestResult {
         .expect("opens");
     let version = |pool: PgPool| async move {
         TestResult::Ok(
-            sqlx::query_scalar::<_, String>(sql!(
-                "SELECT xmin::TEXT FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
-            ))
-            .bind(id)
-            .fetch_one(&pool)
-            .await?,
+            sqlx::query_scalar::<_, String>(sql!("SELECT xmin::TEXT FROM sandboxes WHERE id = $1"))
+                .bind(id)
+                .fetch_one(&pool)
+                .await?,
         )
     };
     let before = version(pool.clone()).await?;
@@ -1311,7 +1309,7 @@ async fn a_sandboxs_first_execution_is_generation_one_whatever_the_epoch() -> Te
 }
 
 #[test]
-fn an_idle_write_keeps_the_filter_whole_and_joins_the_with_list() {
+fn an_idle_write_keeps_the_filter_whole_and_bumps_in_its_own_set() {
     // Arrange.
     let statement = "/*here*/ WITH gone AS (UPDATE sandbox_k8s_executions SET active = FALSE \
                      WHERE sandbox_id = $1 RETURNING sandbox_id) \
@@ -1325,22 +1323,25 @@ fn an_idle_write_keeps_the_filter_whole_and_joins_the_with_list() {
 
     // Assert.
     assert!(
-        rewritten.starts_with("/*here*/ WITH gone AS ("),
+        rewritten.starts_with(
+            "/*here*/ WITH gone AS (UPDATE sandbox_k8s_executions SET active = FALSE "
+        ),
         "{rewritten}"
     );
     assert_eq!(rewritten.matches("WITH").count(), 1, "{rewritten}");
     assert!(
         rewritten.contains(
-            "WHERE ( s.id = (SELECT sandbox_id FROM gone WHERE TRUE) OR s.lifecycle = 'deleting' -- don't (care)\n\n)\n AND EXISTS"
+            "UPDATE sandboxes s SET lifecycle_epoch = GREATEST(s.lifecycle_epoch + 1, \
+             public.sandbox_lifecycle_generation_floor(s.id)), lifecycle = 'failed' WHERE"
         ),
         "{rewritten}"
     );
     assert!(
-        rewritten.contains("RETURNING s.id, s.id AS bg_lease_sandbox_id)"),
+        rewritten.contains(
+            "WHERE ( s.id = (SELECT sandbox_id FROM gone WHERE TRUE) OR s.lifecycle = 'deleting' -- don't (care)\n\n) \
+             AND s.op_kind IS NULL AND s.hold_reason IS NULL\n"
+        ),
         "{rewritten}"
     );
-    assert!(
-        rewritten.ends_with("SELECT * FROM bg_written"),
-        "{rewritten}"
-    );
+    assert!(rewritten.ends_with("RETURNING s.id"), "{rewritten}");
 }

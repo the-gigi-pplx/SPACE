@@ -73,8 +73,8 @@ async fn lease(
     time::OffsetDateTime,
 )> {
     Ok(sqlx::query_as(pplx_space_sql_locator::sql!(
-        "SELECT epoch, op_owner, op_deadline, NOW()
-           FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+        "SELECT lifecycle_epoch, op_owner, op_deadline, NOW()
+           FROM sandboxes WHERE id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(pool)

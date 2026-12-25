@@ -1474,36 +1474,36 @@ SELECT 'row:' || lifecycle
   FROM sandboxes
  WHERE id = '{sandbox_id}'::uuid;
 """
-# The lifecycle lease rows (`space_smoke/golden_lifecycle.py`).
+# The lifecycle aggregate columns of sandbox rows
+# (`space_smoke/golden_lifecycle.py`).
 LIFECYCLE_LEASE_SQL = """
-SELECT 'row:' || epoch || '|' || coalesce(op_kind, '') || '|' || coalesce(op_owner, '')
+SELECT 'row:' || lifecycle_epoch || '|' || coalesce(op_kind, '') || '|' || coalesce(op_owner, '')
        || '|' || coalesce(last_outcome, '') || '|' || coalesce(hold_reason, '')
        || '|' || coalesce(extract(epoch FROM op_deadline - now())::text, '')
-  FROM sandbox_lifecycle_leases
- WHERE sandbox_id = '{sandbox_id}'::uuid;
+  FROM sandboxes
+ WHERE id = '{sandbox_id}'::uuid;
 """
 LIFECYCLE_LEASE_CENSUS_SQL = """
 SELECT 'row:' || count(*) || '|' || count(*) FILTER (WHERE op_kind IS NOT NULL)
        || '|' || count(*) FILTER (WHERE op_deadline < now())
        || '|' || count(*) FILTER (WHERE hold_reason IS NOT NULL)
-  FROM sandbox_lifecycle_leases;
+  FROM sandboxes;
 """
-# An open operation on a scenario-owned sandbox's lease, as an actor that
-# died with it open leaves it: the next epoch on a lease with no open
-# operation. Every sandbox has its lease row from its insert; a lease with an
-# operation open or a hold matches nothing.
+# An open operation on a scenario-owned sandbox row, as an actor that died
+# with it open leaves it: the next epoch on a row with no open operation. A
+# row with an operation open or a hold matches nothing.
 HOLD_LIFECYCLE_LEASE_SQL = """
-UPDATE sandbox_lifecycle_leases AS l
-   SET epoch = l.epoch + 1,
+UPDATE sandboxes AS l
+   SET lifecycle_epoch = l.lifecycle_epoch + 1,
        op_kind = '{op_kind}',
        op_owner = '{owner}',
        op_origin = '{origin}',
        op_opened_at = now(),
        op_deadline = now() + interval '{seconds} seconds',
        op_key = NULL
- WHERE l.sandbox_id = '{sandbox_id}'::uuid
+ WHERE l.id = '{sandbox_id}'::uuid
    AND l.op_kind IS NULL AND l.hold_reason IS NULL
-RETURNING 'row:' || l.epoch;
+RETURNING 'row:' || l.lifecycle_epoch;
 """
 SANDBOX_ACTIVATING_CLIENT_SQL = """
 SELECT 'row:' || coalesce(activating_client_id, '')

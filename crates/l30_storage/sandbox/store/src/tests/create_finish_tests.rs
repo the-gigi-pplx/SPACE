@@ -172,21 +172,19 @@ async fn set_restore_lease(pool: &sqlx::PgPool, id: Uuid, node: Option<NodeId>) 
     .execute(pool)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = GREATEST(epoch, $2), op_kind = 'restore', op_owner = 'create-test',
+        "UPDATE sandboxes
+            SET lifecycle_epoch = GREATEST(lifecycle_epoch, $2), op_kind = 'restore', op_owner = 'create-test',
                 op_origin = 'restoring', op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes'
-          WHERE sandbox_id = $1 AND op_kind IS NULL"
+          WHERE id = $1 AND op_kind IS NULL"
     ))
     .bind(id)
     .bind(create::CREATE_RESTORE_EPOCH)
     .execute(pool)
     .await?;
-    let epoch = sqlx::query_scalar(sql!(
-        "SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
-    ))
-    .bind(id)
-    .fetch_one(pool)
-    .await?;
+    let epoch = sqlx::query_scalar(sql!("SELECT lifecycle_epoch FROM sandboxes WHERE id = $1"))
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
     Ok(epoch)
 }
 
@@ -516,14 +514,14 @@ async fn a_restoring_finalize_that_waits_on_a_takeover_refuses() -> TestResult {
 
     let mut takeover = pool.begin().await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1, op_owner = 'reconciler'
-          WHERE sandbox_id = $1"
+        "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1, op_owner = 'reconciler'
+          WHERE id = $1"
     ))
     .bind(id)
     .execute(&mut *takeover)
     .await?;
     let commit = async {
-        // Long enough for the finalize to queue on the lease row.
+        // Long enough for the finalize to queue on the sandbox row.
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         takeover.commit().await
     };

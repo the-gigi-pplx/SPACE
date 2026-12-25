@@ -3152,8 +3152,8 @@ mod kubernetes_tests {
             assert_eq!(after.lifecycle, initial_lifecycle, "{label}");
             let lease_released = sqlx::query_scalar::<_, bool>(sql!(
                 "SELECT op_kind IS NULL OR op_deadline <= NOW()
-                   FROM sandbox_lifecycle_leases
-                  WHERE sandbox_id = $1"
+                   FROM sandboxes
+                  WHERE id = $1"
             ))
             .bind(sandbox_id)
             .fetch_one(&pool)

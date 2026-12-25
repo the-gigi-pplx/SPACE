@@ -312,12 +312,12 @@ const DISQUALIFIERS: &[(&str, MemoryDropRefusal, &str)] = &[
     (
         "sealed",
         MemoryDropRefusal::Sealed,
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = 'suspend',
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = 'suspend',
                 op_owner = 'memory-drop:' || gen_random_uuid()::TEXT,
                 op_origin = 'suspended', op_opened_at = NOW(),
                 op_deadline = NOW() + INTERVAL '1 minute'
-          WHERE sandbox_id = $1 AND $2::UUID IS NOT NULL",
+          WHERE id = $1 AND $2::UUID IS NOT NULL",
     ),
     // Retention keeps the newest full snapshot, which wouldn't be the pinned
     // one, so the drop can't promise to retain it.
@@ -486,8 +486,8 @@ async fn lease_row(
     Option<OffsetDateTime>,
 )> {
     Ok(sqlx::query_as(sql!(
-        "SELECT s.lifecycle, s.lifecycle_changed_at, l.op_owner, l.op_deadline
-           FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
+        "SELECT s.lifecycle, s.lifecycle_changed_at, s.op_owner, s.op_deadline
+           FROM sandboxes s
           WHERE s.id = $1"
     ))
     .bind(sandbox_id)
@@ -497,7 +497,7 @@ async fn lease_row(
 
 const TTL: Duration = Duration::from_secs(60);
 
-/// A seal that queues on the lease row behind an acquire that opens an
+/// A seal that queues on the sandbox row behind an acquire that opens an
 /// operation refuses once the acquire commits: the lease test runs on the
 /// row its `UPDATE` writes, which PostgreSQL rechecks after the wait,
 /// instead of a subquery still reading the snapshot from before it.
@@ -523,7 +523,7 @@ async fn a_seal_that_waits_on_an_acquire_refuses_the_operation_it_opened() -> Te
     );
 
     let commit = async {
-        // Long enough for the seal to queue on the lease row.
+        // Long enough for the seal to queue on the sandbox row.
         tokio::time::sleep(Duration::from_millis(300)).await;
         acquire_tx.commit().await
     };
@@ -574,7 +574,7 @@ async fn a_seal_expires_ttl_after_its_write_not_its_transaction_start() -> TestR
 
     let sealed_at: f64 = sqlx::query_scalar(sql!(
         "SELECT EXTRACT(EPOCH FROM op_deadline)::float8
-           FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+           FROM sandboxes WHERE id = $1"
     ))
     .bind(fixture.sandbox_id)
     .fetch_one(&mut *tx)
@@ -648,7 +648,7 @@ async fn a_renewal_that_waits_on_the_row_lock_expires_ttl_after_the_wait() -> Te
 
     let renewed_at: f64 = sqlx::query_scalar(sql!(
         "SELECT EXTRACT(EPOCH FROM op_deadline)::float8
-           FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+           FROM sandboxes WHERE id = $1"
     ))
     .bind(fixture.sandbox_id)
     .fetch_one(&db.pool)
@@ -908,11 +908,11 @@ async fn commit_loses_to_a_wake_that_reverted() -> TestResult {
     // restore put it back: same lifecycle and pin, and the restore's
     // operation, not the seal, opened and closed on the lease.
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
                 last_outcome = 'failed', last_outcome_at = NOW()
-          WHERE sandbox_id = $1"
+          WHERE id = $1"
     ))
     .bind(fixture.sandbox_id)
     .execute(&db.pool)
@@ -1033,11 +1033,11 @@ async fn no_restore_claim_takes_a_sealed_row_until_the_seal_expires() -> TestRes
     // Once the seal lapses and the reconciler closes it, a user claim takes
     // the row, and the drop's commit loses.
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
                 last_outcome = 'failed', last_outcome_at = NOW()
-          WHERE sandbox_id = $1"
+          WHERE id = $1"
     ))
     .bind(fixture.sandbox_id)
     .execute(&db.pool)

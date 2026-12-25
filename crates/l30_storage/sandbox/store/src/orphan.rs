@@ -212,7 +212,8 @@ where
                     placement_changed_at = NULL,
                     current_local_artifact_id = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_kind END,\n\
-                    current_local_artifact_origin = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_origin END
+                    current_local_artifact_origin = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_origin END,
+                    {bump}
                FROM pre
               WHERE s.id = pre.id
                 AND {idle}
@@ -246,12 +247,11 @@ where
               WHERE spe.sandbox_id = updated_sandbox.id\n\
                 AND spe.desired_state = 'open'\n\
               RETURNING spe.sandbox_id\n\
-         ),
-         {bump}
+         )
          SELECT from_lifecycle, active_node_id, clear_marker
            FROM updated_sandbox",
         idle = crate::idle_fence!("s"),
-        bump = crate::idle_bump!("updated_sandbox", "id"),
+        bump = crate::idle_bump!("s"),
     );
     fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
 }
@@ -318,7 +318,8 @@ where
                     active_node_id = NULL,
                     command_ready_pending = FALSE,
                     target_node_id = NULL,
-                    placement_changed_at = NULL
+                    placement_changed_at = NULL,
+                    {bump}
                FROM pre
               WHERE s.id = pre.id
                 AND {idle}
@@ -352,12 +353,11 @@ where
               WHERE spe.sandbox_id = updated_sandbox.id\n\
                 AND spe.desired_state = 'open'\n\
               RETURNING spe.sandbox_id\n\
-         ),
-         {bump}
+         )
          SELECT from_lifecycle, active_node_id, clear_marker
            FROM updated_sandbox",
         idle = crate::idle_fence!("s"),
-        bump = crate::idle_bump!("updated_sandbox", "id"),
+        bump = crate::idle_bump!("s"),
     );
     fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
 }
@@ -479,7 +479,8 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
                     active_node_id = NULL,
                     command_ready_pending = FALSE,
                     target_node_id = NULL,
-                    placement_changed_at = NULL
+                    placement_changed_at = NULL,
+                    {bump}
                FROM pre
               WHERE s.id = pre.id
                 AND {idle}
@@ -513,12 +514,11 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
               WHERE spe.sandbox_id = updated_sandbox.id\n\
                 AND spe.desired_state = 'open'\n\
               RETURNING spe.sandbox_id\n\
-         ),
-         {bump}
+         )
          SELECT from_lifecycle, active_node_id, clear_marker
            FROM updated_sandbox",
         idle = crate::idle_fence!("s"),
-        bump = crate::idle_bump!("updated_sandbox", "id"),
+        bump = crate::idle_bump!("s"),
     )
 }
 

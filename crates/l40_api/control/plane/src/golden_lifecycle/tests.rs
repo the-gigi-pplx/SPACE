@@ -159,9 +159,9 @@ async fn lease_row(
     pool: &PgPool,
     id: SandboxId,
 ) -> TestResult<(i64, Option<String>, Option<String>)> {
-    Ok(sqlx::query_as(
-        sql!("SELECT epoch, last_outcome, hold_reason FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"),
-    )
+    Ok(sqlx::query_as(sql!(
+        "SELECT lifecycle_epoch, last_outcome, hold_reason FROM sandboxes WHERE id = $1"
+    ))
     .bind(id)
     .fetch_one(pool)
     .await?)
@@ -263,7 +263,7 @@ async fn a_pause_or_a_resume_result_is_refused_while_an_operation_is_open_or_hel
     ));
     let held = insert_sandbox(pool, "started").await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET hold_reason = 'operator' WHERE sandbox_id = $1"
+        "UPDATE sandboxes SET hold_reason = 'operator' WHERE id = $1"
     ))
     .bind(held)
     .execute(pool)
@@ -657,13 +657,13 @@ async fn a_claim_open_skips_a_row_the_claim_would_not_take() -> TestResult {
     Ok(())
 }
 
-/// An open that isn't under the caller's row lock takes the sandbox row
-/// before the lease row, the order of the opens that run under one (a
-/// delete's intent), so a claim and a delete can't deadlock: while the open
-/// waits for the sandbox row it holds nothing on the lease row.
+/// An open that isn't under the caller's row lock waits for the sandbox row
+/// in its own update and lands after the holder lets go. The lease is the
+/// sandbox row, so the open takes one row lock and issues no lock statement
+/// of its own: there's no second row it could hold while it waits.
 #[tokio::test]
-async fn an_open_locks_the_sandbox_row_before_the_lease_row() -> TestResult {
-    // The holder, the operation and the probes each hold a connection.
+async fn an_open_waits_for_the_sandbox_row_in_its_own_update() -> TestResult {
+    // The holder, the operation and the probe each hold a connection.
     let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
     else {
         return Ok(());
@@ -694,7 +694,7 @@ async fn an_open_locks_the_sandbox_row_before_the_lease_row() -> TestResult {
                          SELECT 1 FROM pg_stat_activity
                           WHERE datname = current_database()
                             AND wait_event_type = 'Lock'
-                            AND query LIKE '%FROM sandboxes%FOR UPDATE%'
+                            AND query LIKE '%opened AS (%UPDATE sandboxes s%'
                      )"
                 ))
                 .fetch_one(pool)
@@ -707,21 +707,12 @@ async fn an_open_locks_the_sandbox_row_before_the_lease_row() -> TestResult {
         })
         .await
         .map_err(|_| "the open never waited for the sandbox row")??;
-        let mut probe = pool.begin().await?;
-        let lease_free = sqlx::query(sql!(
-            "SELECT 1 FROM sandbox_lifecycle_leases WHERE sandbox_id = $1 FOR UPDATE NOWAIT"
-        ))
-        .bind(id)
-        .execute(&mut *probe)
-        .await
-        .is_ok();
-        probe.rollback().await?;
         holder.rollback().await?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(lease_free)
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
-    let (result, lease_free) = tokio::join!(operation, check);
+    let (result, waited) = tokio::join!(operation, check);
     result?;
-    assert!(lease_free?, "the waiting open held the lease row");
+    waited?;
     assert_eq!(
         lease_row(pool, id).await?.0,
         1,
@@ -1285,9 +1276,9 @@ async fn an_operation_taken_over_before_it_completes_is_a_conflict() -> TestResu
         .guard(&db, id, Some(OperationKind::Stop), async move {
             opens(&db_op, id).await?;
             sqlx::query(sql!(
-                "UPDATE sandbox_lifecycle_leases
-                    SET epoch = epoch + 1, op_owner = 'reconciler'
-                  WHERE sandbox_id = $1"
+                "UPDATE sandboxes
+                    SET lifecycle_epoch = lifecycle_epoch + 1, op_owner = 'reconciler'
+                  WHERE id = $1"
             ))
             .bind(id)
             .execute(&pool)
@@ -1370,11 +1361,11 @@ async fn a_joiner_doesnt_run_past_a_newer_operation() -> TestResult {
     .execute(&mut *tx)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = 'stop', op_owner = 'other',
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = 'stop', op_owner = 'other',
                 op_origin = 'started', op_opened_at = now(),
                 op_deadline = now() + interval '60 seconds'
-          WHERE sandbox_id = $1"
+          WHERE id = $1"
     ))
     .bind(id)
     .execute(&mut *tx)

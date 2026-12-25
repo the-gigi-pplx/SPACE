@@ -83,7 +83,7 @@ fn failed_repair_row_state_guards(managed_by_param: &str, min_age_param: &str) -
                      OR o.pid IS NOT NULL
                      OR s.active_node_id IS NOT NULL)
          )",
-        no_live_op = crate::no_live_op!("s.id"),
+        no_live_op = crate::no_live_op!("s"),
     )
 }
 
@@ -140,7 +140,7 @@ pub async fn failed_restorable_candidates(
               LIMIT $3",
             clear = eligibility.clear_marker,
             eligible = eligibility.eligible,
-            no_live_op = crate::no_live_op!("s.id"),
+            no_live_op = crate::no_live_op!("s"),
         ))
     });
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))

@@ -937,9 +937,9 @@ async fn restore_attempt_renewal_extends_the_owned_lease() -> TestResult {
     )
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
+        "UPDATE sandboxes
             SET op_deadline = NOW() + INTERVAL '1 second'
-          WHERE sandbox_id = $1
+          WHERE id = $1
             AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id.as_uuid())
@@ -1394,11 +1394,11 @@ async fn claim_restore_under_operation(
 /// does. An error when the lease had already moved past `epoch`.
 async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId, epoch: i64) -> TestResult {
     let moved = sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL, op_key = NULL,
                 op_key_epoch = NULL, op_join = NULL
-          WHERE sandbox_id = $1 AND epoch = $2"
+          WHERE id = $1 AND lifecycle_epoch = $2"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(epoch)
@@ -3606,11 +3606,11 @@ async fn a_superseded_epochs_route_receipt_doesnt_land() -> TestResult {
     place_released_restore(&fixture.pool, sandbox_id, node_id).await?;
     // A start open at epoch 5, as a takeover past epoch 4 leaves it.
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = 5, op_kind = 'start', op_owner = 'reconciler',
+        "UPDATE sandboxes
+            SET lifecycle_epoch = 5, op_kind = 'start', op_owner = 'reconciler',
                 op_origin = 'suspended', op_opened_at = now(),
                 op_deadline = now() + interval '60 seconds'
-          WHERE sandbox_id = $1"
+          WHERE id = $1"
     ))
     .bind(sandbox_id)
     .execute(&fixture.pool)
@@ -3805,12 +3805,12 @@ async fn an_unfenced_route_reservation_waits_for_a_free_lease() -> TestResult {
         .await?;
     for owned in [
         sql!(
-            "UPDATE sandbox_lifecycle_leases
+            "UPDATE sandboxes
                 SET op_kind = 'stop', op_owner = 'api', op_origin = 'started',
                     op_opened_at = now(), op_deadline = now() + interval '60 seconds'
-              WHERE sandbox_id = $1"
+              WHERE id = $1"
         ),
-        sql!("UPDATE sandbox_lifecycle_leases SET hold_reason = 'operator' WHERE sandbox_id = $1"),
+        sql!("UPDATE sandboxes SET hold_reason = 'operator' WHERE id = $1"),
     ] {
         sqlx::query(owned)
             .bind(sandbox_id)
@@ -3826,10 +3826,10 @@ async fn an_unfenced_route_reservation_waits_for_a_free_lease() -> TestResult {
             "{owned}: {refused:?}"
         );
         sqlx::query(sql!(
-            "UPDATE sandbox_lifecycle_leases
+            "UPDATE sandboxes
                 SET op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL,
                     op_deadline = NULL, hold_reason = NULL
-              WHERE sandbox_id = $1"
+              WHERE id = $1"
         ))
         .bind(sandbox_id)
         .execute(&fixture.pool)
@@ -5564,11 +5564,11 @@ async fn a_superseded_restore_cant_renew_its_lease() -> TestResult {
     insert_sandbox(&fixture.pool, sandbox_id, None).await?;
     let token = claim_restore_under_operation(&fixture.pool, sandbox_id, 60 * 60).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'reconciler',
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = 'restore', op_owner = 'reconciler',
                 op_origin = 'suspended', op_opened_at = now(),
                 op_deadline = now() + interval '60 seconds'
-          WHERE sandbox_id = $1"
+          WHERE id = $1"
     ))
     .bind(sandbox_id)
     .execute(&fixture.pool)

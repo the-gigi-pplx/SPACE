@@ -307,13 +307,13 @@ pub async fn claim_evacuation_restore_checked(
                  ),
                  updated AS (
                      UPDATE sandboxes s
-                        SET lifecycle = 'restoring'
+                        SET lifecycle = 'restoring', ",
+        crate::idle_bump!("s"),
+        "
                        FROM candidate c
                      WHERE s.id = c.id
                       RETURNING s.id, c.lifecycle
-                 ), ",
-        crate::idle_bump!("updated", "id"),
-        "
+                 )
                  SELECT u.lifecycle, NULL::bigint AS restore_epoch FROM updated u"
     ))
     .bind(sandbox_id)
@@ -437,7 +437,7 @@ pub async fn claim_user_restore_checked_with_policy(
                              AND d.settled_at IS NULL
                         ) IS NULL
                         AND ",
-        crate::lease_allows!("$1", "$3"),
+        crate::fence_row!("sandboxes", "$3"),
         "
                       FOR UPDATE
                  ),
@@ -447,10 +447,9 @@ pub async fn claim_user_restore_checked_with_policy(
                             evacuation_restore_target = NULL
                        FROM candidate c
                       WHERE s.id = c.id
-                      RETURNING c.lifecycle
+                      RETURNING c.lifecycle, s.lifecycle_epoch
                  )
-                 SELECT lifecycle,
-                        (SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1) AS restore_epoch
+                 SELECT lifecycle, lifecycle_epoch AS restore_epoch
                    FROM updated"
     ))
     .bind(sandbox_id)
@@ -504,8 +503,7 @@ async fn claim_markerless_restoring_lease_sqlx(
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreClaimRow>, DbError> {
     Ok(sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
-        "SELECT lifecycle,
-                (SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1) AS restore_epoch
+        "SELECT lifecycle, lifecycle_epoch AS restore_epoch
            FROM sandboxes
           WHERE id = $1
             AND LOWER(TRIM(lifecycle)) = 'restoring'
@@ -525,7 +523,7 @@ async fn claim_markerless_restoring_lease_sqlx(
                  AND d.settled_at IS NULL
             ) IS NULL
             AND ",
-        crate::lease_allows!("$1", "$3"),
+        crate::fence_row!("sandboxes", "$3"),
         "
           FOR UPDATE"
     ))
@@ -589,8 +587,8 @@ pub async fn complete_owned_user_restore(
                 AND {owns}
                 AND {routable}
                 AND {allows}",
-        owns = crate::epoch_owns!("$1", "$2"),
-        allows = crate::lease_allows!("$1", "$4"),
+        owns = crate::epoch_owns!("sandboxes", "$2"),
+        allows = crate::fence_row!("sandboxes", "$4"),
     );
     let completed = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
@@ -751,7 +749,7 @@ where
                 AND d.settled_at IS NULL
          ) IS NULL
          AND ($2::bigint IS NULL OR ",
-        crate::epoch_owns!("$1", "$2"),
+        crate::epoch_owns_id!("$1", "$2"),
         ")"
     ))
     .bind(sandbox_id)
@@ -761,13 +759,12 @@ where
     Ok(owned)
 }
 
-/// Lock the sandbox row `FOR UPDATE`, and its lease `FOR SHARE`, until the
-/// caller's transaction ends, and read the lease's epoch: `None` when no row
-/// exists.
+/// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends,
+/// and read its lifecycle epoch: `None` when no row exists.
 ///
 /// The caller compares the epoch under the lock, so a cleanup by a superseded
 /// owner serializes against the operation that took over, whose acquire
-/// updates the lease row. The caller must pass its open transaction.
+/// updates the row. The caller must pass its open transaction.
 pub async fn lock_restore_epoch<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -776,12 +773,10 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_scalar::<_, i64>(sql!(
-        "SELECT l.epoch
-           FROM sandboxes s
-           JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
-          WHERE s.id = $1
-            FOR UPDATE OF s
-            FOR SHARE OF l"
+        "SELECT lifecycle_epoch
+           FROM sandboxes
+          WHERE id = $1
+            FOR UPDATE"
     ))
     .bind(sandbox_id)
     .fetch_optional(tx.into_sqlx())
@@ -932,10 +927,10 @@ pub async fn restore_ownership_snapshot(
                     s.evacuation_restore_target,
                     COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk', FALSE),
                     COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND ",
-        crate::sealed_by_drop!("s.id"),
+        crate::sealed_by_drop!("s"),
         ", FALSE),
                     ",
-        crate::foreign_op_remaining!("s.id", "'restore'", "$3"),
+        crate::foreign_op_remaining!("s", "'restore'", "$3"),
         ",
                     GREATEST(
                         CASE
@@ -1026,9 +1021,9 @@ pub async fn observe_user_restores(
                     s.evacuation_restore_target,
                     COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk', FALSE),
                     GREATEST(",
-        crate::foreign_op_remaining!("s.id", "'restore'", "NULL"),
+        crate::foreign_op_remaining!("s", "'restore'", "NULL"),
         ", CASE WHEN LOWER(TRIM(s.lifecycle)) = 'suspended' THEN ",
-        crate::foreign_op_remaining!("s.id", "'suspend'", "NULL"),
+        crate::foreign_op_remaining!("s", "'suspend'", "NULL"),
         " ELSE 0.0 END),
                     GREATEST(
                         CASE

@@ -221,8 +221,10 @@ async fn joined_restore_does_not_resurrect_concurrent_delete() -> Result<(), Box
         .await?
         .ok_or("sandbox row must exist")?;
 
-    // Act: start the stale follower and wait until its post-restore UPDATE
-    // is blocked behind the teardown transaction.
+    // Act: start the stale follower and wait until it finishes, or until one
+    // of its writes is blocked behind the teardown transaction. Its lease
+    // acquire is a write to the sandbox row, so it can wait on the teardown's
+    // row lock before it ever reaches a completion write.
     let follower_pool = pool.clone();
     let follower_sandbox = Arc::clone(&stale_sandbox);
     let follower = tokio::spawn(async move {
@@ -257,6 +259,20 @@ async fn joined_restore_does_not_resurrect_concurrent_delete() -> Result<(), Box
             if completion_waiting_on_lock {
                 return Ok::<_, sqlx::Error>(true);
             }
+            let acquire_waiting_on_lock = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (
+                         SELECT 1
+                         FROM pg_stat_activity
+                         WHERE datname = current_database()
+                           AND wait_event_type = 'Lock'
+                           AND query LIKE '%pplx_space_sandbox_store::lifecycle_lease:%opened AS (%'
+                     )",
+            )
+            .fetch_one(&pool)
+            .await?;
+            if acquire_waiting_on_lock {
+                return Ok::<_, sqlx::Error>(false);
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
@@ -264,7 +280,12 @@ async fn joined_restore_does_not_resurrect_concurrent_delete() -> Result<(), Box
 
     tear_down_for_delete(&mut teardown, sandbox_id, false).await?;
     teardown.commit().await?;
-    follower.await??;
+    // A follower that waited on the row lock sees the committed teardown and
+    // refuses the restore; one that finished first joined the owner's.
+    if let Err(refused) = follower.await? {
+        assert_eq!(refused.status(), StatusCode::CONFLICT, "{refused:?}");
+        assert!(refused.to_string().contains("deleting"), "{refused:?}");
+    }
 
     // Assert: the joined follower is not an owner and must not overwrite
     // the later teardown state or create another pod.
@@ -375,8 +396,8 @@ async fn owned_restore_does_not_resurrect_concurrent_delete() -> Result<(), BoxE
         refused.rollback().await?;
         // Expire the Restore's operation and take it over.
         let open: i64 = sqlx::query_scalar(pplx_space_sql_locator::sql!(
-            "UPDATE sandbox_lifecycle_leases SET op_deadline = now() - INTERVAL '1 second'
-              WHERE sandbox_id = $1 AND op_kind IS NOT NULL RETURNING epoch"
+            "UPDATE sandboxes SET op_deadline = now() - INTERVAL '1 second'
+              WHERE id = $1 AND op_kind IS NOT NULL RETURNING lifecycle_epoch"
         ))
         .bind(sandbox_id)
         .fetch_one(&teardown_pool)

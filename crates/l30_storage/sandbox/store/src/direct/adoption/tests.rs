@@ -70,11 +70,11 @@ async fn lease(pool: &PgPool, sandbox_id: SandboxId, expires_in_secs: i64) -> Te
     .execute(pool)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'test',
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = 'restore', op_owner = 'test',
                 op_origin = 'suspended', op_opened_at = NOW(),
                 op_deadline = NOW() + make_interval(secs => $2)
-          WHERE sandbox_id = $1"
+          WHERE id = $1"
     ))
     .bind(sandbox_id)
     .bind(expires_in_secs as f64)

@@ -111,13 +111,8 @@ pub fn restoring_row_accepts_operator_pin(sandbox_alias: &str) -> String {
     let pinnable_pre_claim = restore_pinnable_pre_claim_capture_exists(sandbox_alias);
     format!(
         "({sandbox_alias}.lifecycle = 'restoring'\n\
-          AND NOT EXISTS (\n\
-              SELECT 1\n\
-                FROM sandbox_lifecycle_leases pin_lease\n\
-               WHERE pin_lease.sandbox_id = {sandbox_alias}.id\n\
-                 AND pin_lease.op_kind IS NOT NULL\n\
-                 AND pin_lease.op_deadline > NOW()\n\
-          )\n\
+          AND NOT ({sandbox_alias}.op_kind IS NOT NULL\n\
+                   AND {sandbox_alias}.op_deadline > NOW())\n\
           AND NOT EXISTS (\n\
               SELECT 1\n\
                 FROM sandbox_k8s_executions pin_exec\n\

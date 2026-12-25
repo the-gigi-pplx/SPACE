@@ -60,12 +60,12 @@ async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
                 s.disk_io_max_operations_per_sec, s.disk_io_max_bandwidth_mib_per_sec, s.env,
                 s.metadata, s.auto_lifecycle_json, s.network_policy_override_json,
                 s.network_policy_generation, s.volume_encryption,
-                l.op_owner AS restore_owner,
-                EXTRACT(EPOCH FROM (l.op_deadline - NOW()))::float8
+                s.op_owner AS restore_owner,
+                EXTRACT(EPOCH FROM (s.op_deadline - NOW()))::float8
                     AS lease_remaining_secs,
                 s.preserve_local_artifact_on_restore_failure, s.egress_profiles,
                 s.activating_client_id
-           FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
+           FROM sandboxes s
           WHERE s.id = $1"
     ))
     .bind(id)

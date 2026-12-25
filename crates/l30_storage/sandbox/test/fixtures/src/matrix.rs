@@ -166,20 +166,20 @@ pub async fn kubernetes_row_for_finalize(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "WITH opened AS (
-                 INSERT INTO sandbox_lifecycle_leases
-                     (sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline)
-                 SELECT $1, $6, 'restore', 'fixture', 'restoring', NOW(),
-                        NOW() + INTERVAL '5 minutes'
-                  WHERE $6::bigint IS NOT NULL
-             )
-             INSERT INTO sandboxes (
+            "INSERT INTO sandboxes (
                  id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
-                 network_policy_generation
+                 network_policy_generation,
+                 lifecycle_epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline
              )
              VALUES (
                  $1, $2, $3, 'k8s', $4,
-                 CASE WHEN $5::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END, $5, 1
+                 CASE WHEN $5::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END, $5, 1,
+                 COALESCE($6::bigint, 0),
+                 CASE WHEN $6::bigint IS NULL THEN NULL ELSE 'restore' END,
+                 CASE WHEN $6::bigint IS NULL THEN NULL ELSE 'fixture' END,
+                 CASE WHEN $6::bigint IS NULL THEN NULL ELSE 'restoring' END,
+                 CASE WHEN $6::bigint IS NULL THEN NULL ELSE NOW() END,
+                 CASE WHEN $6::bigint IS NULL THEN NULL ELSE NOW() + INTERVAL '5 minutes' END
              )"
         ))
         .bind(sandbox_id)

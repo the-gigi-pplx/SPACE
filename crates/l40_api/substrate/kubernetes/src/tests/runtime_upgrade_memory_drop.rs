@@ -327,7 +327,7 @@ async fn pin_state(
     pool: &PgPool,
     id: SandboxId,
 ) -> Result<(String, Option<Uuid>, Option<String>, Option<String>), sqlx::Error> {
-    sqlx::query_as(sql!("SELECT s.lifecycle, s.current_local_artifact_id, s.current_local_artifact_kind, l.op_kind FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id WHERE s.id = $1"))
+    sqlx::query_as(sql!("SELECT s.lifecycle, s.current_local_artifact_id, s.current_local_artifact_kind, s.op_kind FROM sandboxes s WHERE s.id = $1"))
         .bind(id).fetch_one(pool).await
 }
 
@@ -547,7 +547,7 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
             // The substrate's re-drive opens no lifecycle operation of its
             // own, whether or not an execution still holds the row.
             let open: bool = sqlx::query_scalar(sql!(
-                "SELECT op_kind IS NOT NULL FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+                "SELECT op_kind IS NOT NULL FROM sandboxes WHERE id = $1"
             ))
             .bind(id)
             .fetch_one(&db.pool)

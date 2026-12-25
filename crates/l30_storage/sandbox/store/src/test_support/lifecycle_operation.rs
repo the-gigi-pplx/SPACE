@@ -158,7 +158,7 @@ pub async fn roll_back_create_restore(
 
 /// [`open_restore`] inside the caller's open transaction (`conn`), so a
 /// test can hold the opening uncommitted while a concurrent writer waits on
-/// the lease row: one statement that opens a restore operation for
+/// the sandbox row: one statement that opens a restore operation for
 /// `deadline` when none is open and no hold is set. `None`: it didn't open.
 pub async fn open_restore_in(
     conn: &mut sqlx::PgConnection,
@@ -166,16 +166,16 @@ pub async fn open_restore_in(
     deadline: Duration,
 ) -> Result<Option<Epoch>, LeaseError> {
     let epoch: Option<i64> = sqlx::query_scalar(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_lifecycle_leases l
-            SET epoch = GREATEST(l.epoch + 1, public.sandbox_lifecycle_generation_floor(l.sandbox_id)),
+        "UPDATE sandboxes s
+            SET lifecycle_epoch = GREATEST(s.lifecycle_epoch + 1, public.sandbox_lifecycle_generation_floor(s.id)),
                 op_kind = 'restore', op_owner = 'test-restore-owner',
-                op_origin = (SELECT s.lifecycle FROM sandboxes s WHERE s.id = l.sandbox_id),
+                op_origin = s.lifecycle,
                 op_opened_at = now(),
                 op_deadline = now() + make_interval(secs => $2::BIGINT)
-          WHERE l.sandbox_id = $1
-            AND l.op_kind IS NULL
-            AND l.hold_reason IS NULL
-          RETURNING l.epoch"
+          WHERE s.id = $1
+            AND s.op_kind IS NULL
+            AND s.hold_reason IS NULL
+          RETURNING s.lifecycle_epoch"
     ))
     .bind(sandbox_id)
     .bind(i64::try_from(deadline.as_secs()).unwrap_or(i64::MAX))
@@ -193,13 +193,13 @@ pub async fn reconciler_rolled_back(
     sandbox_id: SandboxId,
 ) -> Result<bool, LeaseError> {
     let closed = sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_lifecycle_leases l
-            SET epoch = GREATEST(l.epoch + 1, public.sandbox_lifecycle_generation_floor(l.sandbox_id)),
+        "UPDATE sandboxes s
+            SET lifecycle_epoch = GREATEST(s.lifecycle_epoch + 1, public.sandbox_lifecycle_generation_floor(s.id)),
                 op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
                 last_outcome = 'rolled_back', last_outcome_at = now()
-          WHERE l.sandbox_id = $1
-            AND l.op_kind IS NOT NULL"
+          WHERE s.id = $1
+            AND s.op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(executor.into_sqlx())

@@ -285,7 +285,7 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     static PREVIEW: LazyLock<String> = LazyLock::new(|| {
-        let no_live_op = crate::no_live_op!("s.id");
+        let no_live_op = crate::no_live_op!("s");
         let restore_owner = restore_owner("$3");
         let activation_owner = activation_owner();
         let active = active_node_reference("s", "$1");

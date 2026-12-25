@@ -219,15 +219,13 @@ pub async fn evacuation_restore_kept_seal_lease(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_lifecycle_leases l
-            SET epoch = l.epoch + 1, op_kind = 'suspend',
+            "UPDATE sandboxes l
+            SET lifecycle_epoch = l.lifecycle_epoch + 1, op_kind = 'suspend',
                 op_owner = 'memory-drop:' || $2::TEXT, op_origin = 'suspended',
                 op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes'
-           FROM sandboxes s
-          WHERE l.sandbox_id = $1
-            AND s.id = l.sandbox_id
-            AND s.lifecycle = 'restoring'
-            AND s.evacuation_restore_target IS NOT NULL"
+          WHERE l.id = $1
+            AND l.lifecycle = 'restoring'
+            AND l.evacuation_restore_target IS NOT NULL"
         ))
         .bind(sandbox_id)
         .bind(token)

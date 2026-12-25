@@ -91,7 +91,7 @@ pub async fn claim(
                     AND e.pod_uid = $3
                     AND e.state = 'running'
                     AND ",
-        crate::lease_allows!("$1", "$5")
+        crate::fence_row!("s", "$5")
     ))
     .bind(sandbox_id.as_uuid())
     .bind(generation.get())
@@ -151,7 +151,7 @@ async fn claim_any(
                     AND e.pod_uid = $3
                     AND e.state = 'running'
                     AND ",
-        crate::lease_allows!("$1", "$5")
+        crate::fence_row!("s", "$5")
     ))
     .bind(sandbox_id.as_uuid())
     .bind(generation.get())
@@ -189,7 +189,7 @@ where
               WHERE id = $1
                 AND lifecycle = 'suspending'
                 AND ",
-        crate::lease_allows!("$1", "$4")
+        crate::fence_row!("sandboxes", "$4")
     ))
     .bind(sandbox_id.as_uuid())
     .bind(artifact_id.as_uuid())
@@ -226,16 +226,6 @@ where
                   WHERE id = $1
                     AND public.sandbox_lifecycle_fence_assert($1, $5)
              ),
-             lease_closed AS (
-                 UPDATE sandbox_lifecycle_leases l
-                    SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
-                        op_opened_at = NULL, op_deadline = NULL,
-                        last_outcome = 'completed', last_outcome_at = now()
-                   FROM candidate
-                  WHERE l.sandbox_id = candidate.id
-                    AND l.epoch = $5
-                    AND l.op_kind IS NOT NULL
-             ),
              retired_execution AS (\n\
                  UPDATE sandbox_k8s_executions e\n\
                     SET active = FALSE,\n\
@@ -269,7 +259,11 @@ where
                     command_ready_pending = FALSE,
                     current_local_artifact_id = $2,\n\
                     current_local_artifact_kind = $3,\n\
-                    current_local_artifact_origin = $4
+                    current_local_artifact_origin = $4,
+                    op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                    op_opened_at = NULL, op_deadline = NULL,
+                    last_outcome = CASE WHEN s.op_kind IS NULL THEN s.last_outcome ELSE 'completed' END,
+                    last_outcome_at = CASE WHEN s.op_kind IS NULL THEN s.last_outcome_at ELSE now() END
                FROM candidate
               WHERE s.id = candidate.id"
     ))

@@ -10,7 +10,7 @@ enough that a scenario can watch an expired operation get repaired.
 `configured()` captures the standing literals, writes the short ones, and
 puts the standing ones back when the block ends, inside the scenario body so
 the rollout wait doesn't spend the cleanup budget. `lease()` and `census()` read
-`sandbox_lifecycle_leases` through named fixture operations; `hold()` is the
+the sandbox rows' lifecycle columns through named fixture operations; `hold()` is the
 one direct write (listed in `space_smoke/AGENTS.md`): an open operation for a
 scenario-owned sandbox, standing in for an actor that died with its lease
 open, which no API can leave behind on purpose.
@@ -43,7 +43,7 @@ MUTATION_LEASE_SECONDS = 3600
 
 @dataclass(frozen=True)
 class LifecycleLease:
-    """One `sandbox_lifecycle_leases` row."""
+    """The lifecycle columns of one `sandboxes` row."""
 
     epoch: int
     op_kind: str | None

@@ -763,10 +763,10 @@ async fn restore_observation_uses_database_lease_expiration() -> TestResult {
     assert!(!super::restore_owner_active(&db.pool, id).await?);
     for (seconds, expected) in [(-60_i64, false), (60, true)] {
         sqlx::query(sql!(
-            "UPDATE sandbox_lifecycle_leases
+            "UPDATE sandboxes
                 SET op_kind = 'restore', op_owner = 'test', op_origin = 'restoring',
                     op_opened_at = NOW(), op_deadline = NOW() + ($2 * INTERVAL '1 second')
-              WHERE sandbox_id = $1"
+              WHERE id = $1"
         ))
         .bind(id)
         .bind(seconds)

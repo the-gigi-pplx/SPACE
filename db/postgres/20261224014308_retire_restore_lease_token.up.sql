@@ -1,11 +1,11 @@
 SET LOCAL lock_timeout = '1s';
 SET LOCAL statement_timeout = '5s';
 
--- The lifecycle lease (sandbox_lifecycle_leases) replaced the restore lease
--- and the restore dispatch fence: a restore owns its row by the lease epoch
--- its operation opened at, a memory drop seals a suspended row with an
--- operation of its own, and a takeover bumps the epoch. Nothing reads or
--- writes these columns any more, so they go.
+-- The lifecycle aggregate (the sandbox row's epoch and open operation)
+-- replaced the restore lease and the restore dispatch fence: a restore owns
+-- its row by the epoch its operation opened at, a memory drop seals a
+-- suspended row with an operation of its own, and a takeover bumps the
+-- epoch. Nothing reads or writes these columns any more, so they go.
 --
 -- A contract step: it ships once no binary that still reads them runs. The
 -- trigger function keeps the one job left to it, clearing the fork restore's

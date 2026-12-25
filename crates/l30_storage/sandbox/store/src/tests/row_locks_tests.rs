@@ -201,12 +201,11 @@ async fn guarded_row_locks_leave_a_row_that_already_fails_their_guard_unlocked()
     // epoch.
     let restoring = insert_sandbox(pool, None, "restoring").await?;
     let restoring_id = SandboxId::from_uuid(restoring);
-    let epoch: i64 = sqlx::query_scalar(sql!(
-        "SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
-    ))
-    .bind(restoring)
-    .fetch_one(pool)
-    .await?;
+    let epoch: i64 =
+        sqlx::query_scalar(sql!("SELECT lifecycle_epoch FROM sandboxes WHERE id = $1"))
+            .bind(restoring)
+            .fetch_one(pool)
+            .await?;
 
     // Another epoch's claim loses: the lifecycle guard holds, so the lock is
     // taken before the epoch is compared, and the caller's rollback drops it.

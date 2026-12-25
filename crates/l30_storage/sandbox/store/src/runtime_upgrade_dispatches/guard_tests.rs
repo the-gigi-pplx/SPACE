@@ -440,11 +440,11 @@ where
     // W0: every producer runs inside a lifecycle operation, so it opens the
     // sandbox's lease at a new epoch before it records the dispatch.
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases
-            SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'guard-test',
+        "UPDATE sandboxes
+            SET lifecycle_epoch = lifecycle_epoch + 1, op_kind = 'restore', op_owner = 'guard-test',
                 op_origin = 'suspended', op_opened_at = now(),
                 op_deadline = now() + INTERVAL '300 seconds'
-          WHERE sandbox_id = $1 AND op_kind IS NULL"
+          WHERE id = $1 AND op_kind IS NULL"
     ))
     .bind(id)
     .execute(&mut *t1)
@@ -1152,10 +1152,8 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
 
 /// The sandbox's lifecycle-lease epoch: what an owner's restore claim holds.
 async fn epoch_of(p: &PgPool, id: SandboxId) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(sql!(
-        "SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
-    ))
-    .bind(id)
-    .fetch_one(p)
-    .await
+    sqlx::query_scalar(sql!("SELECT lifecycle_epoch FROM sandboxes WHERE id = $1"))
+        .bind(id)
+        .fetch_one(p)
+        .await
 }

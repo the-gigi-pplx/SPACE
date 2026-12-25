@@ -65,7 +65,7 @@ pub async fn list(
             AND s.current_local_artifact_origin IS NULL
             AND (s.target_node_id IS NULL OR s.target_node_id = s.active_node_id)
             AND ",
-        crate::no_live_op!("s.id"),
+        crate::no_live_op!("s"),
         "
             AND q.reason_code = 'suspend_snapshot_publication_failed'
             AND q.entered_at < NOW() - INTERVAL '10 minutes'

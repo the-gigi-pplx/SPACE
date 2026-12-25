@@ -737,7 +737,7 @@ async fn restoring_pod_materialization_requires_matching_lease_and_attempt() -> 
         att_b.as_uuid(),
     );
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET epoch = $1 WHERE sandbox_id = $2"
+        "UPDATE sandboxes SET lifecycle_epoch = $1 WHERE id = $2"
     ))
     .bind(tok_b)
     .bind(su)

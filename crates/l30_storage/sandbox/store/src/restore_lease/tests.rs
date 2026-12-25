@@ -81,7 +81,7 @@ async fn set_secs(pool: &PgPool, id: Uuid, is_snap: bool, secs: f64) -> TestResu
     Ok(q.bind(secs).execute(pool).await.map(|_| ())?)
 }
 async fn row_state(ex: impl sqlx::PgExecutor<'_>, id: SandboxId) -> SnRes<State> {
-    let s = sql! { "SELECT s.lifecycle,s.lifecycle_changed_at,l.op_kind,l.op_deadline,s.evacuation_restore_target FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id=s.id WHERE s.id=$1" };
+    let s = sql! { "SELECT s.lifecycle,s.lifecycle_changed_at,s.op_kind,s.op_deadline,s.evacuation_restore_target FROM sandboxes s WHERE s.id=$1" };
     sqlx::query_as(s).bind(id).fetch_one(ex).await
 }
 fn is_ahead(err: &RestoreClaimError, id: SandboxId) -> bool {

@@ -849,8 +849,8 @@ async fn a_kept_restore_pod_settles_on_the_upgrade_it_carries() -> Result<(), Bo
     // Its leases have ended, the node has refused the upgrade for that pod,
     // and the decision no longer renders an upgrade.
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
+        "UPDATE sandboxes SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -929,8 +929,8 @@ async fn a_kept_restore_pod_settles_even_once_the_sandbox_is_stranded(
     );
     assert!(cluster.pods.exists());
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
+        "UPDATE sandboxes SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1140,8 +1140,8 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
     );
     assert_eq!(cluster.pods.creates.load(Ordering::SeqCst), 1);
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
+        "UPDATE sandboxes SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1723,8 +1723,8 @@ async fn a_resume_hydrates_the_successor_not_a_cached_predecessor() -> Result<()
     }
     assert_ne!(predecessor_uid, successor_uid);
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
+        "UPDATE sandboxes SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1805,8 +1805,8 @@ async fn a_stranded_resume_never_settles_on_a_pod_its_execution_doesnt_own(
         "{earlier:?}"
     );
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
+        "UPDATE sandboxes SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)

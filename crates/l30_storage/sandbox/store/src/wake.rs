@@ -50,12 +50,11 @@ pub async fn complete_wake(
     enforce_published_suspend_fence: bool,
 ) -> Result<bool, DbError> {
     let completed = sqlx::query_scalar::<_, i64>(crate::lease_sql!(crate::closing_write!(
-        "$1",
+        "sandboxes",
         "$3",
         "$4",
-        "UPDATE sandboxes
-            SET lifecycle = 'started', placement = 'on_node'
-          WHERE id = $1
+        "lifecycle = 'started', placement = 'on_node'",
+        "id = $1
             AND LOWER(TRIM(lifecycle)) NOT IN (
                 'failed',
                 'quarantined',
@@ -105,15 +104,15 @@ pub async fn complete_wake(
 /// The redrive runs fenced at the cancelled wake's epoch, whose gate was
 /// dropped with the request, so the CAS is a closing write (the
 /// `closing_write!` shape, spelled out because the routability fragment is
-/// built at runtime): it lands only while the lease is at that epoch, and
-/// closes the wake's operation in the same statement. Outside an operation
-/// it lands only while none is open, and closes nothing.
+/// built at runtime): it lands only while the row is at that epoch, and
+/// closes the wake's operation in the same `SET`. Outside an operation it
+/// lands only while none is open, and closes nothing.
 fn fenced_completion_cas() -> String {
     let routable = routable_execution_or_non_k8s("sandboxes", "$2");
     format!(
         "WITH written AS (
             UPDATE sandboxes
-               SET lifecycle = 'started', placement = 'on_node'
+               SET lifecycle = 'started', placement = 'on_node', {close}
              WHERE id = $1
                AND lifecycle = 'restoring'
                AND {routable}
@@ -123,26 +122,11 @@ fn fenced_completion_cas() -> String {
                     WHERE d.sandbox_id = sandboxes.id
                       AND d.settled_at IS NULL
                ) IS NULL
-               AND EXISTS (
-                   SELECT 1
-                     FROM sandbox_lifecycle_leases gl
-                    WHERE gl.sandbox_id = $1
-                      AND CASE WHEN $3::BIGINT IS NULL
-                               THEN gl.op_kind IS NULL AND gl.hold_reason IS NULL
-                               ELSE gl.epoch = $3
-                          END
-                      FOR NO KEY UPDATE)
-            RETURNING id),
-         lease_closed AS (
-            UPDATE sandbox_lifecycle_leases l
-               SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
-                   op_opened_at = NULL, op_deadline = NULL,
-                   last_outcome = 'completed', last_outcome_at = now()
-              FROM written
-             WHERE l.sandbox_id = written.id
-               AND l.epoch = $3
-               AND l.op_kind IS NOT NULL)
-         SELECT count(*) FROM written"
+               AND {fence}
+            RETURNING id)
+         SELECT count(*) FROM written",
+        close = crate::close_set!("sandboxes"),
+        fence = crate::fence_row!("sandboxes", "$3"),
     )
 }
 

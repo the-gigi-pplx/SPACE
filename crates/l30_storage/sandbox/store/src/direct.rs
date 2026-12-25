@@ -105,15 +105,15 @@ pub async fn claim_restore_lease_checked(
                            AND d.settled_at IS NULL
                     ) IS NULL
                     AND ",
-        crate::lease_allows!("$1", "$2"),
+        crate::fence_row!("sandboxes", "$2"),
         "
                   FOR UPDATE
              )
              UPDATE sandboxes s
                 SET lifecycle = 'restoring'
-               FROM candidate c, sandbox_lifecycle_leases l
-              WHERE s.id = c.id AND l.sandbox_id = c.id
-          RETURNING l.epoch, c.restore_retry"
+               FROM candidate c
+              WHERE s.id = c.id
+          RETURNING s.lifecycle_epoch, c.restore_retry"
     ))
     .bind(sandbox_id)
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
@@ -182,8 +182,8 @@ async fn end_restore_lease(
         sql!(
             format!(
                 "UPDATE sandboxes SET lifecycle = CASE WHEN $3 OR {forfeits} THEN lifecycle ELSE 'suspended' END WHERE id = $1 AND {owns} AND lifecycle = 'restoring' AND {allows}",
-                owns = crate::epoch_owns!("$1", "$2"),
-                allows = crate::lease_allows!("$1", "$4"),
+                owns = crate::epoch_owns!("sandboxes", "$2"),
+                allows = crate::fence_row!("sandboxes", "$4"),
             )
             .as_str()
         )
@@ -232,10 +232,10 @@ pub async fn complete_restore_lease(
               WHERE id = $1
                 AND LOWER(TRIM(lifecycle)) = 'restoring'
                 AND ",
-        crate::epoch_owns!("$1", "$2"),
+        crate::epoch_owns!("sandboxes", "$2"),
         "
                 AND ",
-        crate::lease_allows!("$1", "$3")
+        crate::fence_row!("sandboxes", "$3")
     ))
     .bind(sandbox_id)
     .bind(restore_epoch)
@@ -268,7 +268,7 @@ where
               WHERE s.id = $1
                 AND LOWER(TRIM(s.lifecycle)) = 'restoring'
                 AND ",
-        crate::epoch_owns!("s.id", "$2"),
+        crate::epoch_owns!("s", "$2"),
         "
               FOR UPDATE OF s"
     ))
@@ -304,7 +304,7 @@ where
                     placement_changed_at = NOW()
               WHERE id = $1
                 AND ",
-        crate::epoch_owns!("$1", "$3")
+        crate::epoch_owns!("sandboxes", "$3")
     ))
     .bind(sandbox_id)
     .bind(node_id)
@@ -357,7 +357,7 @@ where
                 AND active_node_id IS NULL
                 AND LOWER(TRIM(lifecycle)) = $3
                 AND ",
-        crate::no_foreign_live_op!("$1", "$7"),
+        crate::no_foreign_live_op!("sandboxes", "$7"),
         "
                 AND (LOWER(TRIM(lifecycle)) <> 'restoring' OR $4)
                 AND (
@@ -367,7 +367,7 @@ where
                        AND d.settled_at IS NULL
                 ) IS NULL
                 AND ",
-        crate::lease_allows!("$1", "$7")
+        crate::fence_row!("sandboxes", "$7")
     ))
     .bind(sandbox_id)
     .bind(node_id)
@@ -414,7 +414,7 @@ pub async fn unexpired_restore_lease(
 ) -> Result<Option<UnexpiredRestoreLease>, DbError> {
     let row = sqlx::query_as::<_, (String, Option<f64>)>(crate::lease_sql!(
         "SELECT s.lifecycle, NULLIF(",
-        crate::foreign_op_remaining!("s.id", "fo.op_kind", "$2"),
+        crate::foreign_op_remaining!("s", "s.op_kind", "$2"),
         ", 0.0)
                FROM sandboxes s
               WHERE s.id = $1"
@@ -445,9 +445,9 @@ pub async fn floored_restore_lease(
         "SELECT s.lifecycle,
                     CASE
                         WHEN LOWER(TRIM(s.lifecycle)) = 'restoring' OR NOT ",
-        crate::no_foreign_live_op!("s.id", "$2"),
+        crate::no_foreign_live_op!("s", "$2"),
         " THEN ",
-        crate::foreign_op_remaining!("s.id", "fo.op_kind", "$2"),
+        crate::foreign_op_remaining!("s", "s.op_kind", "$2"),
         "
                         ELSE NULL
                     END

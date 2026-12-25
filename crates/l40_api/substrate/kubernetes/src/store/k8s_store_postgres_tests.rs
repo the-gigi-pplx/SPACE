@@ -2444,7 +2444,12 @@ async fn abandon_unmaterialized_create_claim_serializes_with_lease_takeover() ->
             )
             .await
     });
-    wait_for_blocked_query(&fixture.pool, "%SELECT l.epoch%FOR UPDATE OF s%", None).await?;
+    wait_for_blocked_query(
+        &fixture.pool,
+        "%SELECT lifecycle_epoch%FROM sandboxes%FOR UPDATE%",
+        None,
+    )
+    .await?;
 
     // Act: B commits the takeover; A unblocks and reads token B.
     takeover.commit().await?;

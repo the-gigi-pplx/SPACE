@@ -1005,14 +1005,14 @@ async fn pooled_slot_and_sandbox_state(
     Ok((slot.state.as_str().to_owned(), lifecycle))
 }
 
-/// The pooled create's lifecycle operation as its lease records it: the open
+/// The pooled create's lifecycle operation as its sandbox row records it: the open
 /// kind (`None` once closed) and the last outcome.
 async fn pooled_create_lease(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<(Option<String>, Option<String>)> {
     Ok(sqlx::query_as(sql!(
-        "SELECT op_kind, last_outcome FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+        "SELECT op_kind, last_outcome FROM sandboxes WHERE id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(pool)

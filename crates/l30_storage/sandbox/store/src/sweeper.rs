@@ -212,7 +212,7 @@ fn restoring_unowned(age_param: &str) -> String {
     let owner_guard = activation_owner_guard(age_param);
     format!(
         "{lease}{owner_guard}",
-        lease = crate::lifecycle_lease::no_op_within("sandboxes.id", age_param),
+        lease = crate::lifecycle_lease::no_op_within("sandboxes", age_param),
     )
 }
 
@@ -986,7 +986,7 @@ pub async fn undo_fail_aged_candidate(
 pub(crate) fn converge_restoring_query() -> String {
     let routable_execution = routable_execution_or_non_k8s("sandboxes", "$5");
     let owner_guard = activation_owner_guard("$2");
-    let lease = crate::lifecycle_lease::no_op_within("sandboxes.id", "$2");
+    let lease = crate::lifecycle_lease::no_op_within("sandboxes", "$2");
     crate::lifecycle_lease::idle_write_reclaiming(
         &format!(
             "UPDATE sandboxes

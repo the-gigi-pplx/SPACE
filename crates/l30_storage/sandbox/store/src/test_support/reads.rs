@@ -47,17 +47,17 @@ pub async fn stored_pod_uid(
     .await?)
 }
 
-/// The sandbox's lifecycle-lease epoch and its open operation's kind, as
-/// stored: `None` when the sandbox has no lease row; `(epoch, None)` when
-/// nothing is open.
+/// The sandbox's lifecycle epoch and its open operation's kind, as stored:
+/// `None` when there's no such sandbox; `(epoch, None)` when nothing is
+/// open.
 pub async fn lifecycle_lease_state(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<(i64, Option<String>)>, DbError> {
     Ok(sqlx::query_as::<_, (i64, Option<String>)>(sql!(
-        "SELECT epoch, op_kind
-           FROM sandbox_lifecycle_leases
-          WHERE sandbox_id = $1"
+        "SELECT lifecycle_epoch, op_kind
+           FROM sandboxes
+          WHERE id = $1"
     ))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
