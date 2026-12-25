@@ -1,5 +1,11 @@
 # Golden lifecycle: one lease replaces the lifecycle guards
 
+Status: frozen; superseded by c2-on-c1. This branch is frozen at the
+commit that adds this line, and its code matches `cc47fd54a5`, the
+reference for the phase 2 performance runs. Lifecycle work continues on
+`transmuter/c2-on-c1`, which builds on this design and keeps the lease on
+the sandbox row.
+
 This branch replaces the serialization of SPACE's lifecycle operations with
 one mechanism: a per-sandbox lifecycle lease with a fencing epoch. There's
 no flag and no mode. The lease is the only thing that serializes start,
@@ -640,8 +646,8 @@ Line counts at the final head against `a229e69e8f` (added, deleted, net):
 | Test harness | 6 | 348 | 2 | +346 |
 | Migrations | 6 | 298 | 0 | +298 |
 | Build files | 22 | 201 | 14 | +187 |
-| Docs | 4 | 795 | 1 | +794 |
-| Total | 287 | 17831 | 8351 | +9480 |
+| Docs | 4 | 801 | 1 | +800 |
+| Total | 287 | 17837 | 8351 | +9486 |
 
 Production grows by about 5050 lines net: the lease module, the gate and
 the reconciler, against about 3400 lines of guards deleted. About 1400 of
