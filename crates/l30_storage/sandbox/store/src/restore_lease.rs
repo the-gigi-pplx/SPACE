@@ -516,8 +516,10 @@ pub async fn claim_user_restore(
 /// Take the restore lease of a markerless `restoring` row without moving its
 /// lifecycle, so a retry may re-drive it. Writes an **operation step** (the
 /// lease claim). Returns the claimed row, or `None` when the row isn't a
-/// markerless `restoring` row, its lease is still live, or an active
-/// execution did work within `execution_ownership_ttl_secs`.
+/// markerless `restoring` row, its lease is still live, an active
+/// execution did work within `execution_ownership_ttl_secs`, or the
+/// lifecycle lease refuses the caller (another operation's epoch, or outside
+/// any operation while one is open or a hold is set).
 pub async fn claim_markerless_restoring_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -567,6 +569,9 @@ async fn claim_markerless_restoring_lease_sqlx(
                        WHERE d.sandbox_id = sandboxes.id
                          AND d.settled_at IS NULL
                     ) IS NULL
+                    AND ",
+        crate::lease_allows!("$1", "$5"),
+        "
                   FOR UPDATE
              ),
              updated AS (
@@ -583,6 +588,7 @@ async fn claim_markerless_restoring_lease_sqlx(
     .bind(lease_ttl_secs)
     .bind(restore_lease_token)
     .bind(execution_ownership_ttl_secs)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(executor)
     .await?)
 }

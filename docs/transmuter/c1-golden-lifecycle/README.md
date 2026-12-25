@@ -414,6 +414,13 @@ floor migrations, now folded into one.
   finalizing always has; the wake's substrate timeout also leaves out what
   the gate spent; and the held-operation scenario requires the takeover's
   newer epoch and a repair outcome.
+- After the thirteenth and fourteenth reviews: the backfill is a procedure
+  the lease migration creates and the backfill migration calls, locking
+  each batch's sandboxes `FOR KEY SHARE` so a concurrent delete can't fail
+  it; the markerless restore claim (a user wake of a `restoring` row, or a
+  lapsed-restore reclaim on access) checks the lifecycle lease like the
+  suspended one; and an acquisition that finishes past a wake caller's
+  deadline is closed as failed rather than run.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes

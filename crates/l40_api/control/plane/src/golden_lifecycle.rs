@@ -326,23 +326,23 @@ impl Gate {
             .await;
             (db, acquired)
         });
-        tokio::select! {
-            (_, acquired) = &mut acquiring => Some(acquired),
-            () = tokio::time::sleep_until(until) => {
+        let finished = tokio::select! {
+            finished = &mut acquiring => Some(finished),
+            () = tokio::time::sleep_until(until) => None,
+        };
+        match finished {
+            // In time: the caller runs the operation.
+            Some((_, acquired)) if tokio::time::Instant::now() < until => Some(acquired),
+            // Done, but past the deadline (both were ready): the caller
+            // answers as if the deadline won, and what opened is closed.
+            Some((db, acquired)) => {
+                tokio::spawn(close_abandoned(db, sandbox_id, kind, acquired));
+                None
+            }
+            None => {
                 tokio::spawn(async move {
                     let (db, acquired) = acquiring.await;
-                    if let Ok(Acquired::Opened { epoch, .. }) = acquired {
-                        tracing::info!(
-                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-                            "golden lifecycle: closing an operation its caller gave up on"
-                        );
-                        if let Err(error) = lease::close(&db, sandbox_id, epoch, Outcome::Failed).await {
-                            tracing::warn!(
-                                %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
-                                "golden lifecycle: lease close failed"
-                            );
-                        }
-                    }
+                    close_abandoned(db, sandbox_id, kind, acquired).await;
                 });
                 None
             }
@@ -594,6 +594,29 @@ impl Gate {
             "golden lifecycle: lease refused"
         );
         Err(ControllerError::conflict(refusal))
+    }
+}
+
+/// Close an operation an acquisition opened after its caller gave up, as
+/// failed: nothing ran under it.
+async fn close_abandoned(
+    db: Db,
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+    acquired: Result<Acquired, lease::LeaseError>,
+) {
+    let Ok(Acquired::Opened { epoch, .. }) = acquired else {
+        return;
+    };
+    tracing::info!(
+        %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+        "golden lifecycle: closing an operation its caller gave up on"
+    );
+    if let Err(error) = lease::close(&db, sandbox_id, epoch, Outcome::Failed).await {
+        tracing::warn!(
+            %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
+            "golden lifecycle: lease close failed"
+        );
     }
 }
 
