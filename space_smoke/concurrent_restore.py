@@ -366,6 +366,13 @@ class ConcurrentRestoreAssertions:
         active with one pod, every caller whose generation was refused saw
         the failure and every other caller landed — the refused count and the
         500 count agree, and at least one refusal happened.
+
+        Under the golden lifecycle a caller whose wake lost its open to a
+        racing opener that then failed answers `409` "lease contended,
+        retry" instead of sharing that failure (main answers `500`). It
+        claimed nothing, so it isn't counted against the retired
+        generations, and the retry the 409 asks for starts a fresh
+        operation.
         """
 
         self._require_all_callers(outcomes, label)
@@ -377,6 +384,7 @@ class ConcurrentRestoreAssertions:
         for outcome in outcomes:
             statuses[outcome.status] = statuses.get(outcome.status, 0) + 1
         failures = statuses.get(500, 0)
+        contended = [o for o in outcomes if o.status == 409]
         ok = (
             len(active) == 1
             and len(rows) == len(replaced) + 1
@@ -384,8 +392,9 @@ class ConcurrentRestoreAssertions:
             and len(replaced) == failures
             and len(pods) == 1
             and pods[0].execution_generation == str(active[0].generation)
-            and statuses.get(200, 0) == len(outcomes) - failures
-            and set(statuses) <= {200, 500}
+            and statuses.get(200, 0) == len(outcomes) - failures - len(contended)
+            and all("lease contended" in o.detail for o in contended)
+            and set(statuses) <= {200, 409, 500}
         )
         self._fixture.verify(
             ok,

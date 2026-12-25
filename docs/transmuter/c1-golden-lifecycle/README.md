@@ -558,6 +558,25 @@ Adapted:
   a lost pod for a `started` sandbox (`ensure_pod_exists`) is unfenced.
 - Nine raw statements on the lease table outside its module (above).
 
+## API behavior changes vs main
+
+Answers that differ from main's, to review before any adoption:
+
+- An operation that meets another one open, or a hold, answers `409`
+  naming it. Main lets most overlapping operations through to their own
+  guarded writes.
+- A refused pause or resume answers `409` when an operation is open or a
+  hold is set; main answers `200` for every refused stamp ("Pause and
+  resume, refused" above).
+- A wake whose first write lost its open to a racing opener that then
+  failed answers `409` "lease contended, retry"; main answers `500`, the
+  failure of the claim it raced. The retry starts a fresh operation, which
+  is the right client action. The pre-golden scenario
+  `local.concurrent_restore_converges_to_one_execution` accepts that `409`
+  in its `failed_post` phase.
+- An operation whose body succeeded after a takeover of its epoch answers
+  `409`, not the success the reconciler may be undoing.
+
 ## Review items still open
 
 Two review passes ran on the replacement (the earlier rounds were on the
@@ -617,12 +636,12 @@ Line counts at the final head against `a229e69e8f` (added, deleted, net):
 | Kind | Files | Added | Deleted | Net |
 |---|---:|---:|---:|---:|
 | Production | 101 | 8507 | 3453 | +5054 |
-| Tests | 147 | 7679 | 4881 | +2798 |
-| Test harness | 5 | 337 | 0 | +337 |
+| Tests | 148 | 7682 | 4881 | +2801 |
+| Test harness | 6 | 348 | 2 | +346 |
 | Migrations | 6 | 298 | 0 | +298 |
 | Build files | 22 | 201 | 14 | +187 |
-| Docs | 4 | 776 | 1 | +775 |
-| Total | 285 | 17798 | 8349 | +9449 |
+| Docs | 4 | 795 | 1 | +794 |
+| Total | 287 | 17831 | 8351 | +9480 |
 
 Production grows by about 5050 lines net: the lease module, the gate and
 the reconciler, against about 3400 lines of guards deleted. About 1400 of

@@ -119,6 +119,9 @@ def concurrent_restore_converges_to_one_execution(test: smoke.KindEcw) -> None:
         lifter = background("the cap lifter", lift_after_first_refusal)
         outcomes = race.race_connects(CALLERS)
         lifter.join(timeout=120)
+        # A caller whose wake lost its open to a claim the cap then refused
+        # may answer 409 "lease contended, retry" (the golden lifecycle's
+        # answer; main's is the refused claim's 500); the verdict accepts it.
         race.expect_converged_through_refusals(outcomes, before=before, label="failed_post")
         test.reconnect_by_id()
 
