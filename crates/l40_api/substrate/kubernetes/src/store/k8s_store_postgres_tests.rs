@@ -625,10 +625,7 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
 
     // Unmarked and unplaced: not this feature's business. A start's stamp
     // drops the marker with the lifecycle change; a stop's puts the row back.
-    for stamp in [
-        ActionStamp::Start(action_stamp::StartSubstrate::ClaimsRestoring),
-        ActionStamp::Stop,
-    ] {
+    for stamp in [ActionStamp::Start, ActionStamp::Stop] {
         if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, stamp).await? {
             return Err(format!("the {stamp:?} stamp was refused").into());
         }
@@ -646,13 +643,7 @@ async fn a_stopped_evacuation_counts_as_unplaced_only_once_its_local_copy_is_gon
     // rollback would be refused.
     let other_node_id = NodeId::new();
     let other_node_name = "ip-10-0-0-52.ec2.internal";
-    if !action_stamp::stamp_action_lifecycle(
-        &fixture.pool,
-        sandbox_id,
-        ActionStamp::Start(action_stamp::StartSubstrate::ClaimsRestoring),
-    )
-    .await?
-    {
+    if !action_stamp::stamp_action_lifecycle(&fixture.pool, sandbox_id, ActionStamp::Start).await? {
         return Err("the start stamp was refused".into());
     }
     fixture

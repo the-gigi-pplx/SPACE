@@ -450,11 +450,9 @@ mod not_running {
         sandbox_id: PublicSandboxId,
         lifecycle: &str,
     ) -> TestDbResult<bool> {
-        use pplx_space_sandbox_store::action_stamp::{
-            ActionStamp, StartSubstrate, stamp_action_lifecycle,
-        };
+        use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
         let stamp = match lifecycle {
-            "started" => ActionStamp::Start(StartSubstrate::LeavesSuspended),
+            "started" => ActionStamp::Start,
             "paused" => ActionStamp::Pause,
             "suspended" => ActionStamp::Suspend,
             "stopped" => ActionStamp::Stop,

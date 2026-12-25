@@ -17,8 +17,8 @@
 //!   database fence is what refuses its writes.
 //! - A call already admitted runs to completion even if a newer one arrives
 //!   meanwhile.
-//! - A call with no token (the prototype off or in shadow, a background
-//!   caller, an older control plane) is admitted and leaves the floor alone.
+//! - A call with no token (a pause or a resume, a background caller, an
+//!   older control plane) is admitted and leaves the floor alone.
 //!   So is one whose token names another sandbox or doesn't parse.
 
 use std::collections::HashMap;

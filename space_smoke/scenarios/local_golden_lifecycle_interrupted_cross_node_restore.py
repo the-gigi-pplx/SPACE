@@ -12,7 +12,7 @@ PAYLOAD_MIB = 32
 # evacuation can leave one: the source worker is cordoned, and on the
 # destination sandbox-manager is killed while the streamed rootfs download is
 # in flight (`local.interrupted_streamed_restore_retries_with_new_scope`'s
-# fault). With the gate enforcing, the interrupted restore's operation must
+# fault). With the lease gating the operations, the interrupted restore's operation must
 # not strand the sandbox: the retry gets the lease, lands on the destination,
 # and the data survives; afterwards the lease is settled at a later epoch, so
 # the interrupted attempt either closed its own operation or the reconciler
@@ -21,7 +21,7 @@ PAYLOAD_MIB = 32
     "local.golden_lifecycle_interrupted_cross_node_restore",
     sandbox=smoke.SandboxConfig(timeout=1200),
     tier="manual",
-    manual_reason="turns on the golden-lifecycle prototype's lease gate, which only the prototype branch ships",
+    manual_reason="shortens the lifecycle lease's deadline and reconcile interval, which only the replacement branch ships",
 )
 def golden_lifecycle_interrupted_cross_node_restore(test: smoke.KindEcw) -> None:
     """A cross-node restore whose sandbox-manager is killed mid-download
@@ -47,7 +47,7 @@ def golden_lifecycle_interrupted_cross_node_restore(test: smoke.KindEcw) -> None
         source = restore.current_placement()
         destination = codec.other_sandbox_worker(source.node_name)
 
-    with test.golden_lifecycle.mode("enforce") as lease:
+    with test.golden_lifecycle.configured() as lease:
         with test.phase("suspend and wait for the backup"):
             test.pause()
             restore.wait_until_restore_portable(timeout=900)

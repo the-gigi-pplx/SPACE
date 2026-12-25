@@ -37,9 +37,9 @@
 //! drop's seal (`crate::memory_drop`), which only a Kubernetes row carries,
 //! under a token no claim here wrote, so no guard here matches it.
 //!
-//! The restore lease's claim, end and completion are also fenced by the
-//! golden-lifecycle lease epoch the caller runs under
-//! ([`crate::lifecycle_lease::fenced`]); a stale epoch matches nothing.
+//! The restore lease's claim, end and completion also pass the lifecycle
+//! lease ([`crate::lifecycle_lease::fence_epoch`]): under a stale epoch, or
+//! outside an operation while one is open, they match nothing.
 
 use std::sync::LazyLock;
 
@@ -92,7 +92,7 @@ pub async fn claim_restore_lease_checked(
     token: Uuid,
 ) -> Result<Option<ClaimedRestoreLease>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
-    let claimed = sqlx::query_as::<_, (Uuid, bool)>(sql!(
+    let claimed = sqlx::query_as::<_, (Uuid, bool)>(crate::lease_sql!(
         "WITH candidate AS (
                  SELECT id,
                         LOWER(TRIM(lifecycle)) = 'restoring' AS restore_retry
@@ -106,7 +106,9 @@ pub async fn claim_restore_lease_checked(
                          WHERE d.sandbox_id = sandboxes.id
                            AND d.settled_at IS NULL
                     ) IS NULL
-                    AND sandbox_lifecycle_fence_holds($1, $4)
+                    AND ",
+        crate::lease_allows!("$1", "$4"),
+        "
                   FOR UPDATE
              )
              UPDATE sandboxes s
@@ -188,7 +190,8 @@ async fn end_restore_lease(
         let forfeits = restore_revert_forfeits_source_window("sandboxes");
         sql!(
             format!(
-                "UPDATE sandboxes SET lifecycle = CASE WHEN $3 OR {forfeits} THEN lifecycle ELSE 'suspended' END, restore_lease_expires_at = CASE WHEN $3 AND $4 THEN NOW() WHEN $3 THEN restore_lease_expires_at ELSE NULL END, restore_lease_token = CASE WHEN $3 THEN restore_lease_token ELSE NULL END WHERE id = $1 AND restore_lease_token = $2 AND lifecycle = 'restoring' AND sandbox_lifecycle_fence_holds($1, $5)"
+                "UPDATE sandboxes SET lifecycle = CASE WHEN $3 OR {forfeits} THEN lifecycle ELSE 'suspended' END, restore_lease_expires_at = CASE WHEN $3 AND $4 THEN NOW() WHEN $3 THEN restore_lease_expires_at ELSE NULL END, restore_lease_token = CASE WHEN $3 THEN restore_lease_token ELSE NULL END WHERE id = $1 AND restore_lease_token = $2 AND lifecycle = 'restoring' AND {allows}",
+                allows = crate::lease_allows!("$1", "$5"),
             )
             .as_str()
         )
@@ -240,13 +243,14 @@ pub async fn complete_restore_lease(
     sandbox_id: SandboxId,
     token: Uuid,
 ) -> Result<bool, DbError> {
-    let completed = sqlx::query(sql!(
+    let completed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
                 SET lifecycle = 'started',
                     placement = 'on_node'
               WHERE id = $1
                 AND restore_lease_token = $2
-                AND sandbox_lifecycle_fence_holds($1, $3)"
+                AND ",
+        crate::lease_allows!("$1", "$3")
     ))
     .bind(sandbox_id)
     .bind(token)

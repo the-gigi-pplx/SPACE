@@ -6,15 +6,16 @@
 //! node a sandbox's pod was scheduled on. That placement write runs wherever a
 //! pod is created or resolved, cold creates included, not only on a wake.
 //!
-//! The callers keep everything around them: the sandbox and execution row
-//! locks (`SELECT ... FOR UPDATE`), the transactions, the execution writes
+//! The callers keep everything around them: the execution row locks
+//! (`SELECT ... FOR UPDATE`), the transactions, the execution writes
 //! beside them, and the read that tells a lost completion CAS apart from one
 //! a suspend superseded. Every function runs on the executor its caller
 //! passes, so it composes into the caller's transaction when there is one.
 //!
-//! The wake completions are fenced by the golden-lifecycle lease epoch the
-//! caller runs under ([`lifecycle_lease::fenced`]): a stale epoch makes them
-//! match nothing, which reads as the lost CAS it already is.
+//! The wake completions pass the lifecycle lease
+//! ([`lifecycle_lease::fence_epoch`]): under a stale epoch, or outside an
+//! operation while one is open, they match nothing, which reads as the lost
+//! CAS it already is.
 
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
@@ -26,7 +27,6 @@ use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 use crate::lifecycle_lease;
-use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
 
 /// Flip a woken sandbox to `started`/`on_node`. Returns whether the row
 /// flipped.
@@ -39,44 +39,20 @@ use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps
 /// substrate whose restore-shaped wakes claim `restoring` before the node call
 /// and leave `restoring -> started` to this write; without it a `suspended`
 /// row flips, as a Direct wake that leaves its pre-wake lifecycle in place
-/// expects. It also refuses rows with an unsettled runtime-upgrade dispatch,
-/// locking the row in a separate statement before the guarded `UPDATE` so
-/// `READ COMMITTED` takes a fresh snapshot for the unsettled-dispatch check;
-/// no lease, generation or activation owner is re-checked.
+/// expects. It also refuses rows with an unsettled runtime-upgrade dispatch.
+///
+/// One statement, serialized by the lifecycle lease
+/// ([`lifecycle_lease::fence_epoch`]): inside the wake's operation it lands
+/// under the operation's epoch and closes the operation; outside one it
+/// lands only while no operation is open.
 pub async fn complete_wake(
-    executor: impl GuardedWriteHandle,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     enforce_published_suspend_fence: bool,
 ) -> Result<bool, DbError> {
-    let mut tx = executor.begin_guard_tx().await?;
-    let locked: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT 1
-           FROM sandboxes
-          WHERE id = $1
-            AND LOWER(TRIM(lifecycle)) NOT IN (
-                'failed',
-                'quarantined',
-                'stopped',
-                'stopping',
-                'suspending',
-                'deleting',
-                'deleted'
-            )
-            AND (
-                LOWER(TRIM(lifecycle)) <> 'suspended'
-                OR $2 = FALSE
-            )
-            FOR NO KEY UPDATE"
-    ))
-    .bind(sandbox_id)
-    .bind(enforce_published_suspend_fence)
-    .fetch_optional(tx.as_sqlx())
-    .await?;
-    if locked.is_none() {
-        tx.finish().await?;
-        return Ok(false);
-    }
-    let completed = sqlx::query_scalar::<_, bool>(sql!(
+    let completed = sqlx::query_scalar::<_, i64>(crate::lease_sql!(crate::closing_write!(
+        "$1",
+        "$3",
         "UPDATE sandboxes
             SET lifecycle = 'started', placement = 'on_node'
           WHERE id = $1
@@ -98,17 +74,16 @@ pub async fn complete_wake(
                   FROM sandbox_runtime_upgrade_dispatches d
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
-            ) IS NULL
-            AND sandbox_lifecycle_fence_holds($1, $3)
-        RETURNING TRUE"
-    ))
+            ) IS NULL"
+    )))
     .bind(sandbox_id)
     .bind(enforce_published_suspend_fence)
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
-    .fetch_optional(tx.as_sqlx())
-    .await?;
-    tx.finish().await?;
-    Ok(completed.is_some())
+    .fetch_one(executor.into_sqlx())
+    .await?
+        > 0;
+    lifecycle_lease::note_closed(sandbox_id, completed);
+    Ok(completed)
 }
 
 /// The completion CAS a cancelled wake's redrive runs: same shape as
@@ -140,7 +115,8 @@ fn fenced_completion_cas() -> String {
                  WHERE d.sandbox_id = sandboxes.id
                    AND d.settled_at IS NULL
             ) IS NULL
-            AND sandbox_lifecycle_fence_holds($1, $3)"
+            AND {allows}",
+        allows = crate::lease_allows!("$1", "$3"),
     )
 }
 

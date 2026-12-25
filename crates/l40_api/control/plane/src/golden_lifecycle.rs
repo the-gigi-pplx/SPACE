@@ -1,24 +1,24 @@
-//! The golden-lifecycle prototype's API half (`docs/transmuter/c1-golden-lifecycle`):
+//! The golden lifecycle's API half (`docs/transmuter/c1-golden-lifecycle`):
 //! the lease gate around every lifecycle operation, and the reconciler that
 //! classifies sandboxes and repairs expired operations.
 //!
-//! Behind `SPACE_GOLDEN_LIFECYCLE`, off by default:
+//! The lease is the only lifecycle serialization. An operation that spans a
+//! node call (start, stop, suspend, restore, delete) opens the lease first: a
+//! refusal (another operation open, an operator hold) fails the request with
+//! `409 Conflict` before the operation starts, except that a wake that finds
+//! the same wake open joins it instead (see [`joins`]). The operation then
+//! runs fenced at its epoch: once a takeover or a newer operation bumps the
+//! epoch, its lifecycle writes match nothing (`lifecycle_lease::fenced`), and
+//! the node RPCs it makes carry the epoch for the worker to refuse. Its final
+//! write closes the lease in the same statement, so the gate only closes an
+//! operation that failed or that ended without such a write.
 //!
-//! - `off`: nothing here runs; no lease is read or written.
-//! - `shadow`: every lifecycle operation opens and closes a lease, and the
-//!   reconciler logs its census and repairs expired operations, but a refused
-//!   lease only logs: the operation runs as it does today.
-//! - `enforce`: a refused lease (another operation open, an operator hold)
-//!   fails the request with `409 Conflict` before the operation starts, but
-//!   a wake that finds the same wake open joins it instead (see [`joins`]);
-//!   and
-//!   the operation runs fenced at its epoch: once a takeover or a newer
-//!   operation bumps the epoch, its in-operation lifecycle writes match
-//!   nothing (`lifecycle_lease::fenced`), and the node RPCs it makes carry the
-//!   epoch for the worker to refuse.
+//! A pause or a resume is one node call and one write, so it doesn't open
+//! the lease: its write lands only while no operation is open, which is
+//! exactly what an open lease would have bought it, at no extra round trip.
 //!
-//! In both modes an engine retry of a public operation whose attempt failed
-//! reopens the lease at the same epoch: the operation ID is the lease's key.
+//! An engine retry of a public operation whose attempt failed reopens the
+//! lease at the same epoch: the operation ID is the lease's key.
 
 use std::future::Future;
 use std::time::Duration;
@@ -35,31 +35,19 @@ use crate::controllers::ControllerError;
 
 pub mod reconciler;
 
-pub const MODE_ENV: &str = "SPACE_GOLDEN_LIFECYCLE";
 pub const OP_DEADLINE_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_OP_DEADLINE_SECS";
 pub const RECONCILE_INTERVAL_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS";
 pub const LAG_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_LAG_SECS";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Mode {
-    #[default]
-    Off,
-    Shadow,
-    Enforce,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
-    #[error("{MODE_ENV} must be off, shadow or enforce, not {0:?}")]
-    Mode(String),
     #[error("{0} must be a positive whole number of seconds, not {1:?}")]
     Seconds(&'static str, String),
 }
 
-/// The prototype's settings.
+/// The gate's and the reconciler's settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    pub mode: Mode,
     /// How long an operation may stay open before the reconciler may take it
     /// over. Also the deadline a takeover gives the reconciler.
     pub op_deadline: Duration,
@@ -73,7 +61,6 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            mode: Mode::Off,
             op_deadline: Duration::from_secs(300),
             reconcile_interval: Duration::from_secs(10),
             bounds: Bounds::default(),
@@ -103,14 +90,7 @@ impl Config {
 
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let default = Self::default();
-        let mode = match lookup(MODE_ENV).as_deref().map(str::trim) {
-            None | Some("" | "off") => Mode::Off,
-            Some("shadow") => Mode::Shadow,
-            Some("enforce") => Mode::Enforce,
-            Some(other) => return Err(ConfigError::Mode(other.to_owned())),
-        };
         Ok(Self {
-            mode,
             op_deadline: seconds(&lookup, OP_DEADLINE_ENV, default.op_deadline)?,
             reconcile_interval: seconds(
                 &lookup,
@@ -125,11 +105,11 @@ impl Config {
         })
     }
 
-    /// The environment's settings; a malformed value logs and turns the
-    /// prototype off rather than failing the process.
-    pub fn from_env_or_off() -> Self {
+    /// The environment's settings; a malformed value logs and falls back to
+    /// the defaults rather than failing the process.
+    pub fn from_env_or_default() -> Self {
         Self::from_env().unwrap_or_else(|error| {
-            tracing::error!(%error, "golden lifecycle: bad configuration; staying off");
+            tracing::error!(%error, "golden lifecycle: bad configuration; using the defaults");
             Self::default()
         })
     }
@@ -186,7 +166,7 @@ impl Gate {
     }
 
     pub fn from_env() -> Self {
-        Self::new(Config::from_env_or_off())
+        Self::new(Config::from_env_or_default())
     }
 
     pub fn config(&self) -> &Config {
@@ -198,17 +178,18 @@ impl Gate {
         &self.owner
     }
 
-    /// Runs `operation` under the lease for `kind`, or runs it unguarded when
-    /// the prototype is off or `kind` is `None`.
+    /// Runs `operation` under the lease for `kind`. With `kind` `None` (not a
+    /// lifecycle operation) or a pause or a resume (see the module docs), it
+    /// runs unfenced, and its lifecycle writes land only while no operation is
+    /// open.
     ///
     /// The lease opens with one conditional write that bumps the epoch (or,
-    /// for a retry of the public operation whose attempt failed, keeps it);
-    /// the operation's result closes it under that epoch. If the reconciler
-    /// took the operation over meanwhile, the close is stale and matches
-    /// nothing: the late result is logged and dropped from the lease, and the
-    /// reconciler's repair stands. In enforce the operation also runs fenced
-    /// at the epoch, so its own lifecycle writes after a takeover are refused
-    /// too, not just its close.
+    /// for a retry of the public operation whose attempt failed, keeps it).
+    /// The operation's final write closes it under that epoch; if the
+    /// operation failed, or ended without one, the gate closes it. If the
+    /// reconciler took the operation over meanwhile, every write the
+    /// operation makes, its close included, matches nothing, and the
+    /// reconciler's repair stands.
     pub async fn guard<T, F>(
         &self,
         db: &Db,
@@ -219,13 +200,8 @@ impl Gate {
     where
         F: Future<Output = Result<T, ControllerError>>,
     {
-        let Some(kind) = kind else {
+        let Some(kind) = kind.filter(|kind| opens_lease(*kind)) else {
             return operation.await;
-        };
-        let enforce = match self.config.mode {
-            Mode::Off => return operation.await,
-            Mode::Shadow => false,
-            Mode::Enforce => true,
         };
         let key = pplx_space_fencing_token::claimant();
         let join_until = tokio::time::Instant::now() + self.config.op_deadline;
@@ -246,27 +222,29 @@ impl Gate {
                     origin,
                     reused,
                 }) => {
-                    tracing::info!(
+                    tracing::debug!(
                         %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %origin, reused,
                         "golden lifecycle: lease opened"
                     );
-                    let result = if enforce {
-                        lease::fenced(sandbox_id, epoch, operation).await
-                    } else {
-                        operation.await
-                    };
+                    let (result, closed) =
+                        lease::fenced_closing(sandbox_id, epoch, operation).await;
+                    if closed && result.is_ok() {
+                        return result;
+                    }
                     let outcome = if result.is_ok() {
                         Outcome::Completed
                     } else {
                         Outcome::Failed
                     };
                     match lease::close(db, sandbox_id, epoch, outcome).await {
-                        Ok(true) => tracing::info!(
+                        Ok(true) => tracing::debug!(
                             %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
                             outcome = outcome.as_str(), "golden lifecycle: lease closed"
                         ),
-                        // A delete removes the row, and its lease with it.
-                        Ok(false) if kind == OperationKind::Delete && result.is_ok() => {}
+                        // The final write closed it, or a delete removed the
+                        // row and its lease with it.
+                        Ok(false)
+                            if closed || (kind == OperationKind::Delete && result.is_ok()) => {}
                         Ok(false) => tracing::warn!(
                             %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
                             outcome = outcome.as_str(),
@@ -281,7 +259,7 @@ impl Gate {
                 }
                 // The operation reports its own not-found.
                 Ok(Acquired::NotFound) => return operation.await,
-                Ok(Acquired::Busy { kind: open, epoch }) if enforce && joins(kind, open) => {
+                Ok(Acquired::Busy { kind: open, epoch }) if joins(kind, open) => {
                     match join(db, sandbox_id, epoch, join_until).await {
                         // Fenced at the epoch the joined wake closed under: if
                         // another operation opens before this one's writes,
@@ -312,12 +290,10 @@ impl Gate {
                 Ok(Acquired::Held { reason }) => {
                     format!("sandbox {sandbox_id} is held for an operator: {reason}")
                 }
-                // A wake racing others retries a few times: the winner already
-                // closed. (A lifecycle this release can't read also reports
-                // contended, so the retries are capped, not timed.)
+                // A wake racing others retries a few times: the winner may
+                // already have closed.
                 Ok(Acquired::Contended)
-                    if enforce
-                        && is_wake(kind)
+                    if is_wake(kind)
                         && contended < CONTENDED_RETRIES
                         && tokio::time::Instant::now() < join_until =>
                 {
@@ -327,24 +303,25 @@ impl Gate {
                 Ok(Acquired::Contended) => format!("sandbox {sandbox_id}: lease contended, retry"),
                 Err(error) => {
                     tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
-                    if enforce {
-                        return Err(ControllerError::service_unavailable(
-                            "lifecycle lease unavailable",
-                        ));
-                    }
-                    return operation.await;
+                    return Err(ControllerError::service_unavailable(
+                        "lifecycle lease unavailable",
+                    ));
                 }
             };
         };
-        tracing::warn!(
-            %sandbox_id, op = kind.as_str(), enforce, refusal = %refusal,
+        tracing::info!(
+            %sandbox_id, op = kind.as_str(), refusal = %refusal,
             "golden lifecycle: lease refused"
         );
-        if enforce {
-            return Err(ControllerError::conflict(refusal));
-        }
-        operation.await
+        Err(ControllerError::conflict(refusal))
     }
+}
+
+/// Whether `kind` opens the lease. A pause and a resume don't: each is one
+/// node call and one write, and the write itself only lands while no
+/// operation is open.
+pub fn opens_lease(kind: OperationKind) -> bool {
+    !matches!(kind, OperationKind::Pause | OperationKind::Resume)
 }
 
 fn is_wake(kind: OperationKind) -> bool {
@@ -356,9 +333,8 @@ fn is_wake(kind: OperationKind) -> bool {
 
 /// Whether a `kind` that finds `open` in flight joins it instead of being
 /// refused: a wake that finds the same wake open. Concurrent connects to one
-/// sandbox converge on one restore (or resume, or start) with every caller
-/// answered, as they do with the prototype off; refusing all but one would
-/// turn the race into errors.
+/// sandbox converge on one restore (or start) with every caller answered;
+/// refusing all but one would turn the race into errors.
 fn joins(kind: OperationKind, open: OperationKind) -> bool {
     kind == open && is_wake(kind)
 }

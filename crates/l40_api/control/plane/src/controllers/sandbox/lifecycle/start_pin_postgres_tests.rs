@@ -13,7 +13,6 @@ use sqlx::PgPool;
 
 use super::*;
 use pplx_space_db_test_fixtures::pg_test_db;
-use pplx_space_sandbox_store::action_stamp::StartSubstrate;
 use pplx_space_test_env::TestResult;
 
 /// A worker the pinned rows were published from.
@@ -171,12 +170,8 @@ async fn a_successful_start_drops_a_disk_pin_and_keeps_a_suspend_pin() -> TestRe
     )
     .await?;
 
-    for (sandbox_id, substrate) in [
-        (re_placed, StartSubstrate::ClaimsRestoring),
-        (suspended, StartSubstrate::LeavesSuspended),
-        (failed, StartSubstrate::ClaimsRestoring),
-    ] {
-        maybe_mark_started_after_start(&Db::from(pool.clone()), sandbox_id, substrate).await;
+    for sandbox_id in [re_placed, suspended, failed] {
+        maybe_mark_started_after_start(&Db::from(pool.clone()), sandbox_id).await;
     }
 
     assert_eq!(

@@ -4598,9 +4598,7 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &db.pool,
             sandbox_id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Start(
-                pplx_space_sandbox_store::action_stamp::StartSubstrate::ClaimsRestoring,
-            ),
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
         )
         .await?;
         // STOP may win immediately after publication, before lease release.
@@ -4628,9 +4626,7 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &db.pool,
             sandbox_id,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Start(
-                pplx_space_sandbox_store::action_stamp::StartSubstrate::ClaimsRestoring,
-            ),
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
         )
         .await?;
         substrate
@@ -15556,9 +15552,7 @@ mod kubernetes_tests {
         stamp_test_lifecycle(
             &pool,
             cycled,
-            pplx_space_sandbox_store::action_stamp::ActionStamp::Start(
-                pplx_space_sandbox_store::action_stamp::StartSubstrate::ClaimsRestoring,
-            ),
+            pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
         )
         .await?;
         insert_running_k8s_execution(&pool, cycled, 2, &cycled_pod, "uid-cycled", None, true)
@@ -17810,9 +17804,8 @@ mod kubernetes_tests {
             Some(14_400)
         );
         for bad in ["0", "-1", "abc", "14.5"] {
-            let err =
-                parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
-                    .unwrap_err();
+            let err = parse_optional_positive_i64("SPACE_GPU_ACTIVE_DEADLINE_SECONDS", Some(bad))
+                .unwrap_err();
             assert!(
                 matches!(
                     err,

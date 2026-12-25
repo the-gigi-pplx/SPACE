@@ -6,43 +6,47 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::{
-    ActionStamp, StartSubstrate, stamp_action_lifecycle, stamp_pooled_post_wake,
-    stamp_started_after_start,
-};
+use std::time::Duration;
 
-/// The lifecycles another intent can own while an action is in flight: a
-/// delete, a stop or a suspend that has begun or finished, and a restore
-/// whose owner the action does not join.
-const CROSS_INTENT: [&str; 6] = [
+use pplx_space_golden_lifecycle::graph::OperationKind;
+use pplx_space_golden_lifecycle::lease::{Epoch, Outcome};
+
+use super::{
+    ActionStamp, stamp_action_lifecycle, stamp_pooled_post_wake, stamp_started_after_start,
+};
+use crate::lifecycle_lease::{self, Acquired};
+
+/// The lifecycles another writer owns, which no stamp outside an operation
+/// writes over.
+const CROSS_INTENT: [&str; 9] = [
     "deleting",
     "stopping",
     "stopped",
     "suspending",
     "suspended",
     "restoring",
+    "failed",
+    "quarantined",
+    "deleted",
 ];
 
-/// Each stamp with lifecycles it must write over: the ones its action begins
-/// from or a concurrent completion of it leaves, and `restoring` for a start
-/// or a stop, the two stamps that write over it (see the module docs'
-/// `restoring` bullet).
-const OWN_STATES: [(ActionStamp, &[&str]); 6] = [
+/// Each stamp with the lifecycles it writes over outside an operation, among
+/// [`CROSS_INTENT`] and the running ones.
+const OWN_STATES: [(ActionStamp, &[&str]); 5] = [
     (
-        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-        &["created", "stopped", "restoring", "started"],
-    ),
-    (
-        ActionStamp::Start(StartSubstrate::LeavesSuspended),
-        &["created", "stopped", "suspended", "restoring", "started"],
+        ActionStamp::Start,
+        &["created", "started", "stopped", "suspended", "restoring"],
     ),
     (ActionStamp::Resume, &["paused", "started"]),
     (ActionStamp::Pause, &["started", "paused"]),
     (
         ActionStamp::Stop,
-        &["started", "paused", "restoring", "stopped"],
+        &["started", "paused", "stopped", "suspended", "restoring"],
     ),
-    (ActionStamp::Suspend, &["started", "paused", "suspended"]),
+    (
+        ActionStamp::Suspend,
+        &["started", "paused", "stopped", "suspended", "restoring"],
+    ),
 ];
 
 async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
@@ -85,7 +89,8 @@ fn expected_cases(own: &[&'static str]) -> Vec<(&'static str, bool)> {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn each_stamp_writes_its_own_states_and_refuses_another_intents() -> TestResult {
+async fn outside_an_operation_each_stamp_writes_its_own_states_and_refuses_another_intents()
+-> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -122,12 +127,12 @@ async fn the_started_stamp_writes_a_starts_own_states_and_refuses_another_intent
     let pool = &db.pool;
     let mut mismatches = Vec::new();
     for (stamp, own) in OWN_STATES {
-        let ActionStamp::Start(substrate) = stamp else {
+        if stamp != ActionStamp::Start {
             continue;
-        };
+        }
         for (lifecycle, stamps) in expected_cases(own) {
             let id = insert_sandbox(pool, lifecycle).await?;
-            let written = stamp_started_after_start(pool, id, substrate).await?;
+            let written = stamp_started_after_start(pool, id).await?;
             let after = read_row(pool, id).await?;
             let expected = if stamps {
                 ("started".to_owned(), "on_node".to_owned())
@@ -136,7 +141,7 @@ async fn the_started_stamp_writes_a_starts_own_states_and_refuses_another_intent
             };
             if written != stamps || after != expected {
                 mismatches.push(format!(
-                    "{substrate:?} from {lifecycle}: written {written}, row now {after:?}"
+                    "start from {lifecycle}: written {written}, row now {after:?}"
                 ));
             }
         }
@@ -145,8 +150,7 @@ async fn the_started_stamp_writes_a_starts_own_states_and_refuses_another_intent
     Ok(())
 }
 
-/// The pooled create's post-wake stamp writes over every lifecycle a resume
-/// admits, matched case- and whitespace-insensitively, and leaves every other
+/// The pooled create's post-wake stamp writes over every running lifecycle, matched case- and whitespace-insensitively, and leaves every other
 /// stored value, its placement, node and placement clock untouched.
 #[tokio::test(flavor = "current_thread")]
 async fn the_pooled_post_wake_stamp_writes_a_resumes_states_and_refuses_the_rest() -> TestResult {
@@ -220,5 +224,138 @@ async fn the_pooled_post_wake_stamp_writes_a_resumes_states_and_refuses_the_rest
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+async fn open(pool: &PgPool, id: SandboxId, kind: OperationKind) -> TestResult<Epoch> {
+    match lifecycle_lease::acquire(pool, id, kind, "test", None, Duration::from_secs(60)).await? {
+        Acquired::Opened { epoch, .. } => Ok(epoch),
+        other => Err(format!("acquire: {other:?}").into()),
+    }
+}
+
+/// Inside its operation a stamp writes over the row the operation left, and
+/// closes the operation in the same statement.
+#[tokio::test(flavor = "current_thread")]
+async fn inside_its_operation_a_stamp_writes_and_closes_the_lease() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for (stamp, kind, from) in [
+        (ActionStamp::Stop, OperationKind::Stop, "starting"),
+        (ActionStamp::Suspend, OperationKind::Suspend, "started"),
+        (ActionStamp::Start, OperationKind::Start, "stopped"),
+    ] {
+        let id = insert_sandbox(pool, from).await?;
+        let epoch = open(pool, id, kind).await?;
+        let (written, closed) =
+            lifecycle_lease::fenced_closing(id, epoch, stamp_action_lifecycle(pool, id, stamp))
+                .await;
+        assert!(written?, "{stamp:?} from {from}");
+        assert!(closed, "{stamp:?} reports its close");
+        assert_eq!(read_row(pool, id).await?.0, stamp.lifecycle().as_str());
+        let lease = lifecycle_lease::read(pool, id).await?.expect("lease");
+        assert_eq!(lease.epoch, epoch);
+        assert!(lease.open.is_none(), "{stamp:?} closed the operation");
+    }
+    let id = insert_sandbox(pool, "stopped").await?;
+    let epoch = open(pool, id, OperationKind::Start).await?;
+    let (written, closed) =
+        lifecycle_lease::fenced_closing(id, epoch, stamp_started_after_start(pool, id)).await;
+    assert!(written? && closed);
+    assert_eq!(
+        read_row(pool, id).await?,
+        ("started".to_owned(), "on_node".to_owned())
+    );
+    Ok(())
+}
+
+/// Inside its operation a stamp still refuses every value only a writer
+/// outside the lease (a sweeper, a quarantine, a drain, an idle delete)
+/// leaves, and a stop also refuses `suspended`. The refused stamp keeps the
+/// operation open, for the reconciler to repair.
+#[tokio::test(flavor = "current_thread")]
+async fn inside_its_operation_a_stamp_refuses_a_writer_outside_the_lease() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let cases = [
+        (ActionStamp::Stop, OperationKind::Stop, true),
+        (ActionStamp::Suspend, OperationKind::Suspend, false),
+        (ActionStamp::Start, OperationKind::Start, false),
+    ];
+    let mut mismatches = Vec::new();
+    for (stamp, kind, refuses_suspended) in cases {
+        let mut refused = super::OUTSIDE_THE_LEASE.to_vec();
+        if refuses_suspended {
+            refused.push("suspended");
+        }
+        for left in refused {
+            let id = insert_sandbox(pool, "started").await?;
+            let epoch = open(pool, id, kind).await?;
+            // The background writer lands outside the lease.
+            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+                .bind(id)
+                .bind(left)
+                .execute(pool)
+                .await?;
+            let (written, closed) =
+                lifecycle_lease::fenced_closing(id, epoch, stamp_action_lifecycle(pool, id, stamp))
+                    .await;
+            let open_after = lifecycle_lease::read(pool, id)
+                .await?
+                .expect("lease")
+                .open
+                .is_some();
+            if written? || closed || !open_after || read_row(pool, id).await?.0 != left {
+                mismatches.push(format!("{stamp:?} over {left}"));
+            }
+        }
+    }
+    for left in super::OUTSIDE_THE_LEASE {
+        let id = insert_sandbox(pool, "stopped").await?;
+        let epoch = open(pool, id, OperationKind::Start).await?;
+        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+            .bind(id)
+            .bind(left)
+            .execute(pool)
+            .await?;
+        let (written, _) =
+            lifecycle_lease::fenced_closing(id, epoch, stamp_started_after_start(pool, id)).await;
+        if written? {
+            mismatches.push(format!("started-after-start over {left}"));
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+/// A stamp under a stale epoch, or one outside any operation while another
+/// is open, matches nothing and leaves the open operation alone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stale_or_unfenced_stamp_loses_to_the_open_operation() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "started").await?;
+    let stale = open(pool, id, OperationKind::Stop).await?;
+    assert!(lifecycle_lease::close(pool, id, stale, Outcome::Failed).await?);
+    let current = open(pool, id, OperationKind::Suspend).await?;
+    let (written, closed) = lifecycle_lease::fenced_closing(
+        id,
+        stale,
+        stamp_action_lifecycle(pool, id, ActionStamp::Stop),
+    )
+    .await;
+    assert!(!written? && !closed);
+    assert!(!stamp_action_lifecycle(pool, id, ActionStamp::Pause).await?);
+    assert!(!stamp_pooled_post_wake(pool, id, None).await?);
+    assert_eq!(read_row(pool, id).await?.0, "started");
+    let lease = lifecycle_lease::read(pool, id).await?.expect("lease");
+    assert_eq!(lease.epoch, current);
+    assert!(lease.open.is_some());
     Ok(())
 }

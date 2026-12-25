@@ -24,13 +24,12 @@
 //! reads. A claim, completion or guarded lock that matches no
 //! row is an outcome, not an error.
 //!
-//! The user restore's claim, completion and reverts are fenced by the
-//! golden-lifecycle lease epoch the caller runs under
-//! ([`crate::lifecycle_lease::fenced`]): a stale epoch makes the claim and the
-//! completion match nothing and a revert fail with
-//! [`crate::lifecycle_lease::FENCE_REFUSED_SQLSTATE`]. Evacuation and markerless
-//! claims are drain and sweeper writes, outside any lifecycle operation, and
-//! aren't fenced.
+//! The user restore's claim, completion and reverts pass the lifecycle lease
+//! ([`crate::lifecycle_lease::fence_epoch`]): under a stale epoch, or outside
+//! an operation while one is open, the claim and the completion match nothing
+//! and a revert fails with [`crate::lifecycle_lease::FENCE_REFUSED_SQLSTATE`].
+//! Evacuation and markerless claims are drain and sweeper writes that keep
+//! their own marker and token guards and don't read the lease.
 
 use std::sync::LazyLock;
 
@@ -427,7 +426,7 @@ pub async fn claim_user_restore_checked_with_policy(
         tx.end(false).await?;
         return Err(err);
     }
-    let claimed = sqlx::query_as::<_, RestoreClaimRow>(sql!(
+    let claimed = sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
                        FROM sandboxes
@@ -466,7 +465,9 @@ pub async fn claim_user_restore_checked_with_policy(
                            WHERE d.sandbox_id = sandboxes.id
                              AND d.settled_at IS NULL
                         ) IS NULL
-                        AND sandbox_lifecycle_fence_holds($1, $6)
+                        AND ",
+        crate::lease_allows!("$1", "$6"),
+        "
                       FOR UPDATE
                  ),
                  updated AS (
@@ -541,7 +542,7 @@ async fn claim_markerless_restoring_lease_sqlx(
     restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreClaimRow>, DbError> {
-    Ok(sqlx::query_as::<_, RestoreClaimRow>(sql!(
+    Ok(sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
         "WITH candidate AS (
                  SELECT id, lifecycle
                    FROM sandboxes
@@ -639,7 +640,8 @@ pub async fn complete_owned_user_restore(
                 AND lifecycle = 'restoring'
                 AND restore_lease_token = $2
                 AND {routable}
-                AND sandbox_lifecycle_fence_holds($1, $4)"
+                AND {allows}",
+        allows = crate::lease_allows!("$1", "$4"),
     );
     let completed = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)

@@ -22,7 +22,7 @@ use super::node_registration_tests::insert_node_row;
 use super::stopped_restore_selector_tests::set_artifact_pin;
 use super::*;
 use pplx_space_db_test_fixtures::SEED_ORG_ID;
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 
 const E0: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 const E1: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
@@ -324,10 +324,7 @@ async fn a_start_reads_the_published_execution_and_names_it_by_what_it_records()
     // A later stop names a new upgrade even with the same execution, so a
     // sandbox that returns to an execution it was once upgraded from isn't
     // taken for a replay of that upgrade.
-    for stamp in [
-        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-        ActionStamp::Stop,
-    ] {
+    for stamp in [ActionStamp::Start, ActionStamp::Stop] {
         if !stamp_action_lifecycle(&fixture.pool, sandbox_id, stamp).await? {
             return Err(format!("the {stamp:?} stamp must move the row").into());
         }

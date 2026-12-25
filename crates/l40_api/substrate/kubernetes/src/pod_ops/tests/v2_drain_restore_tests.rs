@@ -31,7 +31,7 @@ async fn insert_suspended(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
 /// `forgotten`. That backup is its prior state, so its next pod is
 /// generation 2 with prior state and no restore source.
 async fn paused_with_a_backup_in_flight(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
+    use pplx_space_sandbox_store::action_stamp::ActionStamp;
 
     seed::creating_sandbox(pool, sandbox_id).await?;
     let generation =
@@ -44,12 +44,7 @@ async fn paused_with_a_backup_in_flight(pool: &PgPool, sandbox_id: SandboxId) ->
         Some("10.0.0.5"),
     )
     .await?;
-    seed::stamp(
-        pool,
-        sandbox_id,
-        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-    )
-    .await?;
+    seed::stamp(pool, sandbox_id, ActionStamp::Start).await?;
     seed::stamp(pool, sandbox_id, ActionStamp::Pause).await?;
     let snapshot_id = pplx_space_snapshot_model::SnapshotId::new();
     let mut tx = pool.begin().await?;

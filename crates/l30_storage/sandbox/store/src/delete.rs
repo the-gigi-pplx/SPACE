@@ -8,11 +8,12 @@
 //! `pplx-space-cluster-trigger-queue`'s; teardown's verbs delete all of them in
 //! the same transaction.
 //!
-//! Inside a golden-lifecycle operation ([`lifecycle_lease::fenced`]) the
-//! intent and its compensation are fenced by the operation's lease epoch: a
-//! stale epoch fails the intent with
-//! [`lifecycle_lease::FENCE_REFUSED_SQLSTATE`] and makes the compensation
-//! match nothing.
+//! The intent, its compensation and the final row delete pass the lifecycle
+//! lease ([`lifecycle_lease::fence_epoch`]), each in its own statement: under
+//! a stale epoch, or outside an operation while one is open, the intent and
+//! the row delete fail with [`lifecycle_lease::FENCE_REFUSED_SQLSTATE`] and
+//! the compensation matches nothing. The row delete takes the lease with it
+//! (`ON DELETE CASCADE`), which closes the delete's operation.
 
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_node_model::SubstrateKind;
@@ -59,7 +60,6 @@ pub async fn mark_deleting<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), D
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes
          SET lifecycle = 'deleting',
@@ -68,9 +68,11 @@ where
                  THEN GREATEST(NOW(), lifecycle_changed_at + INTERVAL '1 microsecond')
                  ELSE NOW()
              END
-         WHERE id = $1"
+         WHERE id = $1
+           AND public.sandbox_lifecycle_fence_assert($1, $2)"
     ))
     .bind(sandbox_id)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(tx.into_sqlx())
     .await?;
     Ok(())
@@ -144,7 +146,7 @@ pub async fn restore_lifecycle_from_deleting(
     sandbox_id: SandboxId,
     lifecycle: SandboxLifecycle,
 ) -> Result<bool, DbError> {
-    let changed = sqlx::query(sql!(
+    let changed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
          SET lifecycle = $2
          WHERE id = $1
@@ -155,7 +157,8 @@ pub async fn restore_lifecycle_from_deleting(
                 WHERE d.sandbox_id = sandboxes.id
                   AND d.settled_at IS NULL
            ) IS NULL
-           AND sandbox_lifecycle_fence_holds($1, $3)"
+           AND ",
+        crate::lease_allows!("$1", "$3")
     ))
     .bind(sandbox_id)
     .bind(lifecycle.as_str())
@@ -199,9 +202,6 @@ pub async fn delete_with_dependents<C>(tx: &mut C, sandbox_id: SandboxId) -> Res
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    // A delete operation finalizing under a superseded lease epoch must not
-    // erase the row, and with it the newer lease, after a takeover.
-    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     let cleanup_refs = sandbox_reconcile_cleanup_refs(sandbox_id);
     observed_states::delete(&mut *tx, sandbox_id).await?;
     delete_reconcile_state_for_elements(&mut *tx, &cleanup_refs).await?;
@@ -224,9 +224,19 @@ where
         &[sandbox_id],
     )
     .await?;
-    sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
-        .bind(sandbox_id.as_uuid())
-        .execute(tx.into_sqlx())
-        .await?;
+    // A delete finalizing under a superseded lease epoch must not erase the
+    // row, and with it the newer lease, after a takeover; the fence raises
+    // and the caller's transaction rolls back everything above.
+    sqlx::query(sql!(
+        "DELETE FROM sandboxes
+          WHERE id = $1
+            AND public.sandbox_lifecycle_fence_assert($1, $2)"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    .execute(tx.into_sqlx())
+    .await?;
+    // The lease goes with the row (`ON DELETE CASCADE`): the delete closed it.
+    lifecycle_lease::note_closed(sandbox_id, true);
     Ok(())
 }

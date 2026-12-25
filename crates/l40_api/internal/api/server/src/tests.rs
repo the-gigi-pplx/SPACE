@@ -4399,9 +4399,7 @@ async fn restart_sandbox_on(
     if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
         pool,
         sandbox_id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Start(
-            pplx_space_sandbox_store::action_stamp::StartSubstrate::LeavesSuspended,
-        ),
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
     )
     .await?
     {

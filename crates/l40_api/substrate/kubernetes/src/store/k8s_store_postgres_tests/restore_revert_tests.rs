@@ -8,7 +8,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
+use pplx_space_sandbox_store::action_stamp::ActionStamp;
 use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::node_registration_tests::insert_node_row;
@@ -407,7 +407,7 @@ pub(super) async fn failed_restore_revert_retires_only_its_own_proven_execution(
             && !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
                 &fixture.pool,
                 sandbox_id,
-                ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+                ActionStamp::Start,
             )
             .await?
         {

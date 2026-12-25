@@ -1,5 +1,5 @@
-//! `sandbox_lifecycle_leases`: the golden-lifecycle prototype's one lease per
-//! sandbox (`docs/transmuter/c1-golden-lifecycle`).
+//! `sandbox_lifecycle_leases`: one lease per sandbox, the only lifecycle
+//! serialization (`docs/transmuter/c1-golden-lifecycle`).
 //!
 //! Every verb that changes the lease is one conditional statement:
 //!
@@ -7,19 +7,23 @@
 //!   open and no hold is set;
 //! - [`close`] and [`quarantine`] end it, only under its current epoch;
 //! - [`take_over`] supersedes an operation past its deadline, only from the
-//!   epoch the caller read, and bumps the epoch again;
-//! - [`write_lifecycle_fenced`] changes `sandboxes.lifecycle` only while the
-//!   caller's epoch is current, holding the lease row for share so a takeover
-//!   can't commit between the check and the write.
+//!   epoch the caller read, and bumps the epoch again.
 //!
-//! A `false` or `None` from a fenced verb means the caller's epoch is stale:
-//! another actor owns the operation now, and the caller must stop.
+//! Every write of a sandbox's lifecycle carries [`fence_epoch`], and lands
+//! only while the lease allows it, checked in the write's own statement:
 //!
-//! The operation's own lifecycle writes are fenced too. The gate runs the
-//! operation inside [`fenced`], and each in-operation write passes
-//! [`fence_epoch`] to the `sandbox_lifecycle_fence_holds` predicate, so a
-//! write the superseded actor makes after a takeover matches no row. Outside
-//! [`fenced`] the epoch is `None` and every write applies as it always has.
+//! - an owner's write (inside [`fenced`]) only while the lease is still at
+//!   its epoch;
+//! - any other write (a sweeper's, a node report's, a repair's) only while no
+//!   operation is open and no hold is set.
+//!
+//! The check reads the lease row `FOR SHARE` (`FOR NO KEY UPDATE` for a
+//! write that closes it), so an acquire or a takeover waits for a write that
+//! passed it, and a write that comes after one matches nothing, which its
+//! caller already reads as "another writer won". An operation's final write
+//! closes the lease in the same statement
+//! ([`closing_write!`](crate::closing_write)), so a successful operation
+//! costs its acquire and nothing else.
 //!
 //! Deadlines are on the database clock (`now()`), the same clock the takeover
 //! compares against, so actors on different hosts agree on expiry.
@@ -75,8 +79,8 @@ pub enum Acquired {
     Held { reason: String },
     /// No live sandbox has the ID.
     NotFound,
-    /// The write lost a race whose winner already closed its operation; the
-    /// caller may retry.
+    /// The lease was free on the statement's snapshot, but a racing opener
+    /// took it first; the caller may retry.
     Contended,
 }
 
@@ -137,40 +141,40 @@ fn secs(duration: Duration) -> f64 {
     duration.as_secs_f64()
 }
 
-/// Opens `kind` on the sandbox: one upsert that creates the lease at its
-/// first epoch or bumps it, only while no operation is open and no hold is
-/// set, and records the stored lifecycle as the origin and
-/// `now() + deadline`. It only opens from a lifecycle this release knows; any
-/// other is [`LeaseError::Unreadable`], with nothing committed.
+/// Opens `kind` on the sandbox: one conditional `UPDATE` of its lease that
+/// bumps the epoch, only while no operation is open and no hold is set, and
+/// records the stored lifecycle as the origin and `now() + deadline`. It only
+/// opens from a lifecycle this release knows; any other is
+/// [`LeaseError::Unreadable`], with nothing committed.
+///
+/// Every sandbox has its lease row from its insert on (a trigger), so there's
+/// no insert path. The same statement reads the lease as it stood before the
+/// update, which says why a refusal refused. A refusal matches no row, so it
+/// waits on no lock and writes nothing.
 ///
 /// `key` names the operation (a public operation's ID). A retry of the
 /// operation that opened the current epoch, after its attempt closed
 /// `failed`, reopens at that epoch instead of bumping it: it's the same
 /// actor's claim, and a bump per attempt would churn the epoch for nothing.
-/// The key is bound to the epoch it opened (`op_key_epoch`), so a release
-/// that bumps the epoch without writing the key, as the previous one does
-/// during a rolling deploy, can't hand a later retry an epoch it didn't open.
-/// Any other opener, a `None` key, and every outcome but `failed` (a
-/// takeover's included) bump it.
+/// The key is bound to the epoch it opened (`op_key_epoch`). Any other
+/// opener, a `None` key, and every outcome but `failed` (a takeover's
+/// included) bump it.
 ///
-/// A new or bumped epoch also jumps past every execution generation the
-/// sandbox has (the Kubernetes and the direct substrate's): generations and
-/// epochs are one clock, and an execution's generation is the epoch that
-/// created it ([`crate::k8s_executions::claim::mint_generation`]). So the
-/// operation's first execution takes exactly its epoch, even after an
-/// unfenced or older minter got ahead, and a generation below the current
-/// epoch was created by an earlier operation, except generation 1: a
-/// sandbox's first execution is always 1, whichever epoch mints it. The floor
-/// (`sandbox_lifecycle_generation_floor`) locks the lease row before it reads
-/// the generations, so a mint still in flight under the current epoch commits
-/// first and the jump clears it too. A bump recomputes it under the conflict
-/// lock rather than trusting the insert's: on a first acquire there's no row
-/// to lock, and a racing opener can create one and mint before this one
-/// reaches the conflict.
+/// A bumped epoch also jumps past every execution generation the sandbox has
+/// (the Kubernetes and the direct substrate's): generations and epochs are
+/// one clock, and an execution's generation is the epoch that created it
+/// ([`crate::k8s_executions::claim::mint_generation`]), except generation 1:
+/// a sandbox's first execution is always 1, whichever epoch mints it. The
+/// floor (`sandbox_lifecycle_generation_floor`) locks the lease row before it
+/// reads the generations, so a mint still in flight under the current epoch
+/// commits first and the jump clears it too.
 ///
-/// The decision is that one statement. When it matches nothing, a second read
-/// says why; it can trail the decision, so a winner that closed in between
-/// reads as [`Acquired::Contended`].
+/// The origin is read on the statement's snapshot. An idle write that held
+/// the lease row and committed while this statement waited for it isn't in
+/// that snapshot, so the origin can trail it. The operation itself re-reads
+/// the row, and a repair that finds the row at neither the origin nor the
+/// target quarantines, so a trailing origin can only make a repair more
+/// cautious.
 pub async fn acquire(
     executor: impl Executor<'_> + Copy,
     sandbox_id: SandboxId,
@@ -179,48 +183,47 @@ pub async fn acquire(
     key: Option<&str>,
     deadline: Duration,
 ) -> Result<Acquired, LeaseError> {
-    let opened: Option<(i64, String, bool)> = sqlx::query_as(sql!(
-        "INSERT INTO sandbox_lifecycle_leases AS l (
-             sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
-             op_key, op_key_epoch, updated_at
+    let row: Option<AcquireRow> = sqlx::query_as(sql!(
+        "WITH prior AS (
+             SELECT l.epoch, l.op_kind, l.hold_reason, s.lifecycle
+               FROM sandbox_lifecycle_leases l
+               JOIN sandboxes s ON s.id = l.sandbox_id
+              WHERE l.sandbox_id = $1
+         ),
+         opened AS (
+             UPDATE sandbox_lifecycle_leases l
+                SET (epoch, op_key_epoch) = (
+                        SELECT bump.epoch, bump.epoch
+                          FROM (SELECT CASE
+                                           WHEN $6::TEXT IS NOT NULL
+                                            AND l.op_key = $6
+                                            AND l.op_key_epoch = l.epoch
+                                            AND l.last_outcome = 'failed'
+                                           THEN l.epoch
+                                           ELSE GREATEST(
+                                                    l.epoch + 1,
+                                                    public.sandbox_lifecycle_generation_floor(l.sandbox_id)
+                                                )
+                                       END AS epoch) bump
+                    ),
+                    op_kind = $2,
+                    op_owner = $3,
+                    op_origin = prior.lifecycle,
+                    op_opened_at = now(),
+                    op_deadline = now() + make_interval(secs => $4),
+                    op_key = $6
+               FROM prior
+              WHERE l.sandbox_id = $1
+                AND l.op_kind IS NULL
+                AND l.hold_reason IS NULL
+                AND prior.lifecycle = ANY($5)
+             RETURNING l.epoch, l.epoch = prior.epoch AS reused
          )
-         SELECT s.id, n.floor, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4),
-                $6, n.floor, now()
-           FROM sandboxes s
-          CROSS JOIN LATERAL (
-              SELECT public.sandbox_lifecycle_generation_floor(s.id) AS floor
-          ) n
-          WHERE s.id = $1
-            AND s.lifecycle <> 'deleted'
-            AND s.lifecycle = ANY($5)
-         ON CONFLICT (sandbox_id) DO UPDATE
-             SET (epoch, op_key_epoch) = (
-                     SELECT bump.epoch, bump.epoch
-                       FROM (SELECT CASE
-                                        WHEN EXCLUDED.op_key IS NOT NULL
-                                         AND l.op_key = EXCLUDED.op_key
-                                         AND l.op_key_epoch = l.epoch
-                                         AND l.last_outcome = 'failed'
-                                        THEN l.epoch
-                                        ELSE GREATEST(
-                                                 l.epoch + 1,
-                                                 public.sandbox_lifecycle_generation_floor(l.sandbox_id)
-                                             )
-                                    END AS epoch) bump
-                 ),
-                 op_kind = EXCLUDED.op_kind,
-                 op_owner = EXCLUDED.op_owner,
-                 op_origin = EXCLUDED.op_origin,
-                 op_opened_at = EXCLUDED.op_opened_at,
-                 op_deadline = EXCLUDED.op_deadline,
-                 op_key = EXCLUDED.op_key,
-                 updated_at = now()
-           WHERE l.op_kind IS NULL
-             AND l.hold_reason IS NULL
-         RETURNING epoch, op_origin,
-                   epoch IS NOT DISTINCT FROM (
-                       SELECT p.epoch FROM sandbox_lifecycle_leases p WHERE p.sandbox_id = $1
-                   )"
+         SELECT opened.epoch AS opened_epoch, opened.reused,
+                prior.epoch AS prior_epoch, prior.op_kind AS prior_kind,
+                prior.hold_reason AS prior_hold, prior.lifecycle AS prior_lifecycle
+           FROM prior
+           LEFT JOIN opened ON true"
     ))
     .bind(sandbox_id)
     .bind(kind.as_str())
@@ -230,43 +233,50 @@ pub async fn acquire(
     .bind(key)
     .fetch_optional(executor.into_sqlx())
     .await?;
-    if let Some((epoch, origin, reused)) = opened {
-        let origin = origin
+    let Some(row) = row else {
+        return Ok(Acquired::NotFound);
+    };
+    if let (Some(epoch), Some(reused)) = (row.opened_epoch, row.reused) {
+        let origin = row
+            .prior_lifecycle
             .parse()
-            .map_err(|_| unreadable(sandbox_id, "op_origin", &origin))?;
+            .map_err(|_| unreadable(sandbox_id, "lifecycle", &row.prior_lifecycle))?;
         return Ok(Acquired::Opened {
             epoch: Epoch::new(epoch),
             origin,
             reused,
         });
     }
-    let Some(lease) = read(executor, sandbox_id).await? else {
-        // No lease and nothing opened: either the sandbox is missing or
-        // deleted, or a newer release wrote a lifecycle this one can't read.
-        // The second must refuse, not pass through as not found.
-        let stored: Option<String> =
-            sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
-                .bind(sandbox_id)
-                .fetch_optional(executor.into_sqlx())
-                .await?;
-        return match stored {
-            // A tombstone isn't a lifecycle, just a row on its way out.
-            Some(stored)
-                if !is_tombstone(&stored) && stored.parse::<SandboxLifecycle>().is_err() =>
-            {
-                Err(unreadable(sandbox_id, "lifecycle", &stored))
-            }
-            _ => Ok(Acquired::NotFound),
-        };
-    };
-    Ok(match (lease.hold, lease.open) {
-        (Some(reason), _) => Acquired::Held { reason },
-        (None, Some(open)) => Acquired::Busy {
-            kind: open.kind,
-            epoch: open.epoch,
-        },
-        (None, None) => Acquired::Contended,
-    })
+    if let Some(reason) = row.prior_hold {
+        return Ok(Acquired::Held { reason });
+    }
+    if let Some(open) = row.prior_kind {
+        let kind = open
+            .parse()
+            .map_err(|_| unreadable(sandbox_id, "op_kind", &open))?;
+        return Ok(Acquired::Busy {
+            kind,
+            epoch: Epoch::new(row.prior_epoch),
+        });
+    }
+    if is_tombstone(&row.prior_lifecycle) {
+        return Ok(Acquired::NotFound);
+    }
+    if row.prior_lifecycle.parse::<SandboxLifecycle>().is_err() {
+        return Err(unreadable(sandbox_id, "lifecycle", &row.prior_lifecycle));
+    }
+    // Free on this statement's snapshot, but a racing opener won the row.
+    Ok(Acquired::Contended)
+}
+
+#[derive(Debug, FromRow)]
+struct AcquireRow {
+    opened_epoch: Option<i64>,
+    reused: Option<bool>,
+    prior_epoch: i64,
+    prior_kind: Option<String>,
+    prior_hold: Option<String>,
+    prior_lifecycle: String,
 }
 
 /// Closes the open operation with `outcome`, only under `epoch`. `false`:
@@ -281,7 +291,7 @@ pub async fn close(
         "UPDATE sandbox_lifecycle_leases
             SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
-                last_outcome = $3, last_outcome_at = now(), updated_at = now()
+                last_outcome = $3, last_outcome_at = now()
           WHERE sandbox_id = $1
             AND epoch = $2
             AND op_kind IS NOT NULL"
@@ -307,7 +317,7 @@ pub async fn quarantine(
             SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
                 last_outcome = 'quarantined', last_outcome_at = now(),
-                hold_reason = $3, updated_at = now()
+                hold_reason = $3
           WHERE sandbox_id = $1
             AND epoch = $2
             AND op_kind IS NOT NULL"
@@ -327,7 +337,7 @@ pub async fn clear_hold(
 ) -> Result<bool, LeaseError> {
     let cleared = sqlx::query(sql!(
         "UPDATE sandbox_lifecycle_leases
-            SET hold_reason = NULL, updated_at = now()
+            SET hold_reason = NULL
           WHERE sandbox_id = $1
             AND hold_reason IS NOT NULL"
     ))
@@ -355,8 +365,7 @@ pub async fn take_over(
             SET epoch = GREATEST(epoch + 1, public.sandbox_lifecycle_generation_floor($1)),
                 op_owner = $3,
                 op_key = NULL,
-                op_deadline = now() + make_interval(secs => $4),
-                updated_at = now()
+                op_deadline = now() + make_interval(secs => $4)
           WHERE sandbox_id = $1
             AND epoch = $2
             AND op_kind IS NOT NULL
@@ -388,7 +397,7 @@ pub async fn close_at(
         "UPDATE sandbox_lifecycle_leases l
             SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
-                last_outcome = $3, last_outcome_at = now(), updated_at = now()
+                last_outcome = $3, last_outcome_at = now()
           WHERE l.sandbox_id = $1
             AND l.epoch = $2
             AND l.op_kind IS NOT NULL
@@ -444,7 +453,7 @@ pub async fn write_lifecycle_fenced(
     Ok(written.rows_affected() == 1)
 }
 
-/// The sandbox's lease, `None` before its first operation.
+/// The sandbox's lease, `None` when there's no such sandbox.
 pub async fn read(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -631,9 +640,8 @@ async fn db_now(executor: impl Executor<'_>) -> Result<OffsetDateTime, LeaseErro
         .await?)
 }
 
-/// Runs `operation` fenced at `epoch` on `sandbox_id`: every in-operation
-/// lifecycle write it makes, however deep, passes `epoch` to the
-/// `sandbox_lifecycle_fence_holds` predicate (see [`fence_epoch`]). It's a
+/// Runs `operation` fenced at `epoch` on `sandbox_id`: every lifecycle write
+/// it makes, however deep, carries `epoch` (see [`fence_epoch`]). It's a
 /// task-local, so detached work the operation spawns re-enters it with
 /// `pplx_space_fencing_token::current` and `scope`.
 pub fn fenced<T>(
@@ -647,43 +655,127 @@ pub fn fenced<T>(
     pplx_space_fencing_token::scope(token, operation)
 }
 
-/// The SQLSTATE `sandbox_lifecycle_fence_assert` raises for a stale epoch.
+/// [`fenced`], plus whether the operation's own final write closed the
+/// lease ([`closing_write!`](crate::closing_write)). When it did, the caller
+/// has nothing left to close.
+pub async fn fenced_closing<T>(
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    operation: impl std::future::Future<Output = T>,
+) -> (T, bool) {
+    let token = u64::try_from(epoch.get())
+        .ok()
+        .map(|value| pplx_space_fencing_token::Token::new(sandbox_id.as_uuid(), value));
+    pplx_space_fencing_token::scope_releasing(token, operation).await
+}
+
+/// Records that a final write closed the operation's lease, when `closed`
+/// and the task runs in [`fenced_closing`].
+pub(crate) fn note_closed(sandbox_id: SandboxId, closed: bool) {
+    if closed && fence_epoch(sandbox_id).is_some() {
+        pplx_space_fencing_token::mark_released();
+    }
+}
+
+/// The SQLSTATE `sandbox_lifecycle_fence_assert` raises for a refused write.
 pub const FENCE_REFUSED_SQLSTATE: &str = "LF001";
 
-/// Whether `error` is [`assert_fence`] (or a statement calling
-/// `sandbox_lifecycle_fence_assert`) refusing a stale epoch.
+/// Whether `error` is [`assert_fence`] refusing a write.
 pub fn is_fence_refusal(error: &DbError) -> bool {
     error.sqlstate() == Some(FENCE_REFUSED_SQLSTATE)
 }
 
-/// Fails with [`FENCE_REFUSED_SQLSTATE`] when this task is [`fenced`] at an
-/// epoch `sandbox_id`'s lease has moved past, for a write that has no row
-/// count to refuse through. Run it on the write's open transaction, before
-/// the write; the lease row stays locked `FOR SHARE` until that transaction
-/// ends, so a takeover can't commit in between. Outside [`fenced`] it issues
-/// no statement.
+/// Fails with [`FENCE_REFUSED_SQLSTATE`] unless this task's lifecycle write
+/// to `sandbox_id` may land (see the module docs), for a write that has no
+/// row count to refuse through. Run it on the write's open transaction,
+/// before the write; the lease row stays locked `FOR SHARE` until that
+/// transaction ends, so an acquire or a takeover can't commit in between.
 pub async fn assert_fence(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<(), DbError> {
-    let Some(epoch) = fence_epoch(sandbox_id) else {
-        return Ok(());
-    };
     sqlx::query(sql!("SELECT sandbox_lifecycle_fence_assert($1, $2)"))
         .bind(sandbox_id)
-        .bind(epoch)
+        .bind(fence_epoch(sandbox_id))
         .execute(executor.into_sqlx())
         .await?;
     Ok(())
 }
 
-/// The epoch an in-operation lifecycle write to `sandbox_id` binds for
-/// `sandbox_lifecycle_fence_holds`: the one [`fenced`] set for this sandbox,
-/// or `None` (always holds) outside it. A value past `i64::MAX` can't be a
-/// lease's epoch, so it binds as one that matches no lease and fails closed.
+/// The epoch a lifecycle write to `sandbox_id` binds: the one [`fenced`] set
+/// for this sandbox, or `None` outside it, which lands only while no
+/// operation is open. A value past `i64::MAX` can't be a lease's epoch, so it
+/// binds as one that matches no lease and fails closed.
 pub fn fence_epoch(sandbox_id: SandboxId) -> Option<i64> {
     pplx_space_fencing_token::current_for(sandbox_id.as_uuid())
         .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+/// A lifecycle statement assembled from literal parts, with the same
+/// locator comment `sql!` adds: `lease_sql!("UPDATE ... WHERE ",
+/// lease_allows!("$1", "$2"))`. It's a `&'static str`, so the statement is
+/// one constant like every other.
+#[macro_export]
+macro_rules! lease_sql {
+    ($($part:tt)+) => {
+        concat!("/*", module_path!(), ":", line!(), "*/ ", $($part)+)
+    };
+}
+
+/// The lease check of a lifecycle write, as SQL for its `WHERE`:
+/// `lease_allows!("$1", "$2")` holds while sandbox `$1`'s lease is at epoch
+/// `$2` (the caller's [`fence_epoch`]), or, for `$2` NULL, while no operation
+/// is open and no hold is set. It reads the lease row `FOR SHARE`.
+#[macro_export]
+macro_rules! lease_allows {
+    ($id:literal, $epoch:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM sandbox_lifecycle_leases gl WHERE gl.sandbox_id = ",
+            $id,
+            " AND CASE WHEN ",
+            $epoch,
+            "::BIGINT IS NULL THEN gl.op_kind IS NULL AND gl.hold_reason IS NULL ELSE gl.epoch = ",
+            $epoch,
+            " END FOR SHARE)"
+        )
+    };
+}
+
+/// An operation's final write, which closes its lease in the same
+/// statement: `closing_write!("$1", "$2", "UPDATE sandboxes SET ... WHERE id = $1 AND ...")`
+/// appends the lease check to the update's `WHERE` (sandbox `$1`'s lease at
+/// epoch `$2`, the caller's [`fence_epoch`], or for `$2` NULL no operation
+/// open and no hold set), returns the written row, and only when the write
+/// landed closes the open operation at epoch `$2` as `completed`. A
+/// data-modifying `WITH` entry always runs, so the close reads the write's
+/// rows rather than guarding it. The check locks the lease row
+/// `FOR NO KEY UPDATE`, which the close then needs, so two closers of one
+/// epoch (a joined wake) wait on each other instead of deadlocking on a lock
+/// upgrade, and an acquire or a takeover waits for the write. The statement
+/// selects the number of rows written; its caller reports a landed write with
+/// [`note_closed`].
+#[macro_export]
+macro_rules! closing_write {
+    ($id:literal, $epoch:literal, $($update:literal),+ $(,)?) => {
+        concat!(
+            "WITH written AS (",
+            $($update,)+
+            " AND EXISTS (SELECT 1 FROM sandbox_lifecycle_leases gl WHERE gl.sandbox_id = ",
+            $id,
+            " AND CASE WHEN ",
+            $epoch,
+            "::BIGINT IS NULL THEN gl.op_kind IS NULL AND gl.hold_reason IS NULL ELSE gl.epoch = ",
+            $epoch,
+            " END FOR NO KEY UPDATE) RETURNING id), ",
+            "lease_closed AS (UPDATE sandbox_lifecycle_leases l SET ",
+            "op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL, op_deadline = NULL, ",
+            "last_outcome = 'completed', last_outcome_at = now() ",
+            "FROM written WHERE l.sandbox_id = written.id AND l.epoch = ",
+            $epoch,
+            " AND l.op_kind IS NOT NULL) ",
+            "SELECT count(*) FROM written"
+        )
+    };
 }
 
 #[cfg(test)]

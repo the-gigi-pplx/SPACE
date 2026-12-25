@@ -10,7 +10,7 @@ use pplx_space_golden_lifecycle::classify::{
     Bounds, Cell, Converging, ProblemKind, Repair, StoredFact, classify,
 };
 use pplx_space_golden_lifecycle::graph::{GoldenState, OperationKind};
-use pplx_space_golden_lifecycle::lease::{Epoch, LeaseModel, LeaseRefusal, Outcome};
+use pplx_space_golden_lifecycle::lease::{Epoch, LeaseModel, LeaseRefusal, LeaseView, Outcome};
 use pplx_space_postgres_pool::DbError;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
 use pplx_space_sql_locator::sql;
@@ -68,6 +68,14 @@ async fn lifecycle_of(pool: &PgPool, id: SandboxId) -> TestResult<String> {
     )
 }
 
+fn idle_at(epoch: i64) -> LeaseView {
+    LeaseView {
+        epoch: Epoch::new(epoch),
+        open: None,
+        hold: None,
+    }
+}
+
 fn opened(acquired: &Acquired) -> Option<Epoch> {
     match acquired {
         Acquired::Opened { epoch, .. } => Some(*epoch),
@@ -89,8 +97,8 @@ async fn acquire_opens_once_and_each_operation_bumps_the_epoch() -> TestResult {
     let id = insert_sandbox(pool, "started").await?;
     assert_eq!(
         read(pool, id).await?,
-        None,
-        "no lease before the first operation"
+        Some(idle_at(0)),
+        "the sandbox's insert gave it a lease, at epoch 0 with nothing open"
     );
 
     let first = acquire(pool, id, OperationKind::Suspend, "api", None, MINUTE).await?;
@@ -134,19 +142,22 @@ async fn concurrent_acquirers_have_exactly_one_winner_per_round() -> TestResult 
             set.spawn(async move { acquire(&pool, id, kind, "racer", None, MINUTE).await });
         }
         let mut winners = Vec::new();
-        let mut busy = 0;
+        // A loser that saw the lease open is Busy. One whose snapshot saw it
+        // free waited on the winner's row lock once and is Contended.
+        let mut refused = 0;
         while let Some(result) = set.join_next().await {
             match result?? {
                 Acquired::Opened { epoch, .. } => winners.push(epoch),
                 Acquired::Busy { epoch, .. } => {
                     assert_eq!(epoch, Epoch::new(round));
-                    busy += 1;
+                    refused += 1;
                 }
+                Acquired::Contended => refused += 1,
                 other => panic!("unexpected {other:?}"),
             }
         }
         assert_eq!(winners, vec![Epoch::new(round)], "round {round}");
-        assert_eq!(busy, 7);
+        assert_eq!(refused, 7);
         assert!(close(&pool, id, Epoch::new(round), Outcome::Completed).await?);
     }
     Ok(())
@@ -296,7 +307,11 @@ async fn missing_deleted_and_unknown_sandboxes_open_nothing_and_leases_cascade()
         ),
         "refused, not passed through as missing"
     );
-    assert_eq!(read(pool, newer).await?, None, "nothing committed");
+    assert_eq!(
+        read(pool, newer).await?,
+        Some(idle_at(0)),
+        "nothing committed"
+    );
 
     let id = insert_sandbox(pool, "stopped").await?;
     assert!(
@@ -373,10 +388,10 @@ async fn census_and_expired_scan_feed_the_classifier() -> TestResult {
     // the oldest expired lease.
     let foreign = insert_sandbox(pool, "started").await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_lifecycle_leases (
-             sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline
-         )
-         VALUES ($1, 1, 'hibernate', 'api', 'started', now(), now() - interval '1 hour')"
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = 1, op_kind = 'hibernate', op_owner = 'api', op_origin = 'started',
+                op_opened_at = now(), op_deadline = now() - interval '1 hour'
+          WHERE sandbox_id = $1"
     ))
     .bind(foreign)
     .execute(pool)
@@ -585,8 +600,8 @@ async fn fence_epoch_is_scoped_to_its_own_sandbox() {
 
 /// An in-operation write made under a superseded epoch matches nothing (or,
 /// with no row count to refuse through, fails with the fence's SQLSTATE) and
-/// leaves the row as the takeover left it; the current epoch and an unfenced
-/// caller write as before.
+/// leaves the row as the takeover left it; the current epoch writes. A write
+/// from outside any operation lands only while none is open.
 #[tokio::test]
 async fn in_operation_writes_refuse_a_stale_epoch() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -638,9 +653,17 @@ async fn in_operation_writes_refuse_a_stale_epoch() -> TestResult {
     .await?;
     assert_eq!(lifecycle_of(pool, id).await?, "started");
 
-    // Unfenced callers (off, shadow, background writers) are unchanged.
-    let unfenced = insert_sandbox(pool, "paused").await?;
-    assert!(action_stamp::stamp_pooled_post_wake(pool, unfenced, None).await?);
+    let idle = insert_sandbox(pool, "paused").await?;
+    let open = opened(&acquire(pool, idle, OperationKind::Stop, "api", None, MINUTE).await?)
+        .expect("opens");
+    assert!(
+        !action_stamp::stamp_pooled_post_wake(pool, idle, None).await?,
+        "an idle write waits for the open operation"
+    );
+    let refused = assert_fence(pool, idle).await.expect_err("open");
+    assert!(is_fence_refusal(&refused), "{refused}");
+    assert!(close(pool, idle, open, Outcome::Completed).await?);
+    assert!(action_stamp::stamp_pooled_post_wake(pool, idle, None).await?);
     Ok(())
 }
 
@@ -739,81 +762,6 @@ async fn a_failed_operations_retry_reuses_its_epoch() -> TestResult {
     assert!(close(pool, id, taker, Outcome::Failed).await?);
     assert_eq!(open(Some("op-3"), MINUTE).await?.0, taker.next());
     assert_eq!(epoch_of(pool, id).await?, taker.next().get());
-    Ok(())
-}
-
-/// The previous release's acquire, verbatim: it bumps the epoch and doesn't
-/// know about `op_key`, so it leaves the last key behind during a rolling
-/// deploy.
-const PREVIOUS_RELEASE_ACQUIRE_SQL: &str = "INSERT INTO sandbox_lifecycle_leases AS l (
-         sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
-         updated_at
-     )
-     SELECT s.id, 1, $2, $3, s.lifecycle, now(), now() + make_interval(secs => $4), now()
-       FROM sandboxes s
-      WHERE s.id = $1
-        AND s.lifecycle <> 'deleted'
-        AND s.lifecycle = ANY($5)
-     ON CONFLICT (sandbox_id) DO UPDATE
-         SET epoch = l.epoch + 1,
-             op_kind = EXCLUDED.op_kind,
-             op_owner = EXCLUDED.op_owner,
-             op_origin = EXCLUDED.op_origin,
-             op_opened_at = EXCLUDED.op_opened_at,
-             op_deadline = EXCLUDED.op_deadline,
-             updated_at = now()
-       WHERE l.op_kind IS NULL
-         AND l.hold_reason IS NULL
-     RETURNING epoch, op_origin";
-
-#[tokio::test]
-async fn a_retry_never_reuses_an_epoch_an_older_release_opened() -> TestResult {
-    let Some(db) = try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let pool = &db.pool;
-    let id = insert_sandbox(pool, "started").await?;
-    let Acquired::Opened { epoch: first, .. } = acquire(
-        pool,
-        id,
-        OperationKind::Suspend,
-        "api",
-        Some("op-a"),
-        MINUTE,
-    )
-    .await?
-    else {
-        panic!("opens");
-    };
-    assert!(close(pool, id, first, Outcome::Failed).await?);
-
-    // An older replica opens and fails operation B, leaving op-a's key.
-    let (older, _): (i64, String) =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql!(PREVIOUS_RELEASE_ACQUIRE_SQL)))
-            .bind(id)
-            .bind(OperationKind::Suspend.as_str())
-            .bind("older-api")
-            .bind(60.0_f64)
-            .bind(vec!["started".to_owned()])
-            .fetch_one(pool)
-            .await?;
-    assert_eq!(older, first.next().get());
-    assert!(close(pool, id, Epoch::new(older), Outcome::Failed).await?);
-
-    // op-a's retry must not take over B's epoch.
-    let Acquired::Opened { epoch, reused, .. } = acquire(
-        pool,
-        id,
-        OperationKind::Suspend,
-        "api",
-        Some("op-a"),
-        MINUTE,
-    )
-    .await?
-    else {
-        panic!("opens");
-    };
-    assert_eq!((epoch, reused), (Epoch::new(older).next(), false));
     Ok(())
 }
 
@@ -920,25 +868,11 @@ async fn an_executions_generation_is_the_epoch_that_created_it() -> TestResult {
     Ok(())
 }
 
-/// Opens a restore with the previous release's acquire, which doesn't jump
-/// the epoch past the generations.
-async fn older_acquire(pool: &PgPool, id: SandboxId) -> TestResult<Epoch> {
-    let (epoch, _): (i64, String) =
-        sqlx::query_as(sqlx::AssertSqlSafe(sql!(PREVIOUS_RELEASE_ACQUIRE_SQL)))
-            .bind(id)
-            .bind(OperationKind::Restore.as_str())
-            .bind("older-api")
-            .bind(60.0_f64)
-            .bind(vec!["started".to_owned()])
-            .fetch_one(pool)
-            .await?;
-    Ok(Epoch::new(epoch))
-}
-
-/// Generations never go backwards across old → new → old flips: unfenced
-/// mints (the flag off or in shadow, the previous release, a rollback) take
-/// `MAX + 1`, the previous release's acquire doesn't jump, and an existing
-/// sandbox whose generations are ahead of its lease opens past them.
+/// Generations never go backwards across old → new → old flips. A release
+/// without the lease (before the migration, or rolled back to) mints
+/// `MAX + 1` and never touches the lease, so the next acquire's floor jumps
+/// past whatever it minted; an existing sandbox whose generations are ahead
+/// of its backfilled lease opens past them.
 #[tokio::test]
 async fn generations_stay_monotonic_across_old_new_old_flips() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -947,35 +881,28 @@ async fn generations_stay_monotonic_across_old_new_old_flips() -> TestResult {
     let pool = &db.pool;
     let id = insert_sandbox(pool, "started").await?;
 
-    // Before the flag: three executions, no lease.
+    // The old release: three executions, the lease untouched at 0.
     for expected in 1..=3 {
         assert_eq!(claim_execution(pool, id).await?, expected);
     }
-    // The previous release opens epoch 1 (no jump) and mints unfenced.
-    let old = older_acquire(pool, id).await?;
-    assert_eq!(old, Epoch::new(1));
-    assert_eq!(claim_execution(pool, id).await?, 4);
-    assert!(close(pool, id, old, Outcome::Completed).await?);
+    assert_eq!(epoch_of(pool, id).await?, 0);
 
-    // The new release opens past generation 4, never below it.
+    // The new release opens past generation 3, never below it.
     let new = open(pool, id, OperationKind::Restore).await?;
-    assert_eq!(new, Epoch::new(5));
-    assert_eq!(fenced(id, new, claim_execution(pool, id)).await?, 5);
+    assert_eq!(new, Epoch::new(4));
+    assert_eq!(fenced(id, new, claim_execution(pool, id)).await?, 4);
     assert!(close(pool, id, new, Outcome::Completed).await?);
 
-    // Rolled back: the previous release bumps by one and mints unfenced.
-    let old = older_acquire(pool, id).await?;
-    assert_eq!(old, Epoch::new(6));
+    // Rolled back: the old release mints past the new one's 4.
+    assert_eq!(claim_execution(pool, id).await?, 5);
     assert_eq!(claim_execution(pool, id).await?, 6);
-    assert_eq!(claim_execution(pool, id).await?, 7, "two in one old epoch");
-    assert!(close(pool, id, old, Outcome::Completed).await?);
 
-    // Forward again: the epoch jumps to 8, past the old release's 7.
+    // Forward again: the epoch jumps to 7, past the old release's 6.
     let new = open(pool, id, OperationKind::Restore).await?;
-    assert_eq!(new, Epoch::new(8));
-    assert_eq!(fenced(id, new, claim_execution(pool, id)).await?, 8);
+    assert_eq!(new, Epoch::new(7));
+    assert_eq!(fenced(id, new, claim_execution(pool, id)).await?, 7);
     assert!(close(pool, id, new, Outcome::Completed).await?);
-    assert_eq!(generations_of(pool, id).await?, (1..=8).collect::<Vec<_>>());
+    assert_eq!(generations_of(pool, id).await?, (1..=7).collect::<Vec<_>>());
 
     // An existing sandbox far ahead of its lease: generations up to 9 and a
     // lease at 4. The first new open jumps to 10 and mints 10.
@@ -984,7 +911,7 @@ async fn generations_stay_monotonic_across_old_new_old_flips() -> TestResult {
         claim_execution(pool, ahead).await?;
     }
     sqlx::query(sql!(
-        "INSERT INTO sandbox_lifecycle_leases (sandbox_id, epoch) VALUES ($1, 4)"
+        "UPDATE sandbox_lifecycle_leases SET epoch = 4 WHERE sandbox_id = $1"
     ))
     .bind(ahead)
     .execute(pool)
@@ -1037,7 +964,8 @@ async fn a_late_actors_mint_under_a_stale_epoch_is_refused() -> TestResult {
         fenced(id, reconciler, claim_execution(pool, id)).await?,
         reconciler.get()
     );
-    // An unfenced caller (off, shadow, a background path) still mints.
+    // A mint outside any operation (a create's) isn't a lifecycle write: it
+    // still mints, past the taker's.
     assert_eq!(claim_execution(pool, id).await?, reconciler.get() + 1);
     Ok(())
 }
@@ -1137,66 +1065,48 @@ async fn wait_until_blocked_by(pool: &PgPool, holder: i32) -> TestResult {
     panic!("nothing blocked on backend {holder} within 5s");
 }
 
-/// A first acquire computes its floor before any lease row exists, so it has
-/// nothing to lock. When a racing opener creates the row, mints and closes
-/// before the first acquire reaches its conflict, the bump recomputes the
-/// floor under the conflict lock and clears what the racer minted.
+/// A refusal matches no row, so it waits on no lock and writes nothing: an
+/// acquire against an open operation whose owner is mid-write (holding the
+/// lease row `FOR SHARE`) answers at once, and the row's version is
+/// unchanged.
 #[tokio::test]
-async fn a_first_acquire_that_loses_the_insert_jumps_past_the_winners_mints() -> TestResult {
+async fn a_refusal_waits_on_no_lock_and_writes_nothing() -> TestResult {
     let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
         return Ok(());
     };
     let pool = db.pool.clone();
-    let id = insert_sandbox(&pool, "suspended").await?;
-
-    // The racer opens epoch 1 by hand, in a transaction it holds open.
-    let mut tx = pool.begin().await?;
-    let racer = backend_pid(&mut tx).await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_lifecycle_leases (
-             sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
-             op_key, op_key_epoch, updated_at
-         ) VALUES ($1, 1, 'restore', 'racer', 'suspended', now(), now() + interval '1 minute',
-                   NULL, 1, now())"
-    ))
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-    let late = {
-        let pool = pool.clone();
-        tokio::spawn(async move {
-            acquire(&pool, id, OperationKind::Restore, "late", None, MINUTE).await
-        })
+    let id = insert_sandbox(&pool, "started").await?;
+    let owner = opened(&acquire(&pool, id, OperationKind::Suspend, "api", None, MINUTE).await?)
+        .expect("opens");
+    let version = |pool: PgPool| async move {
+        TestResult::Ok(
+            sqlx::query_scalar::<_, String>(sql!(
+                "SELECT xmin::TEXT FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+            ))
+            .bind(id)
+            .fetch_one(&pool)
+            .await?,
+        )
     };
-    wait_until_blocked_by(&pool, racer).await?;
+    let before = version(pool.clone()).await?;
 
-    // Two executions under epoch 1, then the racer closes and commits.
-    let racer_epoch = Epoch::new(1);
-    let mut minted = Vec::new();
-    for _ in 0..2 {
-        row_locks::lock_id(&mut *tx, id).await?;
-        let generation = fenced(id, racer_epoch, claim::mint_generation(&mut *tx, id)).await?;
-        let pod = format!("space-sbx-{}-g{generation}", id.as_uuid().simple());
-        let row = claim::insert_creating_claim(&mut *tx, id, generation, &pod, "space").await?;
-        assert!(row.is_some(), "generation {generation} inserts");
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET active = FALSE, state = 'replaced', terminated_at = now()
-              WHERE sandbox_id = $1 AND generation = $2"
-        ))
-        .bind(id)
-        .bind(generation)
-        .execute(&mut *tx)
-        .await?;
-        minted.push(generation);
-    }
-    assert_eq!(minted, vec![1, 2]);
-    assert!(close(&mut *tx, id, racer_epoch, Outcome::Completed).await?);
+    let mut tx = pool.begin().await?;
+    fenced(id, owner, assert_fence(&mut *tx, id)).await?;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(2),
+        acquire(&pool, id, OperationKind::Stop, "api", None, MINUTE),
+    )
+    .await
+    .expect("the refusal doesn't wait for the owner's transaction")?;
+    assert_eq!(
+        refused,
+        Acquired::Busy {
+            kind: OperationKind::Suspend,
+            epoch: owner
+        }
+    );
     tx.commit().await?;
-
-    let late = opened(&late.await??).expect("opens after the racer closed");
-    assert_eq!(late.get(), 3, "the bump clears the racer's mints");
-    assert_eq!(fenced(id, late, claim_execution(&pool, id)).await?, 3);
+    assert_eq!(version(pool.clone()).await?, before, "nothing written");
     Ok(())
 }
 

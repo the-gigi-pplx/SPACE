@@ -17,9 +17,7 @@ use super::{
     RestoreSourcePlacement, RestoreSourceSelection, SuspendRestoreSnapshot, disk_pin_node_name,
     select_restore_source, suspend_restore_storage_uri, unordered_restore_source_message,
 };
-use crate::action_stamp::{
-    ActionStamp, StartSubstrate, stamp_action_lifecycle, stamp_started_after_start,
-};
+use crate::action_stamp::{ActionStamp, stamp_action_lifecycle, stamp_started_after_start};
 use crate::drain_terminate::evacuation_verdict::{
     EvacuationVerdict, ReleaseReason, ReportedEvacuation, evacuation_verdicts,
 };
@@ -356,7 +354,7 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
             .await?;
         assert_eq!(h.sel(sb, Retry).await?, Some(ready));
         assert!(durably_restorable(h.0, sb).await?, "real claim cutoff");
-        assert!(stamp_started_after_start(h.0, sb, StartSubstrate::ClaimsRestoring).await?);
+        assert!(stamp_started_after_start(h.0, sb).await?);
         if lifecycle == "paused" {
             assert!(stamp_action_lifecycle(h.0, sb, ActionStamp::Pause).await?);
         }

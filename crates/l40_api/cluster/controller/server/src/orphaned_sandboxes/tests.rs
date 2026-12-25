@@ -12,7 +12,7 @@ use pplx_space_node_status_store::{
 };
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId};
 use pplx_space_sandbox_quarantine_store::{active_quarantine, quarantine_history};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
 use pplx_space_sandbox_store::create::{finalize_created, insert_unplaced};
 use pplx_space_sandbox_store::debug_reads::{ExecutionRow, SandboxDebugRecord, executions, record};
@@ -475,13 +475,9 @@ impl ProjectionPodCleaner for LifecycleRacePodCleaner {
         _name: &str,
         _expected_uid: Option<&PodUid>,
     ) -> Result<K8sBlockingDeleteOutcome, K8sBlockingDeleteError> {
-        let stamped = stamp_action_lifecycle(
-            &self.pool,
-            self.sandbox_id,
-            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-        )
-        .await
-        .expect("test lifecycle race update should succeed");
+        let stamped = stamp_action_lifecycle(&self.pool, self.sandbox_id, ActionStamp::Start)
+            .await
+            .expect("test lifecycle race update should succeed");
         assert!(stamped, "the racing start stamp must admit the row");
         Ok(K8sBlockingDeleteOutcome::Deleted)
     }

@@ -1005,9 +1005,7 @@ mod later_sends {
     use crate::controllers::sandbox::{fetch_sandbox, lifecycle::SandboxAction};
     use crate::controllers::substrate::ExecutionActivityKind;
     use pplx_space_db_test_fixtures::{TestDbResult, pg_test_db};
-    use pplx_space_sandbox_store::action_stamp::{
-        ActionStamp, StartSubstrate, stamp_action_lifecycle,
-    };
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 
     fn charges_a_wake(sandbox: &Sandbox) -> bool {
         SandboxAction::ImplicitWake(ExecutionActivityKind::Access)
@@ -1032,13 +1030,7 @@ mod later_sends {
 
         // The first send's wake started the sandbox; the request's row still
         // reads stopped.
-        if !stamp_action_lifecycle(
-            &test_db.pool,
-            id,
-            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-        )
-        .await?
-        {
+        if !stamp_action_lifecycle(&test_db.pool, id, ActionStamp::Start).await? {
             return Err("the stopped row takes the start stamp".into());
         }
         assert!(charges_a_wake(&authorized));

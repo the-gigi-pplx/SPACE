@@ -293,6 +293,11 @@ pub async fn fence_epoch(ex: impl Executor<'_>, id: SandboxId) -> StoreRes<u64> 
 /// `EvalPlanQual` (EPQ) re-evaluating their row-local predicates on `sandboxes`
 /// when a producer commits concurrently. Every production caller that records a
 /// new unsettled dispatch must therefore, in the same transaction:
+/// - **W0**: run inside a lifecycle operation on the sandbox, so its lease is
+///   open at a new epoch when the dispatch commits. The lease-checked
+///   single-statement writers ([`crate::wake::complete_wake`], the action
+///   stamps) lock the lease row in their `WHERE`, so they wait for the
+///   producer and then see the open operation and match nothing;
 /// - **W1**: move `sandboxes.lifecycle` to `'restoring'`, set a live
 ///   `restore_lease_expires_at > NOW()`, and rotate `restore_lease_token` to a
 ///   fresh UUID;

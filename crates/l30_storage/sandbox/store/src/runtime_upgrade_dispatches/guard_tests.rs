@@ -29,7 +29,7 @@ use super::{
     record_attempt_id, record_dispatch, settle,
 };
 use crate::{
-    action_stamp::{self as stamp, ActionStamp, StartSubstrate},
+    action_stamp::{self as stamp, ActionStamp},
     delete, direct, drain, evacuation_restores as er, pod_tracking, restore_dispatch_fence as rdf,
     restore_lease as rl, wake,
 };
@@ -53,8 +53,10 @@ impl Disp {
 
 #[derive(Clone, Copy)]
 enum ProducerMode {
-    /// Lock-only (`SELECT ... FOR UPDATE` + `record_dispatch`, no `sandboxes` write).
-    /// Proves reader-side lock-then-recheck closes EPQ without relying on producer writes.
+    /// Lock and W0 only (`SELECT ... FOR UPDATE`, the lifecycle lease opened at a new
+    /// epoch, `record_dispatch`; no `sandboxes` write). Proves the kept prelocked
+    /// readers' lock-then-recheck, and the lease-checked readers' lease lock, close EPQ
+    /// without relying on a `sandboxes` write.
     BareLockOnly,
     /// Producer contract W1: `lifecycle = 'restoring'`, live `restore_lease_expires_at`,
     /// rotated `restore_lease_token`, plus `record_dispatch`.
@@ -387,16 +389,10 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
         );
         tx.commit().await?;
 
-        // Both prelocked (Start/Stop) and 1-RTT single-statement (Resume/Pause/Suspend) stamps.
+        // Every stamp is one lease-checked statement.
         for (init_lc, act) in [
-            (
-                "restoring",
-                ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-            ),
-            (
-                "suspended",
-                ActionStamp::Start(StartSubstrate::LeavesSuspended),
-            ),
+            ("restoring", ActionStamp::Start),
+            ("suspended", ActionStamp::Start),
             ("restoring", ActionStamp::Stop),
             ("paused", ActionStamp::Resume),
             ("started", ActionStamp::Pause),
@@ -406,10 +402,7 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
             assert_eq!(stamp::stamp_action_lifecycle(pool, s, act).await?, allow);
         }
         let ss = seed_k8s(pool, "restoring", Some(node), node, st).await?;
-        assert_eq!(
-            stamp::stamp_started_after_start(pool, ss, StartSubstrate::ClaimsRestoring).await?,
-            allow
-        );
+        assert_eq!(stamp::stamp_started_after_start(pool, ss).await?, allow);
 
         let dc = seed_sbx(pool, Sub::Space, "restoring", None).await?;
         set_age(pool, dc, 600, Some(-120), None).await?;
@@ -501,6 +494,18 @@ where
         .bind(id)
         .fetch_one(&mut *t1)
         .await?;
+    // W0: every producer runs inside a lifecycle operation, so it opens the
+    // sandbox's lease at a new epoch before it records the dispatch.
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'guard-test',
+                op_origin = 'suspended', op_opened_at = now(),
+                op_deadline = now() + INTERVAL '300 seconds'
+          WHERE sandbox_id = $1 AND op_kind IS NULL"
+    ))
+    .bind(id)
+    .execute(&mut *t1)
+    .await?;
     if matches!(spec.mode, ProducerMode::W1 | ProducerMode::W1W2) {
         sqlx::query(sql!(
             "UPDATE sandboxes
@@ -540,7 +545,8 @@ where
 }
 
 /// 2-connection READ COMMITTED EPQ races covering:
-/// 1. All 5 prelocked R1a writers under bare lock-only (no `sandboxes` write) AND W1.
+/// 1. The kept prelocked R1a writers and the lease-checked ones (`complete_wake`, the
+///    Start/Stop stamps, `stamp_started_after_start`) under lock-and-W0 AND W1.
 /// 2. All 0-RTT R1a writers under executable W1 / W1+W2 producer contracts (including
 ///    `claim_evacuation_restore_checked` proving the R1 lease-predicate fix closes it).
 /// 3. Ordering & rollback: W1 rollback lets the waiting reader proceed; `settle`
@@ -573,8 +579,9 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         }};
     }
 
-    // 1. All 5 kept prelocked R1a writers close EPQ even under BareLockOnly (no sandboxes write)
-    //    and under W1.
+    // 1. The kept prelocked R1a writers and the lease-checked ones close EPQ even under
+    //    BareLockOnly (no sandboxes write) and under W1: the lease-checked ones wait on the
+    //    lease row the producer opened and then see its open operation.
     for (tag, mode) in [
         ("BareLockOnly", ProducerMode::BareLockOnly),
         ("W1", ProducerMode::W1),
@@ -590,10 +597,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             |p, id| { Ok(wake::complete_wake(&p, id, true).await?) }
         );
 
-        for act in [
-            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-            ActionStamp::Stop,
-        ] {
+        for act in [ActionStamp::Start, ActionStamp::Stop] {
             let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
             assert_race!(
                 format!("{tag}:stamp_action_lifecycle({act:?})"),
@@ -614,12 +618,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             true,
             1,
             false,
-            |p, id| {
-                Ok(
-                    stamp::stamp_started_after_start(&p, id, StartSubstrate::ClaimsRestoring)
-                        .await?,
-                )
-            }
+            |p, id| { Ok(stamp::stamp_started_after_start(&p, id).await?,) }
         );
 
         let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
@@ -843,9 +842,12 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     // 3b. Settle serialization: while `settle(KeepEpochIfSandboxUnchanged)` holds
     //     its own `sandboxes FOR NO KEY UPDATE` lock uncommitted, a 1-statement
     //     claim returns `None` immediately without blocking (and succeeds only
-    //     after `settle` commits, not after rollback), while a prelocked writer
-    //     (`complete_wake`) blocks on `settle`'s row lock, defers on rollback,
-    //     and succeeds on commit.
+    //     after `settle` commits, not after rollback). `complete_wake` is one
+    //     statement too: its snapshot sees the dispatch unsettled, so it
+    //     refuses at once without queueing on `settle`'s row lock. That
+    //     refusal is safe (its caller reads it as another writer winning), and
+    //     under W0 it can't happen in production: the settle runs inside the
+    //     upgrade's lifecycle operation, which a wake's can't overlap.
     for commit_settle in [false, true] {
         let sid = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
         set_age(pool, sid, 600, Some(-120), None).await?;
@@ -855,9 +857,6 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         assert!(record_attempt_id(pool, sid, op, &pre, &aid).await?);
         let row = crate::get(pool, sid).await?.unwrap();
         let mut t1 = pool.begin().await?;
-        let pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
-            .fetch_one(&mut *t1)
-            .await?;
         let fence = KeepEpochIfSandboxUnchanged {
             attempt_id: &aid,
             lifecycle: row.lifecycle.parse()?,
@@ -873,16 +872,13 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             .await??
             .is_none()
         );
-        // Prelocked writer blocks on settle's own FOR NO KEY UPDATE lock.
-        let p2 = pool.clone();
-        let h = tokio::spawn(async move { wake::complete_wake(&p2, sid, true).await });
-        wait_blocked(pool, pid, "pplx_space_sandbox_store").await?;
+        // The wake completion refuses at once, without waiting on settle's lock.
+        assert!(!tokio::time::timeout(LOCK_WAIT, wake::complete_wake(pool, sid, true)).await??);
         if commit_settle {
             t1.commit().await?;
         } else {
             t1.rollback().await?;
         }
-        assert_eq!(tokio::time::timeout(LOCK_WAIT, h).await???, commit_settle);
         // Fresh 1-statement claim after rollback still defers.
         if !commit_settle {
             assert!(
@@ -977,7 +973,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         );
     }
 
-    // 3d. Borrowed production `Db`/`Tx` ownership: prelocked writes on `&mut Tx`
+    // 3d. Borrowed production `Db`/`Tx` ownership: writes on `&mut Tx`
     //     must not commit the caller's transaction and must roll back with it.
     let db_handle = Db::from(pool.clone());
     let tx_id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
@@ -992,7 +988,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
 
     // 3e. CAS preservation (no admission widening): an ineligible committed `suspended`
     //     row with an uncommitted concurrent `suspended -> restoring` claim must make
-    //     stale prelocked writers return `false` immediately without blocking on or
+    //     stale writers return `false` immediately without blocking on or
     //     overwriting the newer claim.
     let cas_id = seed_sbx(pool, Sub::Kubernetes, "suspended", Some(node)).await?;
     let claim_tok = Uuid::now_v7();
@@ -1012,11 +1008,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         "complete_wake(true) must not block on or admit committed suspended row"
     );
     assert!(
-        !tokio::time::timeout(
-            LOCK_WAIT,
-            stamp::stamp_started_after_start(pool, cas_id, StartSubstrate::ClaimsRestoring),
-        )
-        .await??,
+        !tokio::time::timeout(LOCK_WAIT, stamp::stamp_started_after_start(pool, cas_id),).await??,
         "stamp_started_after_start must not block on or admit committed suspended row"
     );
     assert!(
@@ -1253,9 +1245,9 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("evacuation_restores::pending(false)"; 16.0; ""; tx => !er::pending(&mut *tx, false).await?.is_empty());
     check!("evacuation_restores::restore_eligible(snap)"; 1.0; &format!("'{u_ev}'"); tx => er::restore_eligible(&mut *tx, evac, Life::Started).await? == Some(true));
     check!("evacuation_restores::restore_eligible(disk)"; 1.0; &format!("'{u_ed}'"); tx => er::restore_eligible(&mut *tx, evac_d, Life::Stopped).await? == Some(true));
-    check!("action_stamp::stamp_action_lifecycle(Start)"; 1.0; &format!("'started', '{u_p2}', ARRAY['restoring']::text[], NULL"); tx => stamp::stamp_action_lifecycle(&mut *tx, p2, ActionStamp::Start(StartSubstrate::ClaimsRestoring)).await?);
-    check!("action_stamp::stamp_action_lifecycle(Resume)"; 1.0; &format!("'started', '{u_pa}', ARRAY['paused']::text[], NULL"); tx => stamp::stamp_action_lifecycle(&mut *tx, paused_id, ActionStamp::Resume).await?);
-    check!("action_stamp::stamp_started_after_start"; 1.0; &format!("'{u_p2}', ARRAY['restoring']::text[], NULL"); tx => stamp::stamp_started_after_start(&mut *tx, p2, StartSubstrate::ClaimsRestoring).await?);
+    check!("action_stamp::stamp_action_lifecycle(Start)"; 1.0; &format!("'started', '{u_p2}', NULL, ARRAY['restoring']::text[]"); tx => stamp::stamp_action_lifecycle(&mut *tx, p2, ActionStamp::Start).await?);
+    check!("action_stamp::stamp_action_lifecycle(Resume)"; 1.0; &format!("'started', '{u_pa}', NULL, ARRAY['paused']::text[]"); tx => stamp::stamp_action_lifecycle(&mut *tx, paused_id, ActionStamp::Resume).await?);
+    check!("action_stamp::stamp_started_after_start"; 1.0; &format!("'{u_p2}', NULL, ARRAY['restoring']::text[]"); tx => stamp::stamp_started_after_start(&mut *tx, p2).await?);
     check!("direct::claim_restore_lease_checked"; 1.0; &format!("'{u_dir}', 60, '{tok}', NULL"); tx => direct::claim_restore_lease_checked(&mut tx, dir, 60, tok).await?.is_some());
     check!("direct::adopt_live_execution"; 1.0; &format!("'{u_dir}', '{u_nd}', 'restoring', TRUE, TRUE, 'space'"); tx => direct::adopt_live_execution(&mut *tx, dir, node, Life::Restoring, true, true).await?);
     check!("take_over_unsent_user_restore"; 1.0; &format!("'{u_fun}'"); tx => rdf::take_over_unsent_user_restore(&mut *tx, f_un, 60, tok).await?.is_some());

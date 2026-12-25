@@ -14,7 +14,7 @@ use pplx_space_db_test_fixtures::{SEED_ORG_ID, try_pg_test_db};
 use pplx_space_node_registration_store::direct::admin_node;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_portability::eval_fresh_ready_snapshot_exists;
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::artifact_marker;
 use pplx_space_sandbox_store::drain::{
     abandon_stale_resident_sandboxes, adopt_remote_snapshot_for_drain,
@@ -907,13 +907,7 @@ async fn adopt_remote_snapshot_refuses_when_newest_snapshot_unready() -> TestRes
 /// the row's triggers make the only other writes. (A user's real start goes
 /// through `stamp_started_after_start`, which also writes placement.)
 async fn user_start(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    if !stamp_action_lifecycle(
-        pool,
-        sandbox_id,
-        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-    )
-    .await?
-    {
+    if !stamp_action_lifecycle(pool, sandbox_id, ActionStamp::Start).await? {
         return Err(format!("sandbox {sandbox_id} must take the start's stamp").into());
     }
     Ok(())

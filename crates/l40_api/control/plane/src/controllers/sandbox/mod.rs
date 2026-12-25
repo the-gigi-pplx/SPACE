@@ -506,8 +506,7 @@ pub struct SandboxController {
     /// [`list_page::MAX_SANDBOX_LIST_PAGE_BYTES`]. Tests shrink it to page
     /// KiB rows, as the walk only compares running sizes against it.
     pub(crate) list_page_max_bytes: i64,
-    /// The golden-lifecycle prototype's lease gate, off unless
-    /// `SPACE_GOLDEN_LIFECYCLE` turns it on.
+    /// The golden-lifecycle lease gate: the only lifecycle serialization.
     golden_lifecycle: crate::golden_lifecycle::Gate,
 }
 

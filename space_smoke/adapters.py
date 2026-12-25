@@ -154,7 +154,6 @@ from space_smoke.drain_v2 import (
 from space_smoke.golden_lifecycle import (
     ENV_KEYS as GOLDEN_LIFECYCLE_ENV_KEYS,
     HOLD_OWNER as GOLDEN_LIFECYCLE_HOLD_OWNER,
-    MODES as GOLDEN_LIFECYCLE_MODES,
     LeaseCensus,
     LifecycleLease,
 )
@@ -1475,7 +1474,7 @@ SELECT 'row:' || lifecycle
   FROM sandboxes
  WHERE id = '{sandbox_id}'::uuid;
 """
-# The golden-lifecycle prototype's lease rows (`space_smoke/golden_lifecycle.py`).
+# The lifecycle lease rows (`space_smoke/golden_lifecycle.py`).
 LIFECYCLE_LEASE_SQL = """
 SELECT 'row:' || epoch || '|' || coalesce(op_kind, '') || '|' || coalesce(op_owner, '')
        || '|' || coalesce(last_outcome, '') || '|' || coalesce(hold_reason, '')
@@ -1490,25 +1489,20 @@ SELECT 'row:' || count(*) || '|' || count(*) FILTER (WHERE op_kind IS NOT NULL)
   FROM sandbox_lifecycle_leases;
 """
 # An open operation on a scenario-owned sandbox's lease, as an actor that
-# died with it open leaves it: a new row at epoch 1, or the next epoch on a
-# row with no open operation. A row with one open matches nothing.
+# died with it open leaves it: the next epoch on a lease with no open
+# operation. Every sandbox has its lease row from its insert; a lease with an
+# operation open or a hold matches nothing.
 HOLD_LIFECYCLE_LEASE_SQL = """
-INSERT INTO sandbox_lifecycle_leases AS l (
-    sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline, updated_at
-)
-SELECT id, 1, '{op_kind}', '{owner}', '{origin}', now(), now() + interval '{seconds} seconds', now()
-  FROM sandboxes
- WHERE id = '{sandbox_id}'::uuid
-ON CONFLICT (sandbox_id) DO UPDATE
+UPDATE sandbox_lifecycle_leases AS l
    SET epoch = l.epoch + 1,
-       op_kind = EXCLUDED.op_kind,
-       op_owner = EXCLUDED.op_owner,
-       op_origin = EXCLUDED.op_origin,
-       op_opened_at = EXCLUDED.op_opened_at,
-       op_deadline = EXCLUDED.op_deadline,
-       op_key = NULL,
-       updated_at = now()
- WHERE l.op_kind IS NULL AND l.hold_reason IS NULL
+       op_kind = '{op_kind}',
+       op_owner = '{owner}',
+       op_origin = '{origin}',
+       op_opened_at = now(),
+       op_deadline = now() + interval '{seconds} seconds',
+       op_key = NULL
+ WHERE l.sandbox_id = '{sandbox_id}'::uuid
+   AND l.op_kind IS NULL AND l.hold_reason IS NULL
 RETURNING 'row:' || l.epoch;
 """
 SANDBOX_ACTIVATING_CLIENT_SQL = """
@@ -5272,11 +5266,12 @@ class KindHarness:
 
     # --- golden lifecycle ------------------------------------------------------
     #
-    # The prototype's lease gate on the public API and the cluster controller
-    # (`space_smoke/golden_lifecycle.py`). Captured literals go back verbatim.
+    # The lifecycle lease's deadline and reconcile interval on the public API
+    # and the cluster controller (`space_smoke/golden_lifecycle.py`). Captured
+    # literals go back verbatim.
 
     def golden_lifecycle_env(self) -> dict[str, str | None]:
-        """`api:<key>` / `controller:<key>` literals for the gate's mode, deadline and reconcile interval."""
+        """`api:<key>` / `controller:<key>` literals for the lease's deadline and reconcile interval."""
 
         env: dict[str, str | None] = {}
         for target, name in (("api", self._public_api_deployment()), ("controller", self._controller_deployment())):
@@ -5285,16 +5280,13 @@ class KindHarness:
         return env
 
     def set_golden_lifecycle_env(self, values: Mapping[str, str | None]) -> None:
-        """Write the gate's literals; the controller first, so no operation runs ungated while the API enforces."""
+        """Write the lease's literals; the controller first, so its operations take the deadline the API reconciles."""
 
         allowed = {f"{target}:{key}" for target in ("api", "controller") for key in GOLDEN_LIFECYCLE_ENV_KEYS}
         for key, value in values.items():
             if value is None:
                 continue
-            if key.endswith(":SPACE_GOLDEN_LIFECYCLE"):
-                if value not in GOLDEN_LIFECYCLE_MODES:
-                    raise ValueError(f"refusing golden-lifecycle mode {value!r}")
-            elif not value.isdigit():
+            if not value.isdigit():
                 raise ValueError(f"refusing golden-lifecycle setting {key}={value!r}")
         self._apply_renderer_env(values, allowed=allowed, controller_first=True, what="golden-lifecycle")
 
@@ -5328,7 +5320,8 @@ class KindHarness:
         """Open an `op_kind` operation from `origin` on the sandbox's lease for `seconds`; its epoch."""
 
         self._require_isolated_kind("a lifecycle lease hold")
-        if op_kind not in {"start", "suspend", "restore", "resume", "pause", "stop"}:
+        # Pause and resume don't open the lease, so a hold never claims to be one.
+        if op_kind not in {"start", "suspend", "restore", "stop"}:
             raise ValueError(f"refusing lifecycle operation {op_kind!r}")
         if origin not in {"created", "started", "paused", "suspended", "stopped"}:
             raise ValueError(f"refusing lifecycle origin {origin!r}")

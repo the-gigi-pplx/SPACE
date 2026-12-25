@@ -18,7 +18,7 @@ use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::{Db, Executor as _};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::action_stamp::{
-    ActionStamp, StartSubstrate, stamp_action_lifecycle, stamp_pooled_post_wake,
+    ActionStamp, stamp_action_lifecycle, stamp_pooled_post_wake,
 };
 use pplx_space_sandbox_store::artifact_marker::set_current_local_artifact;
 use pplx_space_sandbox_store::{
@@ -269,13 +269,7 @@ impl AbsentStoppedRace {
         let holder = &mut **holder;
         match self {
             Self::Start => {
-                if !stamp_action_lifecycle(
-                    &mut *holder,
-                    sandbox_id,
-                    ActionStamp::Start(StartSubstrate::LeavesSuspended),
-                )
-                .await?
-                {
+                if !stamp_action_lifecycle(&mut *holder, sandbox_id, ActionStamp::Start).await? {
                     return Err(format!("{self:?}: the start stamp was refused").into());
                 }
             }

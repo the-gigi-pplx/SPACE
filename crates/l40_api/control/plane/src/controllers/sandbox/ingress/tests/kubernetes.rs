@@ -6,7 +6,7 @@ use crate::test_support::kubernetes::{
     LiveExecution, RouteIdentity, insert_kubernetes_worker_node, insert_live_execution, kubernetes,
     substrate_over_pods,
 };
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 
 /// Same outcome as on direct. The paused execution is an active
 /// `sandbox_k8s_executions` row whose `route_activation_id` is the attempt
@@ -186,12 +186,7 @@ async fn stored_ingress_access_joins_a_restore_whose_lease_lapsed()
     let owner_pool = db.pool.clone();
     let owner = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        stamp_action_lifecycle(
-            &owner_pool,
-            id,
-            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-        )
-        .await
+        stamp_action_lifecycle(&owner_pool, id, ActionStamp::Start).await
     });
 
     let outcome = backend.access(id).await;

@@ -1052,13 +1052,7 @@ async fn a_materialized_on_demand_pod_requires_its_release_environment() -> Resu
         0,
     )
     .await?;
-    if !pplx_space_sandbox_store::action_stamp::stamp_started_after_start(
-        &db.pool,
-        id,
-        pplx_space_sandbox_store::action_stamp::StartSubstrate::ClaimsRestoring,
-    )
-    .await?
-    {
+    if !pplx_space_sandbox_store::action_stamp::stamp_started_after_start(&db.pool, id).await? {
         return Err("the create didn't start".into());
     }
     // No prior state, so the recovery materializes on demand rather than

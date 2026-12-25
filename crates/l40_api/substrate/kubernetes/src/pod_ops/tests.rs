@@ -836,9 +836,7 @@ mod seed {
         DrainColumnsUpdate, update_drain_columns,
     };
     use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
-    use pplx_space_sandbox_store::action_stamp::{
-        ActionStamp, StartSubstrate, stamp_action_lifecycle,
-    };
+    use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
     use pplx_space_sandbox_store::k8s_executions::{claim, materialize, retire};
     use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
     use pplx_space_test_env::TestResult;
@@ -959,12 +957,7 @@ mod seed {
         creating_sandbox(pool, sandbox_id).await?;
         let generation = claim_execution(pool, sandbox_id, pod_name).await?;
         record_pod(pool, sandbox_id, generation, pod_uid, Some("10.0.0.5")).await?;
-        stamp(
-            pool,
-            sandbox_id,
-            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-        )
-        .await?;
+        stamp(pool, sandbox_id, ActionStamp::Start).await?;
         let claimed = pplx_space_sandbox_store::suspend::claim(
             pool,
             sandbox_id,
@@ -1110,7 +1103,7 @@ mod stopped_restore_plan_tests {
     use pplx_space_node_model::NodeRole;
     use pplx_space_node_test_fixtures::insert_ready_worker_node;
     use pplx_space_sandbox_model::SandboxId;
-    use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
+    use pplx_space_sandbox_store::action_stamp::ActionStamp;
     use pplx_space_snapshot_model::LocalArtifactId;
     use pplx_space_substrate::fetch_sandbox;
     use pplx_space_test_env::TestResult;
@@ -1850,12 +1843,7 @@ mod stopped_restore_plan_tests {
                 instance_id: None,
             })
             .await?;
-        seed::stamp(
-            pool,
-            sandbox_id,
-            ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-        )
-        .await?;
+        seed::stamp(pool, sandbox_id, ActionStamp::Start).await?;
         seed::stamp(pool, sandbox_id, ActionStamp::Stop).await?;
         // Then the drain claims the row, publishes its disk, retires the
         // execution that predates the stop, releases the node and claims the

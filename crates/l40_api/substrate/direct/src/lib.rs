@@ -35,15 +35,14 @@
 //!   the create's row, provenance, and route-identity witnesses, and
 //!   route-generation reservation refuses `deleting`.
 //! - The post-action stamps (`action_stamp` in `pplx-space-sandbox-store`)
-//!   refuse `deleting`, `stopping`, `suspending`, `failed`, `quarantined` and
-//!   the tombstones for every action. A resume, pause or suspend stamp, and
-//!   the pooled post-wake update, also refuse `stopped` and `restoring`: none
-//!   begins from a stop, and none claims or joins a restore here, so a
-//!   `restoring` row is a restore lease's. Every start writes over
-//!   `suspended`, since its node cold-boots a suspended sandbox and the row
-//!   stays `suspended` until the stamp. A start and a stop also write over
-//!   `stopped` and `restoring`, so a start or stop that races a restore lease
-//!   can make the lease's completion miss.
+//!   pass the lifecycle lease. Inside the action's operation a stamp lands
+//!   while the lease is at the operation's epoch and closes it; no other
+//!   writer can have moved the row meanwhile. Outside one (a pause, a resume,
+//!   the pooled post-wake update) it lands only while no operation is open,
+//!   over a running row, so it refuses `deleting`, `stopping`, `suspending`,
+//!   `failed`, `quarantined`, `stopped`, `restoring` and the tombstones. A
+//!   start cold-boots a suspended sandbox, and the row stays `suspended`
+//!   until its stamp, which the operation's epoch admits.
 //! - A restore's source is the shared rule
 //!   (`pplx_space_sandbox_store::restore_source::select_restore_source`).
 //!   The source-node candidate sends no URI, and reads its compatibility
@@ -1740,13 +1739,16 @@ impl DirectSubstrate {
         let err = direct_route_generation_reservation_error;
         let mut tx = self.pool.begin().await.map_err(err)?;
         Self::ensure_not_deleting_for_route_reservation(&mut tx, sandbox_id).await?;
-        // Under a golden-lifecycle fencing token the generation is the lease
-        // epoch the activation runs under, and a token the lease has moved
-        // past reserves nothing.
+        // Inside a lifecycle operation the generation is the lease epoch the
+        // activation runs under, and an epoch the lease has moved past
+        // reserves nothing. A reservation outside one isn't a lifecycle
+        // write, so it doesn't wait for an open operation, as on main.
         let epoch = pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id);
-        pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id)
-            .await
-            .map_err(err)?;
+        if epoch.is_some() {
+            pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id)
+                .await
+                .map_err(err)?;
+        }
         let reserved = route_provenance::advance_generations_at_least(&mut tx, sandbox_id, epoch)
             .await
             .map_err(err)?;

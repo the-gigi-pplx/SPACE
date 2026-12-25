@@ -75,6 +75,31 @@ pub fn scope<T>(token: Option<Token>, future: impl Future<Output = T>) -> impl F
 }
 
 tokio::task_local! {
+    static RELEASED: std::cell::Cell<bool>;
+}
+
+/// [`scope`], plus whether the work inside it released the claim its token
+/// names itself ([`mark_released`]), so the caller has nothing left to
+/// release.
+pub async fn scope_releasing<T>(
+    token: Option<Token>,
+    future: impl Future<Output = T>,
+) -> (T, bool) {
+    RELEASED
+        .scope(std::cell::Cell::new(false), async move {
+            let output = scope(token, future).await;
+            (output, RELEASED.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+/// Records, for the enclosing [`scope_releasing`], that the claim was
+/// released. Does nothing outside one.
+pub fn mark_released() {
+    let _ = RELEASED.try_with(|released| released.set(true));
+}
+
+tokio::task_local! {
     static CLAIMANT: Option<String>;
 }
 

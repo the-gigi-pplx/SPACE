@@ -935,9 +935,7 @@ async fn direct_started_recovery_is_declined_as_unsupported_without_spending_a_s
     if !pplx_space_sandbox_store::action_stamp::stamp_action_lifecycle(
         &db.pool,
         id,
-        pplx_space_sandbox_store::action_stamp::ActionStamp::Start(
-            pplx_space_sandbox_store::action_stamp::StartSubstrate::LeavesSuspended,
-        ),
+        pplx_space_sandbox_store::action_stamp::ActionStamp::Start,
     )
     .await?
     {

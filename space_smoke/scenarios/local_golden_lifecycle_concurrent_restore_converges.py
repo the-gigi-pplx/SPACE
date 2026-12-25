@@ -11,7 +11,7 @@ CALLERS = 20
 # Two lifecycle races the lease exists for, on real contention: twenty
 # connects to a suspended sandbox spread over two or more API replicas (many
 # resumes racing one restore), and the same twenty after the running pod is
-# deleted (a recovery racing its callers). With the gate enforcing, each must
+# deleted (a recovery racing its callers). With the lease gating the operations, each must
 # still produce exactly one new execution with every caller landing on it, as
 # `local.concurrent_restore_converges_to_one_execution` proves with the gate
 # off; and each race leaves the lease settled at a later epoch, so the
@@ -20,7 +20,7 @@ CALLERS = 20
     "local.golden_lifecycle_concurrent_restore_converges",
     sandbox=smoke.SandboxConfig(timeout=1200),
     tier="manual",
-    manual_reason="turns on the golden-lifecycle prototype's lease gate, which only the prototype branch ships",
+    manual_reason="shortens the lifecycle lease's deadline and reconcile interval, which only the replacement branch ships",
 )
 def golden_lifecycle_concurrent_restore_converges(test: smoke.KindEcw) -> None:
     """Twenty concurrent connects to a suspended sandbox, then twenty after its
@@ -37,7 +37,7 @@ def golden_lifecycle_concurrent_restore_converges(test: smoke.KindEcw) -> None:
         test.verify(written.exit_code == 0, "failed to write state", command_stderr=written.stderr)
         race.pin_api_for_contention()
 
-    with test.golden_lifecycle.mode("enforce") as lease:
+    with test.golden_lifecycle.configured() as lease:
         with test.phase("suspend, then twenty concurrent connects"):
             test.pause()
             restore.wait_until_restore_portable()

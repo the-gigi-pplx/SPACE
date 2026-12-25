@@ -20,9 +20,7 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
-use pplx_space_sandbox_store::action_stamp::{
-    ActionStamp, StartSubstrate, stamp_started_after_start,
-};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_started_after_start};
 use pplx_space_sandbox_store::k8s_executions::claim::{insert_creating_claim, mint_generation};
 use pplx_space_sandbox_store::{
     SandboxCreate, artifact_marker, insert_unplaced, pod_tracking, repair, restore_lease,
@@ -816,7 +814,7 @@ async fn claim_re_placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult 
 /// The post-start write of an owner's `start` of a stopped row: `started`,
 /// which drops the evacuation marker and the `disk` pin.
 async fn user_start(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    if !stamp_started_after_start(pool, sandbox_id, StartSubstrate::ClaimsRestoring).await? {
+    if !stamp_started_after_start(pool, sandbox_id).await? {
         return Err(format!("sandbox {sandbox_id}: the start's stamp was refused").into());
     }
     Ok(())
@@ -2498,7 +2496,7 @@ async fn a_release_refused_after_the_pod_delete_keeps_the_node() -> TestResult {
     let sink = SubstrateSink::with_stopped_path_before_release(
         db.pool.clone(),
         enqueued(pin),
-        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
+        ActionStamp::Start,
     );
     register_backup(&db.pool, sandbox, pin, ArtifactKind::Disk, "disk", "ready").await?;
 

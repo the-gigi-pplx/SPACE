@@ -165,7 +165,7 @@ pub async fn advance_generations(
 }
 
 /// [`advance_generations`], but to at least `at_least` when it's given: the
-/// golden-lifecycle lease epoch the activation runs under
+/// lifecycle lease epoch the activation runs under
 /// (`docs/transmuter/c1-golden-lifecycle`), so the generation it reserves is
 /// that epoch unless an earlier reservation is already past it. Both columns
 /// still only move forward.

@@ -36,7 +36,6 @@ pub struct TickReport {
 /// Runs ticks every `config.reconcile_interval` until `shutdown`.
 pub async fn run(db: Db, config: Config, owner: String, shutdown: CancellationToken) {
     tracing::info!(
-        mode = ?config.mode,
         op_deadline_secs = config.op_deadline.as_secs(),
         interval_secs = config.reconcile_interval.as_secs(),
         "golden lifecycle: reconciler started"

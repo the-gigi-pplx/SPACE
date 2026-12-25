@@ -5,7 +5,7 @@ use sqlx::PgPool;
 
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_registration_store::direct::registry::{RegistryNodeWrite, register_node};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 use pplx_space_sandbox_store::delete::delete_with_dependents;
 
 use pplx_space_db_test_fixtures::{
@@ -649,14 +649,7 @@ async fn guarded_delete_refuses_an_ineligible_suspension() -> TestResult {
             observe_guarded_delete(pool, managed_by, change == "queued wake").await?;
         let expected = match change {
             "re-suspended" => {
-                assert!(
-                    stamp_action_lifecycle(
-                        pool,
-                        id,
-                        ActionStamp::Start(StartSubstrate::LeavesSuspended)
-                    )
-                    .await?
-                );
+                assert!(stamp_action_lifecycle(pool, id, ActionStamp::Start).await?);
                 assert!(stamp_action_lifecycle(pool, id, ActionStamp::Suspend).await?);
                 "suspended"
             }

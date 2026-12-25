@@ -1,15 +1,15 @@
-"""Run a Kind scenario under the golden-lifecycle prototype's lease gate.
+"""Run a Kind scenario with a short lifecycle-lease deadline and reconcile interval.
 
-`SPACE_GOLDEN_LIFECYCLE` (`off`, the default, `shadow` or `enforce`) is read by
-the public API, which runs the lease reconciler, and by the cluster
-controller, whose public-operation executor runs the lifecycle operations
-(docs/transmuter/c1-golden-lifecycle/README.md). The two copies must agree, so
-this writes both, with a short operation deadline and reconcile interval so a
-scenario can watch an expired operation get repaired.
+The lifecycle lease always gates the lifecycle operations
+(docs/transmuter/c1-golden-lifecycle/README.md). Its operation deadline and
+reconcile interval are read by the public API, which runs the lease
+reconciler, and by the cluster controller, whose public-operation executor
+runs the operations. The two copies must agree, so this writes both, short
+enough that a scenario can watch an expired operation get repaired.
 
-`mode()` captures the standing literals, writes the requested mode, and puts
-the literals back when the block ends, inside the scenario body so the
-rollout wait doesn't spend the cleanup budget. `lease()` and `census()` read
+`configured()` captures the standing literals, writes the short ones, and
+puts the standing ones back when the block ends, inside the scenario body so
+the rollout wait doesn't spend the cleanup budget. `lease()` and `census()` read
 `sandbox_lifecycle_leases` through named fixture operations; `hold()` is the
 one direct write (listed in `space_smoke/AGENTS.md`): an open operation for a
 scenario-owned sandbox, standing in for an actor that died with its lease
@@ -27,18 +27,16 @@ from typing import TYPE_CHECKING, Protocol
 if TYPE_CHECKING:
     from space_smoke.fixtures import KindAdmin
 
-MODE_ENV = "SPACE_GOLDEN_LIFECYCLE"
 DEADLINE_ENV = "SPACE_GOLDEN_LIFECYCLE_OP_DEADLINE_SECS"
 RECONCILE_ENV = "SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS"
-ENV_KEYS = (MODE_ENV, DEADLINE_ENV, RECONCILE_ENV)
-MODES = ("off", "shadow", "enforce")
+ENV_KEYS = (DEADLINE_ENV, RECONCILE_ENV)
 # Outcomes the gate and the reconciler write (`pplx-space-golden-lifecycle`'s
 # `lease::Outcome`).
 SETTLED_OUTCOMES = frozenset({"completed", "failed", "converged", "rolled_back"})
 REPAIRED_OUTCOMES = frozenset({"converged", "rolled_back"})
 # The owner `hold()` writes, so a scenario can tell its hold from a real one.
 HOLD_OWNER = "space-smoke-hold"
-# The public-API mutation Lease a mode switch holds; a scenario that waits out
+# The public-API mutation Lease a settings write holds; a scenario that waits out
 # an operation deadline under it runs well inside an hour.
 MUTATION_LEASE_SECONDS = 3600
 
@@ -84,13 +82,10 @@ class GoldenLifecycleControl(Protocol):
     def hold_lifecycle_lease(self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int) -> int: ...
 
 
-def mode_values(mode: str, *, deadline_seconds: int, reconcile_seconds: int) -> dict[str, str | None]:
-    """The `api:` and `controller:` literals for one mode."""
+def settings_values(*, deadline_seconds: int, reconcile_seconds: int) -> dict[str, str | None]:
+    """The `api:` and `controller:` literals for one deadline and interval."""
 
-    if mode not in MODES:
-        raise ValueError(f"refusing golden-lifecycle mode {mode!r}")
     literals = {
-        MODE_ENV: mode,
         DEADLINE_ENV: str(deadline_seconds),
         RECONCILE_ENV: str(reconcile_seconds),
     }
@@ -98,7 +93,7 @@ def mode_values(mode: str, *, deadline_seconds: int, reconcile_seconds: int) -> 
 
 
 class GoldenLifecycle:
-    """The lease gate's mode for one scenario, and reads of what it wrote."""
+    """The lease gate's settings for one scenario, and reads of what it wrote."""
 
     def __init__(self, fixture: KindAdmin, control: GoldenLifecycleControl) -> None:
         self._fixture = fixture
@@ -107,13 +102,13 @@ class GoldenLifecycle:
         self.reconcile_seconds = 5
 
     @contextlib.contextmanager
-    def mode(self, mode: str, *, deadline_seconds: int = 60, reconcile_seconds: int = 5) -> Iterator[GoldenLifecycle]:
-        """Run the block with the gate in `mode`, then put the standing literals back.
+    def configured(self, *, deadline_seconds: int = 60, reconcile_seconds: int = 5) -> Iterator[GoldenLifecycle]:
+        """Run the block with the short settings, then put the standing literals back.
 
         The block runs under the public-API mutation Lease, which the
-        harness requires for every Deployment env write (the switch, any
-        `switch()` inside the block, and the restore), and which keeps a
-        concurrent run from rolling the same Deployments. It's released only
+        harness requires for every Deployment env write (the settings and
+        the restore), and which keeps a concurrent run from rolling the same
+        Deployments. It's released only
         after the restore.
         """
 
@@ -124,8 +119,8 @@ class GoldenLifecycle:
             self.deadline_seconds = deadline_seconds
             self.reconcile_seconds = reconcile_seconds
             try:
-                with self._fixture.phase(f"golden lifecycle: {mode}"):
-                    self.switch(mode)
+                with self._fixture.phase("golden lifecycle: short deadline and reconcile interval"):
+                    self.apply()
                 yield self
             finally:
                 with self._fixture.phase("golden lifecycle: restore the standing env"):
@@ -133,14 +128,14 @@ class GoldenLifecycle:
         finally:
             release()
 
-    def switch(self, mode: str) -> None:
-        """Move both Deployments to `mode` and wait for the rollouts."""
+    def apply(self) -> None:
+        """Write the settings to both Deployments and wait for the rollouts."""
 
         started = time.monotonic()
         self._control.set_golden_lifecycle_env(
-            mode_values(mode, deadline_seconds=self.deadline_seconds, reconcile_seconds=self.reconcile_seconds)
+            settings_values(deadline_seconds=self.deadline_seconds, reconcile_seconds=self.reconcile_seconds)
         )
-        self._fixture.record(f"golden_lifecycle_switch_{mode}_seconds", round(time.monotonic() - started, 1))
+        self._fixture.record("golden_lifecycle_apply_seconds", round(time.monotonic() - started, 1))
 
     def lease(self, sandbox_id: str) -> LifecycleLease | None:
         return self._control.lifecycle_lease(sandbox_id)

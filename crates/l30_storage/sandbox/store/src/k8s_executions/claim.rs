@@ -48,10 +48,10 @@ pub async fn retire_pool_reserved_generation(
 /// Mint the generation of `sandbox_id`'s next execution: one past the
 /// highest it has recorded, `1` for none.
 ///
-/// Under a golden-lifecycle fencing token for the sandbox (the prototype in
-/// `enforce`, `docs/transmuter/c1-golden-lifecycle`), the generation is the
-/// lease epoch that creates it, `GREATEST(epoch, MAX + 1)`, so it never goes
-/// below a generation an unfenced or older minter took. The exception is a
+/// Inside a lifecycle operation on the sandbox (its lease epoch, see
+/// `docs/transmuter/c1-golden-lifecycle`), the generation is the epoch that
+/// creates it, `GREATEST(epoch, MAX + 1)`, so it never goes below a
+/// generation a minter outside an operation, or an older release, took. The exception is a
 /// sandbox's first execution, which stays `1` whatever the epoch: generation 1
 /// means "first" to the pod create context (a fresh on-demand pod), the shim's
 /// teardown (release, not a generation-fenced capture) and the orphaned

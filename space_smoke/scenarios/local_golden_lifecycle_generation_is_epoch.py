@@ -10,12 +10,12 @@ CYCLES = 2
 # generation. The create's execution, minted before any lease exists, stays
 # generation 1. Each suspend opens an epoch and mints nothing, so the restore
 # after it opens the next epoch and its execution skips a generation: two
-# cycles leave generations 1, 3 and 5 where the gate off leaves 1, 2 and 3.
+# cycles leave generations 1, 3 and 5 where a release without the lease leaves 1, 2 and 3.
 @smoke.scenario(
     "local.golden_lifecycle_generation_is_epoch",
     sandbox=smoke.SandboxConfig(timeout=900),
     tier="manual",
-    manual_reason="turns on the golden-lifecycle prototype's lease gate, which only the prototype branch ships",
+    manual_reason="shortens the lifecycle lease's deadline and reconcile interval, which only the replacement branch ships",
 )
 def golden_lifecycle_generation_is_epoch(test: smoke.KindEcw) -> None:
     """Two suspend and restore cycles with the lifecycle lease enforced: each
@@ -37,7 +37,7 @@ def golden_lifecycle_generation_is_epoch(test: smoke.KindEcw) -> None:
             executions=[(r.generation, r.state, r.active) for r in created],
         )
 
-    with test.golden_lifecycle.mode("enforce") as lease:
+    with test.golden_lifecycle.configured() as lease:
         settled = 0
         for cycle in range(1, CYCLES + 1):
             with test.phase(f"cycle {cycle}: the restore's execution is the restore's epoch"):

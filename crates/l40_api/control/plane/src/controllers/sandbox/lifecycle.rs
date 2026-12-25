@@ -57,10 +57,7 @@ use reconnect::{
     reconnect_admission_refusal_outcome, record_reconnect_attempt,
     record_reconnect_substrate_error, resolve_activation_options,
 };
-use stamps::{
-    maybe_mark_started_after_start, maybe_update_sandbox_lifecycle, post_action_stamp,
-    start_substrate,
-};
+use stamps::{maybe_mark_started_after_start, maybe_update_sandbox_lifecycle, post_action_stamp};
 #[cfg(test)]
 use std::time::Duration;
 use user_admission::{UserLifecycleRequest, admit_user_lifecycle};
@@ -1496,12 +1493,7 @@ impl super::lifecycle_controller::LifecycleController {
                         requested_kind = None;
                         return Ok(body);
                     }
-                    maybe_mark_started_after_start(
-                        db,
-                        id,
-                        start_substrate(self.substrate.capabilities()),
-                    )
-                    .await;
+                    maybe_mark_started_after_start(db, id).await;
                     self.substrate
                         .complete_activation_lease(typed_id, execution.lease_completion)
                         .await;

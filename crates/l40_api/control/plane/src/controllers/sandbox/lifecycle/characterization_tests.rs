@@ -22,7 +22,7 @@ use pplx_space_node_registration_store::direct::registry;
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::StoredSandboxLifecycle;
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate};
+use pplx_space_sandbox_store::action_stamp::ActionStamp;
 use pplx_space_sandbox_store::test_support::{known_defects, stored_lifecycle_matrix};
 use pplx_space_sandbox_teardown::direct::observed_publication::{
     DegradedObservedState, write_degraded_observed_states,
@@ -1099,12 +1099,7 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
                     (Row::new("paused", "unplaced"), None)
                 }
                 Writer::StateStamp => {
-                    maybe_mark_started_after_start(
-                        &Db::from(pool.clone()),
-                        sandbox_id,
-                        StartSubstrate::ClaimsRestoring,
-                    )
-                    .await;
+                    maybe_mark_started_after_start(&Db::from(pool.clone()), sandbox_id).await;
                     (Row::new("started", "on_node"), None)
                 }
                 Writer::PostWake => {

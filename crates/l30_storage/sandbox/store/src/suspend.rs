@@ -14,11 +14,11 @@
 //! caller passes, so it composes into the caller's transaction when there
 //! is one; the lock runs on the caller's open transaction.
 //!
-//! Each lifecycle write is fenced by the golden-lifecycle lease epoch the
-//! caller runs under ([`lifecycle_lease::fenced`]): a stale epoch makes a
-//! claim or record match nothing and a finalize fail with
-//! [`lifecycle_lease::FENCE_REFUSED_SQLSTATE`]. Outside a fenced operation
-//! the writes are unchanged.
+//! Each lifecycle write passes the lifecycle lease
+//! ([`lifecycle_lease::fence_epoch`]): under a stale epoch, or outside an
+//! operation while one is open, a claim or record matches nothing and a
+//! finalize fails with [`lifecycle_lease::FENCE_REFUSED_SQLSTATE`]. The
+//! finalize is the suspend's final write and closes its operation.
 
 use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
@@ -79,7 +79,7 @@ pub async fn claim(
     pod_uid: &PodUid,
     previous: SandboxLifecycle,
 ) -> Result<bool, DbError> {
-    let claimed = sqlx::query(sql!(
+    let claimed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes s
                     SET lifecycle = 'suspending'
                    FROM sandbox_k8s_executions e
@@ -90,7 +90,8 @@ pub async fn claim(
                     AND e.active
                     AND e.pod_uid = $3
                     AND e.state = 'running'
-                    AND sandbox_lifecycle_fence_holds($1, $5)"
+                    AND ",
+        crate::lease_allows!("$1", "$5")
     ))
     .bind(sandbox_id.as_uuid())
     .bind(generation.get())
@@ -119,7 +120,7 @@ pub async fn record_committed_artifact<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let updated = sqlx::query(sql!(
+    let updated = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
                 SET lifecycle = 'suspending',
                     current_local_artifact_id = $2,
@@ -127,7 +128,8 @@ where
                     current_local_artifact_origin = 'suspend'
               WHERE id = $1
                 AND lifecycle = 'suspending'
-                AND sandbox_lifecycle_fence_holds($1, $4)"
+                AND ",
+        crate::lease_allows!("$1", "$4")
     ))
     .bind(sandbox_id.as_uuid())
     .bind(artifact_id.as_uuid())
@@ -156,12 +158,23 @@ pub async fn finalize_with_committed_artifact<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
+    let epoch = lifecycle_lease::fence_epoch(sandbox_id);
     sqlx::query(sql!(
         "WITH candidate AS MATERIALIZED (
                  SELECT id
                    FROM sandboxes
                   WHERE id = $1
+                    AND public.sandbox_lifecycle_fence_assert($1, $5)
+             ),
+             lease_closed AS (
+                 UPDATE sandbox_lifecycle_leases l
+                    SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                        op_opened_at = NULL, op_deadline = NULL,
+                        last_outcome = 'completed', last_outcome_at = now()
+                   FROM candidate
+                  WHERE l.sandbox_id = candidate.id
+                    AND l.epoch = $5
+                    AND l.op_kind IS NOT NULL
              ),
              retired_execution AS (\n\
                  UPDATE sandbox_k8s_executions e\n\
@@ -204,8 +217,12 @@ where
     .bind(artifact_id.as_uuid())
     .bind(artifact_kind.as_str())
     .bind(ArtifactOrigin::Suspend.as_str())
+    .bind(epoch)
     .execute(tx.into_sqlx())
     .await?;
+    // The suspend's final write: it closed the operation (once its
+    // transaction commits).
+    lifecycle_lease::note_closed(sandbox_id, true);
     Ok(())
 }
 
@@ -226,7 +243,6 @@ pub async fn finalize_missing_pod_from_current_snapshot<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes s SET lifecycle = 'suspended',
                     placement = 'unplaced',
@@ -234,10 +250,11 @@ where
                     command_ready_pending = FALSE,
                     current_local_artifact_id = CASE WHEN $2 THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN $2 THEN NULL ELSE s.current_local_artifact_kind END,\n\
-                    current_local_artifact_origin = CASE WHEN $2 THEN NULL ELSE s.current_local_artifact_origin END WHERE s.id = $1"
+                    current_local_artifact_origin = CASE WHEN $2 THEN NULL ELSE s.current_local_artifact_origin END WHERE s.id = $1 AND public.sandbox_lifecycle_fence_assert($1, $3)"
     ))
         .bind(sandbox_id)
         .bind(clear_marker)
+        .bind(lifecycle_lease::fence_epoch(sandbox_id))
         .execute(tx.into_sqlx())
         .await?;
     Ok(())

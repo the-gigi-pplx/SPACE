@@ -12,7 +12,7 @@ use pplx_space_node_registration_store::drain_v2::{
 };
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
-use pplx_space_sandbox_store::action_stamp::{ActionStamp, StartSubstrate, stamp_action_lifecycle};
+use pplx_space_sandbox_store::action_stamp::{ActionStamp, stamp_action_lifecycle};
 
 use pplx_space_test_env::TestResult;
 
@@ -232,12 +232,7 @@ async fn insert_sandbox(
                     {
                         return Err(format!("{sandbox_id} takes the restore claim").into());
                     }
-                    stamp(
-                        pool,
-                        sandbox_id,
-                        ActionStamp::Start(StartSubstrate::ClaimsRestoring),
-                    )
-                    .await?;
+                    stamp(pool, sandbox_id, ActionStamp::Start).await?;
                 }
                 other => return Err(format!("no seed for {other} on its target node").into()),
             }
@@ -960,9 +955,7 @@ async fn portable_suspended_sandbox_bypasses_a_forced_drain_in_one_read() -> Tes
     let started = sandbox_store::action_stamp::stamp_action_lifecycle(
         &db.pool,
         sandbox_id,
-        sandbox_store::action_stamp::ActionStamp::Start(
-            sandbox_store::action_stamp::StartSubstrate::LeavesSuspended,
-        ),
+        sandbox_store::action_stamp::ActionStamp::Start,
     )
     .await?;
     if !started {
