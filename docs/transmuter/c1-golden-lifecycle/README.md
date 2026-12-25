@@ -608,26 +608,28 @@ and the caller sees a failure it could have waited out.
 
 ## Results
 
-Line counts against `a229e69e8f` (added, deleted, net):
+Line counts at `47f5918569` against `a229e69e8f` (added, deleted, net):
 
 | Kind | Files | Added | Deleted | Net |
 |---|---:|---:|---:|---:|
-| Production | 99 | 6938 | 3395 | +3543 |
-| Tests | 147 | 6924 | 4880 | +2044 |
-| Test harness | 5 | 332 | 0 | +332 |
+| Production | 101 | 8367 | 3418 | +4949 |
+| Tests | 147 | 7566 | 4881 | +2685 |
+| Test harness | 5 | 337 | 0 | +337 |
 | Migrations | 6 | 298 | 0 | +298 |
 | Build files | 22 | 201 | 14 | +187 |
-| Docs | 4 | 453 | 1 | +452 |
-| Total | 283 | 15146 | 8290 | +6856 |
+| Docs | 4 | 767 | 1 | +766 |
+| Total | 285 | 17536 | 8314 | +9222 |
 
-Production grows by about 3500 lines net: the lease module, the gate and
-the reconciler, against about 3400 lines of guards deleted. The new
+Production grows by about 4900 lines net: the lease module, the gate and
+the reconciler, against about 3400 lines of guards deleted. About 1400 of
+those came with opening at the first write, which threads the pending
+open through each operation's first transaction. The new
 crate (`golden-lifecycle`: states, classifier, graph) is in those numbers.
 
 Gates at the final head, on a Linux/KVM Kind bench:
 
-- `cargo nextest` across the 18 packages the change touches: 8619 passed,
-  3 skipped, 0 failed.
+- `cargo nextest` across the 18 packages the change touches, at
+  `47f5918569`: 8633 passed, 3 skipped, 0 failed.
 - Clippy with `-D warnings`: clean. The architecture check: clean.
   `cargo fmt --check`: clean apart from one file this branch doesn't touch.
 - Migration version checks and squawk (PostgreSQL 17) on the three up
@@ -637,27 +639,32 @@ Gates at the final head, on a Linux/KVM Kind bench:
   (PostgreSQL 16, synchronous commit on, fdatasync about 0.9 ms), medians of
   three interleaved runs, this branch at `72f3d6b628` against main at
   `a229e69e8f`. Details are in the perf section below.
-- Kind end-to-end and incident replays, at `72f3d6b628` on a fresh Kind
-  stack, all pass:
-  - `generation_is_epoch`: generations 1, 3, 6 over two suspend and restore
-    cycles. Each restore's execution takes an epoch after its suspend's.
-    The first run failed on the scenario's old expectation (generation
-    equal to the lease epoch read after the restore). Background writes
-    now take epochs too, so the scenario checks that the generation lies
-    between the suspend's epoch and the lease's epoch after the restore.
+- Kind end-to-end and incident replays, at `47f5918569` on a Kind stack
+  rebuilt at that commit, all pass:
+  - `generation_is_epoch`: generations 1, 4, 7 over two suspend and restore
+    cycles (suspend epochs 3 and 6, restore epochs 5 and 8). Each restore's
+    execution takes an epoch after its suspend's. Background writes take
+    epochs too, so the scenario checks that the generation lies between
+    the suspend's epoch and the lease's epoch after the restore; the
+    database tests pin the equality.
   - `held_operation_is_repaired`: while an operation is left open on the
-    lease, a suspend doesn't apply. Past its deadline the reconciler takes
-    it over and rolls it back, then a suspend and a restore each take a new
-    epoch, and nothing is left open or held.
+    lease (epoch 3), a suspend gets `409`. Past its deadline the reconciler
+    takes it over and rolls it back (epoch 4), then a suspend and a restore
+    each take a new epoch (5 and 7), and nothing is left open or held.
   - `reconnect_after_suspend_rollback`: a suspend that fails before or
     after backup registration rolls back to the running VM, and the lease
     settles.
   - `concurrent_restore_converges`: 20 concurrent connects to a suspended
-    sandbox all get 200 (slowest 1.4 s), and so do 20 more after its pod
-    vanishes, with one new generation.
+    sandbox all get 200, and so do 20 more after its pod vanishes, with
+    one new generation (executions 1, 4, 7, one running). At `feea041575`
+    the pod-vanished phase got one `409` from a wake that lost its open to
+    a racing opener; `47f5918569` answers that caller from the winner (see
+    Limitations). The API pods restart during the scenarios, so whether
+    that path ran in the passing run isn't in the logs.
   - `interrupted_cross_node_restore`: killing the sandbox manager mid-download
     of a cross-node restore leaves a retry that lands on the destination
     with the payload intact.
+  - The census after each scenario: one row, nothing open, held or expired.
 
 ## Performance against main
 
