@@ -171,7 +171,7 @@ async fn a_successful_start_drops_a_disk_pin_and_keeps_a_suspend_pin() -> TestRe
     .await?;
 
     for sandbox_id in [re_placed, suspended, failed] {
-        settle_best_effort(&Db::from(pool.clone()), sandbox_id, Settle::StartedOnNode).await;
+        settle_best_effort(&Db::from(pool.clone()), sandbox_id, Settle::StartedOnNode).await?;
     }
 
     assert_eq!(

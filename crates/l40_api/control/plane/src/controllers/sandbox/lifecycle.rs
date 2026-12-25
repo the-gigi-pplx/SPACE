@@ -17,7 +17,7 @@ use crate::controllers::substrate::{
     ActivationAttribution, ActivationClient, CapPolicy, ExecutionActivityKind, NodeApiTarget,
     RecoveryCharge, RuntimeClient, SubstrateAdapter, SubstrateError,
 };
-use crate::controllers::{ControllerError, db_contention_error};
+use crate::controllers::{ControllerError, db_contention_error, internal_error};
 use crate::metrics::sandbox::api::{
     ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase, SandboxApiMetricIdentity,
 };
@@ -1498,7 +1498,7 @@ impl super::lifecycle_controller::LifecycleController {
                         requested_kind = None;
                         return Ok(body);
                     }
-                    settle_best_effort(db, id, Settle::StartedOnNode).await;
+                    settle_best_effort(db, id, Settle::StartedOnNode).await?;
                     self.substrate
                         .complete_activation_lease(typed_id, execution.lease_completion)
                         .await;
@@ -2062,7 +2062,7 @@ impl super::lifecycle_controller::LifecycleController {
             }
             if let Some(status) = status {
                 if let Some(result) = post_action_result(action, self.substrate.capabilities()) {
-                    settle_best_effort(db, id, result).await;
+                    settle_best_effort(db, id, result).await?;
                 }
                 if status == SandboxLifecycleStatus::Started {
                     record_dormant_activation_if_needed(sandbox, metric_identity, action);
@@ -2388,22 +2388,42 @@ pub(crate) fn post_action_result(
 /// The operation's result write ([`lifecycle_lease::settle`]), after its node
 /// work succeeded. A refusal is another writer winning (the reconciler took
 /// the operation over), which the gate reports when it can't close the
-/// lease, so it's logged here and the call goes on; a database error is
-/// logged too, and the gate's close settles the lease.
-pub(crate) async fn settle_best_effort(db: &Db, id: SandboxId, result: Settle) {
-    match lifecycle_lease::settle(db, id, result).await {
-        Ok(true) => {}
-        Ok(false) => tracing::info!(
-            sandbox_id = %id,
-            lifecycle = %result.lifecycle(),
-            "sandbox lifecycle result refused: another writer owns the row"
-        ),
-        Err(err) => tracing::warn!(
+/// lease, so it's logged here and the call goes on. A database error is
+/// retried once; if the write still fails, the node's effect isn't
+/// recorded, so the operation is left open for the reconciler (the gate
+/// closes nothing) and the call fails rather than report a success.
+pub(crate) async fn settle_best_effort(
+    db: &Db,
+    id: SandboxId,
+    result: Settle,
+) -> Result<(), ControllerError> {
+    let mut attempt = lifecycle_lease::settle(db, id, result).await;
+    if let Err(err) = &attempt {
+        tracing::warn!(
             sandbox_id = %id,
             lifecycle = %result.lifecycle(),
             error = %err,
-            "sandbox lifecycle result write failed"
-        ),
+            "sandbox lifecycle result write failed; retrying once"
+        );
+        attempt = lifecycle_lease::settle(db, id, result).await;
+    }
+    match attempt {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            tracing::info!(
+                sandbox_id = %id,
+                lifecycle = %result.lifecycle(),
+                "sandbox lifecycle result refused: another writer owns the row"
+            );
+            Ok(())
+        }
+        Err(err) => {
+            lifecycle_lease::leave_open_for_reconciler();
+            Err(internal_error(
+                "sandbox lifecycle result write failed; the reconciler repairs the operation",
+                err,
+            ))
+        }
     }
 }
 

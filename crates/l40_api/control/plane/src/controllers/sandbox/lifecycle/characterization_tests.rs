@@ -1053,12 +1053,12 @@ async fn results_outside_an_operation_write_over_any_live_lifecycle() -> TestRes
             let mut responded = None;
             let (moved_to, reported) = match writer {
                 Writer::Stamp => {
-                    settle_best_effort(&Db::from(pool.clone()), sandbox_id, Settle::Paused).await;
+                    settle_best_effort(&Db::from(pool.clone()), sandbox_id, Settle::Paused).await?;
                     (Row::new("paused", "unplaced"), None)
                 }
                 Writer::StateStamp => {
                     settle_best_effort(&Db::from(pool.clone()), sandbox_id, Settle::StartedOnNode)
-                        .await;
+                        .await?;
                     (Row::new("started", "on_node"), None)
                 }
                 Writer::PostWake => {

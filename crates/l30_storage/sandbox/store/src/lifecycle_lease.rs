@@ -422,9 +422,12 @@ macro_rules! sealed_by_drop {
 
 /// The statement that opens a memory drop's seal: a suspend operation from
 /// `suspended` on sandbox `$1`'s lease, owned by `$2` ([`seal_owner`]), with
-/// its deadline `$3` milliseconds past `clock_timestamp()`, only while
-/// [`seal_free!`](crate::seal_free) and `row_guard` (over `sandboxes s`)
-/// hold. It bumps the epoch, so a background write or an operation that
+/// its deadline `$3` milliseconds past `clock_timestamp()`, only while the
+/// lease is free for a seal (as [`seal_free!`](crate::seal_free) says) and
+/// `row_guard` (over `sandboxes s`) holds. The lease's own test is on the
+/// `UPDATE`'s target row, not a subquery, so a seal that waited on an
+/// acquire's update rechecks the row the acquire wrote and refuses the
+/// operation it opened. It bumps the epoch, so a background write or an operation that
 /// closed before it is stale, and it moves no lifecycle: the row stays
 /// `suspended`. Returns the epoch it opened.
 pub(crate) fn seal_open_statement(row_guard: &str) -> String {
@@ -436,10 +439,11 @@ pub(crate) fn seal_open_statement(row_guard: &str) -> String {
                 op_deadline = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond'),
                 op_key = NULL, op_key_epoch = NULL, op_join = NULL
           WHERE l.sandbox_id = $1
-            AND {free}
+            AND l.hold_reason IS NULL
+            AND (l.op_kind IS NULL
+                 OR (l.op_owner LIKE 'memory-drop:%' AND l.op_deadline <= clock_timestamp()))
             AND EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = l.sandbox_id AND {row_guard})
-         RETURNING l.epoch",
-        free = crate::seal_free!("l.sandbox_id"),
+         RETURNING l.epoch"
     )
 }
 
@@ -1208,6 +1212,15 @@ pub async fn fenced_closing<T>(
         .ok()
         .map(|value| pplx_space_fencing_token::Token::new(sandbox_id.as_uuid(), value));
     pplx_space_fencing_token::scope_releasing(token, operation).await
+}
+
+/// Leaves the operation in scope open for the reconciler: the gate running
+/// it in [`fenced_closing`] then closes nothing. For an operation whose node
+/// work succeeded but whose result write failed, which neither outcome
+/// describes; the reconciler takes it over at its deadline and repairs it
+/// from the facts.
+pub fn leave_open_for_reconciler() {
+    pplx_space_fencing_token::mark_released();
 }
 
 /// Records that a final write closed the operation's lease, when `closed`

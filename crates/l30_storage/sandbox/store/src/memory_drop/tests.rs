@@ -497,6 +497,54 @@ async fn lease_row(
 
 const TTL: Duration = Duration::from_secs(60);
 
+/// A seal that queues on the lease row behind an acquire that opens an
+/// operation refuses once the acquire commits: the lease test runs on the
+/// row its `UPDATE` writes, which PostgreSQL rechecks after the wait,
+/// instead of a subquery still reading the snapshot from before it.
+#[tokio::test]
+async fn a_seal_that_waits_on_an_acquire_refuses_the_operation_it_opened() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let fixture = Fixture::insert(&db.pool).await?;
+    let mut acquire_tx = db.pool.begin().await?;
+    let opened = crate::lifecycle_lease::acquire(
+        &mut *acquire_tx,
+        fixture.sandbox_id,
+        pplx_space_golden_lifecycle::graph::OperationKind::Restore,
+        "api",
+        None,
+        TTL,
+    )
+    .await?;
+    assert!(
+        matches!(opened, crate::lifecycle_lease::Acquired::Opened { .. }),
+        "{opened:?}"
+    );
+
+    let commit = async {
+        // Long enough for the seal to queue on the lease row.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        acquire_tx.commit().await
+    };
+    let (sealed, committed) = tokio::join!(
+        seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL),
+        commit
+    );
+    committed?;
+    assert!(
+        sealed?.is_none(),
+        "the seal refuses the operation that opened while it waited"
+    );
+    let (_, _, owner, _) = lease_row(&db.pool, fixture.sandbox_id).await?;
+    assert_eq!(
+        owner.as_deref(),
+        Some("api"),
+        "the acquire's operation stands"
+    );
+    Ok(())
+}
+
 /// A seal's expiry counts from its write's clock, not the transaction's
 /// start: a reading of the database clock taken in the transaction after its
 /// start, and before the seal, must not be later than the expiry less `TTL`.
