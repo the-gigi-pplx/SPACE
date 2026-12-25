@@ -114,7 +114,8 @@ async fn acquire_opens_once_and_each_operation_bumps_the_epoch() -> TestResult {
         acquire(pool, id, OperationKind::Stop, "api", None, MINUTE).await?,
         Acquired::Busy {
             kind: OperationKind::Suspend,
-            epoch: Epoch::new(1)
+            epoch: Epoch::new(1),
+            join: None,
         }
     );
     assert!(close(pool, id, Epoch::new(1), Outcome::Completed).await?);
@@ -1102,7 +1103,8 @@ async fn a_refusal_waits_on_no_lock_and_writes_nothing() -> TestResult {
         refused,
         Acquired::Busy {
             kind: OperationKind::Suspend,
-            epoch: owner
+            epoch: owner,
+            join: None,
         }
     );
     tx.commit().await?;

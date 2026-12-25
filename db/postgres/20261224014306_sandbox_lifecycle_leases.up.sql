@@ -34,6 +34,7 @@ CREATE TABLE sandbox_lifecycle_leases (
     op_deadline TIMESTAMPTZ,
     op_key TEXT,
     op_key_epoch BIGINT,
+    op_join TEXT,
     last_outcome TEXT,
     last_outcome_at TIMESTAMPTZ,
     hold_reason TEXT,
@@ -67,6 +68,8 @@ COMMENT ON COLUMN sandbox_lifecycle_leases.op_key IS
     'The operation that opened the current epoch (a public operation ID), kept after it closes; NULL for an opener with no key';
 COMMENT ON COLUMN sandbox_lifecycle_leases.op_key_epoch IS
     'The epoch op_key opened; a retry reuses the epoch only while it is still this one';
+COMMENT ON COLUMN sandbox_lifecycle_leases.op_join IS
+    'Which wakes may join the open operation instead of being refused (the opening action); NULL: none. Set by every open and cleared by a takeover, so it only means anything while an operation is open';
 COMMENT ON COLUMN sandbox_lifecycle_leases.hold_reason IS
     'Set by a quarantine: no operation opens and no idle write lands until an operator clears it';
 

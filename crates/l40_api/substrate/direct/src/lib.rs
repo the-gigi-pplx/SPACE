@@ -1374,6 +1374,9 @@ impl DirectSubstrate {
             .begin()
             .await
             .db_context("failed to begin direct route identity transaction")?;
+        // A late receipt from an activation whose lease the reconciler took
+        // over must not replace the route the new epoch publishes.
+        Self::assert_receipt_fence(&mut transaction, sandbox_id).await?;
         // The record first: when it changes, it takes the `sandboxes` row lock
         // before the route identity rows, the order the owned restore receipt
         // uses. A refused upsert below rolls it back with the rest of the
@@ -1450,6 +1453,7 @@ impl DirectSubstrate {
             .begin()
             .await
             .db_context("failed to begin owned direct restore transaction")?;
+        Self::assert_receipt_fence(&mut transaction, sandbox_id).await?;
         let owns_restore =
             sandbox_direct::lock_restore_lease_owner(&mut transaction, sandbox_id, lease.token)
                 .await
@@ -1715,6 +1719,21 @@ impl DirectSubstrate {
             })
         });
         Ok((generation_matches && attempt_matches).then_some(()))
+    }
+
+    /// Inside a lifecycle operation, a route receipt lands only while the
+    /// lease is still at the operation's epoch. Outside one it isn't a
+    /// lifecycle write, so it doesn't wait for an open operation, as on main.
+    async fn assert_receipt_fence(
+        tx: &mut Tx<'_>,
+        sandbox_id: SandboxId,
+    ) -> Result<(), SubstrateError> {
+        if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
+            pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut *tx, sandbox_id)
+                .await
+                .db_context("direct route receipt refused by the lifecycle lease")?;
+        }
+        Ok(())
     }
 
     async fn ensure_not_deleting_for_route_reservation(

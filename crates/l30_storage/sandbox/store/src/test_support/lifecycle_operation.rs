@@ -12,7 +12,8 @@ use pplx_space_sandbox_model::SandboxId;
 
 use crate::lifecycle_lease::{self, Acquired, LeaseError};
 
-/// Opens a restore operation on `sandbox_id` for `deadline`. `None`: the
+/// Opens a restore operation on `sandbox_id` for `deadline`, as a connect's
+/// wake opens it: a gated `wake` of the same sandbox joins it. `None`: the
 /// lease didn't open (another operation is open, a hold is set, or the row
 /// is gone).
 pub async fn open_restore(
@@ -21,13 +22,14 @@ pub async fn open_restore(
     deadline: Duration,
 ) -> Result<Option<Epoch>, LeaseError> {
     Ok(
-        match lifecycle_lease::acquire(
+        match lifecycle_lease::acquire_joinable(
             executor,
             sandbox_id,
             OperationKind::Restore,
             "test-restore-owner",
             None,
             deadline,
+            Some("wake"),
         )
         .await?
         {

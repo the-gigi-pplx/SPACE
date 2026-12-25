@@ -92,6 +92,15 @@ impl SandboxController {
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
         let kind = operation_for(action, stored_lifecycle(sandbox));
+        // Resolve the activation options before the gate, as the action
+        // itself does first: a malformed request is refused even when it
+        // would join another wake, and a join waits only the caller's own
+        // ready timeout.
+        let within = pplx_space_sandbox_lifecycle::reconnect::resolve_activation_options(
+            activation.as_ref(),
+            true,
+        )?
+        .ready_timeout;
         let run = self.lifecycle.action(
             db,
             id,
@@ -106,8 +115,9 @@ impl SandboxController {
                 db,
                 id,
                 kind,
+                action.as_str(),
                 Box::pin(run),
-                super::DEFAULT_BLOCKING_WAIT_TIMEOUT,
+                within,
                 move || joined_wake_body(id, action),
             )
             .await
@@ -141,6 +151,7 @@ impl SandboxController {
                 db,
                 sandbox.id,
                 operation_for(action, stored),
+                action.as_str(),
                 Box::pin(tracked),
                 within,
                 move || joined_wake_body(sandbox.id, action),

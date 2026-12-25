@@ -215,7 +215,7 @@ impl Gate {
             sandbox_id,
             kind,
             operation,
-            None::<(fn() -> T, Duration)>,
+            None::<(&str, fn() -> T, Duration)>,
         )
         .await
     }
@@ -227,15 +227,26 @@ impl Gate {
     /// the operation would take it, and replaying it would redo its node
     /// calls (a second restore, a second route reservation) for nothing.
     ///
+    /// `join_key` is what the wake does (its action): a wake only joins one
+    /// that opened with the same key, since two wakes of one kind can still
+    /// differ (a Direct start of a suspended sandbox boots it, a restore
+    /// selects a snapshot), and only once the joined operation closed
+    /// successfully.
+    ///
     /// The join waits at most `within`, the caller's remaining blocking
     /// budget, or the lease's deadline if that's sooner. Once the budget is
     /// what ran out, the joiner answers `503` with the deadline elapsed, as
     /// the caller's own wait would.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the join's key, budget and answer are separate inputs of one call"
+    )]
     pub async fn guard_joining<T, F, J>(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
         kind: Option<OperationKind>,
+        join_key: &str,
         operation: F,
         within: Duration,
         joined: J,
@@ -244,8 +255,14 @@ impl Gate {
         F: Future<Output = Result<T, ControllerError>>,
         J: FnOnce() -> T,
     {
-        self.run(db, sandbox_id, kind, operation, Some((joined, within)))
-            .await
+        self.run(
+            db,
+            sandbox_id,
+            kind,
+            operation,
+            Some((join_key, joined, within)),
+        )
+        .await
     }
 
     async fn run<T, F, J>(
@@ -254,7 +271,7 @@ impl Gate {
         sandbox_id: SandboxId,
         kind: Option<OperationKind>,
         operation: F,
-        joining: Option<(J, Duration)>,
+        joining: Option<(&str, J, Duration)>,
     ) -> Result<T, ControllerError>
     where
         F: Future<Output = Result<T, ControllerError>>,
@@ -282,21 +299,22 @@ impl Gate {
             };
         }
         let key = pplx_space_fencing_token::claimant();
-        let (mut joined, within) = match joining {
-            Some((joined, within)) => (Some(joined), within),
-            None => (None, self.config.op_deadline),
+        let (join_key, mut joined, within) = match joining {
+            Some((key, joined, within)) => (Some(key), Some(joined), within),
+            None => (None, None, self.config.op_deadline),
         };
         let budget_bound = within < self.config.op_deadline;
         let join_until = tokio::time::Instant::now() + within.min(self.config.op_deadline);
         let mut contended = 0;
         let refusal = loop {
-            let acquired = lease::acquire(
+            let acquired = lease::acquire_joinable(
                 db,
                 sandbox_id,
                 kind,
                 &self.owner,
                 key.as_deref(),
                 self.config.op_deadline,
+                join_key.filter(|_| is_wake(kind)),
             )
             .await;
             break match acquired {
@@ -342,9 +360,11 @@ impl Gate {
                 }
                 // The operation reports its own not-found.
                 Ok(Acquired::NotFound) => return operation.await,
-                Ok(Acquired::Busy { kind: open, epoch })
-                    if joined.is_some() && joins(kind, open) =>
-                {
+                Ok(Acquired::Busy {
+                    kind: open,
+                    epoch,
+                    join: open_key,
+                }) if joined.is_some() && joins(kind, open, join_key, open_key.as_deref()) => {
                     match join(db, sandbox_id, epoch, join_until).await {
                         Ok(Joined::Started) => {
                             tracing::info!(
@@ -378,7 +398,9 @@ impl Gate {
                         }
                     }
                 }
-                Ok(Acquired::Busy { kind: open, epoch }) => {
+                Ok(Acquired::Busy {
+                    kind: open, epoch, ..
+                }) => {
                     format!("sandbox {sandbox_id} has a {open} operation open at epoch {epoch}")
                 }
                 Ok(Acquired::Held { reason }) => {
@@ -451,11 +473,17 @@ fn is_wake(kind: OperationKind) -> bool {
 }
 
 /// Whether a `kind` that finds `open` in flight joins it instead of being
-/// refused: a wake that finds the same wake open. Concurrent connects to one
-/// sandbox converge on one restore (or start) with every caller answered;
-/// refusing all but one would turn the race into errors.
-fn joins(kind: OperationKind, open: OperationKind) -> bool {
-    kind == open && is_wake(kind)
+/// refused: a wake that finds the same wake open, opened with the same join
+/// key. Concurrent connects to one sandbox converge on one restore (or
+/// start) with every caller answered; refusing all but one would turn the
+/// race into errors.
+fn joins(
+    kind: OperationKind,
+    open: OperationKind,
+    key: Option<&str>,
+    open_key: Option<&str>,
+) -> bool {
+    kind == open && is_wake(kind) && key.is_some() && key == open_key
 }
 
 /// What a wake that joined an open one found when that one closed.
@@ -513,10 +541,21 @@ async fn join(
             continue;
         }
         return Ok(match facts.stored {
+            // A row that's `started` only answers the joiner if the
+            // operation that closed last succeeded: a failed recovery of a
+            // sandbox that was already `started` leaves it `started` with
+            // the runtime still down, so the joiner runs its own.
             StoredFact::Live(SandboxLifecycle::Started)
                 if view.open.is_none() && view.hold.is_none() =>
             {
-                Joined::Started
+                match lease::last_outcome(db, sandbox_id).await? {
+                    Some((at, Some(Outcome::Completed | Outcome::Converged)))
+                        if at == view.epoch =>
+                    {
+                        Joined::Started
+                    }
+                    _ => Joined::Retry,
+                }
             }
             StoredFact::Tombstone => Joined::Gone,
             StoredFact::Live(_) | StoredFact::Unknown(_) => Joined::Retry,

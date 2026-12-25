@@ -73,8 +73,13 @@ pub enum Acquired {
         origin: SandboxLifecycle,
         reused: bool,
     },
-    /// Another operation is open.
-    Busy { kind: OperationKind, epoch: Epoch },
+    /// Another operation is open. `join` is the join identity its opener
+    /// gave ([`acquire_joinable`]), if any.
+    Busy {
+        kind: OperationKind,
+        epoch: Epoch,
+        join: Option<String>,
+    },
     /// An operator hold blocks every operation.
     Held { reason: String },
     /// No live sandbox has the ID.
@@ -183,9 +188,27 @@ pub async fn acquire(
     key: Option<&str>,
     deadline: Duration,
 ) -> Result<Acquired, LeaseError> {
+    acquire_joinable(executor, sandbox_id, kind, owner, key, deadline, None).await
+}
+
+/// [`acquire`] for an operation others may join: `join` names what it does
+/// (the opening action), and a refused opener sees it in
+/// [`Acquired::Busy`]. Two wakes of the same kind can still differ (a Direct
+/// start of a suspended sandbox boots it without a snapshot, a restore
+/// selects one), so a joiner only joins an operation with its own identity.
+/// A takeover clears it: nothing joins the reconciler's repair.
+pub async fn acquire_joinable(
+    executor: impl Executor<'_> + Copy,
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+    owner: &str,
+    key: Option<&str>,
+    deadline: Duration,
+    join: Option<&str>,
+) -> Result<Acquired, LeaseError> {
     let row: Option<AcquireRow> = sqlx::query_as(sql!(
         "WITH prior AS (
-             SELECT l.epoch, l.op_kind, l.hold_reason, s.lifecycle
+             SELECT l.epoch, l.op_kind, l.op_join, l.hold_reason, s.lifecycle
                FROM sandbox_lifecycle_leases l
                JOIN sandboxes s ON s.id = l.sandbox_id
               WHERE l.sandbox_id = $1
@@ -211,7 +234,8 @@ pub async fn acquire(
                     op_origin = prior.lifecycle,
                     op_opened_at = now(),
                     op_deadline = now() + make_interval(secs => $4),
-                    op_key = $6
+                    op_key = $6,
+                    op_join = $7
                FROM prior
               WHERE l.sandbox_id = $1
                 AND l.op_kind IS NULL
@@ -221,7 +245,7 @@ pub async fn acquire(
          )
          SELECT opened.epoch AS opened_epoch, opened.reused,
                 prior.epoch AS prior_epoch, prior.op_kind AS prior_kind,
-                prior.hold_reason AS prior_hold, prior.lifecycle AS prior_lifecycle
+                prior.op_join AS prior_join, prior.hold_reason AS prior_hold, prior.lifecycle AS prior_lifecycle
            FROM prior
            LEFT JOIN opened ON true"
     ))
@@ -231,6 +255,7 @@ pub async fn acquire(
     .bind(secs(deadline))
     .bind(known_lifecycles())
     .bind(key)
+    .bind(join)
     .fetch_optional(executor.into_sqlx())
     .await?;
     let Some(row) = row else {
@@ -257,6 +282,7 @@ pub async fn acquire(
         return Ok(Acquired::Busy {
             kind,
             epoch: Epoch::new(row.prior_epoch),
+            join: row.prior_join,
         });
     }
     if is_tombstone(&row.prior_lifecycle) {
@@ -275,6 +301,7 @@ struct AcquireRow {
     reused: Option<bool>,
     prior_epoch: i64,
     prior_kind: Option<String>,
+    prior_join: Option<String>,
     prior_hold: Option<String>,
     prior_lifecycle: String,
 }
@@ -365,6 +392,7 @@ pub async fn take_over(
             SET epoch = GREATEST(epoch + 1, public.sandbox_lifecycle_generation_floor($1)),
                 op_owner = $3,
                 op_key = NULL,
+                op_join = NULL,
                 op_deadline = now() + make_interval(secs => $4)
           WHERE sandbox_id = $1
             AND epoch = $2
@@ -594,6 +622,35 @@ pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<S
     .fetch_all(executor.into_sqlx())
     .await?;
     scan(executor, rows).await
+}
+
+/// The lease's epoch and how its last operation ended (`None` if none has
+/// closed yet). `None`: no lease row. A joiner reads it once the operation it
+/// joined has closed, because a failed recovery of a `started` sandbox
+/// leaves the row `started`.
+pub async fn last_outcome(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<(Epoch, Option<Outcome>)>, LeaseError> {
+    let row: Option<(i64, Option<String>)> = sqlx::query_as(sql!(
+        "SELECT epoch, last_outcome
+           FROM sandbox_lifecycle_leases
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    row.map(|(epoch, outcome)| {
+        let outcome = outcome
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|_| unreadable(sandbox_id, "last_outcome", &value))
+            })
+            .transpose()?;
+        Ok((Epoch::new(epoch), outcome))
+    })
+    .transpose()
 }
 
 /// One sandbox's current facts, for a repair to re-read after its takeover

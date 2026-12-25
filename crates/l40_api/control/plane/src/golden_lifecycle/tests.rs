@@ -315,6 +315,10 @@ async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> 
         .unwrap_or_else(|_| panic!("{what} took over {WAIT:?}"))
 }
 
+/// The join key the tests' wakes open and join with, unless a test says
+/// otherwise.
+const WAKE: &str = "wake";
+
 /// A wake of `kind` held open by the gate until `release`, which then lands
 /// (`started`) or fails. Resolves once it's running under its lease.
 async fn open_wake(
@@ -322,6 +326,21 @@ async fn open_wake(
     pool: &PgPool,
     id: SandboxId,
     kind: OperationKind,
+    lands: bool,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), ControllerError>>,
+) {
+    open_wake_as(gate, pool, id, kind, WAKE, lands).await
+}
+
+/// [`open_wake`] opened with join key `key`.
+async fn open_wake_as(
+    gate: &Gate,
+    pool: &PgPool,
+    id: SandboxId,
+    kind: OperationKind,
+    key: &'static str,
     lands: bool,
 ) -> (
     tokio::sync::oneshot::Sender<()>,
@@ -340,7 +359,16 @@ async fn open_wake(
                 Err(ControllerError::internal("the wake failed"))
             }
         };
-        gate.guard(&db, id, Some(kind), operation).await
+        gate.guard_joining(
+            &db,
+            id,
+            Some(kind),
+            key,
+            operation,
+            Duration::from_secs(60),
+            || (),
+        )
+        .await
     });
     within("the first wake opening", async {
         while !ran.load(Ordering::SeqCst) {
@@ -363,6 +391,20 @@ fn joiner(
     Arc<AtomicBool>,
     tokio::task::JoinHandle<Result<(), ControllerError>>,
 ) {
+    joiner_as(gate, db, id, kind, WAKE)
+}
+
+/// [`joiner`] with join key `key`.
+fn joiner_as(
+    gate: &Gate,
+    db: &Db,
+    id: SandboxId,
+    kind: OperationKind,
+    key: &'static str,
+) -> (
+    Arc<AtomicBool>,
+    tokio::task::JoinHandle<Result<(), ControllerError>>,
+) {
     let ran = Arc::new(AtomicBool::new(false));
     let (gate, db, flag) = (gate.clone(), db.clone(), ran.clone());
     let task = tokio::spawn(async move {
@@ -370,6 +412,7 @@ fn joiner(
             &db,
             id,
             Some(kind),
+            key,
             async move {
                 flag.store(true, Ordering::SeqCst);
                 Ok(())
@@ -458,6 +501,71 @@ async fn a_joined_wake_that_fails_hands_the_lease_to_the_joiner() -> TestResult 
     Ok(())
 }
 
+/// A wake that opened on a sandbox already `started` (a recovery of a missing
+/// pod or an unreachable runtime) and failed leaves the row `started`, so the
+/// row alone doesn't say the runtime is back. The joiner checks how the
+/// joined operation ended, and runs its own recovery under the next epoch.
+#[tokio::test]
+async fn a_joiner_of_a_failed_recovery_runs_its_own() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    let (release, first) = open_wake(&gate, &test_db.pool, id, OperationKind::Start, false).await;
+    let (second_ran, second) = joiner(&gate, &db, id, OperationKind::Start);
+    until_joining(id).await;
+
+    let _ = release.send(());
+    assert!(within("the first wake", first).await?.is_err());
+    within("the joiner", second).await??;
+    assert!(
+        second_ran.load(Ordering::SeqCst),
+        "the joiner didn't take the failed recovery's `started` row as its answer"
+    );
+    assert_eq!(
+        lease_row(&test_db.pool, id).await?,
+        (2, Some("completed".into()), None),
+        "the joiner ran under its own lease"
+    );
+    Ok(())
+}
+
+/// Two wakes of one kind only join when they do the same thing: a restore
+/// that finds a start open on the same suspended sandbox (on Direct a boot
+/// without a snapshot) is refused at once instead of answering with the
+/// start's result.
+#[tokio::test]
+async fn a_wake_doesnt_join_one_that_opened_with_another_key() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "suspended").await?;
+    let gate = gate(Duration::from_secs(60));
+    let (release, first) = open_wake_as(
+        &gate,
+        &test_db.pool,
+        id,
+        OperationKind::Restore,
+        "start",
+        true,
+    )
+    .await;
+    let (ran, second) = joiner_as(&gate, &db, id, OperationKind::Restore, "restore");
+    let refused = within("the other wake", second)
+        .await?
+        .expect_err("a restore doesn't join a start");
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert!(!ran.load(Ordering::SeqCst));
+    assert!(!super::JOINING.lock().expect("joining").contains(&id));
+
+    let _ = release.send(());
+    within("the first wake", first).await??;
+    Ok(())
+}
+
 /// A joiner never runs past a newer operation: if the joined wake lands and
 /// another operation opens before the joiner looks again, the joiner goes
 /// back to the lease, which refuses it.
@@ -469,13 +577,14 @@ async fn a_joiner_doesnt_run_past_a_newer_operation() -> TestResult {
     let db = Db::from(test_db.pool.clone());
     let id = insert_sandbox(&test_db.pool, "stopped").await?;
     assert!(matches!(
-        lease::acquire(
+        lease::acquire_joinable(
             &db,
             id,
             OperationKind::Start,
             "other",
             None,
-            Duration::from_secs(60)
+            Duration::from_secs(60),
+            Some(WAKE),
         )
         .await?,
         Acquired::Opened { .. }
@@ -543,6 +652,7 @@ async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestRes
             &db,
             id,
             Some(OperationKind::Start),
+            WAKE,
             async { Ok(()) },
             Duration::from_secs(60),
             || (),
@@ -564,6 +674,7 @@ async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestRes
             &db,
             id,
             Some(OperationKind::Start),
+            WAKE,
             async { Ok(()) },
             budget,
             || (),

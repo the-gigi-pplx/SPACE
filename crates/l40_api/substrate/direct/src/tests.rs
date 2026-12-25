@@ -3572,6 +3572,72 @@ async fn stale_direct_route_receipt_cannot_replace_newer_execution_identity() ->
     Ok(())
 }
 
+/// Inside a lifecycle operation a route receipt lands only under the
+/// operation's epoch: a late receipt from an activation whose lease the
+/// reconciler took over can't publish its route over the new epoch's.
+#[tokio::test(flavor = "current_thread")]
+async fn a_superseded_epochs_route_receipt_doesnt_land() -> TestResult {
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
+    place_released_restore(&fixture.pool, sandbox_id, node_id).await?;
+    // A start open at epoch 5, as a takeover past epoch 4 leaves it.
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = 5, op_kind = 'start', op_owner = 'reconciler',
+                op_origin = 'suspended', op_opened_at = now(),
+                op_deadline = now() + interval '60 seconds'
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&fixture.pool)
+    .await?;
+    let response_sandbox_id = sandbox_id.to_string();
+    let receipt = |epoch: i64| {
+        let token =
+            pplx_space_fencing_token::Token::new(sandbox_id.as_uuid(), epoch.unsigned_abs());
+        pplx_space_fencing_token::scope(
+            Some(token),
+            fixture.substrate.persist_route_identity_receipt(
+                sandbox_id,
+                node_id,
+                &response_sandbox_id,
+                Some(pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity {
+                    route_generation: Some(epoch.unsigned_abs()),
+                    current_node_id: Some(node_id.to_string()),
+                    substrate_kind: pplx_space_sbx_mgr_client::proto::SandboxSubstrateKind::Direct
+                        as i32,
+                    execution_generation: Some(epoch),
+                    activation_attempt_id: Some(Uuid::now_v7().to_string()),
+                    ..Default::default()
+                }),
+                DirectRouteIdentityOperation::Start,
+                ReceiptRecord::Unchanged,
+            ),
+        )
+    };
+
+    receipt(4)
+        .await
+        .expect_err("the superseded epoch's receipt is refused");
+    assert!(
+        route_identity(&fixture.pool, sandbox_id).await?.is_none(),
+        "nothing was published"
+    );
+    receipt(5).await?;
+    assert_eq!(
+        stored_route_identity(&fixture.pool, sandbox_id)
+            .await?
+            .execution_generation,
+        5,
+        "the current epoch's receipt lands"
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn newer_direct_activation_attempt_replaces_equal_generation_identity() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
