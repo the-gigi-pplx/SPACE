@@ -148,40 +148,46 @@ pub async fn direct_row_on_node(
 
 /// Insert a Kubernetes sandbox `sandbox_id` of the migrations' seed user and
 /// org with `stored`, a matrix row's value, as its lifecycle: `on_node` on
-/// `placed_on` when given, else unplaced, and holding `restore_lease_token`
-/// for five minutes when given.
+/// `placed_on` when given, else unplaced, and with a restore open at
+/// `restore_epoch` for five minutes when given.
 ///
 /// Stands in for whichever writer leaves a row in that lifecycle, as
 /// [`stored_lifecycle`] does, on the shapes a create's finalize meets: an
 /// unplaced row, one on a node, and one a restore-shaped create leases
-/// (`create::insert_unplaced` with its restore operation's token, which
-/// writes only `restoring`). The matrix crosses every stored value with
+/// (`create::insert_unplaced` with its restore operation's owner, which
+/// writes only `restoring` and opens the restore at `CREATE_RESTORE_EPOCH`). The matrix crosses every stored value with
 /// each shape.
 pub async fn kubernetes_row_for_finalize(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     stored: &str,
     placed_on: Option<NodeId>,
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "INSERT INTO sandboxes (
-                     id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
-                     network_policy_generation, restore_lease_token, restore_lease_expires_at
-                 )
-                 VALUES (
-                     $1, $2, $3, 'k8s', $4,
-                     CASE WHEN $5::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END, $5, 1,
-                     $6, CASE WHEN $6::uuid IS NULL THEN NULL ELSE NOW() + INTERVAL '5 minutes' END
-                 )"
+            "WITH opened AS (
+                 INSERT INTO sandbox_lifecycle_leases
+                     (sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline)
+                 SELECT $1, $6, 'restore', 'fixture', 'restoring', NOW(),
+                        NOW() + INTERVAL '5 minutes'
+                  WHERE $6::bigint IS NOT NULL
+             )
+             INSERT INTO sandboxes (
+                 id, user_id, org_id, managed_by, lifecycle, placement, active_node_id,
+                 network_policy_generation
+             )
+             VALUES (
+                 $1, $2, $3, 'k8s', $4,
+                 CASE WHEN $5::uuid IS NULL THEN 'unplaced' ELSE 'on_node' END, $5, 1
+             )"
         ))
         .bind(sandbox_id)
         .bind(SEED_USER_ID)
         .bind(SEED_ORG_ID)
         .bind(stored)
         .bind(placed_on)
-        .bind(restore_lease_token)
+        .bind(restore_epoch)
         .execute(executor.into_sqlx())
         .await?,
     )

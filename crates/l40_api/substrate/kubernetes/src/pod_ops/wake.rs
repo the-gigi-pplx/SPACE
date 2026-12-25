@@ -2,7 +2,6 @@
 //! action, and its dispatch status.
 
 use super::*;
-use crate::store::RestoreDispatch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SelectedWakeOutcome {
@@ -62,10 +61,6 @@ impl WakeDispatchStatus {
 pub(crate) struct ActivationWakeFailure {
     pub(crate) error: SubstrateError,
     pub(crate) dispatch: WakeDispatchStatus,
-    /// The pre-Wake dispatch check found the restore taken over, so no Wake
-    /// went out from this attempt and another owner now drives the restore.
-    /// Set only for that refusal, never for another `RestoreInFlight`.
-    pub(crate) restore_taken_over: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -73,10 +68,6 @@ struct SelectedWakeSettings {
     policy: WakeWaitPolicy,
     require_split_receipt_capability: bool,
     phase_deadline: Instant,
-    /// The user restore lease the Wake is sent under, when the restore
-    /// dispatch fence is on: ownership is confirmed under it, and its fence
-    /// cleared, before the first send.
-    restore_dispatch: Option<Uuid>,
 }
 
 impl ActivationWakeFailure {
@@ -86,10 +77,6 @@ impl ActivationWakeFailure {
 
     pub(crate) const fn operation_release_is_safe(&self) -> bool {
         self.dispatch.operation_release_is_safe()
-    }
-
-    pub(crate) const fn restore_was_taken_over(&self) -> bool {
-        self.restore_taken_over
     }
 
     pub(crate) fn into_error(self) -> SubstrateError {
@@ -326,7 +313,6 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         action: ActivationWakeAction,
         phase_deadline: Instant,
-        restore_dispatch: Option<Uuid>,
         build_request: F,
         on_dispatch: D,
     ) -> Result<
@@ -367,7 +353,6 @@ impl KubernetesSubstrate {
                     .map_err(|error| ActivationWakeFailure {
                         error,
                         dispatch: WakeDispatchStatus::NotDispatched,
-                        restore_taken_over: false,
                     })?;
                 let request = build_request(&route_identity, activation_policy.into());
                 let outcome = self
@@ -379,7 +364,6 @@ impl KubernetesSubstrate {
                             policy,
                             require_split_receipt_capability,
                             phase_deadline,
-                            restore_dispatch,
                         },
                         on_dispatch,
                     )
@@ -394,7 +378,6 @@ impl KubernetesSubstrate {
                                     message: "acknowledged legacy route has no Pod UID".to_string(),
                                 },
                                 dispatch: WakeDispatchStatus::MayHaveLanded,
-                                restore_taken_over: false,
                             })?;
                     self.store
                         .publish_legacy_route_identity_after_ack(
@@ -408,7 +391,6 @@ impl KubernetesSubstrate {
                         .map_err(|error| ActivationWakeFailure {
                             error,
                             dispatch: WakeDispatchStatus::MayHaveLanded,
-                            restore_taken_over: false,
                         })?;
                 }
                 Ok((outcome, Some(route_identity)))
@@ -435,7 +417,6 @@ impl KubernetesSubstrate {
             policy,
             require_split_receipt_capability,
             phase_deadline,
-            mut restore_dispatch,
         } = settings;
         let probe = policy == WakeWaitPolicy::ResidentProbe;
         let deadline = if probe {
@@ -446,7 +427,6 @@ impl KubernetesSubstrate {
         let mut last_pod_ip = None;
         let mut dispatch = WakeDispatchStatus::NotDispatched;
         let mut last_pre_dispatch_error = None;
-        let mut restore_taken_over = false;
         let mut on_dispatch = Some(on_dispatch);
         let wait = async {
             let started_at = Instant::now();
@@ -544,37 +524,6 @@ impl KubernetesSubstrate {
                         };
                     }
                     if let Some((_, client)) = connection.as_mut() {
-                        // The last point before this owner's Wake: a re-drive
-                        // that took the restore over from an owner it judged
-                        // dead has changed the token, and this Wake must not
-                        // go out. The runtime this owner's pod activated may
-                        // already have moved the row out of `restoring`; the
-                        // Wake then reaches that runtime.
-                        if let Some(restore_lease_token) = restore_dispatch.take() {
-                            let dispatch = self
-                                .store
-                                .confirm_user_restore_dispatch(
-                                    sandbox_id,
-                                    expected_route_identity.execution_generation,
-                                    restore_lease_token,
-                                )
-                                .await?;
-                            if !dispatch.may_send() {
-                                restore_taken_over = true;
-                                return Err(SubstrateError::RestoreInFlight {
-                                    message: format!(
-                                        "sandbox {sandbox_id}'s restore was taken over before its Wake was sent"
-                                    ),
-                                    lease_remaining: None,
-                                });
-                            }
-                            if dispatch == RestoreDispatch::ActivatedInPlace {
-                                tracing::info!(
-                                    %sandbox_id,
-                                    "restore activated in place before its Wake was sent"
-                                );
-                            }
-                        }
                         // Once the RPC future is polled, transport failure does
                         // not prove the server skipped the request. Preserve
                         // durable lifecycle/operation evidence on deadline.
@@ -700,10 +649,6 @@ impl KubernetesSubstrate {
                 }),
             }),
         };
-        result.map_err(|error| ActivationWakeFailure {
-            error,
-            restore_taken_over,
-            dispatch,
-        })
+        result.map_err(|error| ActivationWakeFailure { error, dispatch })
     }
 }

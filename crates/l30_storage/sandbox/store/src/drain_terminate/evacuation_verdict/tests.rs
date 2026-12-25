@@ -1956,7 +1956,7 @@ async fn a_listed_capture_a_wake_wont_load_releases_only_with_both_copies_proven
 /// caller's transaction: whether it claimed.
 async fn claim(conn: &mut sqlx::PgConnection, id: SandboxId) -> TestResult<bool> {
     Ok(
-        crate::restore_lease::claim_user_restore(&mut *conn, id, 300, Uuid::now_v7(), 120, None)
+        crate::restore_lease::claim_user_restore(&mut *conn, id, 300)
             .await?
             .is_some(),
     )

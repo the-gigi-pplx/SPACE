@@ -392,7 +392,6 @@ async fn abandoning_for_a_suspend_loses_outside_suspend_or_to_another_owner() ->
         );
         assert_eq!(read_fence(pool, sandbox, 1).await?, Fence::held(None, None));
     }
-    step![let (sbx, tok, mut cf) = (insert_sandbox(pool, "restoring").await?, Uuid::now_v7(), Fence::held(Some(owner.as_uuid()), None)); (cf.state, cf.pod_uid) = ("creating".into(), None); insert_execution(pool, sbx, 1, true, &cf).await?; sqlx::query(sql!("UPDATE sandboxes SET restore_lease_token = $2, restore_lease_expires_at = NOW() + INTERVAL '1m' WHERE id = $1")).bind(sbx).bind(tok).execute(pool).await?; sqlx::query(sql!("UPDATE sandbox_k8s_executions SET restore_dispatch_fence_token = $2, restore_dispatch_fence_expires_at = NOW() - INTERVAL '1s' WHERE sandbox_id = $1")).bind(sbx).bind(tok).execute(pool).await?; let (t0, mut tx) = (exec_ts!(pool, sbx).await?, pool.begin().await?); let taken = crate::restore_dispatch_fence::take_over_unsent_user_restore(&mut *tx, sbx, 60, Uuid::now_v7()).await?; tx.commit().await?; assert!(taken.is_some() && exec_ts!(pool, sbx).await? > t0);];
     Ok(())
 }
 

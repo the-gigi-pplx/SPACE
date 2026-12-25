@@ -146,7 +146,7 @@ impl KubernetesSubstrate {
             .store
             .revert_restore_claim_to_suspended(
                 sandbox_id,
-                restore_claim.restore_lease_token(),
+                restore_claim.restore_epoch(),
                 activation_attempt,
                 self.k8s.abandoned_restore_retirement,
             )
@@ -188,42 +188,19 @@ impl KubernetesSubstrate {
 
     /// Best-effort release of a restore claim whose deferred admission
     /// charge was rejected: a fresh suspended claim rolls back to
-    /// `suspended`; a redrive keeps the row `restoring` and only frees the
-    /// lease so another caller can claim it.
+    /// `suspended`. A redrive keeps the row `restoring`; its lifecycle
+    /// operation closes with the request, which frees it for another caller.
+    /// So does the evacuation claim's `FreshFromStopped`, for the reason that
+    /// variant gives, though evacuation restores are exempt and no deferred
+    /// charge rejects one.
     pub(super) async fn release_rejected_restore_claim(
         &self,
         sandbox_id: SandboxId,
         restore_claim: RestoreClaim,
     ) {
-        let result = match restore_claim {
-            RestoreClaim::FreshFromSuspended { .. } => {
-                return self
-                    .revert_failed_restore_claim(sandbox_id, restore_claim, None)
-                    .await;
-            }
-            RestoreClaim::RedroveRestoring {
-                restore_lease_token: Some(token),
-            } => {
-                self.store
-                    .release_user_restore_lease(sandbox_id, token)
-                    .await
-            }
-            // Unreachable as written: only the evacuation claim produces this
-            // variant, and evacuation restores are exempt,
-            // so no deferred charge can reject one. If it ever is, leaving
-            // the row `restoring` is the release, for the reason
-            // `RestoreClaim::FreshFromStopped` gives.
-            RestoreClaim::FreshFromStopped
-            | RestoreClaim::RedroveRestoring {
-                restore_lease_token: None,
-            } => Ok(()),
-        };
-        if let Err(error) = result {
-            tracing::warn!(
-                sandbox_id = %sandbox_id,
-                error = %error,
-                "failed to release restore claim after admission rejection"
-            );
+        if matches!(restore_claim, RestoreClaim::FreshFromSuspended { .. }) {
+            self.revert_failed_restore_claim(sandbox_id, restore_claim, None)
+                .await;
         }
     }
 }

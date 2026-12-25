@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{direct, drain as dr, ingest as ig, pod_less_giveup as plg, quarantine as qrt};
 use crate::{quarantine_publication as qp, ready_suspend_projection as pr, sweeper as sw};
-use crate::{restore_dispatch_fence as rdf, restore_pin as rpin, restore_source as rs};
+use crate::{restore_pin as rpin, restore_source as rs};
 use pplx_space_db_test_fixtures::{self as fix, SEED_ORG_ID as ORG, SEED_USER_ID as USR};
 use pplx_space_durations::PositiveDuration as PosDur;
 use pplx_space_node_model::{NodeDrainMode as Dm, NodeDrainPhase as Dp};
@@ -29,7 +29,9 @@ enum Snap<'a> {
     N(f64, Option<&'a str>),
 }
 type Ts = time::OffsetDateTime;
-type State = (String, Ts, Option<Uuid>, Option<Ts>, Option<String>);
+/// Lifecycle, its change clock, the lease's open operation and deadline, and
+/// the evacuation marker.
+type State = (String, Ts, Option<String>, Option<Ts>, Option<String>);
 type SnRes<T> = Result<T, sqlx::Error>;
 async fn seed_sb(pool: &PgPool, kind: Option<u8>, disk: Option<Uuid>) -> TestResult<SandboxId> {
     let id = SandboxId::new();
@@ -45,12 +47,12 @@ async fn seed_sb(pool: &PgPool, kind: Option<u8>, disk: Option<Uuid>) -> TestRes
     Ok(q.execute(pool).await.map(|_| id)?)
 }
 async fn claim(pool: &PgPool, k: u8, id: SandboxId) -> Result<bool, RestoreClaimError> {
-    let (tok, ls) = (Uuid::now_v7(), Some(Lc::Started));
+    let ls = Some(Lc::Started);
     use direct::claim_restore_lease_checked as claim_d;
     match k {
-        0 => Ok(claim_u(pool, id, 60, tok, 60, None).await?.is_some()),
-        1 => Ok(claim_e(pool, id, 60, 60, ls).await?.is_some()),
-        _ => Ok(claim_d(pool, id, 60, tok).await?.is_some()),
+        0 => Ok(claim_u(pool, id, 60).await?.is_some()),
+        1 => Ok(claim_e(pool, id, ls).await?.is_some()),
+        _ => Ok(claim_d(pool, id).await?.is_some()),
     }
 }
 async fn ins_snap(ex: impl Ex<'_>, id: SandboxId, sp: Snap<'_>) -> SnRes<(Uuid, Ts, Uuid)> {
@@ -79,7 +81,7 @@ async fn set_secs(pool: &PgPool, id: Uuid, is_snap: bool, secs: f64) -> TestResu
     Ok(q.bind(secs).execute(pool).await.map(|_| ())?)
 }
 async fn row_state(ex: impl sqlx::PgExecutor<'_>, id: SandboxId) -> SnRes<State> {
-    let s = sql! { "SELECT lifecycle,lifecycle_changed_at,restore_lease_token,restore_lease_expires_at,evacuation_restore_target FROM sandboxes WHERE id=$1" };
+    let s = sql! { "SELECT s.lifecycle,s.lifecycle_changed_at,l.op_kind,l.op_deadline,s.evacuation_restore_target FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id=s.id WHERE s.id=$1" };
     sqlx::query_as(s).bind(id).fetch_one(ex).await
 }
 fn is_ahead(err: &RestoreClaimError, id: SandboxId) -> bool {
@@ -111,7 +113,7 @@ async fn restore_claim_cutoff_and_clock_skew_guards() -> TestResult {
     };
     let (pool, ok) = (&db.pool, "ready");
     let qb = sql! { "SELECT COUNT(*)>0 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid))" };
-    let qe = sql! { "UPDATE sandboxes SET restore_lease_expires_at = CASE WHEN restore_lease_token IS NULL THEN NULL ELSE NOW() - INTERVAL '1s' END, next_restore_attempt_at = NULL WHERE id = $1" };
+    let qe = sql! { "UPDATE sandboxes SET next_restore_attempt_at = NULL WHERE id = $1" };
     let q_ks = sql! { "SELECT pg_backend_pid() FROM sandboxes WHERE id=$1 FOR KEY SHARE" };
     for kind in 0..3u8 {
         let id = seed_sb(pool, Some(kind), None).await?;
@@ -245,9 +247,9 @@ async fn restore_claim_cutoff_and_clock_skew_guards() -> TestResult {
     let du = format!("s3://t/d-{sid}");
     ins_snap(pool, sid, Snap::D(disk_art, 0.0, Some(&du))).await?;
     ins_snap(pool, sid, Snap::N(3600.0, None)).await?;
-    let cl_s = claim_e(pool, sid, 60, 60, Some(Lc::Stopped)).await?;
+    let cl_s = claim_e(pool, sid, Some(Lc::Stopped)).await?;
     let src_s = rs::stopped_evacuation_restore_source(pool, sid).await?;
-    assert!(cl_s.unwrap().restore_lease_token.is_none());
+    assert!(cl_s.unwrap().restore_epoch.is_none());
     assert_eq!(src_s.unwrap().storage_connection_string, du);
     Ok(())
 }
@@ -271,8 +273,8 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
     if g4 != 0 {
         ins_snap(pool, id, mk(4, g4, &u4)).await?;
     }
-    let tok = Uuid::now_v7();
-    assert!(claim_u(pool, id, 60, tok, 60, None).await?.is_some());
+    let claimed = claim_u(pool, id, 60).await?.expect("claim");
+    let tok = claimed.restore_epoch.expect("epoch");
     exec_sql(pool, q_exec, id).await?;
     if matches!(post, 3 | 4) {
         let qp = sqlx::query(q_pin).bind(id).bind(Uuid::now_v7());
@@ -347,26 +349,19 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
     );
     assert_eq!(ret, exp.0 || (exp.1 && exp.2));
     if idx == 6 {
-        assert!(rdf::fence_unsent_user_restore(&mut *tx, id, tok, 30).await?);
-        let rot = rev_lc(&mut *tx, id, true).await?;
-        let rf = rdf::release_reverted_user_restore_fence(&mut *tx, id, tok, rot).await?;
-        assert!(rot.is_some() && rot != Some(tok) && rf);
+        // A revert that keeps the window leaves the row `restoring`, still
+        // owned at the claim's epoch: the owner can lock and complete it.
+        rev_lc(&mut *tx, id, true).await?;
+        assert_eq!(row_state(&mut *tx, id).await?.0, "restoring");
         tx.commit().await?;
-        let (ntok, mut ttx) = (Uuid::now_v7(), pool.begin().await?);
-        assert!(!complete_u(pool, id, tok).await? && !lock_cl(&mut *ttx, id, Some(tok)).await?);
-        let taken = rdf::take_over_unsent_user_restore(&mut *ttx, id, 60, ntok).await?;
+        let mut ttx = pool.begin().await?;
         assert!(
-            taken.unwrap().restore_lease_token == Some(ntok)
-                && complete_u(&mut *ttx, id, ntok).await?
+            lock_cl(&mut *ttx, id, Some(tok)).await?
+                && !lock_cl(&mut *ttx, id, Some(tok + 1)).await?
         );
-    } else if idx == 3 {
-        assert!(rdf::fence_unsent_user_restore(&mut *tx, id, tok, 30).await?);
-        assert!(rdf::release_reverted_user_restore_fence(&mut *tx, id, tok, None).await?);
-        rev_lc(&mut *tx, id, false).await?;
-        ins_snap(&mut *tx, id, Snap::S(6, 3600.0, ok, None)).await?;
-        let f = rdf::take_over_reverted_user_restore(&mut *tx, id, 60, Uuid::now_v7(), 30);
-        let err = f.await.unwrap_err();
-        assert!(err.is_lock_contention() && err.kind() == DbErrorKind::LockNotAvailable);
+        assert!(
+            !complete_u(&mut *ttx, id, tok + 1).await? && complete_u(&mut *ttx, id, tok).await?
+        );
     } else if matches!(idx, 2 | 4 | 10 | 11 | 12) {
         let nid = ins_node(&mut *tx, Sub::Kubernetes).await?;
         let qa = sql! { "UPDATE sandboxes SET active_node_id=$2 WHERE id=$1" };
@@ -453,11 +448,7 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
             assert!(qrt::converge_activation_rollback(&mut *sp_q, nid, id, susp, false).await?);
             assert_eq!(row_state(&mut *sp_q, id).await?.0, "suspended");
             sp_q.rollback().await?;
-            assert!(
-                rev_lc(&mut *sp, id, ev_r.forfeits_window_retaining_placement)
-                    .await?
-                    .is_none()
-            );
+            rev_lc(&mut *sp, id, ev_r.forfeits_window_retaining_placement).await?;
             assert_eq!(row_state(&mut *sp, id).await?.0, "suspended");
             assert_eq!(
                 rs::suspend_restore_storage_uri(&mut *sp, id, SnapMode::PlacementFresh)
@@ -471,15 +462,11 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
             ));
             sp.rollback().await?;
             let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-            let rot = rev_lc(&mut *sp, id, ev.forfeits_window_retaining_placement).await?;
-            assert!(
-                rot.is_some()
-                    && rot != Some(tok)
-                    && row_state(&mut *sp, id).await?.0 == "restoring"
-            );
+            rev_lc(&mut *sp, id, ev.forfeits_window_retaining_placement).await?;
+            assert_eq!(row_state(&mut *sp, id).await?.0, "restoring");
             sp.rollback().await?;
             let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-            let q_age = sql! { "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '10m',restore_lease_expires_at=NOW()-INTERVAL '10m' WHERE id=$1" };
+            let q_age = sql! { "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '10m' WHERE id=$1" };
             exec_sql(&mut *sp, q_age, id).await?;
             let dur = PosDur::new_panic(Duration::from_secs(60));
             assert!(
@@ -510,7 +497,7 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
                 rev_win(&mut *tx, id, ev2.forfeits_window).await?;
             }
             4 | 12 => rev_win(&mut *tx, id, ev.forfeits_window).await?,
-            _ => _ = rev_lc(&mut *tx, id, ev.forfeits_window).await?,
+            _ => rev_lc(&mut *tx, id, ev.forfeits_window).await?,
         }
         tx.commit().await?;
         assert_eq!(row_state(pool, id).await?.0, want_lc);
@@ -615,8 +602,8 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
             .bind(a_art)
             .execute(pool)
             .await?;
-        let tok = Uuid::now_v7();
-        assert!(claim_u(pool, id, 60, tok, 60, None).await?.is_some());
+        let claimed = claim_u(pool, id, 60).await?.expect("claim");
+        let tok = claimed.restore_epoch.expect("epoch");
         exec_sql(pool, q_lca, id).await?;
         exec_sql(pool, q_exec, id).await?;
         if pre_ready {
@@ -644,11 +631,7 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
             assert!(ev_ok.source_proven && qrt::rollback_restore_retirable(&mut *sp, id, 1).await?);
             exec_sql(&mut *sp, q_inact, id).await?;
             rev_win(&mut *sp, id, ev_ok.forfeits_window).await?;
-            assert!(
-                claim_u(&mut *sp, id, 60, Uuid::now_v7(), 60, None)
-                    .await?
-                    .is_some()
-            );
+            assert!(claim_u(&mut *sp, id, 60).await?.is_some());
             assert_eq!(
                 rs::suspend_restore_storage_uri(&mut *sp, id, SnapMode::RestoreRetrySource)
                     .await?
@@ -672,11 +655,7 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
             exec_sql(&mut *tx, q_inact, id).await?;
             rev_win(&mut *tx, id, ev.forfeits_window).await?;
             tx.commit().await?;
-            assert!(
-                claim_u(pool, id, 60, Uuid::now_v7(), 60, None)
-                    .await?
-                    .is_some()
-            );
+            assert!(claim_u(pool, id, 60).await?.is_some());
             assert_eq!(
                 rs::suspend_restore_storage_uri(pool, id, SnapMode::RestoreRetrySource)
                     .await?
@@ -692,8 +671,8 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
     let mid = seed_sb(pool, Some(0), None).await?;
     let mu = format!("s3://t/mp-{mid}");
     ins_snap(pool, mid, Snap::S(5, -30.0, ok, Some(&mu))).await?;
-    let mtok = Uuid::now_v7();
-    assert!(claim_u(pool, mid, 60, mtok, 60, None).await?.is_some());
+    let mclaimed = claim_u(pool, mid, 60).await?.expect("claim");
+    let mtok = mclaimed.restore_epoch.expect("epoch");
     exec_sql(pool, q_lca, mid).await?;
     set_secs(pool, mid.as_uuid(), false, -10.0).await?;
     let mut mtx = pool.begin().await?;
@@ -704,11 +683,7 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
             && !mev.forfeits_window_retaining_placement
             && mev.retry_source_proven
     );
-    assert!(
-        rev_lc(&mut *mtx, mid, mev.forfeits_window_retaining_placement)
-            .await?
-            .is_none()
-    );
+    rev_lc(&mut *mtx, mid, mev.forfeits_window_retaining_placement).await?;
     mtx.commit().await?;
     assert_eq!(row_state(pool, mid).await?.0, "suspended");
     assert!(

@@ -54,11 +54,36 @@ async fn oldest_in(pool: &PgPool, lifecycle: SandboxLifecycle) -> TestResult<Opt
 }
 
 /// A scenario that matched no row fails as a `force_*` does.
-fn assert_not_found(result: Result<(), crate::DbError>) {
+fn assert_not_found<T>(result: Result<T, crate::DbError>) {
     assert_eq!(
         result.err().map(|error| error.kind()),
         Some(DbErrorKind::NotFound)
     );
+}
+
+/// `sandbox_id`'s lifecycle lease: its epoch, its open operation's owner and
+/// deadline, and the database clock as the read saw it.
+async fn lease(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<(
+    i64,
+    Option<String>,
+    Option<time::OffsetDateTime>,
+    time::OffsetDateTime,
+)> {
+    Ok(sqlx::query_as(pplx_space_sql_locator::sql!(
+        "SELECT epoch, op_owner, op_deadline, NOW()
+           FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether `actual` is within [`CLOCK_SLACK`] of `expected`.
+fn about(actual: time::OffsetDateTime, expected: time::OffsetDateTime) -> bool {
+    (actual - expected).abs() < CLOCK_SLACK
 }
 
 fn assert_age(age: Option<Duration>, expected: Duration) {

@@ -211,7 +211,7 @@ async fn evacuate_to_restoring(
         return Err(format!("sandbox {sandbox_id}: the evacuation claim was refused").into());
     }
     drain::commit_evacuation_suspend(pool, sandbox_id).await?;
-    restore_lease::claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
+    restore_lease::claim_evacuation_restore(pool, sandbox_id, None)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id}: the evacuation restore claim lost"))?;
     Ok(())
@@ -283,15 +283,9 @@ async fn evacuate_stopped_to_restoring(
         return Err(format!("sandbox {sandbox_id}: the drain could not release the row").into());
     }
     tx.commit().await?;
-    restore_lease::claim_evacuation_restore(
-        pool,
-        sandbox_id,
-        0,
-        0,
-        Some(SandboxLifecycle::Stopped),
-    )
-    .await?
-    .ok_or_else(|| format!("sandbox {sandbox_id}: the stopped re-placement claim lost"))?;
+    restore_lease::claim_evacuation_restore(pool, sandbox_id, Some(SandboxLifecycle::Stopped))
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id}: the stopped re-placement claim lost"))?;
     wake::record_pod_node_placement(&mut *pool.acquire().await?, sandbox_id, destination).await?;
     let placed = pplx_space_sandbox_store::get(pool, sandbox_id)
         .await?

@@ -194,9 +194,7 @@ where
                     current_local_artifact_id = NULL,
                     current_local_artifact_kind = NULL,
                     current_local_artifact_origin = NULL,
-                    command_ready_pending = FALSE,
-                    restore_lease_expires_at = NULL,
-                    restore_lease_token = NULL
+                    command_ready_pending = FALSE
               WHERE s.id = $1
                 AND s.lifecycle = 'restoring'
                 AND s.evacuation_restore_target IS NULL

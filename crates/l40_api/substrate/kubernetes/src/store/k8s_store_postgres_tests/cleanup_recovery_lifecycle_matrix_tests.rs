@@ -130,8 +130,6 @@ struct RecoveredColumns {
     current_local_artifact_id: Option<LocalArtifactId>,
     current_local_artifact_kind: Option<String>,
     current_local_artifact_origin: Option<String>,
-    restore_lease_token: Option<Uuid>,
-    restore_lease_expires_at: Option<OffsetDateTime>,
     command_ready_pending: bool,
 }
 
@@ -151,8 +149,6 @@ async fn recovered_columns(
         current_local_artifact_id: row.current_local_artifact_id,
         current_local_artifact_kind: row.current_local_artifact_kind,
         current_local_artifact_origin: row.current_local_artifact_origin,
-        restore_lease_token: row.restore_lease_token,
-        restore_lease_expires_at: row.restore_lease_expires_at,
         command_ready_pending: row.command_ready_pending,
     })
 }

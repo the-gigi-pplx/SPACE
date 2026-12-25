@@ -288,7 +288,7 @@ async fn claim_restore(
     pool: &sqlx::PgPool,
     sandbox_id: SandboxId,
 ) -> pplx_space_test_env::TestResult {
-    sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 60, Uuid::now_v7(), 0, None)
+    sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 0)
         .await?
         .ok_or("the suspended sandbox claims a restore")?;
     Ok(())
@@ -744,9 +744,7 @@ async fn a_restoring_refusal_that_comes_to_rest_mid_judgement_is_answered_at_res
         async {
             sqlx::query(pplx_space_sql_locator::sql!(
                 "UPDATE sandboxes
-                    SET lifecycle = 'suspended',
-                        restore_lease_token = NULL,
-                        restore_lease_expires_at = NULL
+                    SET lifecycle = 'suspended'
                   WHERE id = $1"
             ))
             .bind(sandbox_id)

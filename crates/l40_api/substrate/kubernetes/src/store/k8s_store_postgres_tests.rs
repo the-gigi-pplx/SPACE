@@ -14,9 +14,8 @@ use pplx_space_node_registration_store::{
 use pplx_space_sandbox_portability::eval_fresh_ready_snapshot_exists;
 use pplx_space_sandbox_store::debug_reads::{self, ExecutionRow};
 use pplx_space_sandbox_store::lifecycle_lease::{self, Settle};
-use pplx_space_sandbox_store::test_support::reads::{
-    stored_pod_uid, stored_restore_dispatch_fence_token,
-};
+use pplx_space_sandbox_store::test_support::lifecycle_operation;
+use pplx_space_sandbox_store::test_support::reads::{lifecycle_lease_state, stored_pod_uid};
 use pplx_space_sandbox_store::{k8s_executions, row_locks};
 use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_template_model::{TemplateDesiredState, TemplateId, TemplateVisibility};
@@ -38,7 +37,6 @@ mod materialization_record_tests;
 mod memory_drop_fence_tests;
 mod node_registration_tests;
 mod owned_restore_completion_tests;
-mod restore_dispatch_fence_tests;
 mod restore_revert_tests;
 mod runtime_attribution_tests;
 mod runtime_upgrade_evidence_tests;
@@ -52,25 +50,6 @@ use node_registration_tests::{
     RegistrationCaller, RegistrationFootprint, insert_placeable_sandbox, registration_footprint,
 };
 use owned_restore_completion_tests::owned_restore_completion_requires_its_lease_and_a_routable_execution;
-use restore_dispatch_fence_tests::{
-    a_confirmed_dispatch_leaves_nothing_to_take_over,
-    a_dead_owners_unsent_restore_is_taken_over_once_its_fence_expires,
-    a_dispatched_restore_keeps_its_ownership_window,
-    a_fence_expired_after_tx_start_is_refused_in_place,
-    a_re_drive_refused_after_its_takeover_leaves_the_row_to_the_next,
-    a_re_drive_with_the_switch_off_takes_no_fence_over,
-    a_renewed_fence_keeps_a_live_owners_restore,
-    a_restore_activated_in_place_before_its_wake_still_sends_it,
-    a_restore_paused_after_activating_in_place_is_refused,
-    a_restore_without_its_owners_fence_keeps_its_ownership_window,
-    a_rolled_back_restore_keeps_its_window_unless_its_fence_is_the_latest_word,
-    a_superseded_actor_cannot_take_over_an_unsent_restore,
-    a_superseded_owner_cant_reclaim_the_active_execution,
-    a_superseded_owner_doesnt_dispatch_its_wake,
-    a_taken_over_restore_stays_refused_once_its_re_drive_activates,
-    an_owners_rollback_before_its_wake_lets_the_next_claim_take_over,
-    the_markerless_lease_claim_takes_over_an_expired_fence,
-};
 use restore_revert_tests::{
     failed_restore_revert_retires_only_its_own_proven_execution,
     without_retirement_a_failed_restore_revert_moves_only_the_lifecycle,
@@ -126,15 +105,54 @@ async fn execution_by_generation_row(
 struct SandboxLeaseRow {
     lifecycle: String,
     evacuation_restore_target: Option<String>,
-    restore_lease_token: Option<Uuid>,
+    /// The lifecycle lease's epoch, which owns the restore.
+    lease_epoch: i64,
+    /// The lifecycle lease's open operation, if any.
+    open_operation: Option<String>,
+}
+
+/// `sandbox_id`'s lifecycle lease epoch.
+/// Runs `claim` inside a restore operation opened for `ttl`, as the api's
+/// lifecycle gate runs a user restore, and leaves the operation open.
+async fn claim_in_restore_op<T>(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    ttl: Duration,
+    claim: impl std::future::Future<Output = T>,
+) -> TestResult<T> {
+    let epoch = lifecycle_operation::open_restore(pool, sandbox_id, ttl)
+        .await?
+        .ok_or("the restore operation didn't open")?;
+    Ok(lifecycle_lease::fenced(sandbox_id, epoch, claim).await)
+}
+
+/// The reconciler's repair of a restore operation whose deadline passed:
+/// it closes it, leaving the row `restoring` for the next restore.
+async fn lapse_and_reclaim(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+    aged::restore_lease_lapsed(pool, sandbox_id).await?;
+    if !lifecycle_operation::reconciler_rolled_back(pool, sandbox_id).await? {
+        return Err("no restore operation was open to reclaim".into());
+    }
+    Ok(())
+}
+
+async fn lease_epoch(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    Ok(lifecycle_lease_state(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox has no lifecycle lease")?
+        .0)
 }
 
 async fn sandbox_lease_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<SandboxLeaseRow> {
     let sandbox = stored_sandbox_record(pool, sandbox_id).await?;
+    let (lease_epoch, open_operation) = lifecycle_lease_state(pool, sandbox_id)
+        .await?
+        .ok_or("the sandbox has no lifecycle lease")?;
     Ok(SandboxLeaseRow {
         lifecycle: sandbox.lifecycle,
         evacuation_restore_target: sandbox.evacuation_restore_target,
-        restore_lease_token: sandbox.restore_lease_token,
+        lease_epoch,
+        open_operation,
     })
 }
 
@@ -1265,7 +1283,7 @@ async fn seed_evacuation_restore(
         return Err("the evacuation suspend claim was refused".into());
     }
     pplx_space_sandbox_store::drain::commit_evacuation_suspend(pool, sandbox_id).await?;
-    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(pool, sandbox_id, None)
         .await?
         .ok_or("the evacuation restore claim matched nothing")?;
     Ok(())
@@ -1278,16 +1296,9 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
     // A live markerless lease on a transient lifecycle: keep waiting.
     let leased = SandboxId::new();
     seed_sandbox(&fixture.pool, leased, SandboxLifecycle::Suspended).await?;
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        &fixture.pool,
-        leased,
-        90,
-        Uuid::now_v7(),
-        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
-        None,
-    )
-    .await?
-    .ok_or("the user restore claim matched nothing")?;
+    lifecycle_operation::claim_user_restore(&fixture.pool, leased, 90)
+        .await?
+        .ok_or("the user restore claim matched nothing")?;
     let observation = fixture.store.observe_user_restore(leased).await?;
     let UserRestoreObservation::InFlight {
         lease_remaining,
@@ -1406,20 +1417,20 @@ async fn observe_user_restore_classifies_join_outcomes() -> TestResult {
     Ok(())
 }
 
-fn user_fresh_restore_token(claim: RestoreClaim) -> Uuid {
+fn user_fresh_restore_token(claim: RestoreClaim) -> i64 {
     match claim {
         RestoreClaim::FreshFromSuspended {
-            restore_lease_token: Some(token),
-        } => token,
+            restore_epoch: Some(epoch),
+        } => epoch,
         other => panic!("expected user fresh restore claim, got {other:?}"),
     }
 }
 
-fn user_redrive_restore_token(claim: RestoreClaim) -> Uuid {
+fn user_redrive_restore_token(claim: RestoreClaim) -> i64 {
     match claim {
         RestoreClaim::RedroveRestoring {
-            restore_lease_token: Some(token),
-        } => token,
+            restore_epoch: Some(epoch),
+        } => epoch,
         other => panic!("expected user redrive restore claim, got {other:?}"),
     }
 }
@@ -1428,7 +1439,7 @@ fn assert_evacuation_fresh_restore_claim(claim: RestoreClaim) {
     assert!(matches!(
         claim,
         RestoreClaim::FreshFromSuspended {
-            restore_lease_token: None
+            restore_epoch: None
         }
     ));
 }
@@ -1437,7 +1448,7 @@ fn assert_evacuation_redrive_restore_claim(claim: RestoreClaim) {
     assert!(matches!(
         claim,
         RestoreClaim::RedroveRestoring {
-            restore_lease_token: None
+            restore_epoch: None
         }
     ));
 }
@@ -2080,7 +2091,7 @@ mod k8s_store_postgres_behaviors {
         finish_active_execution_if_generation_guards_against_chained_bumps,
         abandon_created_unmaterialized_create_claim_preserves_observed_or_materialized_claim,
         abandon_unmaterialized_create_claim_retires_foreign_creating_claim,
-        abandon_unmaterialized_create_claim_is_fenced_by_restore_lease_token,
+        abandon_unmaterialized_create_claim_is_fenced_by_restore_epoch,
         reset_active_execution_to_creating_reopens_a_scheduled_pinned_claim,
         transient_create_dodge_handoff_yields_fresh_claim,
         concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight,
@@ -2141,24 +2152,6 @@ mod k8s_store_postgres_behaviors {
         a_fresh_stopped_claim_is_not_rolled_back_on_a_clean_failure,
         user_restore_lease_blocks_concurrent_redrive_until_expiry,
         expired_restore_lease_with_live_execution_stays_in_flight,
-        a_dead_owners_unsent_restore_is_taken_over_once_its_fence_expires,
-        a_superseded_actor_cannot_take_over_an_unsent_restore,
-        a_superseded_owner_doesnt_dispatch_its_wake,
-        a_superseded_owner_cant_reclaim_the_active_execution,
-        the_markerless_lease_claim_takes_over_an_expired_fence,
-        a_dispatched_restore_keeps_its_ownership_window,
-        a_restore_without_its_owners_fence_keeps_its_ownership_window,
-        a_re_drive_with_the_switch_off_takes_no_fence_over,
-        a_renewed_fence_keeps_a_live_owners_restore,
-        a_confirmed_dispatch_leaves_nothing_to_take_over,
-        an_owners_rollback_before_its_wake_lets_the_next_claim_take_over,
-        a_re_drive_refused_after_its_takeover_leaves_the_row_to_the_next,
-        a_rolled_back_restore_keeps_its_window_unless_its_fence_is_the_latest_word,
-        a_restore_activated_in_place_before_its_wake_still_sends_it,
-        a_restore_paused_after_activating_in_place_is_refused,
-        a_fence_expired_after_tx_start_is_refused_in_place,
-        a_taken_over_restore_stays_refused_once_its_re_drive_activates,
-        clean_redrive_failure_releases_restore_lease_for_immediate_retry,
         stale_restore_rollback_is_guarded_by_lease_token,
         restore_rollback_requires_fresh_claim_and_clean_failure,
         failed_restore_revert_retires_only_its_own_proven_execution,
@@ -2414,16 +2407,13 @@ async fn abandon_unmaterialized_create_claim_serializes_with_lease_takeover() ->
     let fixture = postgres_store_with_max_connections(5).await?;
     let sandbox_id = SandboxId::new();
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
-    let token_a = Uuid::now_v7();
-    let token_b = Uuid::now_v7();
-    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+    let token_a = pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
         &fixture.pool,
         sandbox_id,
-        120,
-        token_a,
         super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
     )
     .await?
+    .and_then(|claim| claim.restore_epoch)
     .ok_or("leader A's lease claim matched nothing")?;
     let claim = fixture
         .store
@@ -2438,7 +2428,8 @@ async fn abandon_unmaterialized_create_claim_serializes_with_lease_takeover() ->
     row_locks::lock_id(&mut *takeover, sandbox_id)
         .await?
         .ok_or("the sandboxes row is missing")?;
-    aged::restore_lease_taken_over_for_two_minutes(&mut *takeover, sandbox_id, token_b).await?;
+    let token_b =
+        aged::restore_lease_taken_over_for_two_minutes(&mut *takeover, sandbox_id).await?;
 
     // A's stale cleanup (its OLD token) runs concurrently; it must block on
     // the sandbox row lock B holds rather than retire on a stale snapshot.
@@ -2453,12 +2444,7 @@ async fn abandon_unmaterialized_create_claim_serializes_with_lease_takeover() ->
             )
             .await
     });
-    wait_for_blocked_query(
-        &fixture.pool,
-        "%SELECT restore_lease_token FROM sandboxes WHERE id = $1 FOR UPDATE%",
-        None,
-    )
-    .await?;
+    wait_for_blocked_query(&fixture.pool, "%SELECT l.epoch%FOR UPDATE OF s%", None).await?;
 
     // Act: B commits the takeover; A unblocks and reads token B.
     takeover.commit().await?;
@@ -4283,38 +4269,29 @@ async fn abandon_unmaterialized_create_claim_retires_foreign_creating_claim(
 
 /// Create `sandbox_id`, suspend it, and claim its user restore under
 /// `token`, leased for 120 seconds.
-async fn seed_restoring_under_lease(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    token: Uuid,
-) -> TestResult {
+/// Seeds a `suspended` sandbox and claims its user restore inside a restore
+/// operation, returning the operation's epoch, which owns the restore.
+async fn seed_restoring_under_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
     seed_sandbox(pool, sandbox_id, SandboxLifecycle::Suspended).await?;
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        pool,
-        sandbox_id,
-        120,
-        token,
-        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
-        None,
+    Ok(
+        lifecycle_operation::claim_user_restore(pool, sandbox_id, 120)
+            .await?
+            .ok_or("the user restore claim matched nothing")?,
     )
-    .await?
-    .ok_or("the user restore claim matched nothing")?;
-    Ok(())
 }
 
 /// The re-drive cancellation guard's background retirement is fenced on the
 /// leader's restore-lease token: once a follower B has taken over the same
 /// still-`creating` generation with a fresh token, A's stale cleanup must
 /// no-op (and thus never delete B's successor pod).
-async fn abandon_unmaterialized_create_claim_is_fenced_by_restore_lease_token(
+async fn abandon_unmaterialized_create_claim_is_fenced_by_restore_epoch(
     fixture: &PostgresStore,
 ) -> TestResult {
     let sandbox_id = SandboxId::new();
     // Follower B took over: the row holds B's NEW live lease token, and B
     // adopted the same still-`creating` generation.
-    let token_a = Uuid::now_v7();
-    let token_b = Uuid::now_v7();
-    seed_restoring_under_lease(&fixture.pool, sandbox_id, token_b).await?;
+    let token_b = seed_restoring_under_lease(&fixture.pool, sandbox_id).await?;
+    let token_a = token_b - 1;
     let claim = fixture
         .store
         .ensure_active_execution_claim(sandbox_id)
@@ -4438,9 +4415,8 @@ async fn reset_active_execution_to_creating_reopens_a_scheduled_pinned_claim(
 
     // Lease fence: a foreign token must no-op the reset.
     let fenced_id = SandboxId::new();
-    let owner_token = Uuid::now_v7();
-    let foreign_token = Uuid::now_v7();
-    seed_restoring_under_lease(&fixture.pool, fenced_id, owner_token).await?;
+    let owner_token = seed_restoring_under_lease(&fixture.pool, fenced_id).await?;
+    let foreign_token = owner_token + 1;
     let fenced_claim = fixture
         .store
         .ensure_active_execution_claim(fenced_id)
@@ -5865,8 +5841,6 @@ async fn seed_started_evacuation_restoring(
     pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
         &fixture.pool,
         sandbox_id,
-        60,
-        60,
         None,
     )
     .await?
@@ -5919,16 +5893,9 @@ async fn forget_pod_tracking_recovers_markerless_restoring_with_ready_snapshot(
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
     insert_ready_full_snapshot(&fixture.pool, sandbox_id, uri).await?;
     // A user restore holding a live two-minute lease, whose pod was placed.
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        &fixture.pool,
-        sandbox_id,
-        120,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?
-    .ok_or("the user restore claim matched nothing")?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(&fixture.pool, sandbox_id, 120)
+        .await?
+        .ok_or("the user restore claim matched nothing")?;
     let execution = fixture
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -5965,8 +5932,6 @@ async fn forget_pod_tracking_recovers_markerless_restoring_with_ready_snapshot(
         active_node_id,
         target_node_id,
         placement_changed_at,
-        restore_lease_expires_at,
-        restore_lease_token,
         ..
     } = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(lifecycle, "suspended");
@@ -5974,8 +5939,6 @@ async fn forget_pod_tracking_recovers_markerless_restoring_with_ready_snapshot(
     assert_eq!(active_node_id, None);
     assert_eq!(target_node_id, None);
     assert_eq!(placement_changed_at, None);
-    assert_eq!(restore_lease_expires_at, None);
-    assert_eq!(restore_lease_token, None);
 
     let active_count: i64 = stored_active_execution_count(&fixture.pool, sandbox_id).await?;
     assert_eq!(active_count, 0);
@@ -6071,23 +6034,9 @@ async fn forget_pod_tracking_keeps_restoring_with_late_branch_artifact(
         )),
     )
     .await?;
-    let token = Uuid::now_v7();
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        &fixture.pool,
-        sandbox_id,
-        60,
-        token,
-        60,
-        None,
-    )
-    .await?
-    .ok_or("the user restore claim matched nothing")?;
-    pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
-        &fixture.pool,
-        sandbox_id,
-        token,
-    )
-    .await?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(&fixture.pool, sandbox_id, 60)
+        .await?
+        .ok_or("the user restore claim matched nothing")?;
     mark_current_local_artifact(
         &fixture.pool,
         sandbox_id,
@@ -8647,10 +8596,13 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     if !lifecycle_lease::settle(&fixture.pool, sandbox_id, Settle::Suspended).await? {
         return Err("the suspend stamp was refused".into());
     }
-    let claim = fixture
-        .store
-        .begin_restore_lifecycle(sandbox_id, false)
-        .await?;
+    let claim = claim_in_restore_op(
+        &fixture.pool,
+        sandbox_id,
+        Duration::from_secs(u64::try_from(recovery_lease_ttl_secs())?),
+        fixture.store.begin_restore_lifecycle(sandbox_id, false),
+    )
+    .await??;
     let first_token = user_fresh_restore_token(claim);
 
     let claimed = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
@@ -8659,7 +8611,7 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         pplx_space_sandbox_store::restore_owner_active(&fixture.pool, sandbox_id).await?,
         "user restore claim must acquire a live lease"
     );
-    assert_eq!(claimed.restore_lease_token, Some(first_token));
+    assert_eq!(lease_epoch(&fixture.pool, sandbox_id).await?, first_token);
 
     // A slow restore: `restoring` long enough to be near the sweeper's reap
     // window, so a retry that clamped the source cutoff forward would show.
@@ -8684,19 +8636,22 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         "lease remaining must sit within the lease TTL, got {lease_remaining:?}"
     );
 
-    aged::restore_lease_lapsed(&fixture.pool, sandbox_id).await?;
+    lapse_and_reclaim(&fixture.pool, sandbox_id).await?;
 
     let original_source_boundary = stored_sandbox_record(&fixture.pool, sandbox_id)
         .await?
         .lifecycle_changed_at;
 
-    // User retry after the lease expires: a timed-out restore intentionally
-    // stays `restoring`; retrying must preserve the original source boundary
-    // while taking ownership with a fresh lease.
-    let claim = fixture
-        .store
-        .begin_restore_lifecycle(sandbox_id, false)
-        .await?;
+    // User retry after the reconciler closed the lapsed restore: a timed-out
+    // restore intentionally stays `restoring`; retrying must preserve the
+    // original source boundary while taking ownership under a fresh epoch.
+    let claim = claim_in_restore_op(
+        &fixture.pool,
+        sandbox_id,
+        Duration::from_secs(60),
+        fixture.store.begin_restore_lifecycle(sandbox_id, false),
+    )
+    .await??;
     let second_token = user_redrive_restore_token(claim);
     assert_ne!(
         first_token, second_token,
@@ -8705,7 +8660,6 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
     let pplx_space_sandbox_store::SandboxRecord {
         lifecycle,
         lifecycle_changed_at: source_boundary,
-        restore_lease_token: lease_token,
         ..
     } = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(
@@ -8716,7 +8670,7 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         source_boundary, original_source_boundary,
         "re-driving a restoring row must not widen the pre-restore source window"
     );
-    assert_eq!(lease_token, Some(second_token));
+    assert_eq!(lease_epoch(&fixture.pool, sandbox_id).await?, second_token);
 
     // Marker-required claim (the cluster-controller's deferred cohort
     // restore). A suspended row with NO `evacuation_restore_target` must
@@ -8745,9 +8699,8 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         .begin_restore_lifecycle(marker_id, true)
         .await?;
     assert_evacuation_fresh_restore_claim(claim);
-    // Evacuation restore claims must not acquire user restore leases: the row
-    // flips to `restoring` with no `restore_lease_token`, and the marker
-    // that gated the claim is still visible.
+    // Evacuation restore claims carry no restore epoch: the row flips to
+    // `restoring`, and the marker that gated the claim is still visible.
     insta::assert_yaml_snapshot!(sandbox_lease_row(&fixture.pool, marker_id).await?);
 
     // The user restore path must NOT grab a `restoring` row whose
@@ -8814,36 +8767,25 @@ async fn begin_restore_lifecycle_preserves_retry_and_marker_claim_rules(
         .await?;
     let user_token = user_fresh_restore_token(claim);
     // The user-takeover claim must clear the evacuation marker atomically
-    // and acquire exactly the fresh lease token the claim returned — the
-    // redaction below asserts that exact match inline rather than erasing
-    // it, since `restore_lease_token` is otherwise a run-varying UUID.
-    insta::assert_yaml_snapshot!(
-        sandbox_lease_row(&fixture.pool, user_sandbox_id).await?,
-        {
-            ".restore_lease_token" => insta::dynamic_redaction(move |value, _path| {
-                assert_eq!(
-                    value.as_str(),
-                    Some(user_token.to_string().as_str()),
-                    "user-takeover claim must acquire the fresh lease token"
-                );
-                "[lease_token]"
-            }),
-        }
+    // and be owned by exactly the lease epoch the claim returned.
+    assert_eq!(
+        lease_epoch(&fixture.pool, user_sandbox_id).await?,
+        user_token,
+        "user-takeover claim must acquire the fresh lease token"
     );
+    insta::assert_yaml_snapshot!(sandbox_lease_row(&fixture.pool, user_sandbox_id).await?);
     Ok(())
 }
 
 async fn user_restore_redrives_a_markerless_restoring_row_without_a_lease(
     fixture: &PostgresStore,
 ) -> TestResult {
-    // Arrange: a markerless `restoring` row with no restore lease at all and
-    // no active execution, as a failed delete leaves a user restore: the
+    // Arrange: a markerless `restoring` row with no lifecycle operation open
+    // and no active execution, as a failed delete leaves a user restore: the
     // delete's intent (`delete::mark_deleting`) moves the row to `deleting`,
-    // which clears the lease through the lease-clearing trigger, and its
-    // compensation (`delete::restore_lifecycle_from_deleting`) puts back only
-    // the lifecycle. The user claim accepts the row through the
-    // `restore_lease_expires_at IS NULL` arm of `claim_user_restore`'s
-    // `restoring` case, and this is the only test that reaches that arm.
+    // and its compensation (`delete::restore_lifecycle_from_deleting`) puts
+    // back only the lifecycle. The user claim accepts the row through the
+    // no-open-operation arm of `claim_user_restore`'s `restoring` case.
     let sandbox_id = SandboxId::new();
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
     pplx_space_sandbox_store::delete::mark_deleting(
@@ -8878,10 +8820,13 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
     let sandbox_id = SandboxId::new();
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
 
-    let claim = fixture
-        .store
-        .begin_restore_lifecycle(sandbox_id, false)
-        .await?;
+    let claim = claim_in_restore_op(
+        &fixture.pool,
+        sandbox_id,
+        Duration::from_secs(60),
+        fixture.store.begin_restore_lifecycle(sandbox_id, false),
+    )
+    .await??;
     let first_token = user_fresh_restore_token(claim);
 
     let err = fixture
@@ -8895,25 +8840,24 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
     );
     // A denied redrive must not steal the active lease: lifecycle stays
     // `restoring` and the token is exactly the still-live first claim's.
-    insta::assert_yaml_snapshot!(
-        sandbox_lease_row(&fixture.pool, sandbox_id).await?,
-        {
-            ".restore_lease_token" => insta::dynamic_redaction(move |value, _path| {
-                assert_eq!(
-                    value.as_str(),
-                    Some(first_token.to_string().as_str()),
-                    "denied redrive must not steal the active lease"
-                );
-                "[lease_token]"
-            }),
-        }
+    assert_eq!(
+        lease_epoch(&fixture.pool, sandbox_id).await?,
+        first_token,
+        "denied redrive must not steal the active lease"
     );
+    insta::assert_yaml_snapshot!(sandbox_lease_row(&fixture.pool, sandbox_id).await?);
 
-    aged::restore_lease_lapsed(&fixture.pool, sandbox_id).await?;
-    let claim = fixture
-        .store
-        .begin_restore_lifecycle(sandbox_id, false)
-        .await?;
+    lapse_and_reclaim(&fixture.pool, sandbox_id).await?;
+    let second_epoch =
+        lifecycle_operation::open_restore(&fixture.pool, sandbox_id, Duration::from_secs(60))
+            .await?
+            .ok_or("the redrive's operation didn't open")?;
+    let claim = lifecycle_lease::fenced(
+        sandbox_id,
+        second_epoch,
+        fixture.store.begin_restore_lifecycle(sandbox_id, false),
+    )
+    .await?;
     let second_token = user_redrive_restore_token(claim);
     assert_ne!(first_token, second_token);
 
@@ -8933,20 +8877,17 @@ async fn user_restore_lease_blocks_concurrent_redrive_until_expiry(
             None,
         )
         .await?;
-    if !fixture
-        .store
-        .complete_owned_user_restore(sandbox_id, second_token)
-        .await?
+    if !lifecycle_lease::fenced(
+        sandbox_id,
+        second_epoch,
+        fixture
+            .store
+            .complete_owned_user_restore(sandbox_id, second_token),
+    )
+    .await?
     {
         return Err("the owned restore completion matched nothing".into());
     }
-    let lease_token = stored_sandbox_record(&fixture.pool, sandbox_id)
-        .await?
-        .restore_lease_token;
-    assert_eq!(
-        lease_token, None,
-        "successful restore finalization must clear the user restore lease"
-    );
     Ok(())
 }
 
@@ -8992,90 +8933,7 @@ async fn expired_restore_lease_with_live_execution_stays_in_flight(
         fixture.store.observe_user_restore(sandbox_id).await?,
         UserRestoreObservation::InFlight { .. }
     ));
-    let token = stored_sandbox_record(&fixture.pool, sandbox_id)
-        .await?
-        .restore_lease_token;
-    assert_eq!(token, Some(first_token));
-    Ok(())
-}
-
-async fn clean_redrive_failure_releases_restore_lease_for_immediate_retry(
-    fixture: &PostgresStore,
-) -> TestResult {
-    use super::super::execution::{
-        restore_failure_should_revert_to_suspended, wake_failure_should_revert_to_suspended,
-    };
-    use super::super::pod_ops::WakeDispatchStatus;
-
-    let sandbox_id = SandboxId::new();
-    seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
-
-    let claim = fixture
-        .store
-        .begin_restore_lifecycle(sandbox_id, false)
-        .await?;
-    user_fresh_restore_token(claim);
-    aged::restore_lease_lapsed(&fixture.pool, sandbox_id).await?;
-
-    let claim = fixture
-        .store
-        .begin_restore_lifecycle(sandbox_id, false)
-        .await?;
-    let redrive_token = user_redrive_restore_token(claim);
-    let clean_err = SubstrateError::Conflict {
-        message: "wake failed before live work landed".to_string(),
-    };
-    assert!(!restore_failure_should_revert_to_suspended(
-        Some(claim),
-        Some(&clean_err),
-        WakeDispatchStatus::NotDispatched,
-    ));
-    assert!(wake_failure_should_revert_to_suspended(
-        Some(&clean_err),
-        WakeDispatchStatus::NotDispatched,
-    ));
-    fixture
-        .store
-        .release_user_restore_lease(sandbox_id, redrive_token)
-        .await?;
-    let released = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
-    let (lease_token, lease_expiry) = (
-        released.restore_lease_token,
-        released.restore_lease_expires_at,
-    );
-    assert_eq!(
-        lease_token,
-        Some(redrive_token),
-        "clean redrive failure expires the owner pair without reverting"
-    );
-    let lease_expiry = lease_expiry.expect("release retains the restore-attempt clock");
-    let now = time::OffsetDateTime::now_utc();
-    assert!(lease_expiry <= now + time::Duration::seconds(1));
-    assert!(
-        lease_expiry >= now - time::Duration::seconds(10),
-        "release starts the sweeper quiet window at the last restore activity"
-    );
-
-    let claim = fixture
-        .store
-        .begin_restore_lifecycle(sandbox_id, false)
-        .await?;
-    let retry_token = user_redrive_restore_token(claim);
-    assert_ne!(redrive_token, retry_token);
-
-    fixture
-        .store
-        .release_user_restore_lease(sandbox_id, redrive_token)
-        .await?;
-    let lease_token = stored_sandbox_record(&fixture.pool, sandbox_id)
-        .await?
-        .restore_lease_token;
-    assert_eq!(
-        lease_token,
-        Some(retry_token),
-        "late cleanup from an old attempt must not clear a newer retry's lease"
-    );
-
+    assert_eq!(lease_epoch(&fixture.pool, sandbox_id).await?, first_token);
     Ok(())
 }
 
@@ -9088,19 +8946,17 @@ async fn stale_restore_rollback_is_guarded_by_lease_token(fixture: &PostgresStor
     let id = SandboxId::new();
     seed_sandbox(&fixture.pool, id, SandboxLifecycle::Restoring).await?;
     // A retry has taken over: the row holds a NEW live lease token.
-    let new_token = Uuid::now_v7();
-    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+    let new_token = pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
         &fixture.pool,
         id,
-        120,
-        new_token,
         super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
     )
     .await?
+    .and_then(|claim| claim.restore_epoch)
     .ok_or("the retry's restore lease claim matched nothing")?;
 
-    // A stale rollback from the earlier attempt (its OLD token) must no-op.
-    let old_token = Uuid::now_v7();
+    // A stale rollback from the earlier attempt (its OLD epoch) must no-op.
+    let old_token = new_token - 1;
     fixture
         .store
         .revert_restore_claim_to_suspended(
@@ -9113,19 +8969,12 @@ async fn stale_restore_rollback_is_guarded_by_lease_token(fixture: &PostgresStor
     // A stale-token rollback must not flip the newer retry to `suspended`
     // nor clear its lease — the redaction asserts the token is exactly the
     // newer retry's, since it is otherwise a run-varying UUID.
-    insta::assert_yaml_snapshot!(
-        sandbox_lease_row(&fixture.pool, id).await?,
-        {
-            ".restore_lease_token" => insta::dynamic_redaction(move |value, _path| {
-                assert_eq!(
-                    value.as_str(),
-                    Some(new_token.to_string().as_str()),
-                    "a stale-token rollback must not clear the newer retry's lease"
-                );
-                "[lease_token]"
-            }),
-        }
+    assert_eq!(
+        lease_epoch(&fixture.pool, id).await?,
+        new_token,
+        "a stale-token rollback must not clear the newer retry's lease"
     );
+    insta::assert_yaml_snapshot!(sandbox_lease_row(&fixture.pool, id).await?);
 
     // The rollback whose token matches the current holder DOES revert (and
     // the clear-trigger drops the lease as the row leaves `restoring`).
@@ -9192,12 +9041,12 @@ async fn restore_rollback_requires_fresh_claim_and_clean_failure(
         lifecycle, "suspended",
         "fresh suspended claim should revert on clean restore failure"
     );
-    let lease_token = stored_sandbox_record(&fixture.pool, fresh_clean_id)
-        .await?
-        .restore_lease_token;
     assert_eq!(
-        lease_token, None,
-        "fresh clean rollback should clear the restore lease"
+        sandbox_lease_row(&fixture.pool, fresh_clean_id)
+            .await?
+            .open_operation,
+        None,
+        "fresh clean rollback should leave no restore open"
     );
 
     let fresh_dispatched_id = SandboxId::new();
@@ -9381,23 +9230,13 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
         markerless_boundary,
         "markerless restoring redrive must preserve the restore source boundary"
     );
-    let lease_token = stored_sandbox_record(&fixture.pool, markerless)
-        .await?
-        .restore_lease_token;
-    assert_eq!(lease_token, Some(redrive_token));
+    assert_eq!(lease_epoch(&fixture.pool, markerless).await?, redrive_token);
 
     let active = SandboxId::new();
-    let active_token = Uuid::now_v7();
     seed_sandbox(&fixture.pool, active, SandboxLifecycle::Restoring).await?;
-    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
-        &fixture.pool,
-        active,
-        60,
-        active_token,
-        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
-    )
-    .await?
-    .ok_or("the active restore lease claim matched nothing")?;
+    lifecycle_operation::open_restore(&fixture.pool, active, Duration::from_secs(60))
+        .await?
+        .ok_or("the active restore operation didn't open")?;
     let sandbox = fixture.store.require_sandbox(active).await?;
     let err = match fixture
         .store
@@ -9413,15 +9252,9 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
     // the same boundary without taking a user restore lease.
     let marked = SandboxId::new();
     seed_evacuated_suspended(fixture, marked).await?;
-    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
-        &fixture.pool,
-        marked,
-        60,
-        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
-        None,
-    )
-    .await?
-    .ok_or("the evacuation restore claim matched nothing")?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(&fixture.pool, marked, None)
+        .await?
+        .ok_or("the evacuation restore claim matched nothing")?;
     age_lifecycle_changed_at(&fixture.pool, marked).await?;
     let marked_boundary = source_boundary(marked).await?;
     let sandbox = fixture.store.require_sandbox(marked).await?;
@@ -9459,7 +9292,7 @@ async fn prepare_wake_preserves_restore_source_boundary(fixture: &PostgresStore)
     );
     // The drain's evacuation claim of an already-`restoring` row.
     let drain_redrive = RestoreClaim::RedroveRestoring {
-        restore_lease_token: None,
+        restore_epoch: None,
     };
     let prepared = fixture
         .store
@@ -9488,19 +9321,12 @@ async fn prepare_wake_sandbox_restores_suspended_lifecycle(fixture: &PostgresSto
     );
     assert_eq!(prepared.sandbox.lifecycle, "restoring");
     // The persisted row must carry exactly the claim's fresh lease token.
-    insta::assert_yaml_snapshot!(
-        sandbox_lease_row(&fixture.pool, suspended_id).await?,
-        {
-            ".restore_lease_token" => insta::dynamic_redaction(move |value, _path| {
-                assert_eq!(
-                    value.as_str(),
-                    Some(restore_token.to_string().as_str()),
-                    "suspended wake must persist the claim's fresh lease token"
-                );
-                "[lease_token]"
-            }),
-        }
+    assert_eq!(
+        lease_epoch(&fixture.pool, suspended_id).await?,
+        restore_token,
+        "suspended wake must persist the claim's fresh lease token"
     );
+    insta::assert_yaml_snapshot!(sandbox_lease_row(&fixture.pool, suspended_id).await?);
 
     let started_id = SandboxId::new();
     seed_sandbox(&fixture.pool, started_id, SandboxLifecycle::Started).await?;
@@ -10656,8 +10482,6 @@ async fn seed_stopped_re_placement(fixture: &PostgresStore, sandbox_id: SandboxI
     pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
         pool,
         sandbox_id,
-        60,
-        super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
         Some(SandboxLifecycle::Stopped),
     )
     .await?

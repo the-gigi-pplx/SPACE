@@ -20,7 +20,6 @@ use pplx_space_sandbox_store::memory_drop::restore::{
     renew_for_restore,
 };
 use pplx_space_snapshot_store::orphan_locations::StagedLocation;
-use uuid::Uuid;
 
 use crate::controllers::ControllerError;
 
@@ -31,9 +30,9 @@ use super::{
 };
 
 impl MemoryDrop {
-    /// Drop a `restoring` sandbox's checkpoint memory inline under
-    /// `restore_lease_token`, committing the disk pin, clearing the restore
-    /// lease and parking the row back in `suspended`.
+    /// Drop a `restoring` sandbox's checkpoint memory inline under the restore
+    /// claim at lifecycle-lease epoch `restore_epoch`, committing the disk pin
+    /// and parking the row back in `suspended`.
     ///
     /// When `retiring_environment` is supplied, the commit transaction locks
     /// the policy row `FOR KEY SHARE`, that environment's
@@ -45,13 +44,10 @@ impl MemoryDrop {
         &self,
         db: &Db,
         sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
+        restore_epoch: i64,
         retiring_environment: Option<EnvironmentReference>,
     ) -> Result<MemoryDropOutcome, ControllerError> {
-        let candidate = match self
-            .read_for_restore(db, sandbox_id, restore_lease_token)
-            .await?
-        {
+        let candidate = match self.read_for_restore(db, sandbox_id, restore_epoch).await? {
             Sealed::Candidate(candidate) => candidate,
             Sealed::Outcome(outcome) => return Ok(outcome),
         };
@@ -63,7 +59,7 @@ impl MemoryDrop {
         let disk = match self.earlier_disk(db, &plan).await? {
             EarlierDisk::None => {
                 match self
-                    .copy_disk_for_restore(db, sandbox_id, restore_lease_token, &candidate, &plan)
+                    .copy_disk_for_restore(db, sandbox_id, restore_epoch, &candidate, &plan)
                     .await?
                 {
                     Copied::Written { rootfs_size, stage } => {
@@ -85,7 +81,7 @@ impl MemoryDrop {
             .commit_restore_drop(
                 db,
                 sandbox_id,
-                restore_lease_token,
+                restore_epoch,
                 retiring_environment,
                 &candidate,
                 &plan,
@@ -140,15 +136,15 @@ impl MemoryDrop {
         &self,
         db: &Db,
         sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
+        restore_epoch: i64,
         candidate: &MemoryDropCandidate,
         plan: &CopyPlan,
     ) -> Result<Copied, ControllerError> {
-        // Verify lease ownership and extend `restore_lease_expires_at` up front
+        // Verify ownership and extend the operation's deadline up front
         // before starting S3 I/O, since `renewing` sleeps one renewal interval
         // before its first tick and an aged redrive claim could otherwise lapse
         // mid-copy.
-        if !renew_for_restore(db, sandbox_id, restore_lease_token, self.seal.ttl)
+        if !renew_for_restore(db, sandbox_id, restore_epoch, self.seal.ttl)
             .await
             .map_err(|error| db_error("renew the restore-time memory drop lease", &error))?
         {
@@ -173,7 +169,7 @@ impl MemoryDrop {
                     let staged = Arc::clone(&staged_for_renew);
                     let db = db.clone();
                     async move {
-                        let renewed = renew_for_restore(&db, sandbox_id, restore_lease_token, ttl)
+                        let renewed = renew_for_restore(&db, sandbox_id, restore_epoch, ttl)
                             .await
                             .map_err(|error| {
                                 db_error("renew the restore-time memory drop lease", &error)
@@ -226,7 +222,7 @@ impl MemoryDrop {
         &self,
         db: &Db,
         sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
+        restore_epoch: i64,
     ) -> Result<Sealed, ControllerError> {
         let mut tx = db
             .begin()
@@ -243,12 +239,12 @@ impl MemoryDrop {
                 MemoryDropIneligible::ForkActive,
             )));
         }
-        let candidate = lock_candidate_for_restore(&mut tx, sandbox_id, restore_lease_token)
+        let candidate = lock_candidate_for_restore(&mut tx, sandbox_id, restore_epoch)
             .await
             .map_err(|error| db_error("read the restore-time memory drop candidate", &error))?;
         let Some(candidate) = candidate else {
             drop(tx);
-            return match refusal_for_restore(db, sandbox_id, restore_lease_token)
+            return match refusal_for_restore(db, sandbox_id, restore_epoch)
                 .await
                 .map_err(|error| db_error("read the restore-time memory drop refusal", &error))?
             {
@@ -274,13 +270,13 @@ impl MemoryDrop {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "commit coordinates db, sandbox, lease token, retiring environment fence, candidate, plan, and disk state"
+        reason = "commit coordinates db, sandbox, restore epoch, retiring environment fence, candidate, plan, and disk state"
     )]
     pub(super) async fn commit_restore_drop(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
+        restore_epoch: i64,
         retiring_environment: Option<EnvironmentReference>,
         candidate: &MemoryDropCandidate,
         plan: &CopyPlan,
@@ -302,15 +298,12 @@ impl MemoryDrop {
             lock_fork_source_lifecycle(&mut tx, sandbox_id)
                 .await
                 .map_err(|error| db_error("lock the fork source lifecycle", &error))?;
-            let still_owns_lease =
-                lock_candidate_for_restore(&mut tx, sandbox_id, restore_lease_token)
-                    .await
-                    .map_err(|error| {
-                        db_error("re-verify restore-time memory drop lease ownership", &error)
-                    })?
-                    .is_some_and(|current| {
-                        current.pinned_artifact_id == candidate.pinned_artifact_id
-                    });
+            let still_owns_lease = lock_candidate_for_restore(&mut tx, sandbox_id, restore_epoch)
+                .await
+                .map_err(|error| {
+                    db_error("re-verify restore-time memory drop lease ownership", &error)
+                })?
+                .is_some_and(|current| current.pinned_artifact_id == candidate.pinned_artifact_id);
             tx.rollback()
                 .await
                 .map_err(|error| db_error("roll back the aborted restore drop", &error))?;
@@ -331,7 +324,7 @@ impl MemoryDrop {
         if !commit_for_restore(
             &mut tx,
             sandbox_id,
-            restore_lease_token,
+            restore_epoch,
             candidate,
             plan.disk_artifact_id,
         )
@@ -417,7 +410,7 @@ impl pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop for MemoryDrop {
         &self,
         db: &Db,
         sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
+        restore_epoch: i64,
         retiring_environment: Option<EnvironmentReference>,
     ) -> Result<
         pplx_space_substrate::runtime_upgrade::RestoreMemoryDropOutcome,
@@ -427,7 +420,7 @@ impl pplx_space_substrate::runtime_upgrade::RestoreMemoryDrop for MemoryDrop {
         use pplx_space_substrate::SubstrateError;
         use pplx_space_substrate::runtime_upgrade::RestoreMemoryDropOutcome;
         match self
-            .drop_for_restore(db, sandbox_id, restore_lease_token, retiring_environment)
+            .drop_for_restore(db, sandbox_id, restore_epoch, retiring_environment)
             .await
         {
             Ok(MemoryDropOutcome::Dropped(_)) => Ok(RestoreMemoryDropOutcome::Dropped),

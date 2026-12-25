@@ -211,9 +211,8 @@ fn restoring_ownership_guards(
 fn restoring_unowned(age_param: &str) -> String {
     let owner_guard = activation_owner_guard(age_param);
     format!(
-        "(sandboxes.restore_lease_expires_at IS NULL
-                     OR sandboxes.restore_lease_expires_at <
-                        NOW() - make_interval(secs => {age_param}::BIGINT)){owner_guard}"
+        "{lease}{owner_guard}",
+        lease = crate::lifecycle_lease::no_op_within("sandboxes.id", age_param),
     )
 }
 
@@ -860,7 +859,7 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
             routable_k8s_execution_exists("sandboxes")
         ),
     };
-    crate::lifecycle_lease::idle_write(
+    crate::lifecycle_lease::idle_write_reclaiming(
         &format!(
             "UPDATE sandboxes
             SET lifecycle = 'failed'
@@ -871,6 +870,7 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
         ),
         "sandboxes",
+        "NOW() - make_interval(secs => $3::BIGINT)",
     )
 }
 
@@ -960,13 +960,11 @@ pub async fn undo_fail_aged_candidate(
 /// (`'started'` or `'paused'`), `$5` = `SubstrateKind::Kubernetes` (the
 /// routability fragment's substrate).
 ///
-/// The restore-lease guard mirrors the user-restore claim's semantics. An
-/// unexpired lease means a restore attempt is still actively driving the row.
-/// A recently expired lease may only be a renewal gap, so the row must remain
-/// quiet for the complete age threshold before convergence. The
-/// `sandboxes_clear_restore_lease` and
-/// `sandboxes_clear_evacuation_restore_target` triggers clear the lease and
-/// marker on the resulting transition out of `restoring`.
+/// The lease guard spares a row whose lifecycle operation is open inside
+/// its deadline, or overran it by less than the age threshold: a recent
+/// overrun may only be a renewal gap. The
+/// `sandboxes_clear_evacuation_restore_target` trigger clears the marker on
+/// the resulting transition out of `restoring`.
 ///
 /// The routability predicate is re-checked **inside** the CAS, not only in
 /// the act phase, because the act-phase proof (candidate-select fact or
@@ -988,15 +986,15 @@ pub async fn undo_fail_aged_candidate(
 pub(crate) fn converge_restoring_query() -> String {
     let routable_execution = routable_execution_or_non_k8s("sandboxes", "$5");
     let owner_guard = activation_owner_guard("$2");
-    crate::lifecycle_lease::idle_write(
+    let lease = crate::lifecycle_lease::no_op_within("sandboxes.id", "$2");
+    crate::lifecycle_lease::idle_write_reclaiming(
         &format!(
             "UPDATE sandboxes
         SET lifecycle = $4
       WHERE managed_by = $1
         AND lifecycle = 'restoring'
         AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
-        AND (restore_lease_expires_at IS NULL
-             OR restore_lease_expires_at < NOW() - make_interval(secs => $2::BIGINT))
+        AND {lease}
         AND {routable_execution}{owner_guard}
         AND (
             SELECT 1
@@ -1008,6 +1006,7 @@ pub(crate) fn converge_restoring_query() -> String {
       RETURNING id"
         ),
         "sandboxes",
+        "NOW() - make_interval(secs => $2::BIGINT)",
     )
 }
 
@@ -1080,7 +1079,7 @@ pub(crate) fn revert_to_suspended_query() -> String {
     let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", false);
     let ownership_guards = restoring_ownership_guards("$3", Some(REVERT_EPISODE_DEADLINE));
-    crate::lifecycle_lease::idle_write(
+    crate::lifecycle_lease::idle_write_reclaiming(
         &format!(
             "UPDATE sandboxes
             SET lifecycle = 'suspended',
@@ -1095,6 +1094,7 @@ pub(crate) fn revert_to_suspended_query() -> String {
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
         ),
         "sandboxes",
+        "NOW() - make_interval(secs => $3::BIGINT)",
     )
 }
 
@@ -1107,7 +1107,7 @@ fn revert_to_suspended_lifecycle_only_query() -> String {
     let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
     let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", true);
     let ownership_guards = restoring_ownership_guards("$3", Some(REVERT_EPISODE_DEADLINE));
-    crate::lifecycle_lease::idle_write(
+    crate::lifecycle_lease::idle_write_reclaiming(
         &format!(
             "UPDATE sandboxes
             SET lifecycle = 'suspended'
@@ -1121,6 +1121,7 @@ fn revert_to_suspended_lifecycle_only_query() -> String {
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
         ),
         "sandboxes",
+        "NOW() - make_interval(secs => $3::BIGINT)",
     )
 }
 
@@ -1231,9 +1232,7 @@ where
 /// `preserve_local_artifact_on_restore_failure` alongside the lifecycle:
 /// leaving `restoring` fired `sandboxes_clear_restore_lease`, which clears
 /// it, and a fork restore that came back without its preservation
-/// contract could discard the local artifact it was supposed to keep. The
-/// lease itself is deliberately *not* restored — another actor may hold one by
-/// now.
+/// contract could discard the local artifact it was supposed to keep.
 pub(crate) fn undo_revert_to_suspended_query() -> String {
     crate::lifecycle_lease::idle_write(
         &format!(
@@ -1430,7 +1429,7 @@ pub async fn list_unrestorable_restoring(
 /// sandbox) makes this claim nothing.
 pub fn fail_unrestorable_restoring_query() -> String {
     let guards = unrestorable_restoring_guards();
-    crate::lifecycle_lease::idle_write(
+    crate::lifecycle_lease::idle_write_reclaiming(
         &format!(
             "UPDATE sandboxes
             SET lifecycle = 'failed'
@@ -1440,6 +1439,7 @@ pub fn fail_unrestorable_restoring_query() -> String {
           RETURNING id"
         ),
         "sandboxes",
+        "'infinity'::TIMESTAMPTZ",
     )
 }
 

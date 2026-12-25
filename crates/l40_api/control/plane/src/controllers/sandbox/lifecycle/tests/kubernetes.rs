@@ -424,7 +424,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     let mk_fence = |created_at, execution_generation| CreateRollbackFence {
         created_at,
         active_node_id: None,
-        restore_lease_token: None,
+        restore_epoch: None,
         execution_generation,
         activation_attempt_id: None,
         only_failed: false,
@@ -802,7 +802,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
         let dir_f = CreateRollbackFence {
             created_at: dir_row.created_at,
             active_node_id: Some(dir_node),
-            restore_lease_token: None,
+            restore_epoch: None,
             execution_generation: None,
             activation_attempt_id: None,
             only_failed: false,

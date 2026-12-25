@@ -60,18 +60,23 @@ async fn unplaced(
     Ok(sandbox_id)
 }
 
-/// Moves the row to `restoring` under a lease expiring `expires_in_secs`
-/// from now (negative for an expired one).
+/// Moves the row to `restoring` under a restore operation whose deadline is
+/// `expires_in_secs` from now (negative for an expired one).
 async fn lease(pool: &PgPool, sandbox_id: SandboxId, expires_in_secs: i64) -> TestDbResult<()> {
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'restoring',
-                restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + make_interval(secs => $3)
-          WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .bind(Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'test',
+                op_origin = 'suspended', op_opened_at = NOW(),
+                op_deadline = NOW() + make_interval(secs => $2)
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
     .bind(expires_in_secs as f64)
     .execute(pool)
     .await?;

@@ -1269,9 +1269,7 @@ static PRUNE_ABSENT_NODE_SANDBOXES_QUERY: LazyLock<String> = LazyLock::new(|| {
                  placement_changed_at = NOW(),
                  lifecycle_changed_at = NOW(),
                  updated_at = NOW(),
-                 command_ready_pending = FALSE,
-                 restore_lease_expires_at = NULL,
-                 restore_lease_token = NULL
+                 command_ready_pending = FALSE
              WHERE s.active_node_id = $1
                AND s.managed_by = $4
                AND s.lifecycle NOT IN ('deleted', 'deleting')

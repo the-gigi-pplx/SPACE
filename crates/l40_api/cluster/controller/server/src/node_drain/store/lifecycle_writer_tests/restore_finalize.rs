@@ -633,8 +633,6 @@ async fn with_re_placement_off_a_claimed_re_placement_still_proceeds() -> TestRe
     pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
         pool,
         sandbox_id,
-        60,
-        60,
         Some(SandboxLifecycle::Stopped),
     )
     .await?

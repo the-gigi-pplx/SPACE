@@ -658,60 +658,6 @@ impl KubernetesSubstrate {
         }
     }
 
-    /// Join the re-drive that took this request's restore over before its
-    /// Wake was sent. The winner's completion is this request's success; a
-    /// winner that is still restoring at `join_deadline` gets the follower's
-    /// retryable `RestoreInFlight`, with a retry hint from the winner's
-    /// lease. A winner whose lease lapses unfinished is not re-driven from
-    /// here: this request already lost one race for the restore, and its
-    /// retry claims it afresh.
-    async fn join_restore_takeover(
-        &self,
-        sandbox_id: SandboxId,
-        join_deadline: Instant,
-    ) -> Result<ExecutionActivation, SubstrateError> {
-        tracing::info!(
-            %sandbox_id,
-            "restore was taken over before its Wake was sent; joining the re-drive"
-        );
-        // Seed the retry hint from the winner's lease, read within this
-        // request's budget, so a join that runs out before its first waiter
-        // observation still answers with a lease-derived Retry-After. Later
-        // waiter observations replace it.
-        let winner_snap = tokio::time::timeout_at(
-            join_deadline,
-            self.store.fetch_restore_ownership_snapshot_view(sandbox_id),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok);
-        if winner_snap.as_ref().is_some_and(|s| s.memory_dropped) {
-            return Err(super::store::memory_dropped_restore_pending());
-        }
-        let sealed_wait = winner_snap.as_ref().is_some_and(|s| s.memory_drop_sealed);
-        let winner_lease_remaining = winner_snap
-            .map(|s| s.ownership_remaining_secs)
-            .filter(|remaining_secs| *remaining_secs > 0.0)
-            .map(Duration::from_secs_f64);
-        let mut backoff = RecoveryJoinBackoff::new(self.recovery_join_backoff);
-        match self
-            .wait_for_user_restore(
-                sandbox_id,
-                join_deadline,
-                winner_lease_remaining,
-                sealed_wait,
-                &mut backoff,
-            )
-            .await?
-        {
-            UserRestoreJoin::Completed(binding) => Ok(ExecutionActivation::joined(*binding)),
-            UserRestoreJoin::Claimable => Err(SubstrateError::restore_in_flight(format!(
-                "sandbox {sandbox_id}'s restore was taken over and its re-drive lapsed \
-                 unfinished; retry the same sandbox"
-            ))),
-        }
-    }
-
     /// A request a user is waiting on never dials a sandbox's pod while the
     /// sandbox is `restoring`: the restore can still fail and be rolled back,
     /// and the rollback retires its execution and deletes the pod, discarding
@@ -1126,8 +1072,6 @@ impl KubernetesSubstrate {
                     sandbox_id,
                     wake_action,
                     phase_deadline,
-                    // The access path holds no restore lease.
-                    None,
                     |route_identity, activation_policy| {
                         pplx_space_sbx_mgr_client::proto::WakeRequest {
                             implicit_wake_source: 0,
@@ -2036,28 +1980,10 @@ impl KubernetesSubstrate {
         let memory_drop_entered = AtomicBool::new(false);
         let memory_drop_owned_by_task = AtomicBool::new(false);
         let pod_step_entered = AtomicBool::new(false);
-        // With the dispatch fence on, a user restore proves on its execution
-        // that it hasn't sent its Wake and renews that proof while this future
-        // lives; the Wake goes out only after ownership is confirmed under the
-        // lease token. Evacuation restores hold no token and keep the lease
-        // and execution-age guards alone.
-        let restore_dispatch = prepared
-            .restore_claim
-            .and_then(RestoreClaim::restore_lease_token)
-            .filter(|_| self.store.restore_dispatch_fence().is_enabled());
-        let mut fence_renewal = restore_dispatch.and_then(|restore_lease_token| {
-            self.store
-                .renew_unsent_user_restore_fence_until_dropped(sandbox_id, restore_lease_token)
-        });
         // Set when the owned attempt's runtime upgrade settled off its
         // target: the attempt is given up only after the restore's revert,
         // which retires the execution only while it still carries the attempt.
         let give_up_after_revert = AtomicBool::new(false);
-        // Set when the pre-Wake dispatch check found the restore taken over:
-        // this attempt sent no Wake and the re-drive that won it owns the
-        // restore. The caller then joins that re-drive below rather than
-        // failing.
-        let restore_taken_over = AtomicBool::new(false);
         let mut applied = None;
         let wait = async {
             let restore_plan = if target_state == SandboxLifecycle::Stopped {
@@ -2157,7 +2083,6 @@ impl KubernetesSubstrate {
                                 .execute_restore_memory_drop(
                                     sandbox_id,
                                     prepared.restore_claim,
-                                    &mut fence_renewal,
                                     to_default,
                                     &memory_drop_owned_by_task,
                                     phase_deadline,
@@ -2184,13 +2109,11 @@ impl KubernetesSubstrate {
                         .and_then(|plan| plan.storage_uri.as_deref()),
                     PodMaterializationOwnership::new(
                         started_recovery,
-                        // Leader's restore-lease token: fences the re-drive
+                        // Leader's lease epoch: fences the re-drive
                         // cancellation guard so a lapsed leader can't retire/delete a
-                        // claim a fresh follower took over. Tokenless evacuation
-                        // restores collapse to `None` (marker-owned, unfenced).
-                        prepared
-                            .restore_claim
-                            .and_then(RestoreClaim::restore_lease_token),
+                        // claim a fresh follower took over. Evacuation restores
+                        // collapse to `None` (marker-owned, unfenced).
+                        prepared.restore_claim.and_then(RestoreClaim::restore_epoch),
                         Some(activation_assignment.clone()),
                     )
                     .materializing_stopped(
@@ -2483,7 +2406,6 @@ impl KubernetesSubstrate {
                     sandbox_id,
                     wake_action,
                     phase_deadline,
-                    restore_dispatch,
                     |route_identity, activation_policy| {
                         pplx_space_sbx_mgr_client::proto::WakeRequest {
                             implicit_wake_source: wake_activity
@@ -2534,9 +2456,6 @@ impl KubernetesSubstrate {
                         && !had_non_wake_node_work
                     {
                         wake_refused_before_staging.store(true, Ordering::Release);
-                    }
-                    if failure.restore_was_taken_over() {
-                        restore_taken_over.store(true, Ordering::Release);
                     }
                     let error = failure.into_error();
                     if dispatched {
@@ -2704,7 +2623,6 @@ impl KubernetesSubstrate {
                 .await
                 .unwrap_or_else(|_| Err(on_wait_elapsed(&mut wait_budget_elapsed)))
         };
-        drop(fence_renewal);
         if memory_drop_owned_by_task.load(Ordering::Acquire)
             && let Err(err) = result
         {
@@ -2822,35 +2740,6 @@ impl KubernetesSubstrate {
                 .give_up_activation_attempt_best_effort(sandbox_id, generation, attempt_id)
                 .await;
         }
-        if cleanup_on_failure
-            && !restore_failure_should_revert_to_suspended(
-                prepared.restore_claim,
-                result.as_ref().err(),
-                wake_dispatch,
-            )
-            && wake_failure_should_release_restore_lease(result.as_ref().err(), wake_dispatch)
-            && let Some(restore_lease_token) = prepared
-                .restore_claim
-                .and_then(RestoreClaim::restore_lease_token)
-            && let Err(update_err) = self
-                .store
-                .release_user_restore_lease(sandbox_id, restore_lease_token)
-                .await
-        {
-            tracing::warn!(
-                sandbox_id = %sandbox_id,
-                error = %update_err,
-                "failed to release restore lease after Kubernetes wake failure"
-            );
-        }
-
-        // A taken-over restore sent no Wake, and the cleanup above leaves the
-        // winner's row alone (`RestoreInFlight` neither reverts nor releases).
-        // Its caller waits for the winner as any follower would, inside the
-        // same readiness budget, rather than answering retryably at once.
-        if result.is_err() && restore_taken_over.load(Ordering::Acquire) {
-            return self.join_restore_takeover(sandbox_id, join_deadline).await;
-        }
         if let Ok((_, Some((activation_attempt_id, generation)))) = &result {
             if target_state == SandboxLifecycle::Stopped {
                 // A stopped materialization is finished once the node has
@@ -2887,13 +2776,12 @@ impl KubernetesSubstrate {
         if result.is_ok()
             && target_state == SandboxLifecycle::Started
             && intent.owner_commits_started
-            && let Some(restore_lease_token) = prepared
-                .restore_claim
-                .and_then(RestoreClaim::restore_lease_token)
+            && let Some(restore_epoch) =
+                prepared.restore_claim.and_then(RestoreClaim::restore_epoch)
         {
             match self
                 .store
-                .complete_owned_user_restore(sandbox_id, restore_lease_token)
+                .complete_owned_user_restore(sandbox_id, restore_epoch)
                 .await
             {
                 // Reported here, in the restore's detached task, so a caller
@@ -2991,20 +2879,17 @@ pub(super) fn wake_failure_should_revert_to_suspended(
     err: Option<&SubstrateError>,
     dispatch: WakeDispatchStatus,
 ) -> bool {
-    wake_failure_should_release_restore_lease(err, dispatch)
+    wake_failure_was_clean(err, dispatch)
         && !matches!(err, Some(SubstrateError::KubeApiUnavailable { .. }))
 }
 
-/// Whether a failed wake/restore that stays `restoring` should expire its owned
-/// `restore_lease_token` so the next retry can re-claim immediately.
-///
-/// Separates lease release from `restoring -> suspended` rollback:
-/// `KubeApiUnavailable` before `Wake` is dispatched (`NotDispatched`, such as
-/// the restore-annotation pod `GET`) keeps the row `restoring` without
-/// stranding subsequent retries behind an exited attempt's lease TTL after
-/// Kubernetes recovers. When `Wake` may have been dispatched (`MayHaveLanded`),
-/// ownership stays held.
-pub(super) fn wake_failure_should_release_restore_lease(
+/// Whether a failed wake/restore failed cleanly: no `Wake` may have landed and
+/// the error proves no other attempt's work is live, so nothing outlives the
+/// attempt. The revert to `suspended` builds on it but also keeps
+/// `KubeApiUnavailable` before dispatch (`NotDispatched`, such as the
+/// restore-annotation pod `GET`) `restoring`; either way the attempt's
+/// lifecycle operation closes with it, so a retry claims the row at once.
+pub(super) fn wake_failure_was_clean(
     err: Option<&SubstrateError>,
     dispatch: WakeDispatchStatus,
 ) -> bool {

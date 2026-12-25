@@ -161,7 +161,7 @@ async fn finish_suspend(pool: &PgPool, id: SandboxId) -> TestResult {
 
 /// Claim a user restore of the suspended `id`.
 async fn claim_user_restore(pool: &PgPool, id: SandboxId) -> TestResult {
-    restore_lease::claim_user_restore(pool, id, 300, Uuid::now_v7(), 60, None)
+    restore_lease::claim_user_restore(pool, id, 60)
         .await?
         .ok_or_else(|| format!("{id}'s user restore claim lost"))?;
     Ok(())
@@ -384,15 +384,9 @@ async fn group_occupancy_counts_restoring_target_pins() -> TestResult {
         return Err("the forced drain didn't claim its resident".into());
     }
     finish_suspend(pool, evacuated).await?;
-    restore_lease::claim_evacuation_restore(
-        pool,
-        evacuated,
-        300,
-        60,
-        Some(SandboxLifecycle::Started),
-    )
-    .await?
-    .ok_or("the evacuation restore claim lost")?;
+    restore_lease::claim_evacuation_restore(pool, evacuated, Some(SandboxLifecycle::Started))
+        .await?
+        .ok_or("the evacuation restore claim lost")?;
     let mut tx = Db::from(pool.clone()).begin().await?;
     let occ = group_occupancy_in_tx(&mut tx, evacuating_group).await?;
     tx.commit().await?;

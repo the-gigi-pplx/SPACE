@@ -114,7 +114,7 @@ async fn finalize_created_sandbox(
         placement,
         active_node_id,
         command_ready,
-        restore_operation_id.map(|operation_id| operation_id.as_uuid()),
+        restore_operation_id.map(|_| sandbox_store::create::CREATE_RESTORE_EPOCH),
     )
     .await
 }
@@ -623,7 +623,7 @@ async fn check_create_rollback_ownership(
 async fn try_delete_unclaimed_failed_create(
     db: &Db,
     sandbox_id: SandboxId,
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
     context: &'static str,
 ) -> bool {
     let result: Result<bool, DbError> = async {
@@ -631,7 +631,7 @@ async fn try_delete_unclaimed_failed_create(
         let deleted = sandbox_store::create::delete_failed_create_if_unclaimed(
             &mut tx,
             sandbox_id,
-            restore_lease_token,
+            restore_epoch,
         )
         .await?;
         tx.commit().await?;
@@ -1347,7 +1347,7 @@ impl SandboxController {
         metric_identity: SandboxApiMetricIdentity,
         restore: RestoreForkDiskAsNewContext<'_>,
     ) -> Result<SandboxResponse, ControllerError> {
-        self.create_with_sandbox_id_inner(
+        let create = self.create_with_sandbox_id_inner(
             db,
             actor,
             req,
@@ -1366,8 +1366,10 @@ impl SandboxController {
                 restore_lease_seconds: restore.restore_lease_seconds,
                 attribution: ActivationAttribution::resolve(restore.activating_client, None),
             },
-        )
-        .await
+        );
+        self.golden_lifecycle
+            .guard_restoring_create(db, restore.sandbox_id, create)
+            .await
     }
 
     async fn create_with_sandbox_id_inner(
@@ -1845,7 +1847,7 @@ impl SandboxController {
             if !try_delete_unclaimed_failed_create(
                 db,
                 sandbox_uuid,
-                restore_operation_id.map(|id| id.as_uuid()),
+                restore_operation_id.map(|_| sandbox_store::create::CREATE_RESTORE_EPOCH),
                 "failed to delete sandbox row after reserving its execution generation failed",
             )
             .await
@@ -1934,7 +1936,7 @@ impl SandboxController {
                 let row_removal_confirmed = try_delete_unclaimed_failed_create(
                     db,
                     sandbox_uuid,
-                    restore_operation_id.map(|id| id.as_uuid()),
+                    restore_operation_id.map(|_| sandbox_store::create::CREATE_RESTORE_EPOCH),
                     "failed to delete sandbox row after substrate create failure",
                 )
                 .await;
@@ -1964,12 +1966,13 @@ impl SandboxController {
             outcome.rollback_attempt,
             outcome.binding.as_ref().map(|b| b.execution_generation),
         );
-        let restore_lease_token = restore_operation_id.map(|operation_id| operation_id.as_uuid());
+        let restore_epoch =
+            restore_operation_id.map(|_| sandbox_store::create::CREATE_RESTORE_EPOCH);
         let mk_rollback_fence = |execution_generation, activation_attempt_id, only_failed| {
             sandbox_store::create::CreateRollbackFence {
                 created_at: inserted_at,
                 active_node_id: outcome.active_node_id,
-                restore_lease_token,
+                restore_epoch,
                 execution_generation,
                 activation_attempt_id,
                 only_failed,

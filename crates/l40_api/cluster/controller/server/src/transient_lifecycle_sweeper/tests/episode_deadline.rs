@@ -27,7 +27,6 @@ use pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease;
 use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_test_env::{TestEnv, TestResult};
 use sqlx::PgPool;
-use uuid::Uuid;
 
 use super::super::lifecycle_writer_tests::{age, direct_sink};
 use super::super::{
@@ -96,7 +95,7 @@ async fn insert_retried(
     .await?;
     // The retry takes the markerless row's restore lease, then its wake's
     // attempt on the execution, whose pod landed on `node-a`.
-    claim_markerless_restoring_lease(pool, sandbox_id, 150, Uuid::now_v7(), 300)
+    claim_markerless_restoring_lease(pool, sandbox_id, 300)
         .await?
         .ok_or("the restore lease claim matched no row")?;
     let attempt = claim_attempt_and_route(pool, sandbox_id).await?;
@@ -358,12 +357,13 @@ async fn end_owners(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     Ok(())
 }
 
-/// Whether the row still carries a restore lease or its token.
+/// Whether the row's lifecycle lease still has an operation open.
 async fn restore_lease_held(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    let stored = pplx_space_sandbox_store::get(pool, sandbox_id)
-        .await?
-        .ok_or("sandbox row")?;
-    Ok(stored.restore_lease_expires_at.is_some() || stored.restore_lease_token.is_some())
+    let (_, open) =
+        pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(pool, sandbox_id)
+            .await?
+            .ok_or("lifecycle lease row")?;
+    Ok(open.is_some())
 }
 
 /// A pod-IP writer locks the active execution, not the sandbox, so the revert

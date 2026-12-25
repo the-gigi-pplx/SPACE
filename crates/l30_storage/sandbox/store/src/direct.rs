@@ -1,9 +1,9 @@
 //! The Direct substrate's statements on `sandboxes`. This module holds its
-//! guarded writes: the restore lease's claim, renewal, release and
+//! guarded writes: the restore's claim, renewal, release and
 //! completion, the placement an owned restore receipt records, and the
 //! adoption of a live node record by a row with no active node. Beside them
-//! are the lease owner's row lock ([`lock_restore_lease_owner`]) and the two
-//! unlocked reads of the lease's remaining time by the database clock that a
+//! are the owner's row lock ([`lock_restore_lease_owner`]) and the two
+//! unlocked reads of another operation's remaining time by the database clock that a
 //! restore takes before and after its claim ([`unexpired_restore_lease`],
 //! [`floored_restore_lease`]). Its child modules hold this crate's other
 //! statements that join the Direct-only tables, each named for the question
@@ -27,15 +27,10 @@
 //! `None`), whether another writer won or the row never met the guard; the
 //! caller decides what that means.
 //!
-//! Lease tokens need no lifecycle re-check of their own, because a row that
-//! holds a token this module wrote is `restoring`. The
-//! `sandboxes_clear_restore_lease` BEFORE UPDATE trigger clears the token and
-//! its expiry on every update that leaves the row outside `restoring`
-//! (compared case- and whitespace-insensitively), except one that keeps a
-//! `suspended` row `suspended`, and an insert that sets a token starts the row
-//! in `restoring`, as `insert_unplaced` does. The exception keeps a memory
-//! drop's seal (`crate::memory_drop`), which only a Kubernetes row carries,
-//! under a token no claim here wrote, so no guard here matches it.
+//! A restore owns its row by the lifecycle-lease epoch its claim landed at
+//! ([`ClaimedRestoreLease::epoch`]); every later owner check compares the
+//! lease against it, so a takeover (which bumps the epoch) ends ownership
+//! without a token of its own on `sandboxes`.
 //!
 //! The restore lease's claim, end and completion, and the live adoption,
 //! also pass the lifecycle lease ([`crate::lifecycle_lease::fence_epoch`]):
@@ -51,7 +46,6 @@ use pplx_space_sandbox_portability::restore_revert_forfeits_source_window;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sql_locator::sql;
-use uuid::Uuid;
 
 use crate::lifecycle_lease;
 
@@ -64,22 +58,24 @@ pub mod route_reads;
 pub mod sandbox_listing;
 pub mod service_route_reset;
 
-/// The restore lease [`claim_restore_lease`] took.
+/// The restore [`claim_restore_lease`] claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimedRestoreLease {
-    /// The token the claim wrote, as the statement returned it.
-    pub token: Uuid,
-    /// Whether the row was already `restoring` (an expired lease, or a row
-    /// with none, taken over) rather than `suspended`.
+    /// The lifecycle-lease epoch the claim landed at: the restore's
+    /// operation's own, which every later owner check compares against.
+    pub epoch: i64,
+    /// Whether the row was already `restoring` (a restore whose operation
+    /// ended, taken over) rather than `suspended`.
     pub restore_retry: bool,
 }
 
-/// Operation step: claims the Direct restore lease, moving the row to
-/// `restoring` with `token` and an expiry `lease_seconds` from the database
-/// clock. Returns `None` when no lease was claimed.
+/// Operation step: claims the Direct restore, moving the row to `restoring`
+/// under the caller's lifecycle operation, whose epoch owns it from here on.
+/// Returns `None` when nothing was claimed.
 ///
 /// Guarded in the statement: the row must be `suspended` or `restoring`
-/// (compared case- and whitespace-insensitively) and hold no unexpired lease.
+/// (compared case- and whitespace-insensitively), with no unsettled runtime
+/// upgrade dispatch, under the lifecycle lease.
 /// The candidate row is locked by the statement's own `FOR UPDATE`, so the
 /// guard and the write see the same row version; on a fresh `suspended ->
 /// restoring` claim, [`crate::restore_lease::commit_fresh_restore_claim`]
@@ -89,18 +85,15 @@ pub struct ClaimedRestoreLease {
 pub async fn claim_restore_lease_checked(
     executor: impl RestoreClaimHandle<'_>,
     sandbox_id: SandboxId,
-    lease_seconds: i64,
-    token: Uuid,
 ) -> Result<Option<ClaimedRestoreLease>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
-    let claimed = sqlx::query_as::<_, (Uuid, bool)>(crate::lease_sql!(
+    let claimed = sqlx::query_as::<_, (i64, bool)>(crate::lease_sql!(
         "WITH candidate AS (
                  SELECT id,
                         LOWER(TRIM(lifecycle)) = 'restoring' AS restore_retry
                    FROM sandboxes
                   WHERE id = $1
                     AND LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')
-                    AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
                     AND (
                         SELECT 1
                           FROM sandbox_runtime_upgrade_dispatches d
@@ -108,21 +101,17 @@ pub async fn claim_restore_lease_checked(
                            AND d.settled_at IS NULL
                     ) IS NULL
                     AND ",
-        crate::lease_allows!("$1", "$4"),
+        crate::lease_allows!("$1", "$2"),
         "
                   FOR UPDATE
              )
              UPDATE sandboxes s
-                SET lifecycle = 'restoring',
-                    restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'),
-                    restore_lease_token = $3
-               FROM candidate c
-              WHERE s.id = c.id
-          RETURNING $3::UUID, c.restore_retry"
+                SET lifecycle = 'restoring'
+               FROM candidate c, sandbox_lifecycle_leases l
+              WHERE s.id = c.id AND l.sandbox_id = c.id
+          RETURNING l.epoch, c.restore_retry"
     ))
     .bind(sandbox_id)
-    .bind(lease_seconds)
-    .bind(token)
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(tx.as_sqlx())
     .await
@@ -132,8 +121,8 @@ pub async fn claim_restore_lease_checked(
     } else {
         tx.end(true).await?;
     }
-    Ok(claimed.map(|(token, restore_retry)| ClaimedRestoreLease {
-        token,
+    Ok(claimed.map(|(epoch, restore_retry)| ClaimedRestoreLease {
+        epoch,
         restore_retry,
     }))
 }
@@ -142,135 +131,121 @@ pub async fn claim_restore_lease_checked(
 pub async fn claim_restore_lease(
     exec: impl RestoreClaimHandle<'_>,
     id: SandboxId,
-    secs: i64,
-    tok: Uuid,
 ) -> Result<Option<ClaimedRestoreLease>, DbError> {
-    Ok(claim_restore_lease_checked(exec, id, secs, tok).await?)
+    Ok(claim_restore_lease_checked(exec, id).await?)
 }
 
-/// Operation step: ends a Direct restore lease that did not complete. Returns
-/// whether the row still held the lease.
+/// Operation step: ends a Direct restore that did not complete. Returns
+/// whether the restore still owned the row.
 ///
-/// Guarded by `token` and `lifecycle = 'restoring'`. A first attempt
-/// (`restore_retry` false) returns the row to `suspended`, which clears the
-/// lease, unless reverting would forfeit the pre-claim restore source window
-/// ([`restore_revert_forfeits_source_window`]), in which case it clears the
-/// lease pair while keeping `lifecycle = 'restoring'` so `lifecycle_changed_at`
-/// continues to bound the retry source window. A retry leaves the row, its
-/// lease and its expiry as they were: the row was already `restoring` when the
-/// lease was claimed, and the lease expires on its own; the write still matches
-/// and still fires the row's update triggers.
+/// Guarded by `epoch` (the claim's) and `lifecycle = 'restoring'`. A first
+/// attempt (`restore_retry` false) returns the row to `suspended`, unless
+/// reverting would forfeit the pre-claim restore source window
+/// ([`restore_revert_forfeits_source_window`]), in which case it keeps
+/// `lifecycle = 'restoring'` so `lifecycle_changed_at` continues to bound the
+/// retry source window. A retry leaves the row as it was: it was already
+/// `restoring` when it was claimed; the write still matches and still fires
+/// the row's update triggers. Ownership ends with the restore's operation.
 pub async fn release_restore_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
     restore_retry: bool,
 ) -> Result<bool, DbError> {
-    end_restore_lease(executor, sandbox_id, token, restore_retry, false).await
+    end_restore_lease(executor, sandbox_id, restore_epoch, restore_retry).await
 }
 
-/// Operation step: ends an undispatched Direct restore lease (as
-/// [`release_restore_lease`], expiring a retry's lease at `NOW()`).
+/// Operation step: ends an undispatched Direct restore, as
+/// [`release_restore_lease`]: no worker was asked, and nothing outlives the
+/// restore's operation to expire.
 pub async fn release_undispatched_restore_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
     restore_retry: bool,
 ) -> Result<bool, DbError> {
-    end_restore_lease(executor, sandbox_id, token, restore_retry, true).await
+    end_restore_lease(executor, sandbox_id, restore_epoch, restore_retry).await
 }
 
 async fn end_restore_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
     restore_retry: bool,
-    expire_retry: bool,
 ) -> Result<bool, DbError> {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let forfeits = restore_revert_forfeits_source_window("sandboxes");
         sql!(
             format!(
-                "UPDATE sandboxes SET lifecycle = CASE WHEN $3 OR {forfeits} THEN lifecycle ELSE 'suspended' END, restore_lease_expires_at = CASE WHEN $3 AND $4 THEN NOW() WHEN $3 THEN restore_lease_expires_at ELSE NULL END, restore_lease_token = CASE WHEN $3 THEN restore_lease_token ELSE NULL END WHERE id = $1 AND restore_lease_token = $2 AND lifecycle = 'restoring' AND {allows}",
-                allows = crate::lease_allows!("$1", "$5"),
+                "UPDATE sandboxes SET lifecycle = CASE WHEN $3 OR {forfeits} THEN lifecycle ELSE 'suspended' END WHERE id = $1 AND {owns} AND lifecycle = 'restoring' AND {allows}",
+                owns = crate::epoch_owns!("$1", "$2"),
+                allows = crate::lease_allows!("$1", "$4"),
             )
             .as_str()
         )
     });
     let q = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()));
-    let q = q.bind(sandbox_id).bind(token).bind(restore_retry);
-    Ok(q.bind(expire_retry)
-        .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    let q = q.bind(sandbox_id).bind(restore_epoch).bind(restore_retry);
+    Ok(q.bind(lifecycle_lease::fence_epoch(sandbox_id))
         .execute(executor.into_sqlx())
         .await?
         .rows_affected()
         == 1)
 }
 
-/// Operation step: extends a held Direct restore lease to `lease_seconds`
-/// from the database clock. Returns whether the row still held the lease.
-///
-/// Guarded by `token` and the caller's lifecycle fence, as the completion
-/// is: a takeover leaves the token in place, so the fence is what keeps a
-/// superseded restore from renewing, and from treating the renewal as leave
-/// to clean up its source. A row that holds a token is `restoring` (see the
-/// module docs).
+/// Operation step: extends the Direct restore's lifecycle operation to at
+/// least `lease_seconds` from the database clock. Returns whether `epoch`
+/// still held it inside its deadline (or, claimed outside any operation,
+/// still owns the row: see
+/// [`renew_live`](lifecycle_lease::renew_live)): a takeover bumps the epoch, so a
+/// superseded restore can't renew, nor treat the renewal as leave to clean
+/// up its source.
 pub async fn renew_restore_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
     lease_seconds: i64,
 ) -> Result<bool, DbError> {
-    let renewed = sqlx::query(crate::lease_sql!(
-        "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 second')
-              WHERE id = $1
-                AND restore_lease_token = $2
-                AND ",
-        crate::lease_allows!("$1", "$4")
-    ))
-    .bind(sandbox_id)
-    .bind(token)
-    .bind(lease_seconds)
-    .bind(lifecycle_lease::fence_epoch(sandbox_id))
-    .execute(executor.into_sqlx())
-    .await?;
-    Ok(renewed.rows_affected() == 1)
+    lifecycle_lease::renew_live(executor, sandbox_id, restore_epoch, lease_seconds).await
 }
 
 /// Operation step: completes a Direct restore, moving the row to `started`
-/// and `on_node`. Returns whether the row still held the lease.
+/// and `on_node`. Returns whether the restore still owned the row.
 ///
-/// Guarded by `token` alone. The statement does not name the lease columns:
-/// leaving `restoring` clears them through the `sandboxes_clear_restore_lease`
-/// trigger. It does not set the active node; the receipt placement
-/// ([`place_owned_restore_receipt`]) did that earlier under the same lease.
+/// Guarded by `epoch` (the claim's), `lifecycle = 'restoring'` (a move out of
+/// `restoring` ends the restore, as the retired token's clearing did) and the
+/// caller's lifecycle fence. It does not set the active node; the receipt placement
+/// ([`place_owned_restore_receipt`]) did that earlier under the same epoch.
 pub async fn complete_restore_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
 ) -> Result<bool, DbError> {
     let completed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
                 SET lifecycle = 'started',
                     placement = 'on_node'
               WHERE id = $1
-                AND restore_lease_token = $2
+                AND LOWER(TRIM(lifecycle)) = 'restoring'
+                AND ",
+        crate::epoch_owns!("$1", "$2"),
+        "
                 AND ",
         crate::lease_allows!("$1", "$3")
     ))
     .bind(sandbox_id)
-    .bind(token)
+    .bind(restore_epoch)
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(executor.into_sqlx())
     .await?;
     Ok(completed.rows_affected() == 1)
 }
 
-/// Returns whether the row still holds the Direct restore lease `token`,
-/// and when it does, holds the row's `FOR UPDATE` lock until the caller's
+/// Returns whether the Direct restore at `epoch` still owns the row, and
+/// when it does, holds the row's `FOR UPDATE` lock until the caller's
 /// transaction ends. The guard is inside the locking statement, so `false`
-/// means the row no longer holds the token or no longer exists.
+/// means the lease moved past `epoch`, the row left `restoring`, or it no
+/// longer exists.
 ///
 /// The lease owner takes it before persisting a restore receipt's route
 /// identity and placement ([`place_owned_restore_receipt`]) in the same
@@ -278,20 +253,23 @@ pub async fn complete_restore_lease(
 pub async fn lock_restore_lease_owner<C>(
     connection: &mut C,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let owns_restore = sqlx::query_scalar::<_, bool>(sql!(
+    let owns_restore = sqlx::query_scalar::<_, bool>(crate::lease_sql!(
         "SELECT TRUE
-               FROM sandboxes
-              WHERE id = $1
-                AND restore_lease_token = $2
-              FOR UPDATE"
+               FROM sandboxes s
+              WHERE s.id = $1
+                AND LOWER(TRIM(s.lifecycle)) = 'restoring'
+                AND ",
+        crate::epoch_owns!("s.id", "$2"),
+        "
+              FOR UPDATE OF s"
     ))
     .bind(sandbox_id.as_uuid())
-    .bind(token)
+    .bind(restore_epoch)
     .fetch_optional((&mut *connection).into_sqlx())
     .await?;
     Ok(owns_restore.is_some())
@@ -299,33 +277,34 @@ where
 
 /// Observed projection: places the row on the node whose restore receipt the
 /// lease owner just persisted, as both its active and target node. Returns
-/// whether the row still held the lease.
+/// whether the restore still owned the row.
 ///
-/// Guarded by `token` alone, with no lifecycle predicate: the caller holds
+/// Guarded by `epoch` alone, with no lifecycle predicate: the caller holds
 /// the row lock [`lock_restore_lease_owner`] took while re-checking the same
-/// token, and persists the receipt's route identity in the same transaction.
+/// epoch, and persists the receipt's route identity in the same transaction.
 /// The caller must pass its open transaction.
 pub async fn place_owned_restore_receipt<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
     node_id: NodeId,
-    token: Uuid,
+    restore_epoch: i64,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let placed = sqlx::query(sql!(
+    let placed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
                 SET active_node_id = $2,
                     target_node_id = $2,
                     placement = 'on_node',
                     placement_changed_at = NOW()
               WHERE id = $1
-                AND restore_lease_token = $3"
+                AND ",
+        crate::epoch_owns!("$1", "$3")
     ))
     .bind(sandbox_id)
     .bind(node_id)
-    .bind(token)
+    .bind(restore_epoch)
     .execute(tx.into_sqlx())
     .await?;
     Ok(placed.rows_affected() == 1)
@@ -344,9 +323,9 @@ where
 ///
 /// Guarded on the row's own columns: Direct's row, no active node, still in
 /// `read_lifecycle` (compared case- and whitespace-insensitively), no live
-/// restore lease, and either no restore-lease token or `one_generation`. The
-/// row becomes `started` only when `started_now`; otherwise it keeps its
-/// lifecycle, and a row that stays `restoring` keeps its token. It also
+/// operation but the caller's own, and either a row not `restoring` or
+/// `one_generation`. The row becomes `started` only when `started_now`;
+/// otherwise it keeps its lifecycle. It also
 /// lands only under the lifecycle lease: inside the wake's operation while
 /// the lease is still at its epoch, outside one while no operation is open
 /// and no hold is set, so a wake the reconciler took over can't publish the
@@ -373,8 +352,10 @@ where
                 AND managed_by = $6
                 AND active_node_id IS NULL
                 AND LOWER(TRIM(lifecycle)) = $3
-                AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
-                AND (restore_lease_token IS NULL OR $4)
+                AND ",
+        crate::no_foreign_live_op!("$1", "$7"),
+        "
+                AND (LOWER(TRIM(lifecycle)) <> 'restoring' OR $4)
                 AND (
                     SELECT 1
                       FROM sandbox_runtime_upgrade_dispatches d
@@ -396,47 +377,46 @@ where
     Ok(adopted.rows_affected() == 1)
 }
 
-/// A row's lifecycle and the seconds its Direct restore lease has left
-/// while unexpired, as [`unexpired_restore_lease`] reads them.
+/// A row's lifecycle and the seconds another live lifecycle operation on it
+/// has left, as [`unexpired_restore_lease`] reads them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnexpiredRestoreLease {
     /// Raw `sandboxes.lifecycle`; the caller parses it.
     pub lifecycle: String,
-    /// Seconds left on the lease by the database clock; `None` once it
-    /// has expired or when the row holds no lease expiry.
+    /// Seconds left on that operation by the database clock; `None` when no
+    /// operation but the caller's own is open inside its deadline.
     pub remaining_seconds: Option<f64>,
 }
 
-/// A row's lifecycle and the seconds its Direct restore lease has left,
-/// floored at zero, as [`floored_restore_lease`] reads them.
+/// A row's lifecycle and the seconds another lifecycle operation on it has
+/// left, floored at zero, as [`floored_restore_lease`] reads them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlooredRestoreLease {
     /// Raw `sandboxes.lifecycle`; the caller parses it.
     pub lifecycle: String,
-    /// Seconds left on the lease by the database clock, `0.0` once it
-    /// has expired; `None` only when the row holds no lease expiry.
+    /// Seconds left on that operation by the database clock, `0.0` past its
+    /// deadline or when none is; `None` only when the row is neither
+    /// `restoring` nor owned by another live operation.
     pub remaining_seconds: Option<f64>,
 }
 
-/// The row's lifecycle, and the seconds its restore lease has left by the
-/// database clock while the lease is unexpired (`None` once it has expired
-/// or when the row holds no lease expiry). A plain read that takes no lock;
-/// `None` when no such sandbox exists.
+/// The row's lifecycle, and the seconds another lifecycle operation on it
+/// (one at an epoch other than the caller's fence) has left by the database
+/// clock while inside its deadline. A plain read that takes no lock; `None`
+/// when no such sandbox exists.
 pub async fn unexpired_restore_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<UnexpiredRestoreLease>, DbError> {
-    let row = sqlx::query_as::<_, (String, Option<f64>)>(sql!(
-        "SELECT lifecycle,
-                    CASE
-                        WHEN restore_lease_expires_at > NOW() THEN
-                            EXTRACT(EPOCH FROM (restore_lease_expires_at - NOW()))::float8
-                        ELSE NULL
-                    END
-               FROM sandboxes
-              WHERE id = $1"
+    let row = sqlx::query_as::<_, (String, Option<f64>)>(crate::lease_sql!(
+        "SELECT s.lifecycle, NULLIF(",
+        crate::foreign_op_remaining!("s.id", "fo.op_kind", "$2"),
+        ", 0.0)
+               FROM sandboxes s
+              WHERE s.id = $1"
     ))
     .bind(sandbox_id.as_uuid())
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(
@@ -447,28 +427,31 @@ pub async fn unexpired_restore_lease(
     )
 }
 
-/// The row's lifecycle, and the seconds its restore lease has left by the
-/// database clock, `0.0` once it has expired and `None` only when the row
-/// holds no lease expiry, as a caller reads them after
+/// The row's lifecycle, and the seconds another lifecycle operation on it
+/// has left by the database clock (`0.0` past its deadline or when none is
+/// open), `None` only when the row is neither `restoring` nor owned by
+/// another live operation, as a caller reads them after
 /// [`claim_restore_lease`] claimed nothing. A plain read that takes no lock;
 /// `None` when no such sandbox exists.
 pub async fn floored_restore_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<FlooredRestoreLease>, DbError> {
-    let row = sqlx::query_as::<_, (String, Option<f64>)>(sql!(
-        "SELECT lifecycle,
+    let row = sqlx::query_as::<_, (String, Option<f64>)>(crate::lease_sql!(
+        "SELECT s.lifecycle,
                     CASE
-                        WHEN restore_lease_expires_at IS NULL THEN NULL
-                        ELSE GREATEST(
-                            EXTRACT(EPOCH FROM (restore_lease_expires_at - NOW())),
-                            0.0
-                        )::float8
+                        WHEN LOWER(TRIM(s.lifecycle)) = 'restoring' OR NOT ",
+        crate::no_foreign_live_op!("s.id", "$2"),
+        " THEN ",
+        crate::foreign_op_remaining!("s.id", "fo.op_kind", "$2"),
+        "
+                        ELSE NULL
                     END
-               FROM sandboxes
-              WHERE id = $1"
+               FROM sandboxes s
+              WHERE s.id = $1"
     ))
     .bind(sandbox_id.as_uuid())
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(

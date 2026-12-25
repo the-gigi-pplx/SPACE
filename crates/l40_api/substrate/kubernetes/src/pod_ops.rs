@@ -372,7 +372,7 @@ pub(super) struct PodMaterializationOwnership {
     started_recovery: Option<StartedRecoveryOwnership>,
     /// User restore/wake lease. A lapsed leader must not retire a successor's
     /// execution while cleaning up a dropped cross-node re-drive.
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
     /// Per-attempt fence because an activation retry may reuse an execution
     /// generation.
     activation_attempt: Option<ActivationAttemptAssignment>,
@@ -406,12 +406,12 @@ pub(super) struct PodMaterializationOwnership {
 impl PodMaterializationOwnership {
     pub(super) fn new(
         started_recovery: Option<StartedRecoveryOwnership>,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
         activation_attempt: Option<ActivationAttemptAssignment>,
     ) -> Self {
         Self {
             started_recovery,
-            restore_lease_token,
+            restore_epoch,
             activation_attempt,
             stopped_materialization_artifact_id: None,
             charge: None,

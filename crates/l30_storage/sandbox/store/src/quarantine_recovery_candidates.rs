@@ -15,7 +15,6 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 /// One recovery candidate: the sandbox, its open episode, its node, its only
@@ -50,7 +49,7 @@ pub async fn list(
     limit: i64,
     managed_by: SubstrateKind,
 ) -> Result<Vec<Candidate>, DbError> {
-    Ok(sqlx::query_as(sql!(
+    Ok(sqlx::query_as(crate::lease_sql!(
         "SELECT s.id AS sandbox_id, q.quarantine_id, s.active_node_id AS node_id,
                 n.k8s_node_name AS node_name, e.id AS execution_id, e.generation,
                 e.pod_name, e.pod_namespace, e.pod_uid,
@@ -65,7 +64,9 @@ pub async fn list(
             AND s.current_local_artifact_kind IS NULL
             AND s.current_local_artifact_origin IS NULL
             AND (s.target_node_id IS NULL OR s.target_node_id = s.active_node_id)
-            AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at < NOW())
+            AND ",
+        crate::no_live_op!("s.id"),
+        "
             AND q.reason_code = 'suspend_snapshot_publication_failed'
             AND q.entered_at < NOW() - INTERVAL '10 minutes'
             AND q.next_action_owner IS NULL AND q.claim_token IS NULL

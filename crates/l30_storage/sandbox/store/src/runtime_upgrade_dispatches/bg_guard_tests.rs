@@ -358,7 +358,9 @@ async fn r1b_w1_producer_contract_and_epq_wait_recheck() -> TestResult {
         ($id:expr; $mutate:expr; $pool:ident => $call:expr) => {{
             let (mut tx, pid) = lock_row_tx(p, $id).await?;
             if $mutate {
-                let q = sql!("UPDATE sandboxes SET lifecycle = 'restoring', lifecycle_changed_at = NOW(), restore_lease_token = gen_random_uuid(), restore_lease_expires_at = NOW() + INTERVAL '5 minutes', updated_at = NOW() WHERE id = $1");
+                let q = sql!("UPDATE sandboxes SET lifecycle = 'restoring', lifecycle_changed_at = NOW(), updated_at = NOW() WHERE id = $1");
+                sqlx::query(q).bind($id).execute(&mut *tx).await?;
+                let q = sql!("UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'test', op_origin = 'suspended', op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes' WHERE sandbox_id = $1");
                 sqlx::query(q).bind($id).execute(&mut *tx).await?;
             }
             assert!(record_dispatch(&mut *tx, &new_disp($id, n, 1).2).await?.is_some());
@@ -503,7 +505,7 @@ async fn r1b_tx1_tx2_ordering_rollback_and_crash_across_both_reader_snapshots() 
     let id_g = seed_sbx(p, Sub::Kubernetes, "restoring", Some(na)).await?;
     let (mut tx_g, pid_g) = lock_row_tx(p, id_g).await?;
     let ql = sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() + INTERVAL '5 minutes', restore_lease_token = gen_random_uuid() WHERE id = $1"
+        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'test', op_origin = 'restoring', op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes' WHERE sandbox_id = $1"
     );
     sqlx::query(ql).bind(id_g).execute(&mut *tx_g).await?;
     let (op_g, pre_g) = unplace_disp(&mut tx_g, id_g, nb).await?;
@@ -531,6 +533,9 @@ async fn r1b_tx1_tx2_ordering_rollback_and_crash_across_both_reader_snapshots() 
     assert!(b1.is_empty() && lc_of(p, id_g).await? == "restoring");
 
     settle_disp(p, id_g, op_g, &pre_g).await?;
+    // The publication is a background write: it lands once the restore's
+    // operation is closed (here as the reconciler leaves a lapsed one).
+    crate::test_support::lifecycle_operation::reconciler_rolled_back(p, id_g).await?;
     let mut rtx_b2 = p.begin().await?;
     let b2 = ig::converge_published_restoring_to_started(&mut rtx_b2, nb, pub_r2s(id_g)).await?;
     rtx_b2.commit().await?;

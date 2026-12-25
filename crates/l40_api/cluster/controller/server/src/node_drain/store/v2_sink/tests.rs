@@ -22,6 +22,7 @@ use pplx_space_node_status_store::{
 };
 use pplx_space_sandbox_store::k8s_executions::pool_claim::insert_first_generation;
 use pplx_space_sandbox_store::lifecycle_lease::Settle;
+use pplx_space_sandbox_store::test_support::lifecycle_operation;
 use pplx_space_sandbox_store::test_support::reads::{SandboxRowVersion, sandbox_row_version};
 use pplx_space_sandbox_store::{SandboxCreate, artifact_marker, insert_unplaced};
 use pplx_space_sandbox_test_fixtures::aged;
@@ -348,15 +349,20 @@ async fn stamped(pool: &PgPool, node: NodeId, stamp: Settle) -> TestResult<Sandb
 async fn suspended_with_id(pool: &PgPool, id: SandboxId, node: NodeId) -> TestResult {
     create(pool, id, true).await?;
     seed::place_pod(pool, id, node).await?;
-    let mut tx = pool.begin().await?;
-    if sandbox_store::row_locks::lock_id(&mut *tx, id)
-        .await?
-        .is_none()
-    {
-        return Err(format!("sandbox {id} must exist").into());
-    }
-    sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, id).await?;
-    tx.commit().await?;
+    lifecycle_operation::as_create_restore(id, async {
+        let mut tx = pool.begin().await?;
+        if sandbox_store::row_locks::lock_id(&mut *tx, id)
+            .await?
+            .is_none()
+        {
+            return Err(format!("sandbox {id} must exist").into());
+        }
+        sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, id).await?;
+        tx.commit().await?;
+        TestResult::Ok(())
+    })
+    .await?;
+    lifecycle_operation::roll_back_create_restore(pool, id).await?;
     Ok(())
 }
 
@@ -2546,15 +2552,8 @@ async fn a_listed_older_capture_is_recorded_and_the_fence_follows_the_report() -
 
         if case == "a wake placed on A after the record" {
             let mut tx = pool.begin().await?;
-            let claimed = sandbox_store::restore_lease::claim_user_restore(
-                &mut *tx,
-                id,
-                300,
-                Uuid::now_v7(),
-                120,
-                None,
-            )
-            .await?;
+            let claimed =
+                sandbox_store::restore_lease::claim_user_restore(&mut *tx, id, 120).await?;
             assert!(claimed.is_some(), "{case}: the user claim");
             tx.commit().await?;
             sqlx::query(sql!(

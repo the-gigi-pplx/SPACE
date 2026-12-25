@@ -16,7 +16,7 @@ struct Row {
     placement: String,
     active_node_id: Option<NodeId>,
     target_node_id: Option<NodeId>,
-    restore_lease_token: Option<Uuid>,
+    restore_operation_open: bool,
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
@@ -26,7 +26,7 @@ async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
         placement: record.placement,
         active_node_id: record.active_node_id,
         target_node_id: record.target_node_id,
-        restore_lease_token: record.restore_lease_token,
+        restore_operation_open: lease_state(pool, sandbox_id).await?.1.is_some(),
     })
 }
 
@@ -35,7 +35,7 @@ async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
 enum Seed {
     /// `suspended`, no active node, no lease.
     Suspended,
-    /// `restoring` with a token on an expired lease.
+    /// `restoring` after its restore's operation ended and the lease moved on.
     ExpiredToken,
     /// `restoring` under a live lease.
     LiveLease,
@@ -261,13 +261,14 @@ async fn seed(
     if let Some(generation) = case.provenance {
         insert_direct_route_provenance(pool, sandbox_id, generation).await?;
     }
-    let token = Uuid::now_v7();
     match case.seed {
         Seed::ExpiredToken => {
-            claim_restore_lease(pool, sandbox_id, 60 * 60, token).await?;
-            expire_restore_lease(pool, sandbox_id, token).await?;
+            let epoch = claim_restore_lease(pool, sandbox_id).await?;
+            expire_restore_lease(pool, sandbox_id, epoch).await?;
         }
-        Seed::LiveLease => claim_restore_lease(pool, sandbox_id, 60 * 60, token).await?,
+        Seed::LiveLease => {
+            claim_restore_under_operation(pool, sandbox_id, 60 * 60).await?;
+        }
         Seed::ActiveOnOther => place_released_restore(pool, sandbox_id, other).await?,
         Seed::MovedToDeleting => {
             pplx_space_sandbox_store::delete::mark_deleting(
@@ -320,10 +321,8 @@ async fn adoption_places_the_row_only_when_every_conjunct_holds() -> TestResult 
                     placement: "on_node".to_owned(),
                     active_node_id: Some(source_id),
                     target_node_id: Some(source_id),
-                    // Leaving `restoring` clears the token.
-                    restore_lease_token: seeded
-                        .restore_lease_token
-                        .filter(|_| lifecycle == "restoring"),
+                    // The adoption leaves the lifecycle lease as it was.
+                    restore_operation_open: seeded.restore_operation_open,
                 },
                 Some(source_id),
             ),

@@ -257,10 +257,10 @@ async fn assert_released(activated: &Activated, activation: Activation) -> Resul
     let ((lifecycle, lease_cleared), (active, recorded, claims)) = read_until_settled(
         || async {
             let sandbox: (String, bool) = sqlx::query_as(sql!(
-                "SELECT lifecycle,
-                        restore_lease_token IS NULL AND restore_lease_expires_at IS NULL
-                   FROM sandboxes
-                  WHERE id = $1"
+                "SELECT s.lifecycle, l.op_kind IS NULL
+                   FROM sandboxes s
+                   JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
+                  WHERE s.id = $1"
             ))
             .bind(activated.sandbox_id)
             .fetch_one(pool)

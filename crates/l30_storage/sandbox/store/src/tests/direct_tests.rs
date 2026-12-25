@@ -38,12 +38,10 @@ async fn lock_restore_lease_owner_locks_the_row_for_update_only_for_the_holder()
         return Ok(());
     };
     let id = SandboxId::from_uuid(insert_sandbox(&db.pool, None, "suspended").await?);
-    let token = Uuid::now_v7();
-    assert!(
-        direct::claim_restore_lease(&db.pool, id, 60, token)
-            .await?
-            .is_some()
-    );
+    let token = direct::claim_restore_lease(&db.pool, id)
+        .await?
+        .ok_or("the suspended row is claimable")?
+        .epoch;
 
     let mut owner = db.pool.begin().await?;
     assert!(direct::lock_restore_lease_owner(&mut *owner, id, token).await?);
@@ -67,10 +65,10 @@ async fn lock_restore_lease_owner_locks_the_row_for_update_only_for_the_holder()
     );
 
     let mut other = db.pool.begin().await?;
-    assert!(!direct::lock_restore_lease_owner(&mut *other, id, Uuid::now_v7()).await?);
+    assert!(!direct::lock_restore_lease_owner(&mut *other, id, token + 1).await?);
     assert!(
         key_share_is_free(&db.pool, id).await?,
-        "another token takes no lock"
+        "another epoch takes no lock"
     );
     assert!(
         !direct::lock_restore_lease_owner(&mut *other, SandboxId::new(), token).await?,

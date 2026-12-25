@@ -207,6 +207,48 @@ impl Gate {
         &self.owner
     }
 
+    /// Runs a restoring create, a fork restored as a new sandbox, under the
+    /// `restore` operation its insert opens
+    /// ([`pplx_space_sandbox_store::create::insert_unplaced`]) at
+    /// [`CREATE_RESTORE_EPOCH`](pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH):
+    /// the row is born owned, so no acquire runs. The create is fenced at that
+    /// epoch, and its operation is closed after it like any other gated
+    /// operation. A close that matches nothing is a create whose row went
+    /// away with its lease, one that never inserted it, or one the reconciler
+    /// took over after its deadline, whose repair stands.
+    ///
+    /// One attempt at a time: the public operation's claim serializes its
+    /// attempts, and an attempt that finds the row already there waits
+    /// rather than create it again.
+    pub async fn guard_restoring_create<T, F>(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        operation: F,
+    ) -> Result<T, ControllerError>
+    where
+        F: Future<Output = Result<T, ControllerError>>,
+    {
+        let epoch = Epoch::new(pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH);
+        let (result, closed) = lease::fenced_closing(sandbox_id, epoch, operation).await;
+        if closed {
+            return result;
+        }
+        let outcome = if result.is_ok() {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        };
+        if let Err(error) = lease::close(db, sandbox_id, epoch, outcome).await {
+            // The reconciler closes it once its deadline passes.
+            tracing::warn!(
+                %sandbox_id, epoch = epoch.get(), %error,
+                "golden lifecycle: restoring create's lease close failed"
+            );
+        }
+        result
+    }
+
     /// Runs `operation` under the lease for `kind`. With `kind` `None` (not a
     /// lifecycle operation) it runs unfenced. A pause or a resume (see the
     /// module docs) also runs unfenced, but only once a read of the lease

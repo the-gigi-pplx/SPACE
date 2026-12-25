@@ -108,16 +108,9 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
     let restoring = create_started_sandbox(&h.db.pool, node).await?;
     publish_running(&h.db.pool, restoring, node, Some(metadata(Some(e1)))).await?;
     finalize_suspended(&h.db.pool, restoring).await?;
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        &h.db.pool,
-        restoring,
-        3600,
-        Uuid::now_v7(),
-        0,
-        None,
-    )
-    .await?
-    .ok_or("the user restore was not claimed")?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(&h.db.pool, restoring, 0)
+        .await?
+        .ok_or("the user restore was not claimed")?;
     lifecycle_changed_100_seconds_ago(&h.db.pool, restoring).await?;
     for (snapshot, environment) in [
         (("ready", Some("suspend"), 300, true), e0),
@@ -159,11 +152,9 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
     // Restoring under an evacuation: the newest full snapshot decides (E0),
     // not the pre-restore source a retry would use (E1).
     let evacuating = evacuated_sandbox(&h.db.pool, draining_node).await?;
-    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
-        &h.db.pool, evacuating, 0, 0, None,
-    )
-    .await?
-    .ok_or("the evacuation restore was not claimed")?;
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(&h.db.pool, evacuating, None)
+        .await?
+        .ok_or("the evacuation restore was not claimed")?;
     lifecycle_changed_100_seconds_ago(&h.db.pool, evacuating).await?;
     for (snapshot, environment) in [
         (("ready", Some("suspend"), 300, true), e1),
@@ -196,14 +187,9 @@ async fn population_counts_each_sandbox_by_the_record_it_runs_from() -> TestResu
     // A Direct retry uses the pre-restore source (E0), not a later attempt.
     let direct_restoring = create_started_on(&h.db.pool, SubstrateKind::Space, direct_node).await?;
     stamp(&h.db.pool, direct_restoring, Settle::Suspended).await?;
-    pplx_space_sandbox_store::direct::claim_restore_lease(
-        &h.db.pool,
-        direct_restoring,
-        3600,
-        Uuid::now_v7(),
-    )
-    .await?
-    .ok_or("the Direct restore lease was not claimed")?;
+    pplx_space_sandbox_store::direct::claim_restore_lease(&h.db.pool, direct_restoring)
+        .await?
+        .ok_or("the Direct restore lease was not claimed")?;
     lifecycle_changed_100_seconds_ago(&h.db.pool, direct_restoring).await?;
     for (snapshot, environment) in [
         (("creating", Some("suspend"), 300, false), e0),

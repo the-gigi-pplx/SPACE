@@ -1093,7 +1093,7 @@ mod postgres_backed {
         let observed = candidate_for(&spec);
         // A wake claims the row after the scan. Its ownership window of 0 s
         // lets the claim past the execution the seed just materialized.
-        claim_user_restore(&db.pool, spec.sandbox_id, 300, Uuid::now_v7(), 0, None)
+        claim_user_restore(&db.pool, spec.sandbox_id, 0)
             .await?
             .ok_or("the restore claim matched no row")?;
 

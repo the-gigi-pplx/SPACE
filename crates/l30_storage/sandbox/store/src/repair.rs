@@ -60,10 +60,8 @@ pub(crate) fn duration_secs_i64(duration: PositiveDuration) -> i64 {
 /// assigned to a node whose next publish could race the purge) keeps
 /// deferring.
 ///
-/// The lease clause makes the age/lease relationship structural: the apply
-/// clears the restore lease, which is only safe once the failed attempt's
-/// lease has expired — previously implied by the repair minimum age exceeding
-/// the lease TTL.
+/// The lease clause keeps the repair off a row whose lifecycle operation is
+/// still inside its deadline: its owner may still be writing it.
 ///
 /// `managed_by_param` is bound to [`SubstrateKind::Kubernetes`].
 /// [`failed_restorable_candidates`] spells the same guards out in its scan,
@@ -73,7 +71,7 @@ fn failed_repair_row_state_guards(managed_by_param: &str, min_age_param: &str) -
         "s.managed_by = {managed_by_param}
          AND s.lifecycle = 'failed'
          AND s.lifecycle_changed_at <= NOW() - make_interval(secs => {min_age_param}::BIGINT)
-         AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at < NOW())
+         AND {no_live_op}
          AND NOT EXISTS (
              SELECT 1 FROM sandbox_k8s_executions e
               WHERE e.sandbox_id = s.id AND (e.active OR e.pod_ip IS NOT NULL)
@@ -84,7 +82,8 @@ fn failed_repair_row_state_guards(managed_by_param: &str, min_age_param: &str) -
                 AND (o.status IS DISTINCT FROM 'failed'
                      OR o.pid IS NOT NULL
                      OR s.active_node_id IS NOT NULL)
-         )"
+         )",
+        no_live_op = crate::no_live_op!("s.id"),
     )
 }
 
@@ -123,7 +122,7 @@ pub async fn failed_restorable_candidates(
               WHERE s.managed_by = $4
                 AND s.lifecycle = 'failed'
                 AND s.lifecycle_changed_at <= NOW() - make_interval(secs => $1::BIGINT)
-                AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at < NOW())
+                AND {no_live_op}
                 AND NOT EXISTS (
                     SELECT 1 FROM sandbox_k8s_executions e
                      WHERE e.sandbox_id = s.id AND (e.active OR e.pod_ip IS NOT NULL)
@@ -141,6 +140,7 @@ pub async fn failed_restorable_candidates(
               LIMIT $3",
             clear = eligibility.clear_marker,
             eligible = eligibility.eligible,
+            no_live_op = crate::no_live_op!("s.id"),
         ))
     });
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
@@ -154,17 +154,14 @@ pub async fn failed_restorable_candidates(
 
 /// **Inference.** Revert a `failed` Kubernetes sandbox with a restorable
 /// suspend snapshot to `suspended`, clearing a stale current local artifact
-/// marker and the expired restore lease. Returns `Some(cleared_marker)` when
+/// marker. Returns `Some(cleared_marker)` when
 /// the row flipped and `None` when a guard refused it.
 ///
 /// One atomic statement: every scan guard
 /// (`failed_repair_row_state_guards` and
 /// [`failed_repair_revert_eligibility`]) is re-verified in the `WHERE`, so a
 /// row that changed since the scan matches zero rows. The `pre` CTE
-/// re-derives the marker-clear decision under the same snapshot. Clearing
-/// the restore lease is safe because the guards require any lease from the
-/// failed restore attempt to have expired; leaving it would only delay the
-/// first wake after repair.
+/// re-derives the marker-clear decision under the same snapshot.
 ///
 /// The guards admit a row that still has a `failed`, pid-less
 /// `sandbox_observed_states` record (see `failed_repair_row_state_guards`).
@@ -200,9 +197,7 @@ where
                     placement_changed_at = NULL,
                     current_local_artifact_id = CASE WHEN pre.will_clear THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN pre.will_clear THEN NULL ELSE s.current_local_artifact_kind END,\n\
-                    current_local_artifact_origin = CASE WHEN pre.will_clear THEN NULL ELSE s.current_local_artifact_origin END,
-                    restore_lease_expires_at = NULL,
-                    restore_lease_token = NULL
+                    current_local_artifact_origin = CASE WHEN pre.will_clear THEN NULL ELSE s.current_local_artifact_origin END
                FROM pre
               WHERE s.id = pre.id
                 AND {guards}
@@ -246,8 +241,7 @@ where
              active_node_id = NULL, target_node_id = NULL,
              lifecycle_changed_at = NOW(), placement_changed_at = NULL, updated_at = NOW(),
              current_local_artifact_id = $2, current_local_artifact_kind = 'full',
-             current_local_artifact_origin = 'suspend', command_ready_pending = FALSE,
-             restore_lease_expires_at = NULL, restore_lease_token = NULL
+             current_local_artifact_origin = 'suspend', command_ready_pending = FALSE
           WHERE id = $1"
         ),
         "sandboxes",

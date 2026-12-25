@@ -2912,9 +2912,7 @@ mod postgres_backed {
         active_execution, list_failed_active_executions,
     };
     use pplx_space_sandbox_store::pod_tracking::unplace_after_pod_teardown;
-    use pplx_space_sandbox_store::restore_lease::{
-        claim_evacuation_restore, claim_markerless_restoring_lease, claim_user_restore,
-    };
+    use pplx_space_sandbox_store::restore_lease::{claim_evacuation_restore, claim_user_restore};
     use pplx_space_sandbox_store::sweeper::{
         AgedTransientRow, converge_restoring, fail_aged_candidate, fail_unrestorable_restoring,
         heal_command_ready_pending, list_aged_transient, list_command_ready_pending,
@@ -3174,7 +3172,7 @@ mod postgres_backed {
         if !unplace_after_pod_teardown(&mut *pool.acquire().await?, sandbox_id).await? {
             return Err("the unplace matched no row".into());
         }
-        claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
+        claim_evacuation_restore(pool, sandbox_id, None)
             .await?
             .ok_or("the evacuation restore claim was refused")?;
         if sealed {
@@ -4366,12 +4364,16 @@ mod postgres_backed {
             .command_ready_pending)
     }
 
-    /// Take the markerless `restoring` row's restore lease for an hour, as a
-    /// retry does.
+    /// Open a restore operation on the markerless `restoring` row for an
+    /// hour, as a retry's lifecycle gate does.
     async fn claim_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-        claim_markerless_restoring_lease(pool, sandbox_id, 3600, Uuid::now_v7(), 0)
-            .await?
-            .ok_or("the restore lease claim matched no row")?;
+        pplx_space_sandbox_store::test_support::lifecycle_operation::open_restore(
+            pool,
+            sandbox_id,
+            Duration::from_secs(3600),
+        )
+        .await?
+        .ok_or("the restore operation didn't open")?;
         Ok(())
     }
 
@@ -4477,14 +4479,15 @@ mod postgres_backed {
             "a lease quiet for the complete age window no longer owns the row"
         );
         let lc = lifecycle_of(pool, leased).await?;
-        let lease_token = pplx_space_sandbox_store::get(pool, leased)
-            .await?
-            .ok_or("sandbox row")?
-            .restore_lease_token;
+        let open =
+            pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(pool, leased)
+                .await?
+                .ok_or("lifecycle lease row")?
+                .1;
         assert_eq!(lc, "started");
         assert_eq!(
-            lease_token, None,
-            "the clear-lease trigger must drop the lease on the transition out of restoring"
+            open, None,
+            "the converge must close the lapsed restore operation on the way out of restoring"
         );
 
         // Fresh restoring rows stay outside the age window.
@@ -4561,7 +4564,7 @@ mod postgres_backed {
 
         // A restore starts and genuinely suspends again. Same lifecycle value,
         // different write.
-        claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 0, None)
+        claim_user_restore(pool, sandbox_id, 0)
             .await?
             .ok_or("the restore claim matched no row")?;
         relabel(pool, sandbox_id, SandboxLifecycle::Suspended).await?;
@@ -5007,9 +5010,13 @@ mod postgres_backed {
             }
             relabel(pool, sandbox_id, SandboxLifecycle::Suspended).await?;
             if lease_active {
-                claim_user_restore(pool, sandbox_id, 120, Uuid::now_v7(), 0, None)
-                    .await?
-                    .ok_or("the restore claim matched no row")?;
+                // A user restore holds its operation open, as the api's
+                // gate does around it.
+                pplx_space_sandbox_store::test_support::lifecycle_operation::claim_user_restore(
+                    pool, sandbox_id, 600,
+                )
+                .await?
+                .ok_or("the restore claim matched no row")?;
             } else {
                 relabel(pool, sandbox_id, SandboxLifecycle::Restoring).await?;
             }

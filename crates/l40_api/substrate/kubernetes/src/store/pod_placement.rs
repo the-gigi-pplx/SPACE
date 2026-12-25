@@ -418,8 +418,8 @@ impl K8sStore {
         sandbox_id: SandboxId,
         generation: i64,
         expected_lifecycle: SandboxLifecycle,
-        (restore_lease_token, activation_attempt_id): (
-            Option<uuid::Uuid>,
+        (restore_epoch, activation_attempt_id): (
+            Option<i64>,
             Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
         ),
     ) -> Result<Option<time::OffsetDateTime>, SubstrateError> {
@@ -431,7 +431,7 @@ impl K8sStore {
 
         Self::lock_sandbox_for_execution_lifecycle_in(&mut tx, sandbox_id, expected_lifecycle)
             .await?;
-        if !Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_lease_token).await? {
+        if !Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_epoch).await? {
             tx.commit()
                 .await
                 .db_context("failed to commit pod materialization transaction")?;
@@ -501,8 +501,8 @@ impl K8sStore {
         sandbox_id: SandboxId,
         (generation, claim_updated_at): (i64, time::OffsetDateTime),
         expected_lifecycle: SandboxLifecycle,
-        (restore_lease_token, activation_attempt_id): (
-            Option<uuid::Uuid>,
+        (restore_epoch, activation_attempt_id): (
+            Option<i64>,
             Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
         ),
         (pod_uid, pod_ip, pod_client): (Option<&str>, Option<&str>, Option<&ClientId>),
@@ -517,7 +517,7 @@ impl K8sStore {
         let lifecycle = Self::lock_sandbox_execution_lifecycle_in(&mut tx, sandbox_id).await?;
         use SandboxLifecycle::{Restoring, Started, Starting};
         let own_lc = if lifecycle == Some(expected_lifecycle) {
-            Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_lease_token).await?
+            Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_epoch).await?
         } else {
             false
         };

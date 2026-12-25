@@ -917,16 +917,9 @@ async fn teardown_propagates_an_apiserver_fault_while_resolving_the_runtime() ->
 /// Claim a user restore of the `suspended` row, as the wake that brought up
 /// the restore pod did.
 async fn claim_user_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        pool,
-        sandbox_id,
-        60,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?
-    .ok_or("the restore claim lost")?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 60)
+        .await?
+        .ok_or("the restore claim lost")?;
     Ok(())
 }
 
@@ -1141,7 +1134,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         let f = CreateRollbackFence {
             created_at,
             active_node_id: None,
-            restore_lease_token: None,
+            restore_epoch: None,
             execution_generation: Some(1),
             activation_attempt_id,
             only_failed: false,

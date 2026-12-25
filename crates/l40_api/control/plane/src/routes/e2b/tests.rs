@@ -4917,6 +4917,13 @@ async fn connect_route_recovers_interrupted_source_pin_after_flag_rollback() -> 
         sandbox_id,
     )
     .await?;
+    // The reconciler has since closed the create's lapsed restore operation,
+    // leaving the row `restoring` for the next restore to re-drive.
+    pplx_space_sandbox_store::test_support::lifecycle_operation::reconciler_rolled_back(
+        &fixture.pool,
+        sandbox_id,
+    )
+    .await?;
     let pinned = json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {
@@ -5758,7 +5765,7 @@ impl SandboxSeed {
     async fn insert(
         &self,
         pool: &PgPool,
-        restore_lease_token: Option<Uuid>,
+        restore_owner: Option<Uuid>,
         lease_secs: i64,
     ) -> TestResult {
         let env = std::collections::BTreeMap::new();
@@ -5766,7 +5773,7 @@ impl SandboxSeed {
             pool,
             &self.input(&env),
             false,
-            restore_lease_token,
+            restore_owner,
             lease_secs,
         )
         .await?;
@@ -5849,14 +5856,9 @@ async fn drive_sandbox_to(
             register_worker(pool, node).await?;
             start_sandbox(pool, sandbox_id, Some(node)).await?;
             finalize_node_suspend(pool, sandbox_id).await?;
-            pplx_space_sandbox_store::direct::claim_restore_lease(
-                pool,
-                sandbox_id,
-                0,
-                Uuid::now_v7(),
-            )
-            .await?
-            .ok_or("the restore lease is claimed")?;
+            pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id)
+                .await?
+                .ok_or("the restore lease is claimed")?;
             stamp_sandbox(pool, sandbox_id, Settle::Stopped).await?;
         }
         ("suspended", Some(node)) => {
@@ -5881,14 +5883,9 @@ async fn drive_sandbox_to(
                 None => stamp_sandbox(pool, sandbox_id, Settle::Suspended).await?,
             }
             // A lease that ends now: the row holds no live restore owner.
-            pplx_space_sandbox_store::direct::claim_restore_lease(
-                pool,
-                sandbox_id,
-                0,
-                Uuid::now_v7(),
-            )
-            .await?
-            .ok_or("the restore lease is claimed")?;
+            pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id)
+                .await?
+                .ok_or("the restore lease is claimed")?;
         }
         ("deleting", node) => {
             if node.is_some() {

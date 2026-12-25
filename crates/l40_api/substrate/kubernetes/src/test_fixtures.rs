@@ -781,20 +781,18 @@ pub async fn active_execution_row(
         .ok_or_else(|| format!("sandbox {sandbox_id} has no active execution").into())
 }
 
-/// The sandbox's `restore_lease_token`, read under its row lock in a
-/// transaction of its own.
-pub async fn restore_lease_token(
+/// The epoch of the sandbox's open lifecycle operation, the restore's owner
+/// when a restore is open: `None` when nothing is open.
+pub async fn restore_lease_epoch(
     pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
-) -> Result<Option<Uuid>, BoxError> {
+) -> Result<Option<i64>, BoxError> {
     let db: Db = pool.clone().into();
-    let mut tx = db.begin().await?;
-    let token =
-        pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut tx, sandbox_id)
+    let (epoch, open) =
+        pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(&db, sandbox_id)
             .await?
             .ok_or_else(|| format!("sandbox {sandbox_id} has no row"))?;
-    tx.commit().await?;
-    Ok(token)
+    Ok(open.map(|_| epoch))
 }
 
 pub async fn active_execution_count(
@@ -1058,7 +1056,7 @@ pub async fn seed_leased_restore_with_delayed_completer(
     let epoch = lifecycle_operation::open_restore(&db, sandbox_id, lease_duration)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore operation"))?;
-    let restore_lease_token = lifecycle_lease::fenced(
+    let restore_epoch = lifecycle_lease::fenced(
         sandbox_id,
         epoch,
         claim_test_user_restore(&db, sandbox_id, i64::try_from(lease_duration.as_secs())?),
@@ -1070,7 +1068,7 @@ pub async fn seed_leased_restore_with_delayed_completer(
         lifecycle_lease::fenced(
             sandbox_id,
             epoch,
-            complete_test_restore(&completer_pool, sandbox_id, restore_lease_token),
+            complete_test_restore(&completer_pool, sandbox_id, restore_epoch),
         )
         .await?;
         if !lifecycle_operation::close_completed(&completer_pool, sandbox_id, epoch).await? {
@@ -1080,35 +1078,29 @@ pub async fn seed_leased_restore_with_delayed_completer(
     }))
 }
 
-/// Claim the user restore of the `suspended` sandbox (`restoring`, with a
-/// restore lease of `lease_ttl_secs`), and return the lease's token.
+/// Claim the user restore of the `suspended` sandbox (`restoring`, owning
+/// its execution for `lease_ttl_secs`), and return the lease epoch that
+/// owns it: the fenced operation's when one is in scope, else the current
+/// epoch, which only a claim with no operation open takes.
 pub async fn claim_test_user_restore(
     pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
     lease_ttl_secs: i64,
-) -> Result<Uuid, BoxError> {
+) -> Result<i64, BoxError> {
     let db: Db = pool.clone().into();
-    let restore_lease_token = Uuid::now_v7();
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        &db,
-        sandbox_id,
-        lease_ttl_secs,
-        restore_lease_token,
-        0,
-        None,
-    )
-    .await?
-    .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore claim"))?;
-    Ok(restore_lease_token)
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(&db, sandbox_id, lease_ttl_secs)
+        .await?
+        .and_then(|claim| claim.restore_epoch)
+        .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore claim").into())
 }
 
-/// The restore owner holding `restore_lease_token` finishes: its
+/// The restore owner at `restore_epoch` finishes: its
 /// generation-2 pod `space-sbx-owner-g2` runs and the sandbox commits
 /// `started`.
 pub async fn complete_test_restore(
     pool: &(impl Clone + Into<Db>),
     sandbox_id: SandboxId,
-    restore_lease_token: Uuid,
+    restore_epoch: i64,
 ) -> Result<(), BoxError> {
     let db: Db = pool.clone().into();
     insert_materialized_execution(
@@ -1123,7 +1115,7 @@ pub async fn complete_test_restore(
     if !pplx_space_sandbox_store::restore_lease::complete_owned_user_restore(
         &db,
         sandbox_id,
-        restore_lease_token,
+        restore_epoch,
     )
     .await?
     {
@@ -1141,23 +1133,18 @@ pub async fn publish_completed_restore(
     sandbox_id: SandboxId,
 ) -> Result<(), BoxError> {
     let db: Db = pool.clone().into();
-    let restore_lease_token =
+    let restore_epoch =
         if sandbox_lifecycle(&db, sandbox_id).await? == SandboxLifecycle::Restoring.as_str() {
-            let restore_lease_token = Uuid::now_v7();
             pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
-                &db,
-                sandbox_id,
-                120,
-                restore_lease_token,
-                0,
+                &db, sandbox_id, 120,
             )
             .await?
-            .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore lease"))?;
-            restore_lease_token
+            .and_then(|claim| claim.restore_epoch)
+            .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore lease"))?
         } else {
             claim_test_user_restore(&db, sandbox_id, 120).await?
         };
-    complete_test_restore(&db, sandbox_id, restore_lease_token).await
+    complete_test_restore(&db, sandbox_id, restore_epoch).await
 }
 
 /// The substrate's task tracker, which its detached work (a restore leader,
@@ -1923,16 +1910,11 @@ pub mod k8s_store_postgres_tests {
             return Err(format!("sandbox {sandbox_id}: the {stamp:?} stamp was refused").into());
         }
         if lifecycle == SandboxLifecycle::Restoring {
-            let token = Uuid::now_v7();
-            pplx_space_sandbox_store::restore_lease::claim_user_restore(
-                &db, sandbox_id, 60, token, 60, None,
-            )
-            .await?
-            .ok_or("the user restore claim matched nothing")?;
-            pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
-                &db, sandbox_id, token,
-            )
-            .await?;
+            // A claim with no operation open opens none, so the row is left
+            // `restoring` with nothing holding it.
+            pplx_space_sandbox_store::restore_lease::claim_user_restore(&db, sandbox_id, 60)
+                .await?
+                .ok_or("the user restore claim matched nothing")?;
         }
         Ok(())
     }
@@ -1999,12 +1981,12 @@ pub mod k8s_store_postgres_tests {
     }
 
     /// Claim the user restore of the `suspended` sandbox through the Kubernetes
-    /// store (`begin_restore_lifecycle`, not a re-drive), and return the restore
-    /// lease token of the fresh claim it must make.
+    /// store (`begin_restore_lifecycle`, not a re-drive), and return the lease
+    /// epoch of the fresh claim it must make.
     pub async fn begin_user_restore(
         pool: &(impl Clone + Into<Db>),
         sandbox_id: SandboxId,
-    ) -> Result<Uuid, BoxError> {
+    ) -> Result<i64, BoxError> {
         let store = K8sStore::new(
             pool.clone(),
             "space".to_string(),
@@ -2012,8 +1994,8 @@ pub mod k8s_store_postgres_tests {
         );
         match store.begin_restore_lifecycle(sandbox_id, false).await? {
             RestoreClaim::FreshFromSuspended {
-                restore_lease_token: Some(token),
-            } => Ok(token),
+                restore_epoch: Some(epoch),
+            } => Ok(epoch),
             other => Err(format!("expected user fresh restore claim, got {other:?}").into()),
         }
     }

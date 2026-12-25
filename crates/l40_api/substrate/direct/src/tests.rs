@@ -807,12 +807,11 @@ async fn non_restore_lifecycle_without_a_lease_reports_conflict() -> TestResult 
 ///   a lapsed `restoring` retry. The guard compares `LOWER(TRIM(lifecycle))`,
 ///   so a padded `suspended` is claimed too.
 /// - `release`: a fresh claim returns to `suspended` only while the row is
-///   still exactly `restoring`. The arrange step stores each lifecycle with
-///   the lease trigger bypassed and checks the token survived, so a refusal
-///   is the lifecycle guard's alone.
+///   still exactly `restoring`. The arrange step stores each lifecycle and
+///   checks the lease epoch the claim owns didn't move, so a refusal is the
+///   lifecycle guard's alone.
 /// - `release_after_write`: the same release after a concurrent write stored
-///   the lifecycle through the trigger, which drops the token outside
-///   `restoring`: the ownership the token carries refuses it too.
+///   the lifecycle.
 ///
 /// `A`: the writer moves the row; `.`: it refuses and leaves the lifecycle.
 #[tokio::test(flavor = "current_thread")]
@@ -843,30 +842,17 @@ async fn restore_lease_claim_and_release_move_only_restore_lifecycles() -> TestR
     let pool = &db.pool;
     let substrate = DirectSubstrate::new(pool.clone());
 
-    /// Store `lifecycle` with `sandboxes_clear_restore_lease` disabled for
-    /// the one statement, so the row keeps the lease it holds.
+    /// Store `lifecycle`; the lease epoch the claim owns doesn't move.
     async fn set_lifecycle_keeping_lease(
         pool: &PgPool,
         sandbox_id: SandboxId,
         lifecycle: &str,
     ) -> TestResult {
-        let mut tx = pool.begin().await?;
-        sqlx::query(sql!(
-            "ALTER TABLE sandboxes DISABLE TRIGGER sandboxes_clear_restore_lease"
-        ))
-        .execute(&mut *tx)
-        .await?;
         sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
             .bind(sandbox_id.as_uuid())
             .bind(lifecycle)
-            .execute(&mut *tx)
+            .execute(pool)
             .await?;
-        sqlx::query(sql!(
-            "ALTER TABLE sandboxes ENABLE TRIGGER sandboxes_clear_restore_lease"
-        ))
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
         Ok(())
     }
 
@@ -897,11 +883,10 @@ async fn restore_lease_claim_and_release_move_only_restore_lifecycles() -> TestR
                 Writer::Release => {
                     let lease = substrate.claim_direct_restore_lease(sandbox_id).await?;
                     set_lifecycle_keeping_lease(pool, sandbox_id, stored).await?;
-                    let token = stored_sandbox(pool, sandbox_id).await?.restore_lease_token;
                     assert_eq!(
-                        token,
-                        Some(lease.token),
-                        "arrange must keep the token for {stored:?}"
+                        lease_state(pool, sandbox_id).await?.0,
+                        lease.epoch,
+                        "arrange must keep the lease epoch for {stored:?}"
                     );
                     let released = substrate
                         .release_direct_restore_lease(sandbox_id, lease)
@@ -937,14 +922,25 @@ async fn restore_attempt_renewal_extends_the_owned_lease() -> TestResult {
     };
     let sandbox_id = SandboxId::new();
     insert_sandbox(&fixture.pool, sandbox_id, None).await?;
-    let lease = fixture
-        .substrate
-        .claim_direct_restore_lease(sandbox_id)
-        .await?;
+    // The claim runs inside the restore's operation, as the api's gate opens it.
+    let epoch = pplx_space_sandbox_store::test_support::lifecycle_operation::open_restore(
+        &fixture.pool,
+        sandbox_id,
+        std::time::Duration::from_secs(300),
+    )
+    .await?
+    .expect("the restore operation opens");
+    let lease = pplx_space_sandbox_store::lifecycle_lease::fenced(
+        sandbox_id,
+        epoch,
+        fixture.substrate.claim_direct_restore_lease(sandbox_id),
+    )
+    .await?;
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() + INTERVAL '1 second'
-          WHERE id = $1"
+        "UPDATE sandbox_lifecycle_leases
+            SET op_deadline = NOW() + INTERVAL '1 second'
+          WHERE sandbox_id = $1
+            AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id.as_uuid())
     .execute(&fixture.pool)
@@ -1348,40 +1344,80 @@ async fn insert_stopped_sandbox(
     Ok(())
 }
 
-/// Claim a Direct restore lease of `lease_seconds` on the suspended row with
-/// `token`, as a restore does; an error when the row refused it.
-async fn claim_restore_lease(
+/// The row's lifecycle-lease epoch and the kind of the operation open on it.
+async fn lease_state(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<(i64, Option<String>)> {
+    Ok(
+        pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(pool, sandbox_id)
+            .await?
+            .ok_or("lifecycle lease row")?,
+    )
+}
+
+/// Claim a Direct restore of the suspended row, as a restore does, and
+/// return the lease epoch that owns it; an error when the row refused it.
+async fn claim_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    Ok(
+        pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id)
+            .await?
+            .ok_or_else(|| format!("restore lease of {sandbox_id} was not claimed"))?
+            .epoch,
+    )
+}
+
+/// Another restore claims the suspended row inside its own restore
+/// operation, open for `lease_seconds`, and keeps the operation open.
+/// Returns the operation's epoch.
+async fn claim_restore_under_operation(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    lease_seconds: i64,
-    token: Uuid,
-) -> TestResult {
-    if pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id, lease_seconds, token)
-        .await?
-        .is_none()
-    {
-        return Err(format!("restore lease of {sandbox_id} was not claimed").into());
+    lease_seconds: u64,
+) -> TestResult<i64> {
+    let epoch = pplx_space_sandbox_store::test_support::lifecycle_operation::open_restore(
+        pool,
+        sandbox_id,
+        Duration::from_secs(lease_seconds),
+    )
+    .await?
+    .ok_or_else(|| format!("no restore operation opened on {sandbox_id}"))?;
+    pplx_space_sandbox_store::lifecycle_lease::fenced(
+        sandbox_id,
+        epoch,
+        pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id),
+    )
+    .await?
+    .ok_or_else(|| format!("restore lease of {sandbox_id} was not claimed"))?;
+    Ok(epoch.get())
+}
+
+/// The restore that owns the row at `epoch` ends and the lease moves on:
+/// whatever operation was open closes and the epoch advances, as a takeover
+/// does. An error when the lease had already moved past `epoch`.
+async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId, epoch: i64) -> TestResult {
+    let moved = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL, op_key = NULL,
+                op_key_epoch = NULL, op_join = NULL
+          WHERE sandbox_id = $1 AND epoch = $2"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(epoch)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if moved != 1 {
+        return Err(format!("{sandbox_id}'s lease already moved past epoch {epoch}").into());
     }
     Ok(())
 }
 
-/// Age the restore lease `token` holds past its expiry: the renewal verb's
-/// statement with a lease one second in the past. An error when the row no
-/// longer holds the token.
-async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId, token: Uuid) -> TestResult {
-    if !pplx_space_sandbox_store::direct::renew_restore_lease(pool, sandbox_id, token, -1).await? {
-        return Err(format!("{sandbox_id} no longer holds restore lease {token}").into());
-    }
-    Ok(())
-}
-
-/// Place the row on `node_id` as the owner of restore lease `token` does once
+/// Place the row on `node_id` as the restore owning lease `epoch` does once
 /// it persisted that node's receipt, under the owner's row lock.
 async fn place_owned_restore_receipt(
     pool: &PgPool,
     sandbox_id: SandboxId,
     node_id: NodeId,
-    token: Uuid,
+    token: i64,
 ) -> TestResult {
     let mut tx = pool.begin().await?;
     if !pplx_space_sandbox_store::direct::lock_restore_lease_owner(&mut *tx, sandbox_id, token)
@@ -1405,8 +1441,7 @@ async fn place_released_restore(
     sandbox_id: SandboxId,
     node_id: NodeId,
 ) -> TestResult {
-    let token = Uuid::now_v7();
-    claim_restore_lease(pool, sandbox_id, 60, token).await?;
+    let token = claim_restore_lease(pool, sandbox_id).await?;
     place_owned_restore_receipt(pool, sandbox_id, node_id, token).await?;
     if !pplx_space_sandbox_store::direct::release_restore_lease(pool, sandbox_id, token, false)
         .await?
@@ -2332,7 +2367,7 @@ async fn restoring_with_newer_attempt(
         )
         .await?;
     }
-    expire_restore_lease(&fixture.pool, sandbox_id, first_lease.token).await?;
+    expire_restore_lease(&fixture.pool, sandbox_id, first_lease.epoch).await?;
     let retry_lease = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)
@@ -2456,27 +2491,13 @@ async fn restoring_direct_selector_ignores_non_authoritative_newer_attempts() ->
     let released = stored_sandbox(&fixture.pool, sandbox_id).await?;
     assert_eq!(released.lifecycle, "restoring");
     assert_eq!(released.lifecycle_changed_at, original_restore_boundary);
-    assert_eq!(released.restore_lease_token, Some(retry_lease.token));
-    assert!(
-        released
-            .restore_lease_expires_at
-            .is_some_and(|expiry| expiry > time::OffsetDateTime::now_utc()),
-        "a failed retry release preserves its quiet window"
+    assert_eq!(
+        lease_state(&fixture.pool, sandbox_id).await?.0,
+        retry_lease.epoch
     );
 
-    let error = fixture
-        .substrate
-        .claim_direct_restore_lease(sandbox_id)
-        .await
-        .expect_err("the retry quiet window blocks an immediate claim");
-    assert!(matches!(
-        error,
-        SubstrateError::RestoreInFlight {
-            lease_remaining: Some(_),
-            ..
-        }
-    ));
-    expire_restore_lease(&fixture.pool, sandbox_id, retry_lease.token).await?;
+    // A released retry leaves no operation open, so the next restore claims
+    // the row right away (the lease, not a quiet window, fences the old one).
     let next_claim = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)
@@ -3000,10 +3021,9 @@ async fn restore_preflight_reports_unexpired_owner_before_candidate_availability
         return Ok(());
     };
     let sandbox_id = SandboxId::new();
-    let lease_token = Uuid::now_v7();
     insert_sandbox(&fixture.pool, sandbox_id, None).await?;
-    // Another restore owns the row under an hour-long lease.
-    claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
+    // Another restore owns the row under an hour-long operation.
+    claim_restore_under_operation(&fixture.pool, sandbox_id, 60 * 60).await?;
 
     let error = match fixture
         .substrate
@@ -3081,7 +3101,7 @@ async fn restore_without_source_or_ready_storage_uri_does_not_claim_a_lease() ->
     );
     let after = stored_sandbox(&fixture.pool, sandbox_id).await?;
     assert_eq!(after.lifecycle, "suspended");
-    assert_eq!(after.restore_lease_token, None);
+    assert_eq!(lease_state(&fixture.pool, sandbox_id).await?.1, None);
     assert_eq!(after.lifecycle_changed_at, boundary_before);
     Ok(())
 }
@@ -3122,7 +3142,7 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
     let boundary_before = stored_sandbox(&fixture.pool, sandbox_id)
         .await?
         .lifecycle_changed_at;
-    expire_restore_lease(&fixture.pool, sandbox_id, first_lease.token).await?;
+    expire_restore_lease(&fixture.pool, sandbox_id, first_lease.epoch).await?;
 
     let error = match fixture
         .substrate
@@ -3143,7 +3163,7 @@ async fn failed_restore_retry_preserves_the_restore_boundary() -> TestResult {
     assert!(matches!(error, SubstrateError::Unavailable { .. }));
     let after = stored_sandbox(&fixture.pool, sandbox_id).await?;
     assert_eq!(after.lifecycle, "restoring");
-    assert_eq!(after.restore_lease_token, Some(first_lease.token));
+    assert_eq!(lease_state(&fixture.pool, sandbox_id).await?.1, None);
     assert_eq!(after.lifecycle_changed_at, boundary_before);
     Ok(())
 }
@@ -4354,7 +4374,10 @@ async fn cross_node_restore_handles_candidate_failures(
         );
         let ownership = stored_sandbox(&fixture.pool, sandbox_id).await?;
         assert_eq!(
-            (ownership.lifecycle, ownership.restore_lease_token),
+            (
+                ownership.lifecycle,
+                lease_state(&fixture.pool, sandbox_id).await?.1
+            ),
             ("suspended".to_owned(), None)
         );
         assert_eq!(
@@ -4545,7 +4568,7 @@ async fn stale_cross_node_restore_receipt_cannot_overwrite_newer_placement() -> 
         activation_attempt_id: Some(Uuid::now_v7().to_string()),
         ..Default::default()
     };
-    expire_restore_lease(&fixture.pool, sandbox_id, stale_lease.token).await?;
+    expire_restore_lease(&fixture.pool, sandbox_id, stale_lease.epoch).await?;
     let newer_lease = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)
@@ -4554,7 +4577,7 @@ async fn stale_cross_node_restore_receipt_cannot_overwrite_newer_placement() -> 
         &fixture.pool,
         sandbox_id,
         newer_attempt_node_id,
-        newer_lease.token,
+        newer_lease.epoch,
     )
     .await?;
     let stale_response = pplx_space_sbx_mgr_client::proto::StartResponse {
@@ -5114,7 +5137,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
         fences.push(CreateRollbackFence {
             created_at: row.created_at,
             active_node_id: p,
-            restore_lease_token: None,
+            restore_epoch: None,
             execution_generation,
             activation_attempt_id,
             only_failed: wait_until_ready,
@@ -5528,18 +5551,16 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
 mod environment_gate;
 mod runtime_evidence;
 
-/// A takeover leaves the restore token on the row, so the renewal a restore
-/// takes as leave to clean up its source checks the lifecycle fence too: a
-/// superseded restore can't renew.
+/// A takeover bumps the lease epoch, so the renewal a restore takes as leave
+/// to clean up its source refuses a superseded restore.
 #[tokio::test]
 async fn a_superseded_restore_cant_renew_its_lease() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
     };
     let sandbox_id = SandboxId::new();
-    let token = Uuid::now_v7();
     insert_sandbox(&fixture.pool, sandbox_id, None).await?;
-    claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, token).await?;
+    let token = claim_restore_under_operation(&fixture.pool, sandbox_id, 60 * 60).await?;
     sqlx::query(sql!(
         "UPDATE sandbox_lifecycle_leases
             SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'reconciler',
@@ -5565,7 +5586,7 @@ async fn a_superseded_restore_cant_renew_its_lease() -> TestResult {
         .renew_direct_restore_lease(
             sandbox_id,
             DirectRestoreLease {
-                token,
+                epoch: token,
                 restore_retry: false,
             },
         )

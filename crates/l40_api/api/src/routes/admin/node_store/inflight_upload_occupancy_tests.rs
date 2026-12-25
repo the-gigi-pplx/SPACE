@@ -167,23 +167,16 @@ pub(super) async fn evacuate_off_node(
 /// Claim a user restore of suspended `id`: `restoring` under a restore
 /// lease, still unplaced.
 pub(super) async fn claim_user_restore(pool: &PgPool, id: SandboxId) -> TestResult {
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        pool,
-        id,
-        300,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?
-    .ok_or_else(|| format!("the user restore didn't claim {id}"))?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(pool, id, 60)
+        .await?
+        .ok_or_else(|| format!("the user restore didn't claim {id}"))?;
     Ok(())
 }
 
 /// Claim the evacuation restore of evacuated `id`: `restoring`, its marker
 /// kept.
 pub(super) async fn claim_evacuation_restore(pool: &PgPool, id: SandboxId) -> TestResult {
-    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(pool, id, 300, 60, None)
+    pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(pool, id, None)
         .await?
         .ok_or_else(|| format!("the evacuation restore didn't claim {id}"))?;
     Ok(())

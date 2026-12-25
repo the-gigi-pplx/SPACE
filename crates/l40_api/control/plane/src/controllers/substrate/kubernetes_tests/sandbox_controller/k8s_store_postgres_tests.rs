@@ -99,15 +99,8 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease() -> TestRes
     let sandbox_id = SandboxId::new();
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Suspended).await?;
 
-    // Claim a user restore lease through the real claim path.
+    // Claim a user restore through the real claim path.
     begin_user_restore(&fixture.pool, sandbox_id).await?;
-    let lease_expires_at = stored_sandbox_record(&fixture.pool, sandbox_id)
-        .await?
-        .restore_lease_expires_at;
-    assert!(
-        lease_expires_at.is_some(),
-        "user restore claim must install a restore lease"
-    );
 
     // While `restoring`, the wake signal classifies as waking off the
     // lifecycle alone.
@@ -124,18 +117,18 @@ async fn wake_signal_classifies_post_wake_flip_by_recency_not_lease() -> TestRes
     );
 
     // Finalize the wake through the wake's real completion CAS, as
-    // `complete_wake_lifecycle` calls it; the lease-clear and
-    // lifecycle-changed-at triggers fire inside this UPDATE.
+    // `complete_wake_lifecycle` calls it; the lifecycle-changed-at trigger
+    // fires inside this UPDATE.
     assert!(
         pplx_space_sandbox_store::wake::complete_wake(&fixture.pool, sandbox_id, true).await?,
         "the wake's completion CAS must move the `restoring` row to `started`"
     );
 
-    let woken = stored_sandbox_record(&fixture.pool, sandbox_id).await?;
     assert_eq!(
-        (woken.restore_lease_expires_at, woken.restore_lease_token),
-        (None, None),
-        "the lifecycle flip to `started` must clear the restore lease atomically"
+        stored_sandbox_record(&fixture.pool, sandbox_id)
+            .await?
+            .lifecycle,
+        "started"
     );
 
     // The just-woken row still classifies as waking — via flip recency,

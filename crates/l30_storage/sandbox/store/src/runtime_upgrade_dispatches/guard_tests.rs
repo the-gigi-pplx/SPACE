@@ -31,7 +31,7 @@ use super::{
 use crate::{
     delete, direct, drain, evacuation_restores as er,
     lifecycle_lease::{self as stamp, Settle},
-    pod_tracking, restore_dispatch_fence as rdf, restore_lease as rl, wake,
+    pod_tracking, restore_lease as rl, wake,
 };
 
 pub(super) const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -58,8 +58,8 @@ enum ProducerMode {
     /// readers' lock-then-recheck, and the lease-checked readers' lease lock, close EPQ
     /// without relying on a `sandboxes` write.
     BareLockOnly,
-    /// Producer contract W1: `lifecycle = 'restoring'`, live `restore_lease_expires_at`,
-    /// rotated `restore_lease_token`, plus `record_dispatch`.
+    /// Producer contract W1: `lifecycle = 'restoring'` under the epoch W0 opened,
+    /// plus `record_dispatch`.
     W1,
     /// Producer contract W1 + W2: W1 plus retiring active `sandbox_k8s_executions`.
     W1W2,
@@ -135,22 +135,13 @@ pub(super) async fn seed_sbx(
     Ok(id)
 }
 
-async fn set_age(
-    p: &PgPool,
-    id: SandboxId,
-    lc_age: i64,
-    lease_off: Option<i64>,
-    evac: Option<&str>,
-) -> TestResult {
+async fn set_age(p: &PgPool, id: SandboxId, lc_age: i64, evac: Option<&str>) -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
-         restore_lease_token = CASE WHEN $3::BIGINT IS NULL THEN NULL ELSE COALESCE(restore_lease_token, gen_random_uuid()) END,
-         restore_lease_expires_at = CASE WHEN $3::BIGINT IS NULL THEN NULL ELSE NOW() + make_interval(secs => $3::BIGINT) END,
-         evacuation_restore_target = $4 WHERE id = $1"
+         evacuation_restore_target = $3 WHERE id = $1"
     ))
     .bind(id)
     .bind(lc_age)
-    .bind(lease_off)
     .bind(evac)
     .execute(p)
     .await?;
@@ -224,32 +215,6 @@ async fn seed_exec(p: &PgPool, id: SandboxId, state: &str, ip: Option<&str>) -> 
     .bind(state)
     .bind(ip)
     .bind(format!("pod-{}", id.as_uuid()))
-    .execute(p)
-    .await?;
-    Ok(())
-}
-
-async fn seed_fence(p: &PgPool, id: SandboxId, lease_tok: Option<Uuid>, mins: i32) -> TestResult {
-    let f_tok = lease_tok.unwrap_or_else(Uuid::now_v7);
-    if let Some(tok) = lease_tok {
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET restore_lease_token = $2,
-             restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1"
-        ))
-        .bind(id)
-        .bind(tok)
-        .execute(p)
-        .await?;
-    }
-    seed_exec(p, id, "creating", None).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET restore_dispatch_fence_token = $2,
-         restore_dispatch_fence_expires_at = NOW() - make_interval(mins => $3::INT)
-         WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(id)
-    .bind(f_tok)
-    .bind(mins)
     .execute(p)
     .await?;
     Ok(())
@@ -331,15 +296,14 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
         let allow = st.allows();
         for lc in ["suspended", "restoring"] {
             let id = seed_k8s(pool, lc, None, node, st).await?;
-            set_age(pool, id, 600, Some(-120), None).await?;
-            let got =
-                rl::claim_user_restore_checked(pool, id, 60, Uuid::now_v7(), 30, None).await?;
+            set_age(pool, id, 600, None).await?;
+            let got = rl::claim_user_restore_checked(pool, id, 60).await?;
             assert_eq!(got.is_some(), allow);
         }
 
         let p2 = seed_k8s(pool, "restoring", None, node, st).await?;
-        set_age(pool, p2, 600, Some(-120), None).await?;
-        let got = rl::claim_markerless_restoring_lease(pool, p2, 60, Uuid::now_v7(), 30).await?;
+        set_age(pool, p2, 600, None).await?;
+        let got = rl::claim_markerless_restoring_lease(pool, p2, 60).await?;
         assert_eq!(got.is_some(), allow);
 
         for (lc, kind, origin, tgt) in [
@@ -347,14 +311,14 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
             ("stopped", "disk", "stop", Life::Stopped),
         ] {
             let ev = seed_k8s(pool, lc, None, node, st).await?;
-            set_age(pool, ev, 600, None, Some(tgt.as_str())).await?;
+            set_age(pool, ev, 600, Some(tgt.as_str())).await?;
             seed_snap(pool, ev, node, kind, origin, 900).await?;
             for honor in [true, false] {
                 let pend = er::pending(pool, honor).await?;
                 assert_eq!(pend.iter().any(|r| r.id == ev), allow);
             }
             assert_eq!(er::restore_eligible(pool, ev, tgt).await?, Some(allow));
-            let cl = rl::claim_evacuation_restore_checked(pool, ev, 60, 30, Some(tgt)).await?;
+            let cl = rl::claim_evacuation_restore_checked(pool, ev, Some(tgt)).await?;
             assert_eq!(cl.is_some(), allow);
         }
 
@@ -373,15 +337,7 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
         tx.commit().await?;
 
         let lk_tok = seed_k8s(pool, "restoring", Some(node), node, st).await?;
-        let tok = Uuid::now_v7();
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET restore_lease_token = $2,
-             restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1"
-        ))
-        .bind(lk_tok)
-        .bind(tok)
-        .execute(pool)
-        .await?;
+        let tok = epoch_of(pool, lk_tok).await?;
         let mut tx = pool.begin().await?;
         assert_eq!(
             rl::lock_restore_claim(&mut *tx, lk_tok, Some(tok)).await?,
@@ -408,9 +364,9 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
         );
 
         let dc = seed_sbx(pool, Sub::Space, "restoring", None).await?;
-        set_age(pool, dc, 600, Some(-120), None).await?;
+        set_age(pool, dc, 600, None).await?;
         apply_disp(pool, dc, node, st).await?;
-        let got = direct::claim_restore_lease_checked(pool, dc, 60, Uuid::now_v7()).await?;
+        let got = direct::claim_restore_lease_checked(pool, dc).await?;
         assert_eq!(got.is_some(), allow);
 
         let da = seed_sbx(pool, Sub::Space, "restoring", None).await?;
@@ -420,22 +376,6 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
             direct::adopt_live_execution(&mut *tx, da, node, Life::Restoring, true, true).await?,
             allow
         );
-        tx.commit().await?;
-
-        let f_un = seed_k8s(pool, "restoring", Some(node), node, st).await?;
-        seed_fence(pool, f_un, Some(Uuid::now_v7()), 5).await?;
-        let mut tx = pool.begin().await?;
-        let got = rdf::take_over_unsent_user_restore(&mut *tx, f_un, 60, Uuid::now_v7()).await?;
-        assert_eq!(got.is_some(), allow);
-        tx.commit().await?;
-
-        let f_rev = seed_k8s(pool, "suspended", None, node, st).await?;
-        set_age(pool, f_rev, 600, Some(-120), None).await?;
-        seed_fence(pool, f_rev, None, 2).await?;
-        let mut tx = pool.begin().await?;
-        let got =
-            rdf::take_over_reverted_user_restore(&mut *tx, f_rev, 60, Uuid::now_v7(), 60).await?;
-        assert_eq!(got.is_some(), allow);
         tx.commit().await?;
 
         for fence in [true, false] {
@@ -452,7 +392,7 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
         assert_eq!(wake::complete_redriven_wake(pool, rw).await?, allow);
 
         let pod = seed_k8s(pool, "restoring", Some(node), node, st).await?;
-        set_age(pool, pod, 600, Some(-120), None).await?;
+        set_age(pool, pod, 600, None).await?;
         seed_snap(pool, pod, node, "full", "suspend", 900).await?;
         let mut tx = pool.begin().await?;
         pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, pod).await?;
@@ -512,13 +452,10 @@ where
     if matches!(spec.mode, ProducerMode::W1 | ProducerMode::W1W2) {
         sqlx::query(sql!(
             "UPDATE sandboxes
-                SET lifecycle = 'restoring',
-                    restore_lease_token = $2,
-                    restore_lease_expires_at = NOW() + INTERVAL '300 seconds'
+                SET lifecycle = 'restoring'
               WHERE id = $1"
         ))
         .bind(id)
-        .bind(Uuid::now_v7())
         .execute(&mut *t1)
         .await?;
     }
@@ -658,7 +595,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     //    Absent -> Unsettled gen 1 and Settled -> Unsettled gen 2 reopen).
     for (st, g) in [(Disp::Absent, 1), (Disp::Settled, 2)] {
         let id = seed_k8s(pool, "restoring", None, node, st).await?;
-        set_age(pool, id, 600, Some(-120), None).await?;
+        set_age(pool, id, 600, None).await?;
         assert_race!(
             "W1:claim_user_restore_checked",
             id,
@@ -666,13 +603,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             true,
             g,
             false,
-            |p, id| {
-                Ok(
-                    rl::claim_user_restore_checked(&p, id, 60, Uuid::now_v7(), 30, None)
-                        .await?
-                        .is_some(),
-                )
-            }
+            |p, id| { Ok(rl::claim_user_restore_checked(&p, id, 60).await?.is_some(),) }
         );
     }
 
@@ -680,7 +611,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     // from both suspended (Started) and stopped (Stopped) rows.
     for (lc, tgt) in [("suspended", Life::Started), ("stopped", Life::Stopped)] {
         let id = seed_sbx(pool, Sub::Kubernetes, lc, None).await?;
-        set_age(pool, id, 600, None, Some(tgt.as_str())).await?;
+        set_age(pool, id, 600, Some(tgt.as_str())).await?;
         assert_race!(
             format!("W1:claim_evacuation_restore_checked({lc})"),
             id,
@@ -689,11 +620,9 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             1,
             false,
             |p, id| {
-                Ok(
-                    rl::claim_evacuation_restore_checked(&p, id, 60, 300, Some(tgt))
-                        .await?
-                        .is_some(),
-                )
+                Ok(rl::claim_evacuation_restore_checked(&p, id, Some(tgt))
+                    .await?
+                    .is_some())
             }
         );
     }
@@ -707,11 +636,9 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         1,
         false,
         |p, id| {
-            Ok(
-                rl::claim_markerless_restoring_lease(&p, id, 60, Uuid::now_v7(), 300)
-                    .await?
-                    .is_some(),
-            )
+            Ok(rl::claim_markerless_restoring_lease(&p, id, 60)
+                .await?
+                .is_some())
         }
     );
 
@@ -723,13 +650,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         true,
         1,
         false,
-        |p, id| {
-            Ok(
-                direct::claim_restore_lease_checked(&p, id, 60, Uuid::now_v7())
-                    .await?
-                    .is_some(),
-            )
-        }
+        |p, id| { Ok(direct::claim_restore_lease_checked(&p, id).await?.is_some(),) }
     );
 
     let id = seed_sbx(pool, Sub::Space, "restoring", None).await?;
@@ -774,15 +695,8 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     );
 
     let id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-    let old_tok = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_token = $2,
-         restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1"
-    ))
-    .bind(id)
-    .bind(old_tok)
-    .execute(pool)
-    .await?;
+    // The epoch before W0 opens a new one: the claim it owned is stale.
+    let old_tok = epoch_of(pool, id).await?;
     assert_race!(
         "W1:lock_restore_claim(Some(old_tok))",
         id,
@@ -817,7 +731,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
 
     // 3a. Producer rollback: when W1 + record_dispatch rolls back, waiting readers proceed.
     let rb_claim = seed_sbx(pool, Sub::Kubernetes, "suspended", None).await?;
-    set_age(pool, rb_claim, 600, None, None).await?;
+    set_age(pool, rb_claim, 600, None).await?;
     assert_race!(
         "rollback:claim_user_restore_checked",
         rb_claim,
@@ -825,13 +739,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         false,
         1,
         true,
-        |p, id| {
-            Ok(
-                rl::claim_user_restore_checked(&p, id, 60, Uuid::now_v7(), 30, None)
-                    .await?
-                    .is_some(),
-            )
-        }
+        |p, id| { Ok(rl::claim_user_restore_checked(&p, id, 60).await?.is_some(),) }
     );
     let rb_wake = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
     assert_race!(
@@ -855,7 +763,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     //     upgrade's lifecycle operation, which a wake's can't overlap.
     for commit_settle in [false, true] {
         let sid = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-        set_age(pool, sid, 600, Some(-120), None).await?;
+        set_age(pool, sid, 600, None).await?;
         let (op, pre, d) = new_disp(sid, node, 1);
         assert!(record_dispatch(pool, &d).await?.is_some());
         let aid = AttemptId::new(format!("att-{}", sid.as_uuid()))?;
@@ -872,7 +780,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         assert!(
             tokio::time::timeout(
                 LOCK_WAIT,
-                rl::claim_markerless_restoring_lease(pool, sid, 60, Uuid::now_v7(), 30)
+                rl::claim_markerless_restoring_lease(pool, sid, 60)
             )
             .await??
             .is_none()
@@ -887,7 +795,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         // Fresh 1-statement claim after rollback still defers.
         if !commit_settle {
             assert!(
-                rl::claim_markerless_restoring_lease(pool, sid, 60, Uuid::now_v7(), 30)
+                rl::claim_markerless_restoring_lease(pool, sid, 60)
                     .await?
                     .is_none()
             );
@@ -895,7 +803,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     }
     // Also verify a 1-statement claim succeeds immediately after `settle` commits.
     let settle_claim_id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-    set_age(pool, settle_claim_id, 600, Some(-120), None).await?;
+    set_age(pool, settle_claim_id, 600, None).await?;
     let (op, pre, d) = new_disp(settle_claim_id, node, 1);
     assert!(record_dispatch(pool, &d).await?.is_some());
     let aid = AttemptId::new(format!("att-{}", settle_claim_id.as_uuid()))?;
@@ -908,7 +816,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     };
     assert_eq!(settle(pool, settle_claim_id, op, fence).await?, Some(0));
     assert!(
-        rl::claim_markerless_restoring_lease(pool, settle_claim_id, 60, Uuid::now_v7(), 30)
+        rl::claim_markerless_restoring_lease(pool, settle_claim_id, 60)
             .await?
             .is_some(),
         "claim_markerless_restoring_lease must succeed after settle commits"
@@ -920,7 +828,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     //     `restoring` on delete failure while the dispatch is still unsettled.
     for is_user_claim in [false, true] {
         let aba_id = seed_sbx(pool, Sub::Kubernetes, "restoring", None).await?;
-        set_age(pool, aba_id, 600, Some(-120), None).await?;
+        set_age(pool, aba_id, 600, None).await?;
         let mut hold = pool.begin().await?;
         let hold_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
             .fetch_one(&mut *hold)
@@ -934,28 +842,23 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         let claim_h = tokio::spawn(async move {
             if is_user_claim {
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                    rl::claim_user_restore_checked(&p_claim, aba_id, 60, Uuid::now_v7(), 30, None)
+                    rl::claim_user_restore_checked(&p_claim, aba_id, 60)
                         .await?
                         .is_some(),
                 )
             } else {
-                Ok(
-                    rl::claim_markerless_restoring_lease(&p_claim, aba_id, 60, Uuid::now_v7(), 30)
-                        .await?
-                        .is_some(),
-                )
+                Ok(rl::claim_markerless_restoring_lease(&p_claim, aba_id, 60)
+                    .await?
+                    .is_some())
             }
         });
         wait_blocked(pool, hold_pid, "pplx_space_sandbox_store").await?;
         // Commit W1 + unsettled dispatch in `hold`, then run mark_deleting + failed-delete restore.
         sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'restoring',
-             restore_lease_token = $2,
-             restore_lease_expires_at = NOW() + INTERVAL '300 seconds'
+            "UPDATE sandboxes SET lifecycle = 'restoring'
              WHERE id = $1"
         ))
         .bind(aba_id)
-        .bind(Uuid::now_v7())
         .execute(&mut *hold)
         .await?;
         let (_, _, disp) = new_disp(aba_id, node, 1);
@@ -998,21 +901,17 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     //     lease the gate opened and committed first, so a writer outside that
     //     operation refuses on the open operation before the row lock.
     let cas_id = seed_sbx(pool, Sub::Kubernetes, "suspended", Some(node)).await?;
-    assert!(
+    let claim_epoch =
         crate::test_support::lifecycle_operation::open_restore(pool, cas_id, LOCK_WAIT * 60)
             .await?
-            .is_some()
-    );
-    let claim_tok = Uuid::now_v7();
+            .expect("restore opened")
+            .get();
     let mut t_claim = pool.begin().await?;
     sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'restoring',
-         restore_lease_token = $2,
-         restore_lease_expires_at = NOW() + INTERVAL '300 seconds'
+        "UPDATE sandboxes SET lifecycle = 'restoring'
          WHERE id = $1"
     ))
     .bind(cas_id)
-    .bind(claim_tok)
     .execute(&mut *t_claim)
     .await?;
     assert!(
@@ -1040,14 +939,9 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         "finalize_evacuation_restore must not block on or admit committed suspended row"
     );
     t_claim.commit().await?;
-    let (lc_after, tok_after): (String, Option<Uuid>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, restore_lease_token FROM sandboxes WHERE id = $1"
-    ))
-    .bind(cas_id)
-    .fetch_one(pool)
-    .await?;
+    let lc_after = crate::get(pool, cas_id).await?.unwrap().lifecycle;
     assert_eq!(lc_after, "restoring");
-    assert_eq!(tok_after, Some(claim_tok));
+    assert_eq!(epoch_of(pool, cas_id).await?, claim_epoch);
     Ok(())
 }
 
@@ -1165,44 +1059,30 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     insert_ready_worker_node(pool, node).await?;
 
     let p1 = seed_k8s(pool, "suspended", None, node, Disp::Settled).await?;
-    set_age(pool, p1, 600, Some(-120), None).await?;
+    set_age(pool, p1, 600, None).await?;
     let p2 = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-    set_age(pool, p2, 600, Some(-600), None).await?;
+    set_age(pool, p2, 600, None).await?;
     seed_exec(pool, p2, "running", Some("10.0.0.50")).await?;
     let lk_tok_id = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-    let live_tok = Uuid::now_v7();
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_token = $2,
-         restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1"
-    ))
-    .bind(lk_tok_id)
-    .bind(live_tok)
-    .execute(pool)
-    .await?;
+    let live_tok = epoch_of(pool, lk_tok_id).await?;
     let paused_id = seed_sbx(pool, Sub::Kubernetes, "paused", Some(node)).await?;
     let evac = seed_sbx(pool, Sub::Kubernetes, "suspended", None).await?;
-    set_age(pool, evac, 600, None, Some("started")).await?;
+    set_age(pool, evac, 600, Some("started")).await?;
     seed_snap(pool, evac, node, "full", "suspend", 900).await?;
     let evac_d = seed_sbx(pool, Sub::Kubernetes, "stopped", None).await?;
-    set_age(pool, evac_d, 600, None, Some("stopped")).await?;
+    set_age(pool, evac_d, 600, Some("stopped")).await?;
     seed_snap(pool, evac_d, node, "disk", "stop", 900).await?;
     let dir = seed_sbx(pool, Sub::Space, "restoring", None).await?;
-    set_age(pool, dir, 600, Some(-120), None).await?;
-    let f_un = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-    seed_fence(pool, f_un, Some(Uuid::now_v7()), 5).await?;
-    let f_rev = seed_sbx(pool, Sub::Kubernetes, "suspended", None).await?;
-    set_age(pool, f_rev, 600, Some(-120), None).await?;
-    seed_fence(pool, f_rev, None, 2).await?;
+    set_age(pool, dir, 600, None).await?;
     let pod = seed_sbx(pool, Sub::Kubernetes, "restoring", Some(node)).await?;
-    set_age(pool, pod, 600, Some(-120), None).await?;
+    set_age(pool, pod, 600, None).await?;
     seed_snap(pool, pod, node, "full", "suspend", 900).await?;
 
-    let tok = Uuid::now_v7();
     let mut cap = pool.acquire().await?;
 
     // 4x fixture scaling check (400 -> 1,600 unrelated dispatches)
     seed_unrelated(pool, node, 400).await?;
-    let (u_p1, u_p2, u_lk, u_pa, u_ev, u_ed, u_dir, u_fun, u_frev, u_pod, u_nd) = (
+    let (u_p1, u_p2, u_lk, u_pa, u_ev, u_ed, u_dir, u_pod, u_nd) = (
         p1.as_uuid(),
         p2.as_uuid(),
         lk_tok_id.as_uuid(),
@@ -1210,16 +1090,14 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
         evac.as_uuid(),
         evac_d.as_uuid(),
         dir.as_uuid(),
-        f_un.as_uuid(),
-        f_rev.as_uuid(),
         pod.as_uuid(),
         node.as_uuid(),
     );
-    let p1_args = format!("'{u_p1}', 60, '{tok}', 30, NULL, NULL");
+    let p1_args = format!("'{u_p1}', 60, NULL");
     cap.clear_cached_statements().await?;
     let mut tx0 = cap.begin().await?;
     assert!(
-        rl::claim_user_restore_checked(&mut tx0, p1, 60, tok, 30, None)
+        rl::claim_user_restore_checked(&mut tx0, p1, 60)
             .await?
             .is_some()
     );
@@ -1248,11 +1126,11 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
         }};
     }
 
-    check!("claim_user_restore_checked"; 1.0; &p1_args; tx => rl::claim_user_restore_checked(&mut tx, p1, 60, tok, 30, None).await?.is_some());
-    check!("claim_markerless_restoring_lease"; 1.0; &format!("'{u_p2}', 60, '{tok}', 30, NULL"); tx => rl::claim_markerless_restoring_lease(&mut *tx, p2, 60, tok, 30).await?.is_some());
-    check!("claim_evacuation_restore_checked"; 1.0; &format!("'{u_ev}', 60, NULL, 30, 'started'"); tx => rl::claim_evacuation_restore_checked(&mut tx, evac, 60, 30, Some(Life::Started)).await?.is_some());
-    check!("lock_restore_claim(None)"; 1.0; &format!("'{u_p2}'"); tx => rl::lock_restore_claim(&mut *tx, p2, None).await?);
-    check!("lock_restore_claim(Some)"; 1.0; &format!("'{u_lk}', '{live_tok}'"); tx => rl::lock_restore_claim(&mut *tx, lk_tok_id, Some(live_tok)).await?);
+    check!("claim_user_restore_checked"; 1.0; &p1_args; tx => rl::claim_user_restore_checked(&mut tx, p1, 60).await?.is_some());
+    check!("claim_markerless_restoring_lease"; 1.0; &format!("'{u_p2}', 60, NULL"); tx => rl::claim_markerless_restoring_lease(&mut *tx, p2, 60).await?.is_some());
+    check!("claim_evacuation_restore_checked"; 1.0; &format!("'{u_ev}', 'started'"); tx => rl::claim_evacuation_restore_checked(&mut tx, evac, Some(Life::Started)).await?.is_some());
+    check!("lock_restore_claim(None)"; 1.0; &format!("'{u_p2}', NULL"); tx => rl::lock_restore_claim(&mut *tx, p2, None).await?);
+    check!("lock_restore_claim(Some)"; 1.0; &format!("'{u_lk}', {live_tok}"); tx => rl::lock_restore_claim(&mut *tx, lk_tok_id, Some(live_tok)).await?);
     check!("evacuation_restores::pending(true)"; 16.0; ""; tx => !er::pending(&mut *tx, true).await?.is_empty());
     check!("evacuation_restores::pending(false)"; 16.0; ""; tx => !er::pending(&mut *tx, false).await?.is_empty());
     check!("evacuation_restores::restore_eligible(snap)"; 1.0; &format!("'{u_ev}'"); tx => er::restore_eligible(&mut *tx, evac, Life::Started).await? == Some(true));
@@ -1260,10 +1138,8 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("lifecycle_lease::settle(Started)"; 1.0; &format!("'{u_p2}', 'started', FALSE"); tx => stamp::settle(&mut *tx, p2, Settle::Started).await?);
     check!("lifecycle_lease::settle(Started, paused)"; 1.0; &format!("'{u_pa}', 'started', FALSE"); tx => stamp::settle(&mut *tx, paused_id, Settle::Started).await?);
     check!("lifecycle_lease::settle(StartedOnNode)"; 1.0; &format!("'{u_p2}', 'started', TRUE"); tx => stamp::settle(&mut *tx, p2, stamp::Settle::StartedOnNode).await?);
-    check!("direct::claim_restore_lease_checked"; 1.0; &format!("'{u_dir}', 60, '{tok}', NULL"); tx => direct::claim_restore_lease_checked(&mut tx, dir, 60, tok).await?.is_some());
+    check!("direct::claim_restore_lease_checked"; 1.0; &format!("'{u_dir}', NULL"); tx => direct::claim_restore_lease_checked(&mut tx, dir).await?.is_some());
     check!("direct::adopt_live_execution"; 1.0; &format!("'{u_dir}', '{u_nd}', 'restoring', TRUE, TRUE, 'space', NULL"); tx => direct::adopt_live_execution(&mut *tx, dir, node, Life::Restoring, true, true).await?);
-    check!("take_over_unsent_user_restore"; 1.0; &format!("'{u_fun}'"); tx => rdf::take_over_unsent_user_restore(&mut *tx, f_un, 60, tok).await?.is_some());
-    check!("take_over_reverted_user_restore"; 1.0; &format!("'{u_frev}', '{tok}', 60.0"); tx => rdf::take_over_reverted_user_restore(&mut *tx, f_rev, 60, tok, 60).await?.is_some());
     check!("drain::finalize_evacuation_restore"; 1.0; &format!("'{u_p2}', 'started'"); tx => drain::finalize_evacuation_restore(&mut *tx, p2, Life::Started).await?);
     check!("pod_tracking::recover_markerless"; 1.0; &format!("'{u_pod}'"); tx => { pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, pod).await?; true });
     let del_id = seed_sbx(pool, Sub::Kubernetes, "deleting", Some(node)).await?;
@@ -1272,4 +1148,14 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("wake::complete_redriven_wake"; 1.0; &format!("'{u_p2}', '{K8S}', NULL"); tx => wake::complete_redriven_wake(&mut *tx, p2).await?);
     check!("delete::restore_lifecycle_from_deleting"; 1.0; &format!("'{u_del}', 'restoring', NULL"); tx => delete::restore_lifecycle_from_deleting(&mut *tx, del_id, Life::Restoring).await?);
     Ok(())
+}
+
+/// The sandbox's lifecycle-lease epoch: what an owner's restore claim holds.
+async fn epoch_of(p: &PgPool, id: SandboxId) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(sql!(
+        "SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .fetch_one(p)
+    .await
 }

@@ -1405,7 +1405,12 @@ async fn delete_of_a_row_a_memory_drop_holds_sealed_is_retryable() -> TestResult
             .await?;
     assert_eq!(lifecycle, "suspended");
 
+    // The drop dies: its seal lapses and the reconciler closes it.
     pplx_space_sandbox_test_fixtures::aged::restore_lease_lapsed(&db.pool, sandbox_id).await?;
+    pplx_space_sandbox_store::test_support::lifecycle_operation::reconciler_rolled_back(
+        &db.pool, sandbox_id,
+    )
+    .await?;
     let previous =
         begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
     assert_eq!(

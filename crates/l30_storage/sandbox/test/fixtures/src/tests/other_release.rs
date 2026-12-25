@@ -18,7 +18,7 @@ use pplx_space_sandbox_store::{
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
-use super::assert_not_found;
+use super::{about, assert_not_found, lease};
 use crate::other_release::{self, LegacyLifecycle, LegacyRow};
 use crate::{ExecutionSeed, Placement, SandboxSeed, matrix, seed_execution, seed_sandbox};
 
@@ -211,15 +211,14 @@ async fn evacuation_restore_kept_seal_lease_leases_only_a_marked_restoring_row()
     let row = get(&db.pool, marked).await?.ok_or("missing")?;
     assert_eq!(row.lifecycle, "restoring");
     assert_eq!(row.evacuation_restore_target.as_deref(), Some("stopped"));
-    assert_eq!(row.restore_lease_token, Some(token));
-    // The `updated_at` trigger stamps the statement's `NOW()`.
-    assert_eq!(
-        row.restore_lease_expires_at,
-        Some(row.updated_at + time::Duration::minutes(5))
-    );
+    let (_, owner, expires, now) = lease(&db.pool, marked).await?;
+    assert_eq!(owner, Some(format!("memory-drop:{token}")));
+    assert!(about(
+        expires.ok_or("no seal")?,
+        now + time::Duration::minutes(5)
+    ));
     for id in [unmarked, marked_started] {
-        let row = get(&db.pool, id).await?.ok_or("missing")?;
-        assert_eq!(row.restore_lease_token, None);
+        assert_eq!(lease(&db.pool, id).await?.1, None);
     }
     Ok(())
 }

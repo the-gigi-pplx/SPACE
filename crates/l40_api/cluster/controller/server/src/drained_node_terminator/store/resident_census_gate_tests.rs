@@ -209,7 +209,7 @@ async fn insert_started_sandbox_placed(
     // A create that restores a snapshot finalizes `started` on its node
     // without stamping `placement_changed_at`; a plain create records its
     // node, and with it the placement clock, first.
-    let restore_lease_token = placed_ago.is_none().then(Uuid::now_v7);
+    let restore_owner = placed_ago.is_none().then(Uuid::now_v7);
     insert_unplaced(
         pool,
         &SandboxCreate {
@@ -232,11 +232,11 @@ async fn insert_started_sandbox_placed(
             activating_client_id: None,
         },
         false,
-        restore_lease_token,
+        restore_owner,
         300,
     )
     .await?;
-    if restore_lease_token.is_none() {
+    if restore_owner.is_none() {
         record_created_placement(pool, sandbox_id, node_id).await?;
     }
     if !finalize_created(
@@ -246,7 +246,7 @@ async fn insert_started_sandbox_placed(
         "on_node",
         Some(node_id),
         true,
-        restore_lease_token,
+        restore_owner.map(|_| pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH),
     )
     .await?
     {

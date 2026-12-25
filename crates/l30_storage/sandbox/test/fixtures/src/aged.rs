@@ -3,8 +3,10 @@
 //!
 //! Each function backdates or shortens timestamps against the database
 //! clock, as the code under test measures it, on a row the test built
-//! through the verbs, or, in the `restore_lease_taken_over` functions, swaps
-//! in the token a takeover writes once those timestamps have run out.
+//! through the verbs, or, in the `restore_lease_taken_over` functions, moves
+//! the lease to the epoch a takeover writes once those timestamps have run
+//! out. A restore lease is the open operation on the sandbox's lifecycle
+//! lease (`sandbox_lifecycle_leases`), and its expiry is `op_deadline`.
 //! `restore_lease_running_out_on_node` and `restore_lease_lapsed_on_node`
 //! also put the row on an active node, a write that is not time passing:
 //! the claim they stand in for leaves the active node as it found it, and
@@ -141,24 +143,26 @@ pub async fn active_execution_claimed_ten_minutes_ago(
     )
 }
 
-/// Shorten `sandbox_id`'s restore lease so it runs out 300 milliseconds from
-/// now, leaving the token in place. Fails with `DbErrorKind::NotFound` when
-/// the row doesn't exist.
+/// Shorten `sandbox_id`'s open operation so it runs out 300 milliseconds from
+/// now, leaving its epoch in place. Fails with `DbErrorKind::NotFound` when
+/// the row doesn't exist; with no operation open, nothing holds the restore
+/// and the lease is left as it is.
 ///
 /// Stands in for a user restore claim
 /// (`restore_lease::claim_user_restore`) whose owner wrote no outcome and
 /// whose lease has nearly run its TTL: the claim and its renewals set
-/// `restore_lease_expires_at` to `NOW()` plus a TTL in whole seconds, so only
-/// waiting brings the expiry under a second away.
+/// `op_deadline` to `NOW()` plus a TTL in whole seconds, so only waiting
+/// brings the expiry under a second away.
 pub async fn restore_lease_nearly_lapsed(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW() + INTERVAL '300 milliseconds'
-              WHERE id = $1"
+            "UPDATE sandbox_lifecycle_leases
+                SET op_deadline = CASE WHEN op_kind IS NOT NULL
+                    THEN NOW() + INTERVAL '300 milliseconds' END
+              WHERE sandbox_id = $1"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -166,9 +170,10 @@ pub async fn restore_lease_nearly_lapsed(
     )
 }
 
-/// Replace `sandbox_id`'s restore lease token with `token`, leaving its
-/// expiry and lifecycle as they are. Fails with `DbErrorKind::NotFound` when
-/// the row doesn't exist.
+/// Move `sandbox_id`'s open operation to the next epoch under a new owner
+/// (a memory drop's seal under `token`), leaving its deadline and the
+/// lifecycle as they are, and return the new epoch. Fails with
+/// `DbErrorKind::NotFound` when the sandbox has no open operation.
 ///
 /// Stands in for another attempt's takeover of the restore
 /// (`restore_lease::claim_user_restore`, redriving a `restoring` row) once
@@ -181,36 +186,42 @@ pub async fn restore_lease_taken_over(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     token: Uuid,
-) -> Result<(), DbError> {
-    wrote_a_row(
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(token)
-        .execute(executor.into_sqlx())
-        .await?,
-    )
+) -> Result<i64, DbError> {
+    sqlx::query_scalar(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1,
+                op_owner = CASE WHEN op_owner LIKE 'memory-drop:%'
+                    THEN 'memory-drop:' || $2::TEXT ELSE 'takeover:' || $2::TEXT END
+          WHERE sandbox_id = $1 AND op_kind IS NOT NULL
+      RETURNING epoch"
+    ))
+    .bind(sandbox_id)
+    .bind(token)
+    .fetch_optional(executor.into_sqlx())
+    .await?
+    .ok_or_else(|| sqlx::Error::RowNotFound.into())
 }
 
-/// Move `sandbox_id`'s restore lease to have run out a second ago, leaving
-/// its token in place. Fails with `DbErrorKind::NotFound` when the row
-/// doesn't exist. The row must hold a lease: `sandboxes_restore_lease_pair`
-/// refuses an expiry without a token.
+/// Move `sandbox_id`'s open operation to have run out a second ago, leaving
+/// its epoch in place. Fails with `DbErrorKind::NotFound` when the row
+/// doesn't exist; with no operation open, nothing holds the restore and the
+/// lease is left as it is.
 ///
 /// Stands in for a lease whose holder stopped renewing it: a memory drop's
 /// seal (`memory_drop::seal`, renewed by `memory_drop::renew`) or a user
 /// restore claim (`restore_lease::claim_user_restore`) that died before it
-/// wrote an outcome. Each sets `restore_lease_expires_at` to the clock plus a
-/// TTL, so only waiting that TTL out puts the expiry in the past.
+/// wrote an outcome. Each sets `op_deadline` to the clock plus a TTL, so only
+/// waiting that TTL out puts the expiry in the past.
 pub async fn restore_lease_lapsed(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-              WHERE id = $1"
+            "UPDATE sandbox_lifecycle_leases
+                SET op_deadline = CASE WHEN op_kind IS NOT NULL
+                    THEN NOW() - INTERVAL '1 second' END
+              WHERE sandbox_id = $1"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -451,9 +462,12 @@ pub async fn lifecycle_changed_ago_with_lease_lapsed_an_hour_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
-                    restore_lease_expires_at = NOW() - INTERVAL '1 hour'
+            "WITH lease AS (
+                 UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 hour'
+                  WHERE sandbox_id = $1 AND op_kind IS NOT NULL
+             )
+             UPDATE sandboxes
+                SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT)
               WHERE id = $1"
         ))
         .bind(sandbox_id)
@@ -480,12 +494,13 @@ pub async fn settled_with_lease_lapsed_an_hour_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandboxes
+            "WITH lease AS (
+                 UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 hour'
+                  WHERE sandbox_id = $1 AND op_kind IS NOT NULL
+             )
+             UPDATE sandboxes
             SET lifecycle_changed_at = NOW() - make_interval(secs => $2::BIGINT),
-                placement_changed_at = NOW() - make_interval(secs => $2::BIGINT + 3600),
-                restore_lease_expires_at = CASE
-                    WHEN restore_lease_token IS NOT NULL THEN NOW() - INTERVAL '1 hour'
-                END
+                placement_changed_at = NOW() - make_interval(secs => $2::BIGINT + 3600)
           WHERE id = $1"
         ))
         .bind(sandbox_id)
@@ -664,9 +679,10 @@ pub async fn lifecycle_changed_three_weeks_ago(
     )
 }
 
-/// Move `sandbox_id`'s restore lease's expiry to `age` ago, in whole
-/// seconds, keeping its token. Fails with `DbErrorKind::NotFound` when the
-/// row doesn't exist.
+/// Move `sandbox_id`'s open operation's deadline to `age` ago, in whole
+/// seconds, keeping its epoch. Fails with `DbErrorKind::NotFound` when the
+/// row doesn't exist; with no operation open, nothing holds the restore and
+/// the lease is left as it is.
 ///
 /// Stands in for a restore lease (`restore_lease::claim_markerless_restoring_lease`,
 /// `restore_lease::claim_user_restore`) that ran out `age` ago: each claim
@@ -679,9 +695,10 @@ pub async fn restore_lease_ended_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE id = $1"
+            "UPDATE sandbox_lifecycle_leases
+                SET op_deadline = CASE WHEN op_kind IS NOT NULL
+                    THEN NOW() - make_interval(secs => $2::BIGINT) END
+              WHERE sandbox_id = $1"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(age))
@@ -690,8 +707,10 @@ pub async fn restore_lease_ended_ago(
     )
 }
 
-/// Move `sandbox_id`'s restore lease's expiry to an hour ago, keeping its
-/// token. Fails with `DbErrorKind::NotFound` when the row doesn't exist.
+/// Move `sandbox_id`'s open operation's deadline to an hour ago, keeping its
+/// epoch. Fails with `DbErrorKind::NotFound` when the row doesn't exist;
+/// with no operation open, nothing holds the restore and the lease is left
+/// as it is.
 ///
 /// Stands in for a restore lease (`restore_lease::claim_markerless_restoring_lease`,
 /// `restore_lease::claim_user_restore`) whose owner stopped renewing it an
@@ -703,9 +722,10 @@ pub async fn restore_lease_lapsed_an_hour_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandboxes
-            SET restore_lease_expires_at = NOW() - INTERVAL '1 hour'
-          WHERE id = $1"
+            "UPDATE sandbox_lifecycle_leases
+            SET op_deadline = CASE WHEN op_kind IS NOT NULL
+                THEN NOW() - INTERVAL '1 hour' END
+          WHERE sandbox_id = $1"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1216,55 +1236,6 @@ pub async fn activation_attempts_lapsed_and_idle_an_hour(
     )
 }
 
-/// Move the restore dispatch fence on `sandbox_id`'s active execution to
-/// have run out a second ago, only while the execution holds one. Fails
-/// with `DbErrorKind::NotFound` when no active execution holds a fence.
-///
-/// Stands in for a user restore owner that fenced its execution
-/// (`restore_dispatch_fence::fence_unsent_user_restore`) and died before it
-/// sent its Wake or renewed the fence
-/// (`restore_dispatch_fence::renew_unsent_user_restore_fence`): each sets the
-/// expiry to `NOW()` plus a TTL, so only waiting puts it in the past.
-pub async fn restore_dispatch_fence_lapsed(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-) -> Result<(), DbError> {
-    wrote_a_row(
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET restore_dispatch_fence_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active AND restore_dispatch_fence_token IS NOT NULL"
-        ))
-        .bind(sandbox_id)
-        .execute(executor.into_sqlx())
-        .await?,
-    )
-}
-
-/// Move the restore dispatch fence expiry of `sandbox_id`'s active execution
-/// to a second ago. Fails with `DbErrorKind::NotFound` when the sandbox has
-/// no active execution. The execution must hold a fence:
-/// `sandbox_k8s_executions_restore_dispatch_fence_check` refuses an expiry
-/// without a token.
-///
-/// Stands in for the same lapsed fence as [`restore_dispatch_fence_lapsed`],
-/// for a caller that fenced the execution itself.
-pub async fn active_execution_fence_expiry_lapsed(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-) -> Result<(), DbError> {
-    wrote_a_row(
-        sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET restore_dispatch_fence_expires_at = NOW() - INTERVAL '1 second'
-              WHERE sandbox_id = $1 AND active"
-        ))
-        .bind(sandbox_id)
-        .execute(executor.into_sqlx())
-        .await?,
-    )
-}
-
 /// Move `sandbox_id`'s active execution to last updated 301 seconds ago,
 /// one second past the 300-second execution-ownership window. Fails with
 /// `DbErrorKind::NotFound` when it has no active execution.
@@ -1603,8 +1574,10 @@ pub async fn last_command_a_second_ahead(
     )
 }
 
-/// Replace `sandbox_id`'s restore lease with `token`, expiring 120 seconds
-/// from now. Fails with `DbErrorKind::NotFound` when the row doesn't exist.
+/// Move `sandbox_id`'s lease to the next epoch under a restore another owner
+/// holds, expiring 120 seconds from now (the open operation, taken over, or
+/// a restore opened when none is), and return the new epoch. Fails with
+/// `DbErrorKind::NotFound` when the row doesn't exist.
 ///
 /// Stands in for another leader's takeover of a restore
 /// (`restore_lease::claim_markerless_restoring_lease`) once the first
@@ -1615,26 +1588,52 @@ pub async fn last_command_a_second_ahead(
 pub async fn restore_lease_taken_over_for_two_minutes(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
-) -> Result<(), DbError> {
-    wrote_a_row(
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '120 seconds'
-          WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(token)
-        .execute(executor.into_sqlx())
-        .await?,
-    )
+) -> Result<i64, DbError> {
+    sqlx::query_scalar(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = COALESCE(op_kind, 'restore'),
+                op_owner = 'takeover:' || gen_random_uuid()::TEXT,
+                op_origin = COALESCE(op_origin, 'restoring'),
+                op_opened_at = COALESCE(op_opened_at, NOW()),
+                op_deadline = NOW() + INTERVAL '120 seconds'
+          WHERE sandbox_id = $1
+      RETURNING epoch"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?
+    .ok_or_else(|| sqlx::Error::RowNotFound.into())
 }
 
-/// Put a restore lease under `token` on `sandbox_id`'s row, running out
-/// `ttl` from now, to the millisecond, with the row on `active_node_id`.
-/// Fails with `DbErrorKind::NotFound` when the row doesn't exist, and the
-/// statement fails when `ttl` has more milliseconds than an `i64` holds.
+/// Move `sandbox_id`'s lifecycle lease to the next epoch while no operation
+/// is open, and return the new epoch. Fails with `DbErrorKind::NotFound` when
+/// the row doesn't exist or an operation is open.
+///
+/// Stands in for another restore that opened, claimed and closed its
+/// operation after the caller's claim: a claim made before it no longer owns
+/// the restore, and the next claim outside an operation returns the new
+/// epoch.
+pub async fn lease_moved_on(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<i64, DbError> {
+    sqlx::query_scalar(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1
+          WHERE sandbox_id = $1 AND op_kind IS NULL
+      RETURNING epoch"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?
+    .ok_or_else(|| sqlx::Error::RowNotFound.into())
+}
+
+/// Put `sandbox_id`'s row on `active_node_id` under an open restore running
+/// out `ttl` from now, to the millisecond: the open operation when there is
+/// one, else a restore opened at the next epoch. Returns the epoch that owns
+/// it. Fails with `DbErrorKind::NotFound` when the row doesn't exist, and
+/// the statement fails when `ttl` has more milliseconds than an `i64` holds.
 ///
 /// Stands in for a user restore claim (`restore_lease::claim_user_restore`)
 /// whose lease has `ttl` left, under a second for most callers, on a row
@@ -1647,30 +1646,52 @@ pub async fn restore_lease_running_out_on_node(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     ttl: Duration,
-    token: Uuid,
     active_node_id: NodeId,
-) -> Result<(), DbError> {
-    wrote_a_row(
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET restore_lease_expires_at =
-                        NOW() + ($2::bigint * INTERVAL '1 millisecond'),
-                    restore_lease_token = $3,
-                    active_node_id = $4
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX))
-        .bind(token)
-        .bind(active_node_id)
-        .execute(executor.into_sqlx())
-        .await?,
+) -> Result<i64, DbError> {
+    restore_open_on_node(
+        executor,
+        sandbox_id,
+        active_node_id,
+        i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX),
     )
+    .await
 }
 
-/// Put `sandbox_id`'s row on `active_node_id` under a restore lease `token`
-/// that ran out a second ago. Fails with `DbErrorKind::NotFound` when the
-/// row doesn't exist.
+/// Place `sandbox_id` on `active_node_id` and give it an open restore whose
+/// deadline is `deadline_ms` from now (negative: in the past), opening one at
+/// the next epoch when none is open. Returns the owning epoch.
+async fn restore_open_on_node(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    active_node_id: NodeId,
+    deadline_ms: i64,
+) -> Result<i64, DbError> {
+    sqlx::query_scalar(sql!(
+        "WITH placed AS (
+             UPDATE sandboxes SET active_node_id = $2 WHERE id = $1 RETURNING id
+         )
+         UPDATE sandbox_lifecycle_leases l
+            SET epoch = CASE WHEN l.op_kind IS NULL THEN l.epoch + 1 ELSE l.epoch END,
+                op_kind = COALESCE(l.op_kind, 'restore'),
+                op_owner = COALESCE(l.op_owner, 'fixture:' || gen_random_uuid()::TEXT),
+                op_origin = COALESCE(l.op_origin, 'suspended'),
+                op_opened_at = COALESCE(l.op_opened_at, NOW()),
+                op_deadline = NOW() + ($3::bigint * INTERVAL '1 millisecond')
+           FROM placed
+          WHERE l.sandbox_id = placed.id
+      RETURNING l.epoch"
+    ))
+    .bind(sandbox_id)
+    .bind(active_node_id)
+    .bind(deadline_ms)
+    .fetch_optional(executor.into_sqlx())
+    .await?
+    .ok_or_else(|| sqlx::Error::RowNotFound.into())
+}
+
+/// Put `sandbox_id`'s row on `active_node_id` under an open restore that ran
+/// out a second ago (see [`restore_lease_running_out_on_node`]), returning
+/// its epoch. Fails with `DbErrorKind::NotFound` when the row doesn't exist.
 ///
 /// Stands in for a user restore claim (`restore_lease::claim_user_restore`)
 /// on a row still on the node it last ran on, whose owner died before it
@@ -1683,22 +1704,8 @@ pub async fn restore_lease_lapsed_on_node(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     active_node_id: NodeId,
-    token: Uuid,
-) -> Result<(), DbError> {
-    wrote_a_row(
-        sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET active_node_id = $2,
-                    restore_lease_expires_at = NOW() - INTERVAL '1 second',
-                    restore_lease_token = $3
-              WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(active_node_id)
-        .bind(token)
-        .execute(executor.into_sqlx())
-        .await?,
-    )
+) -> Result<i64, DbError> {
+    restore_open_on_node(executor, sandbox_id, active_node_id, -1000).await
 }
 
 /// Move every execution of `sandbox_id` to created `offset_secs` seconds

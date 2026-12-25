@@ -988,16 +988,13 @@ mod seed {
         pod_name: &str,
     ) -> TestResult {
         suspended_sandbox(pool, sandbox_id, retired_pod_name, "retired-pod-uid").await?;
-        let token = uuid::Uuid::now_v7();
-        pplx_space_sandbox_store::restore_lease::claim_user_restore(
+        let token = pplx_space_sandbox_store::restore_lease::claim_user_restore(
             pool,
             sandbox_id,
             RESTORE_LEASE_SECS,
-            token,
-            0,
-            None,
         )
         .await?
+        .and_then(|claim| claim.restore_epoch)
         .ok_or("the user restore claim refused the row")?;
         let generation = claim_execution(pool, sandbox_id, pod_name).await?;
         record_pod(
@@ -1109,10 +1106,6 @@ mod stopped_restore_plan_tests {
     /// The execution-ownership window the restore-gate read takes, which
     /// this module's tests don't read.
     const IGNORED_AGE_SECS: i64 = 0;
-
-    /// The lease TTL a seeded evacuation restore claim is checked against;
-    /// the claim writes no lease.
-    const EVACUATION_RESTORE_LEASE_SECS: i64 = 60;
 
     /// A stopped start restores from its source node, so it sweeps its prior
     /// generation's pods too. While one stays after its delete is accepted,
@@ -1660,8 +1653,6 @@ mod stopped_restore_plan_tests {
         pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
             pool,
             sandbox_id,
-            EVACUATION_RESTORE_LEASE_SECS,
-            IGNORED_AGE_SECS,
             Some(target),
         )
         .await?
@@ -1921,14 +1912,16 @@ mod stopped_restore_plan_tests {
         )
         .await?
         .ok_or("no sandbox row")?;
-        let lease_token =
-            pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut *tx, sandbox_id)
-                .await?
-                .ok_or("no sandbox row")?;
+        let (_, lease_operation) =
+            pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(
+                &mut *tx, sandbox_id,
+            )
+            .await?
+            .ok_or("no sandbox row")?;
         tx.commit().await?;
         let (lifecycle, marker) = (gate.lifecycle, gate.evacuation_restore_target);
         assert_eq!(
-            (lifecycle.as_str(), marker.as_deref(), lease_token),
+            (lifecycle.as_str(), marker.as_deref(), lease_operation),
             ("restoring", Some("stopped"), None),
             "the refusal must leave the drain's row untouched"
         );

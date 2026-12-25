@@ -285,6 +285,7 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     static PREVIEW: LazyLock<String> = LazyLock::new(|| {
+        let no_live_op = crate::no_live_op!("s.id");
         let restore_owner = restore_owner("$3");
         let activation_owner = activation_owner();
         let active = active_node_reference("s", "$1");
@@ -308,7 +309,7 @@ where
                     executions.activating AS activation_in_flight,
                     CASE WHEN executions.running_generation IS NOT NULL
                               AND s.managed_by = $6 AND s.placement = 'on_node'
-                              AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= NOW())
+                              AND {no_live_op}
                          THEN EXISTS (
                              SELECT 1 FROM snapshots sn
                               WHERE sn.sandbox_id = s.id AND sn.source_node_id = $1

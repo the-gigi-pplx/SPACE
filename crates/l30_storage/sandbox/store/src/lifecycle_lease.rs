@@ -382,6 +382,215 @@ pub async fn clear_hold(
     Ok(cleared.rows_affected() == 1)
 }
 
+/// The owner a memory drop's seal opens its operation under: `memory-drop:`
+/// and the drop's token.
+pub fn seal_owner(token: uuid::Uuid) -> String {
+    format!("{SEAL_OWNER_PREFIX}{token}")
+}
+
+const SEAL_OWNER_PREFIX: &str = "memory-drop:";
+
+/// While sandbox `$id`'s lease would let a memory drop seal it, as SQL: no
+/// hold, and no operation open other than an expired seal, which a retry of
+/// the drop replaces. On the database wall clock (`clock_timestamp()`).
+#[macro_export]
+macro_rules! seal_free {
+    ($id:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM sandbox_lifecycle_leases sf WHERE sf.sandbox_id = ",
+            $id,
+            " AND (sf.hold_reason IS NOT NULL OR (sf.op_kind IS NOT NULL AND NOT \
+               (sf.op_owner LIKE 'memory-drop:%' AND sf.op_deadline <= clock_timestamp()))))"
+        )
+    };
+}
+
+/// While a memory drop holds sandbox `$id` sealed, as SQL: its lease has a
+/// live seal open (a suspend from `suspended` opened by
+/// [`seal_owner`]), on the database wall clock.
+#[macro_export]
+macro_rules! sealed_by_drop {
+    ($id:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM sandbox_lifecycle_leases sd WHERE sd.sandbox_id = ",
+            $id,
+            " AND sd.op_kind = 'suspend' AND sd.op_owner LIKE 'memory-drop:%' \
+               AND sd.op_deadline > clock_timestamp())"
+        )
+    };
+}
+
+/// The statement that opens a memory drop's seal: a suspend operation from
+/// `suspended` on sandbox `$1`'s lease, owned by `$2` ([`seal_owner`]), with
+/// its deadline `$3` milliseconds past `clock_timestamp()`, only while
+/// [`seal_free!`](crate::seal_free) and `row_guard` (over `sandboxes s`)
+/// hold. It bumps the epoch, so a background write or an operation that
+/// closed before it is stale, and it moves no lifecycle: the row stays
+/// `suspended`. Returns the epoch it opened.
+pub(crate) fn seal_open_statement(row_guard: &str) -> String {
+    format!(
+        "UPDATE sandbox_lifecycle_leases l
+            SET epoch = GREATEST(l.epoch + 1, public.sandbox_lifecycle_generation_floor(l.sandbox_id)),
+                op_kind = 'suspend', op_owner = $2, op_origin = 'suspended',
+                op_opened_at = now(),
+                op_deadline = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond'),
+                op_key = NULL, op_key_epoch = NULL, op_join = NULL
+          WHERE l.sandbox_id = $1
+            AND {free}
+            AND EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = l.sandbox_id AND {row_guard})
+         RETURNING l.epoch",
+        free = crate::seal_free!("l.sandbox_id"),
+    )
+}
+
+/// The statement that ends a memory drop's seal owned by `$owner` with
+/// `update`, an `UPDATE sandboxes s ... WHERE ...` whose filter this
+/// extends: the update lands only while the seal is still open under that
+/// owner (an expired one nothing replaced included), and then closes it as
+/// `completed`, in the same statement. Selects the number of rows written.
+pub(crate) fn seal_closing_statement(update: &str, owner: &str) -> String {
+    format!(
+        "WITH written AS ({update}
+            AND EXISTS (SELECT 1 FROM sandbox_lifecycle_leases sc
+                         WHERE sc.sandbox_id = s.id AND sc.op_kind = 'suspend' AND sc.op_owner = {owner}
+                         FOR NO KEY UPDATE)
+          RETURNING s.id),
+         lease_closed AS (UPDATE sandbox_lifecycle_leases l
+            SET op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL,
+                op_deadline = NULL, last_outcome = 'completed', last_outcome_at = now()
+           FROM written WHERE l.sandbox_id = written.id AND l.op_owner = {owner})
+         SELECT count(*) FROM written"
+    )
+}
+
+/// Pushes a memory drop's seal deadline to `ttl` past `clock_timestamp()`,
+/// while `owner` still holds it on a `suspended` row (an expired seal that
+/// nothing replaced is still the drop's). `false`: the seal is gone (a
+/// takeover or a newer seal replaced it) and the drop must not commit.
+/// Locks the row `FOR UPDATE` before it reads the clock (the subquery runs
+/// once, ahead of the lease scan), so a renewal that waited on the row lock
+/// lasts `ttl` from when the wait ended.
+pub async fn renew_seal(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    owner: &str,
+    ttl: Duration,
+) -> Result<bool, LeaseError> {
+    let renewed = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases l
+            SET op_deadline = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond')
+          WHERE l.sandbox_id = (
+                    SELECT s.id FROM sandboxes s
+                     WHERE s.id = $1 AND s.lifecycle = 'suspended'
+                       FOR UPDATE
+                )
+            AND l.op_kind = 'suspend'
+            AND l.op_owner = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(owner)
+    .bind(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX))
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(renewed.rows_affected() == 1)
+}
+
+/// Lifts a memory drop's seal without writing the row, while `owner` still
+/// holds it: the drop refused after sealing, or its copy failed. Closes the
+/// operation as `failed`. `false`: the seal was already gone.
+pub async fn release_seal(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    owner: &str,
+) -> Result<bool, LeaseError> {
+    let released = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = 'failed', last_outcome_at = now()
+          WHERE sandbox_id = $1
+            AND op_kind = 'suspend'
+            AND op_owner = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(owner)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(released.rows_affected() == 1)
+}
+
+/// Extends the open operation's deadline to at least `now() + deadline`,
+/// only under `epoch`: what a long step (a memory drop's copy, a Direct
+/// restore's wait) renews while it runs. `false`: the epoch is stale or
+/// nothing is open.
+pub async fn renew(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    deadline: Duration,
+) -> Result<bool, LeaseError> {
+    let renewed = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET op_deadline = GREATEST(op_deadline, now() + make_interval(secs => $3))
+          WHERE sandbox_id = $1
+            AND epoch = $2
+            AND op_kind IS NOT NULL"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
+    .bind(secs(deadline))
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(renewed.rows_affected() == 1)
+}
+
+/// [`renew`] for an owner that holds only its epoch's raw value (a
+/// restore's materialization renewing before it claims the execution), and
+/// only while the operation is still inside its deadline: one past it may
+/// already be the reconciler's to take over. A claim made outside any
+/// operation (no operation open, no hold) still owns the row while the
+/// epoch hasn't moved, so that renews nothing and holds. `false`: stale
+/// epoch, a hold, or an operation past its deadline. Locks the lease row
+/// either way.
+pub async fn renew_live(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: i64,
+    deadline_secs: i64,
+) -> Result<bool, DbError> {
+    let renewed = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET op_deadline = CASE
+                    WHEN op_kind IS NULL THEN NULL
+                    ELSE GREATEST(op_deadline, now() + make_interval(secs => $3))
+                END
+          WHERE sandbox_id = $1
+            AND epoch = $2
+            AND CASE
+                    WHEN op_kind IS NULL THEN hold_reason IS NULL
+                    ELSE op_deadline > now()
+                END"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch)
+    .bind(deadline_secs)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(renewed.rows_affected() == 1)
+}
+
+/// The SQL for "no operation is open on sandbox `id`'s lease whose deadline
+/// passed less than `age_param` seconds ago": an owner that overran its
+/// deadline by a full age window is presumed gone. What the sweeper's
+/// `restoring` convergence used to ask of an expired restore lease.
+pub(crate) fn no_op_within(id: &str, age_param: &str) -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM sandbox_lifecycle_leases lw
+                      WHERE lw.sandbox_id = {id} AND lw.op_kind IS NOT NULL
+                        AND lw.op_deadline >= NOW() - make_interval(secs => {age_param}::BIGINT))"
+    )
+}
+
 /// Takes over the open operation, only while it's past its deadline and still
 /// at `expected`: bumps the epoch (past every execution generation, as
 /// [`acquire`] does), keeps the kind and origin, drops the key
@@ -569,6 +778,35 @@ pub async fn write_lifecycle_fenced(
 /// The statement's rows come back as they were, plus a trailing
 /// `bg_lease_sandbox_id` column that row decoders ignore.
 pub fn idle_write(statement: &str, row: &str) -> String {
+    background_write(statement, row, None)
+}
+
+/// [`idle_write`] for a sweeper write that may also land on a row whose
+/// open `restore` or `suspend` operation's deadline passed before `cutoff`
+/// (a SQL timestamp expression over the statement's binds): a restore, or a
+/// memory drop's seal, that overran its deadline by the sweep's whole age
+/// window is presumed abandoned, as the retired restore lease's expiry was.
+/// Such a write closes that operation as `rolled_back` along with the epoch
+/// bump, so its stale owner can't write at its epoch again. Any other open
+/// operation, or a hold, still refuses the write.
+pub fn idle_write_reclaiming(statement: &str, row: &str, cutoff: &str) -> String {
+    background_write(statement, row, Some(cutoff))
+}
+
+fn background_write(statement: &str, row: &str, reclaim_before: Option<&str>) -> String {
+    let (idle, close) = match reclaim_before {
+        None => ("bgl.op_kind IS NULL".to_owned(), String::new()),
+        Some(cutoff) => (
+            format!(
+                "(bgl.op_kind IS NULL OR (bgl.op_kind IN ('restore', 'suspend') AND bgl.op_deadline < {cutoff}))"
+            ),
+            ", op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL, \
+             op_deadline = NULL, \
+             last_outcome = CASE WHEN bl.op_kind IS NULL THEN bl.last_outcome ELSE 'rolled_back' END, \
+             last_outcome_at = CASE WHEN bl.op_kind IS NULL THEN bl.last_outcome_at ELSE now() END"
+                .to_owned(),
+        ),
+    };
     // Keep `sql!`'s locator comment in front, where it leads the statement.
     let statement = statement.trim_start();
     let (locator, statement) = match statement
@@ -608,10 +846,10 @@ pub fn idle_write(statement: &str, row: &str) -> String {
     let update = format!("{set}WHERE ({}\n)", filter.trim_start_matches("WHERE"));
     format!(
         "{locator}WITH {entries} bg_written AS ({update}\n AND EXISTS (SELECT 1 FROM sandbox_lifecycle_leases bgl \
-         WHERE bgl.sandbox_id = {row}.id AND bgl.op_kind IS NULL AND bgl.hold_reason IS NULL \
+         WHERE bgl.sandbox_id = {row}.id AND {idle} AND bgl.hold_reason IS NULL \
          FOR NO KEY UPDATE) RETURNING {returning}), \
          bg_bumped AS (UPDATE sandbox_lifecycle_leases bl \
-         SET epoch = GREATEST(bl.epoch + 1, public.sandbox_lifecycle_generation_floor(bl.sandbox_id)) \
+         SET epoch = GREATEST(bl.epoch + 1, public.sandbox_lifecycle_generation_floor(bl.sandbox_id)){close} \
          FROM bg_written WHERE bl.sandbox_id = bg_written.bg_lease_sandbox_id) \
          SELECT * FROM bg_written"
     )
@@ -1205,6 +1443,121 @@ macro_rules! lease_allows {
             "::BIGINT IS NULL THEN gl.op_kind IS NULL AND gl.hold_reason IS NULL ELSE gl.epoch = ",
             $epoch,
             " END FOR SHARE)"
+        )
+    };
+}
+
+/// The restore owner's check, as SQL for a `WHERE`: `epoch_owns!("s.id",
+/// "$2")` holds while sandbox `s.id`'s lease is still at epoch `$2`, the
+/// epoch the owner's restore claim ran under. It replaces the restore lease
+/// token: every opened operation, takeover and background write bumps the
+/// epoch, so a claim another operation or writer moved past matches nothing.
+/// A plain read of the lease row; the caller's own row lock orders it.
+#[macro_export]
+macro_rules! epoch_owns {
+    ($id:literal, $epoch:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM sandbox_lifecycle_leases ro WHERE ro.sandbox_id = ",
+            $id,
+            " AND ro.epoch = ",
+            $epoch,
+            ")"
+        )
+    };
+}
+
+/// While the operation sandbox `$id`'s lease opened at epoch `$epoch` is
+/// still open and inside its deadline, as SQL, on the database wall clock: a
+/// restore owner's liveness, where the retired restore lease's expiry was.
+#[macro_export]
+macro_rules! restore_live {
+    ($id:literal, $epoch:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM sandbox_lifecycle_leases rl WHERE rl.sandbox_id = ",
+            $id,
+            " AND rl.epoch = ",
+            $epoch,
+            " AND rl.op_kind IS NOT NULL AND rl.op_deadline > clock_timestamp())"
+        )
+    };
+}
+
+/// While sandbox `$id`'s lease has no operation open inside its deadline at
+/// an epoch other than `$epoch` (a `::BIGINT` bind; `NULL` outside an
+/// operation, when any live one is foreign), as SQL: no other operation
+/// still owns the row. A plain read of the lease row.
+#[macro_export]
+macro_rules! no_foreign_live_op {
+    ($id:literal, $epoch:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM sandbox_lifecycle_leases fl WHERE fl.sandbox_id = ",
+            $id,
+            " AND fl.op_kind IS NOT NULL AND fl.op_deadline > NOW() AND fl.epoch IS DISTINCT FROM ",
+            $epoch,
+            "::BIGINT)"
+        )
+    };
+}
+
+/// While sandbox `$id`'s lease has no operation open inside its deadline, as
+/// SQL: an operation past its deadline is one whose owner is presumed gone
+/// (the reconciler takes it over). What a reader that used to ask whether a
+/// row's restore lease was live asks now. A plain read of the lease row.
+#[macro_export]
+macro_rules! no_live_op {
+    ($id:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM sandbox_lifecycle_leases ll WHERE ll.sandbox_id = ",
+            $id,
+            " AND ll.op_kind IS NOT NULL AND ll.op_deadline > NOW())"
+        )
+    };
+}
+
+/// While sandbox `$id`'s lease has no operation open, as SQL: what a reader
+/// that used to ask whether a row's restore lease had lapsed asks now. A
+/// plain read of the lease row.
+#[macro_export]
+macro_rules! no_open_op {
+    ($id:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM sandbox_lifecycle_leases nl WHERE nl.sandbox_id = ",
+            $id,
+            " AND nl.op_kind IS NOT NULL)"
+        )
+    };
+}
+
+/// While sandbox `$id`'s lease has no operation open inside its deadline,
+/// as SQL, on the statement's clock: what a census read of the retired
+/// restore lease's expiry asks now.
+#[macro_export]
+macro_rules! no_live_op_at_statement {
+    ($id:literal) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM sandbox_lifecycle_leases ll WHERE ll.sandbox_id = ",
+            $id,
+            " AND ll.op_kind IS NOT NULL AND ll.op_deadline > statement_timestamp())"
+        )
+    };
+}
+
+/// Seconds left on sandbox `$id`'s open operation of kind `$kind` at an
+/// epoch other than `$epoch` (NULL: any), floored at zero, as a SQL
+/// expression; `0` when none is open. What a restore gate reads instead of
+/// the retired restore lease's expiry.
+#[macro_export]
+macro_rules! foreign_op_remaining {
+    ($id:literal, $kind:literal, $epoch:literal) => {
+        concat!(
+            "COALESCE((SELECT GREATEST(EXTRACT(EPOCH FROM (fo.op_deadline - NOW())), 0.0)::float8 \
+               FROM sandbox_lifecycle_leases fo WHERE fo.sandbox_id = ",
+            $id,
+            " AND fo.op_kind = ",
+            $kind,
+            " AND fo.epoch IS DISTINCT FROM ",
+            $epoch,
+            "::BIGINT), 0.0)::float8"
         )
     };
 }

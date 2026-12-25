@@ -643,7 +643,7 @@ pub fn stranded_error(sandbox_id: SandboxId, stranded: EnvironmentMove) -> super
     }
 }
 
-/// Outcome of an inline restore-time memory drop under an owned restore lease.
+/// Outcome of an inline restore-time memory drop under an owned restore claim.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RestoreMemoryDropOutcome {
     Dropped,
@@ -653,17 +653,18 @@ pub enum RestoreMemoryDropOutcome {
 
 /// Converts a `restoring` sandbox's full checkpoint into a `disk` `stop` pin.
 ///
-/// `Dropped` atomically parks the row back in `suspended` and clears
-/// `restore_lease_token` (`AlreadyDropped` reports a row already parked on a
-/// `disk` pin); `NotEligible` and `Err` leave lease parking or release to the
-/// caller.
+/// `Dropped` atomically parks the row back in `suspended` (`AlreadyDropped`
+/// reports a row already parked on a `disk` pin); `NotEligible` and `Err`
+/// leave parking to the caller. `restore_epoch` is the lifecycle-lease epoch
+/// the caller's restore claim landed at: the drop writes only while the lease
+/// is still there.
 #[tonic::async_trait]
 pub trait RestoreMemoryDrop: Send + Sync {
     async fn drop_for_restore(
         &self,
         db: &pplx_space_postgres_pool::Db,
         sandbox_id: SandboxId,
-        restore_lease_token: uuid::Uuid,
+        restore_epoch: i64,
         retiring_environment: Option<EnvironmentReference>,
     ) -> Result<RestoreMemoryDropOutcome, super::SubstrateError>;
 }

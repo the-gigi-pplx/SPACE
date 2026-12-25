@@ -215,8 +215,6 @@ async fn get_reads_the_restore_and_artifact_columns() -> TestResult {
         .expect("inserted row must be found");
     assert_eq!(record.placement_changed_at, None);
     assert_eq!(record.evacuation_restore_target, None);
-    assert_eq!(record.restore_lease_token, None);
-    assert_eq!(record.restore_lease_expires_at, None);
     assert!(!record.command_ready_pending);
     assert_eq!(record.current_local_artifact_kind, None);
     assert_eq!(record.current_local_artifact_origin, None);
@@ -226,29 +224,23 @@ async fn get_reads_the_restore_and_artifact_columns() -> TestResult {
     let at = |secs| time::OffsetDateTime::from_unix_timestamp(secs).expect("valid timestamp");
     let placement_changed_at = at(1_900_000_001);
     let lifecycle_changed_at = at(1_900_000_002);
-    let restore_lease_expires_at = at(1_900_000_003);
     let next_restore_attempt_at = at(1_900_000_004);
-    let lease_token = Uuid::now_v7();
     sqlx::query(sql!(
         "UPDATE sandboxes
             SET placement_changed_at = $2,
                 lifecycle_changed_at = $3,
                 evacuation_restore_target = 'paused',
-                restore_lease_token = $4,
-                restore_lease_expires_at = $5,
                 command_ready_pending = TRUE,
-                current_local_artifact_id = $6,
+                current_local_artifact_id = $4,
                 current_local_artifact_kind = 'disk',
                 current_local_artifact_origin = 'stop',
                 preserve_local_artifact_on_restore_failure = TRUE,
-                next_restore_attempt_at = $7
+                next_restore_attempt_at = $5
           WHERE id = $1"
     ))
     .bind(id)
     .bind(placement_changed_at)
     .bind(lifecycle_changed_at)
-    .bind(lease_token)
-    .bind(restore_lease_expires_at)
     .bind(Uuid::now_v7())
     .bind(next_restore_attempt_at)
     .execute(&db.pool)
@@ -260,11 +252,6 @@ async fn get_reads_the_restore_and_artifact_columns() -> TestResult {
     assert_eq!(record.placement_changed_at, Some(placement_changed_at));
     assert_eq!(record.lifecycle_changed_at, lifecycle_changed_at);
     assert_eq!(record.evacuation_restore_target.as_deref(), Some("paused"));
-    assert_eq!(record.restore_lease_token, Some(lease_token));
-    assert_eq!(
-        record.restore_lease_expires_at,
-        Some(restore_lease_expires_at)
-    );
     assert!(record.command_ready_pending);
     assert_eq!(record.current_local_artifact_kind.as_deref(), Some("disk"));
     assert_eq!(
@@ -775,8 +762,16 @@ async fn restore_observation_uses_database_lease_expiration() -> TestResult {
     let id = SandboxId::from_uuid(id);
     assert!(!super::restore_owner_active(&db.pool, id).await?);
     for (seconds, expected) in [(-60_i64, false), (60, true)] {
-        sqlx::query(sql!("UPDATE sandboxes SET restore_lease_token = space_uuid_v7(), restore_lease_expires_at = NOW() + ($2 * INTERVAL '1 second') WHERE id = $1"))
-            .bind(id).bind(seconds).execute(&db.pool).await?;
+        sqlx::query(sql!(
+            "UPDATE sandbox_lifecycle_leases
+                SET op_kind = 'restore', op_owner = 'test', op_origin = 'restoring',
+                    op_opened_at = NOW(), op_deadline = NOW() + ($2 * INTERVAL '1 second')
+              WHERE sandbox_id = $1"
+        ))
+        .bind(id)
+        .bind(seconds)
+        .execute(&db.pool)
+        .await?;
         assert_eq!(super::restore_owner_active(&db.pool, id).await?, expected);
     }
     assert!(!super::restore_owner_active(&db.pool, SandboxId::new()).await?);
@@ -910,10 +905,9 @@ async fn durably_restorable_follows_the_marker_and_placement() -> TestResult {
             old.expect("legacy evacuation source")
         );
         let mut tx = pool.begin().await?;
-        let claim =
-            crate::restore_lease::claim_user_restore(&mut *tx, id, 60, Uuid::now_v7(), 30, None)
-                .await?
-                .expect("user claims the marked row");
+        let claim = crate::restore_lease::claim_user_restore(&mut *tx, id, 60)
+            .await?
+            .expect("user claims the marked row");
         assert_eq!(claim.lifecycle, "suspended");
         let claimed = get(&mut *tx, id).await?.expect("claimed sandbox");
         assert_eq!(claimed.lifecycle, "restoring");

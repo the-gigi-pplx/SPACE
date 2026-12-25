@@ -71,9 +71,8 @@
 //!   [`ready_suspend_projection`] for the published suspend projection,
 //!   [`sweeper::lock_placement_changed_at`] for the sweeper's revert,
 //!   [`restore_lease::lock_restore_claim`] for the restore revert,
-//!   [`restore_lease::lock_restore_lease_token`] for the create-claim
-//!   cleanup, [`restore_dispatch_fence::lock_dispatch_ownership`] for the
-//!   restore's Wake dispatch and [`suspend::lock_committed_artifact`] for
+//!   [`restore_lease::lock_restore_epoch`] for the create-claim
+//!   cleanup and [`suspend::lock_committed_artifact`] for
 //!   the suspend's pod retirement). The caller keeps its transaction, its
 //!   lock settings and errors, and the re-checks it runs under the lock.
 //! * **The node-local SQLite `sandboxes` table**
@@ -289,7 +288,6 @@ pub mod quarantine_recovery_authority;
 pub mod quarantine_recovery_candidates;
 pub mod ready_suspend_projection;
 pub mod repair;
-pub mod restore_dispatch_fence;
 pub mod restore_lease;
 pub mod restore_pin;
 pub mod restore_pod_owners;
@@ -401,8 +399,6 @@ pub struct SandboxRecord {
     pub placement_changed_at: Option<OffsetDateTime>,
     pub lifecycle_changed_at: OffsetDateTime,
     pub evacuation_restore_target: Option<String>,
-    pub restore_lease_token: Option<Uuid>,
-    pub restore_lease_expires_at: Option<OffsetDateTime>,
     pub command_ready_pending: bool,
     pub current_local_artifact_kind: Option<String>,
     pub current_local_artifact_origin: Option<String>,
@@ -427,8 +423,7 @@ pub async fn get(
                 active_node_id, target_node_id, template_id,
                 current_local_artifact_id, created_at, updated_at,
                 placement_changed_at, lifecycle_changed_at,
-                evacuation_restore_target, restore_lease_token,
-                restore_lease_expires_at, command_ready_pending,
+                evacuation_restore_target, command_ready_pending,
                 current_local_artifact_kind, current_local_artifact_origin,
                 preserve_local_artifact_on_restore_failure,
                 next_restore_attempt_at, restore_attempt_count,
@@ -800,13 +795,16 @@ pub async fn update_desired_state(
 #[cfg(test)]
 mod tests;
 
-/// Observe restore ownership using the database clock; this never claims work.
+/// Observe restore ownership using the database clock: whether an operation
+/// is open on the sandbox's lifecycle lease inside its deadline. This never
+/// claims work.
 pub async fn restore_owner_active(
     executor: impl Executor<'_>,
     id: SandboxId,
 ) -> Result<bool, SandboxStoreError> {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT COALESCE(restore_lease_expires_at > NOW(), false) FROM sandboxes WHERE id = $1"
+        "SELECT COALESCE(op_kind IS NOT NULL AND op_deadline > NOW(), false)
+           FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
     ))
     .bind(id)
     .fetch_optional(executor.into_sqlx())
@@ -954,7 +952,8 @@ pub async fn auto_lifecycle_execution(
                 s.active_node_id, s.target_node_id,
                 COALESCE(e.generation, r.execution_generation) AS execution_generation,
                 r.sandbox_id IS NOT NULL AS has_direct_route,
-                s.restore_lease_token IS NOT NULL AS has_activation_lease,
+                EXISTS (SELECT 1 FROM sandbox_lifecycle_leases l
+                         WHERE l.sandbox_id = s.id AND l.op_kind IS NOT NULL) AS has_activation_lease,
                 s.auto_lifecycle_json AS policy
          FROM sandboxes s
          LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active

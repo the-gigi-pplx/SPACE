@@ -12,7 +12,7 @@ use pplx_space_sandbox_store::test_support::NON_CANONICAL_ROWS;
 use pplx_space_sandbox_store::{StoredSandboxLifecycle, debug_reads, get};
 use pplx_space_test_env::TestResult;
 
-use super::assert_not_found;
+use super::{about, assert_not_found, lease};
 use crate::{DbTime, SandboxSeed, matrix, seed_sandbox};
 
 /// Every value a matrix stores: the stored vocabulary and the non-canonical
@@ -180,11 +180,7 @@ async fn kubernetes_row_for_finalize_inserts_each_shape() -> TestResult {
     let db = pg_test_db().await?;
     let node = NodeId::new();
     for stored in matrix_values() {
-        for (placed_on, token) in [
-            (None, None),
-            (Some(node), None),
-            (None, Some(uuid::Uuid::now_v7())),
-        ] {
+        for (placed_on, token) in [(None, None), (Some(node), None), (None, Some(1))] {
             let sandbox_id = SandboxId::new();
 
             matrix::kubernetes_row_for_finalize(&db.pool, sandbox_id, stored, placed_on, token)
@@ -204,12 +200,12 @@ async fn kubernetes_row_for_finalize_inserts_each_shape() -> TestResult {
                     placed_on
                 )
             );
-            assert_eq!(row.restore_lease_token, token);
-            // The insert's `created_at` default shares the statement's `NOW()`.
-            assert_eq!(
-                row.restore_lease_expires_at,
-                token.map(|_| row.created_at + time::Duration::minutes(5))
-            );
+            let (epoch, _, expires, now) = lease(&db.pool, sandbox_id).await?;
+            assert_eq!(epoch, token.unwrap_or(0));
+            match expires {
+                Some(expires) => assert!(about(expires, now + time::Duration::minutes(5))),
+                None => assert_eq!(token, None),
+            }
         }
     }
     Ok(())

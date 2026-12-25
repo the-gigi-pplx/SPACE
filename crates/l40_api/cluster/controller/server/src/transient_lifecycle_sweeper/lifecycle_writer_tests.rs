@@ -55,8 +55,7 @@ use pplx_space_sandbox_store::debug_reads::{executions, record};
 use pplx_space_sandbox_store::ingest::prune_census_absent_sandboxes;
 use pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata;
 use pplx_space_sandbox_store::restore_lease::{
-    claim_evacuation_restore, claim_markerless_restoring_lease, claim_user_restore,
-    complete_owned_user_restore,
+    claim_evacuation_restore, claim_user_restore, complete_owned_user_restore,
 };
 use pplx_space_sandbox_store::sweeper::unplace_reverted_restore;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
@@ -139,7 +138,11 @@ async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
     Ok(Row {
         lifecycle: stored.lifecycle,
         evacuation_restore_target: stored.evacuation_restore_target,
-        restore_lease: stored.restore_lease_token.is_some(),
+        restore_lease: pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(
+            pool, sandbox_id,
+        )
+        .await?
+        .is_some_and(|(_, open)| open.is_some()),
         preserve_local_artifact: stored.preserve_local_artifact_on_restore_failure,
         command_ready_pending: stored.command_ready_pending,
     })
@@ -147,12 +150,12 @@ async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
 
 /// Insert an hour-old `space` row carrying `row`'s columns; see
 /// [`insert_row_managed_by`].
-async fn insert_row(pool: &PgPool, sandbox_id: SandboxId, row: &Row) -> TestResult<Option<Uuid>> {
+async fn insert_row(pool: &PgPool, sandbox_id: SandboxId, row: &Row) -> TestResult<Option<i64>> {
     insert_row_managed_by(pool, sandbox_id, row, "space").await
 }
 
 /// Insert an hour-old row of `managed_by` carrying `row`'s columns, and
-/// return its restore lease token, if it holds one. A lease is written by
+/// return its lifecycle lease epoch, if its restore holds the lease. A lease is written by
 /// the restore that took it and has expired an hour ago, well past every age
 /// window. A `restoring` row with fork preservation is a create from a
 /// snapshot; one leased without it, a user restore of a `suspended` row.
@@ -166,12 +169,12 @@ async fn insert_row_managed_by(
     sandbox_id: SandboxId,
     row: &Row,
     managed_by: &'static str,
-) -> TestResult<Option<Uuid>> {
+) -> TestResult<Option<i64>> {
     let live = SandboxLifecycle::from_str(&row.lifecycle)
         .ok()
         .filter(|lifecycle| lifecycle.as_str() == row.lifecycle);
     let seed = SandboxSeed::new(&row.lifecycle, managed_by);
-    let token = match (live, row) {
+    let leased = match (live, row) {
         (
             Some(SandboxLifecycle::Restoring),
             Row {
@@ -182,18 +185,17 @@ async fn insert_row_managed_by(
                 ..
             },
         ) => {
-            let token = Uuid::now_v7();
             if *preserve_local_artifact {
-                insert_created(pool, sandbox_id, managed_by, Some(token)).await?;
+                insert_created(pool, sandbox_id, managed_by, Some(Uuid::now_v7())).await?;
             } else {
                 insert_created(pool, sandbox_id, managed_by, None).await?;
                 finish_create(pool, sandbox_id, false).await?;
                 relabel(pool, sandbox_id, SandboxLifecycle::Suspended).await?;
-                claim_user_restore(pool, sandbox_id, 300, token, 0, None)
+                claim_user_restore(pool, sandbox_id, 0)
                     .await?
                     .ok_or("the restore claim matched no row")?;
             }
-            Some(token)
+            true
         }
         (
             Some(SandboxLifecycle::Started),
@@ -207,7 +209,7 @@ async fn insert_row_managed_by(
         ) => {
             insert_created(pool, sandbox_id, managed_by, None).await?;
             finish_create(pool, sandbox_id, true).await?;
-            None
+            false
         }
         (
             Some(SandboxLifecycle::Restoring),
@@ -228,12 +230,11 @@ async fn insert_row_managed_by(
                 other => return Err(format!("no seed marks a row {other}").into()),
             };
             insert_sandbox(pool, sandbox_id, &seed).await?;
-            let token = Uuid::now_v7();
-            claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
+            claim_evacuation_restore(pool, sandbox_id, None)
                 .await?
                 .ok_or("the evacuation restore claim was refused")?;
-            lease_evacuation_restoring(pool, sandbox_id, token).await?;
-            Some(token)
+            lease_evacuation_restoring(pool, sandbox_id, Uuid::now_v7()).await?;
+            true
         }
         (
             _,
@@ -264,7 +265,14 @@ async fn insert_row_managed_by(
         Duration::from_secs(u64::try_from(seed.lifecycle_age_secs)?),
     )
     .await?;
-    Ok(token)
+    if !leased {
+        return Ok(None);
+    }
+    let (epoch, _) =
+        pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(pool, sandbox_id)
+            .await?
+            .ok_or("the leased row has a lifecycle lease")?;
+    Ok(Some(epoch))
 }
 
 /// Put a restore lease under `token` on a marked `restoring` row, as a
@@ -283,13 +291,13 @@ pub(super) async fn lease_evacuation_restoring(
 }
 
 /// Create `sandbox_id` as the API's create does: `creating` and unplaced,
-/// or, with a restore lease token, `restoring` from a snapshot with fork
-/// preservation.
+/// or, with a restore owner, `restoring` from a snapshot with fork
+/// preservation under the create's restore operation.
 pub(super) async fn insert_created(
     pool: &PgPool,
     sandbox_id: SandboxId,
     managed_by: &str,
-    restore_lease_token: Option<Uuid>,
+    restore_owner: Option<Uuid>,
 ) -> TestResult {
     insert_unplaced(
         pool,
@@ -313,7 +321,7 @@ pub(super) async fn insert_created(
             activating_client_id: None,
         },
         false,
-        restore_lease_token,
+        restore_owner,
         300,
     )
     .await?;
@@ -619,10 +627,15 @@ async fn fail_cas_waiting_on_a_row_lock_decides_on_the_committed_row() -> TestRe
                 .await?;
             }
             Concurrent::CommitFreshLease | Concurrent::Rollback => {
-                // A retry taking the markerless row's restore lease.
-                claim_markerless_restoring_lease(&mut *writer, sandbox_id, 300, Uuid::now_v7(), 0)
-                    .await?
-                    .ok_or("the restore lease claim matched no row")?;
+                // A retry opening its restore operation on the markerless
+                // row.
+                pplx_space_sandbox_store::test_support::lifecycle_operation::open_restore_in(
+                    &mut writer,
+                    sandbox_id,
+                    Duration::from_secs(300),
+                )
+                .await?
+                .ok_or("the retry's restore operation didn't open")?;
             }
         }
 
@@ -1054,7 +1067,7 @@ async fn revert_after_the_owner_commits_started_claims_nothing() -> TestResult {
     let sandbox_id = SandboxId::new();
     let token = insert_row(pool, sandbox_id, &Row::bare("restoring").leased())
         .await?
-        .ok_or("the leased row holds a token")?;
+        .ok_or("the leased row holds the lease")?;
     insert_snapshot(pool, sandbox_id, "ready", -60).await?;
     insert_execution(pool, sandbox_id, ExecutionSeed::RUNNING).await?;
     place_on(pool, sandbox_id, NodeId::new()).await?;
@@ -1067,7 +1080,7 @@ async fn revert_after_the_owner_commits_started_claims_nothing() -> TestResult {
             })
             .with_generation(1),
     );
-    // The owner's commit: under the row's own lease token, from `restoring`.
+    // The owner's commit: at the row's own lease epoch, from `restoring`.
     let committed = complete_owned_user_restore(pool, sandbox_id, token).await?;
     assert!(committed);
 

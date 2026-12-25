@@ -2276,16 +2276,9 @@ mod postgres_backed {
         claim_execution(pool, sandbox, 2, Some("uid-2")).await?;
         publish_suspended(pool, sandbox).await?;
         // A restore whose first claim never created a pod.
-        claim_user_restore(
-            pool,
-            SandboxId::from_uuid(sandbox),
-            60,
-            Uuid::now_v7(),
-            0,
-            None,
-        )
-        .await?
-        .ok_or("the restore claim was refused")?;
+        claim_user_restore(pool, SandboxId::from_uuid(sandbox), 0)
+            .await?
+            .ok_or("the restore claim was refused")?;
         claim_execution(pool, sandbox, 3, None).await?;
         if !abandon_unmaterialized_create_claim(pool, SandboxId::from_uuid(sandbox), 3, None)
             .await?

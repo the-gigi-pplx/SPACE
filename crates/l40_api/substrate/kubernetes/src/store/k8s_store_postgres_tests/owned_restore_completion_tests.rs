@@ -47,11 +47,19 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
     ] {
         let sandbox_id = SandboxId::new();
         insert_sandbox(&fixture.pool, sandbox_id, "suspended").await?;
+        // The owner claims inside its restore operation, as the api's gate
+        // runs it; every later write of the owner's is fenced at that epoch.
+        let epoch =
+            lifecycle_operation::open_restore(&fixture.pool, sandbox_id, Duration::from_secs(60))
+                .await?
+                .ok_or("the restore operation opens")?;
         let token = user_fresh_restore_token(
-            fixture
-                .store
-                .begin_restore_lifecycle(sandbox_id, false)
-                .await?,
+            lifecycle_lease::fenced(
+                sandbox_id,
+                epoch,
+                fixture.store.begin_restore_lifecycle(sandbox_id, false),
+            )
+            .await?,
         );
         // The restore's execution: claimed, then its pod reports a UID and,
         // once routable, an IP, which makes it `running`. The unroutable one's
@@ -107,12 +115,16 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
                 .await?;
             }
             Shape::RolledBack => {
-                let mut tx = fixture.pool.begin().await?;
-                pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
-                    &mut *tx, sandbox_id,
-                )
+                lifecycle_lease::fenced(sandbox_id, epoch, async {
+                    let mut tx = fixture.pool.begin().await?;
+                    pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
+                        &mut *tx, sandbox_id,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    TestResult::Ok(())
+                })
                 .await?;
-                tx.commit().await?;
             }
             Shape::Routable | Shape::Unroutable => {}
         }
@@ -121,19 +133,34 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
             return Err(format!("{shape:?}: the rollback left the row {lifecycle_before}").into());
         }
 
-        let completed = fixture
-            .store
-            .complete_owned_user_restore(sandbox_id, token)
-            .await?;
-        let reverted = fixture
-            .store
-            .revert_restore_claim_to_suspended(
+        // A taken-over owner's fenced writes are refused outright (the
+        // fence moved past its epoch); that's a completion that didn't land.
+        let completed = match lifecycle_lease::fenced(
+            sandbox_id,
+            epoch,
+            fixture.store.complete_owned_user_restore(sandbox_id, token),
+        )
+        .await
+        {
+            Ok(completed) => completed,
+            Err(_) if shape == Shape::AnotherOwner => false,
+            Err(error) => return Err(error.into()),
+        };
+        let reverted = if shape == Shape::Routable {
+            lifecycle_lease::fenced(
                 sandbox_id,
-                Some(token),
-                None,
-                pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
+                epoch,
+                fixture.store.revert_restore_claim_to_suspended(
+                    sandbox_id,
+                    Some(token),
+                    None,
+                    pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
+                ),
             )
-            .await?;
+            .await?
+        } else {
+            RestoreClaimRevert::NotReverted
+        };
         let SandboxRecord {
             lifecycle,
             placement,

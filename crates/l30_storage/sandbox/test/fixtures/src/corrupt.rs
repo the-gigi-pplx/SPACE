@@ -37,21 +37,15 @@ pub async fn node_local_cleanup_status_as_lifecycle(
     )
 }
 
-/// Put a live restore lease under `token`, expiring 60 seconds from now, on
-/// `sandbox_id`'s row. Fails with `DbErrorKind::NotFound` when the row
-/// doesn't exist.
+/// Open a memory drop's seal under `token`, expiring 60 seconds from now, at
+/// the next epoch of `sandbox_id`'s lifecycle lease. Fails with
+/// `DbErrorKind::NotFound` when the row doesn't exist.
 ///
-/// The row is a user restore rolled back to `suspended` whose active
-/// execution keeps its dispatch fence, and this puts a live lease on it. No
-/// verb chain builds that: every restore rollback clears the lease, since
-/// the `sandboxes_clear_restore_lease` trigger keeps one only on a
-/// `suspended` to `suspended` write, and a memory drop's seal
-/// (`memory_drop::seal`) refuses the row, since its candidate excludes a
-/// row with an active execution. Two arms read it: the
-/// rolled-back restore takeover
-/// (`restore_dispatch_fence::take_over_reverted_user_restore`) leaves a row
-/// under a live lease alone, and the user restore's sealed-row refusal
-/// reports a memory drop in progress.
+/// The row is a user restore rolled back to `suspended` with its execution
+/// left active, and this seals it. No verb chain builds that: a memory
+/// drop's seal (`memory_drop::seal`) refuses the row, since its candidate
+/// excludes a row with an active execution. The user restore's sealed-row
+/// refusal reads it and reports a memory drop in progress.
 pub async fn suspended_row_sealed_beside_its_active_execution(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -59,10 +53,11 @@ pub async fn suspended_row_sealed_beside_its_active_execution(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandboxes
-                        SET restore_lease_expires_at = NOW() + INTERVAL '60 seconds',
-                            restore_lease_token = $2
-                      WHERE id = $1"
+            "UPDATE sandbox_lifecycle_leases
+                SET epoch = epoch + 1, op_kind = 'suspend',
+                    op_owner = 'memory-drop:' || $2::TEXT, op_origin = 'suspended',
+                    op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '60 seconds'
+              WHERE sandbox_id = $1"
         ))
         .bind(sandbox_id)
         .bind(token)
@@ -80,10 +75,9 @@ pub async fn suspended_row_sealed_beside_its_active_execution(
 /// evacuation suspend (`drain::claim_evacuation_suspend`, which needs a
 /// resident on a force-draining node), and the user restore claim
 /// (`restore_lease::claim_user_restore`) clears the marker as it takes the
-/// row, so no release marks a rolled-back user restore. The rolled-back
-/// restore takeover (`restore_dispatch_fence::take_over_reverted_user_restore`)
-/// reads it through its marked-row refusal, which leaves the row to the
-/// evacuation.
+/// row, so no release marks a rolled-back user restore. The user restore
+/// claim reads it through its marked-row refusal, which leaves the row to
+/// the evacuation.
 pub async fn evacuation_marker_on_a_rolled_back_user_restore(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,

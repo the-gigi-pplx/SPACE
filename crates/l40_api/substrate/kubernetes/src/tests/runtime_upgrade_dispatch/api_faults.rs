@@ -849,8 +849,8 @@ async fn a_kept_restore_pod_settles_on_the_upgrade_it_carries() -> Result<(), Bo
     // Its leases have ended, the node has refused the upgrade for that pod,
     // and the decision no longer renders an upgrade.
     sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
+        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -929,8 +929,8 @@ async fn a_kept_restore_pod_settles_even_once_the_sandbox_is_stranded(
     );
     assert!(cluster.pods.exists());
     sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
+        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1140,8 +1140,8 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
     );
     assert_eq!(cluster.pods.creates.load(Ordering::SeqCst), 1);
     sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
+        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1723,8 +1723,8 @@ async fn a_resume_hydrates_the_successor_not_a_cached_predecessor() -> Result<()
     }
     assert_ne!(predecessor_uid, successor_uid);
     sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
+        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1805,8 +1805,8 @@ async fn a_stranded_resume_never_settles_on_a_pod_its_execution_doesnt_own(
         "{earlier:?}"
     );
     sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
+        "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND op_kind IS NOT NULL"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1995,13 +1995,12 @@ async fn an_uncached_unpersisted_plain_pod_is_replaced_for_an_upgrade() -> Resul
     Ok(())
 }
 
-/// A resume with the restore dispatch fence on that takes over an unpersisted
-/// `creating` execution left by a plain restore replaces the uncached plain pod
-/// in-request and boots the upgrade on a successor generation, rather than
-/// falling through to a 409 conflict on the old generation's pod name.
+/// A resume that takes over an unpersisted `creating` execution left by a
+/// plain restore replaces the uncached plain pod in-request and boots the
+/// upgrade on a successor generation, rather than falling through to a 409
+/// conflict on the old generation's pod name.
 #[tokio::test(flavor = "current_thread")]
-async fn a_dispatch_fenced_resume_replaces_an_uncached_unpersisted_plain_pod()
--> Result<(), BoxError> {
+async fn a_resume_replaces_an_uncached_unpersisted_plain_pod() -> Result<(), BoxError> {
     if !pplx_space_node_api_sim::enter_sim_worker_process() {
         return Ok(());
     }
@@ -2009,11 +2008,6 @@ async fn a_dispatch_fenced_resume_replaces_an_uncached_unpersisted_plain_pod()
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
     let (mut substrate, cluster) = user_restore_subject(&pool, sandbox_id).await?;
-    substrate.k8s.restore_dispatch_fence = RestoreDispatchFence::Enabled;
-    substrate.store = substrate
-        .store
-        .clone()
-        .with_restore_dispatch_fence(RestoreDispatchFence::Enabled);
     cluster
         .pods
         .creates_hang_after_commit
@@ -2024,6 +2018,17 @@ async fn a_dispatch_fenced_resume_replaces_an_uncached_unpersisted_plain_pod()
     )
     .await
     .expect_err("the plain restore returned past its hung pod POST");
+    // The abandoned restore's execution and its activation attempt fence the
+    // row until their windows pass; only then can a resume take it over.
+    sqlx::query(sql!(
+        "UPDATE sandbox_k8s_executions
+            SET updated_at = NOW() - INTERVAL '10 minutes',
+                activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE sandbox_id = $1 AND active"
+    ))
+    .bind(sandbox_id)
+    .execute(&pool)
+    .await?;
     cluster
         .pods
         .creates_hang_after_commit
@@ -2031,21 +2036,6 @@ async fn a_dispatch_fenced_resume_replaces_an_uncached_unpersisted_plain_pod()
     let plain_uid = cluster.pods.current_uid().expect("the plain restore pod");
     block_e0_for_e1(&pool, &[E1]).await?;
     substrate.k8s.runtime_upgrade_at_activation = RuntimeUpgradeAtActivation::Enabled;
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
-    ))
-    .bind(sandbox_id)
-    .execute(&pool)
-    .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET restore_dispatch_fence_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
-    ))
-    .bind(sandbox_id)
-    .execute(&pool)
-    .await?;
     cluster.pods.run_containers();
     cluster.node.report(Report::Upgraded { publish: true });
 

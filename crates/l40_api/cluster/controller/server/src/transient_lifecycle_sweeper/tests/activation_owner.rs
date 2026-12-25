@@ -28,7 +28,6 @@ use pplx_space_sandbox_test_fixtures::aged;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::{PgConnection, PgPool};
-use uuid::Uuid;
 
 use super::super::lifecycle_writer_tests::{age, direct_sink};
 use super::super::store::candidate_pod_fence_with_observation;
@@ -409,7 +408,7 @@ pub(super) async fn recorded_fence(
 async fn expire_restore_lease(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     // An ownership window of 0 s: the attempt the row's execution holds was
     // written by an earlier statement, so no execution counts as working.
-    claim_markerless_restoring_lease(pool, sandbox_id, 300, Uuid::now_v7(), 0)
+    claim_markerless_restoring_lease(pool, sandbox_id, 0)
         .await?
         .ok_or("the restore lease claim matched no row")?;
     aged::restore_lease_lapsed_an_hour_ago(pool, sandbox_id).await?;

@@ -9,13 +9,13 @@ use pplx_space_postgres_pool::DbErrorKind;
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::k8s_executions::{self, activation_fence};
 use pplx_space_sandbox_store::{
-    SandboxRecord, debug_reads, get, restore_dispatch_fence, restore_lease,
+    SandboxRecord, debug_reads, get, restore_lease, test_support::lifecycle_operation,
 };
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{CLOCK_SLACK, assert_not_found};
+use super::{CLOCK_SLACK, assert_not_found, lease};
 use crate::{DbTime, ExecutionSeed, SandboxSeed, aged, seed_execution, seed_sandbox};
 
 async fn executions(
@@ -166,7 +166,7 @@ async fn active_execution_claimed_ten_minutes_ago_backdates_only_the_active_clai
 }
 
 /// A `suspended` row a user restore claimed for a minute.
-async fn claimed_restore(pool: &PgPool) -> TestResult<(SandboxId, Uuid)> {
+async fn claimed_restore(pool: &PgPool) -> TestResult<(SandboxId, i64)> {
     let sandbox_id = seed_sandbox(
         pool,
         SandboxSeed {
@@ -176,11 +176,18 @@ async fn claimed_restore(pool: &PgPool) -> TestResult<(SandboxId, Uuid)> {
         },
     )
     .await?;
-    let token = Uuid::now_v7();
-    restore_lease::claim_user_restore(pool, sandbox_id, 60, token, 0, None)
+    let epoch = lifecycle_operation::claim_user_restore(pool, sandbox_id, 60)
         .await?
         .ok_or("the restore claim lost")?;
-    Ok((sandbox_id, token))
+    Ok((sandbox_id, epoch))
+}
+
+/// The open operation's deadline, failing when nothing is open.
+async fn deadline(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<time::OffsetDateTime> {
+    Ok(lease(pool, sandbox_id)
+        .await?
+        .2
+        .ok_or("no open operation")?)
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -199,23 +206,24 @@ async fn restore_lease_nearly_lapsed_moves_only_the_expiry() -> TestResult {
 
     let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
     assert_eq!(row.lifecycle, "restoring");
-    assert_eq!(row.restore_lease_token, Some(token));
-    // The `updated_at` trigger stamps the statement's `NOW()`.
-    assert_eq!(
-        row.restore_lease_expires_at,
-        Some(row.updated_at + time::Duration::milliseconds(300))
+    let (epoch, _, expires, now) = lease(&db.pool, sandbox_id).await?;
+    assert_eq!(epoch, token);
+    assert_about(
+        expires.ok_or("no open operation")?,
+        now + time::Duration::milliseconds(300),
     );
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn restore_lease_taken_over_replaces_only_the_token() -> TestResult {
+async fn restore_lease_taken_over_moves_only_the_epoch_and_owner() -> TestResult {
     let db = pg_test_db().await?;
     let (sandbox_id, token) = claimed_restore(&db.pool).await?;
     let before = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
+    let before_lease = lease(&db.pool, sandbox_id).await?;
     let takeover = Uuid::now_v7();
 
-    aged::restore_lease_taken_over(&db.pool, sandbox_id, takeover).await?;
+    let epoch = aged::restore_lease_taken_over(&db.pool, sandbox_id, takeover).await?;
     assert_eq!(
         aged::restore_lease_taken_over(&db.pool, SandboxId::new(), takeover)
             .await
@@ -225,12 +233,10 @@ async fn restore_lease_taken_over_replaces_only_the_token() -> TestResult {
     );
 
     let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
-    assert_ne!(takeover, token);
-    assert_eq!(row.restore_lease_token, Some(takeover));
-    assert_eq!(
-        row.restore_lease_expires_at,
-        before.restore_lease_expires_at
-    );
+    let after_lease = lease(&db.pool, sandbox_id).await?;
+    assert_eq!((epoch, after_lease.0), (token + 1, token + 1));
+    assert_eq!(after_lease.1, Some(format!("takeover:{takeover}")));
+    assert_eq!(after_lease.2, before_lease.2);
     assert_eq!(
         (row.lifecycle, row.lifecycle_changed_at),
         (before.lifecycle, before.lifecycle_changed_at)
@@ -271,10 +277,11 @@ async fn restore_lease_lapsed_moves_only_the_expiry_into_the_past() -> TestResul
     );
 
     let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
-    assert_eq!(row.restore_lease_token, Some(token));
-    assert_eq!(
-        row.restore_lease_expires_at,
-        Some(row.updated_at - time::Duration::seconds(1))
+    let (epoch, _, expires, now) = lease(&db.pool, sandbox_id).await?;
+    assert_eq!(epoch, token);
+    assert_about(
+        expires.ok_or("no open operation")?,
+        now - time::Duration::seconds(1),
     );
     assert_eq!(
         (row.lifecycle, row.lifecycle_changed_at),
@@ -518,7 +525,7 @@ async fn lifecycle_changed_ago_moves_only_the_lifecycle_clock() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn lifecycle_changed_ago_with_lease_lapsed_an_hour_ago_keeps_the_token() -> TestResult {
+async fn lifecycle_changed_ago_with_lease_lapsed_an_hour_ago_keeps_the_epoch() -> TestResult {
     let db = pg_test_db().await?;
     let (id, token) = claimed_restore(&db.pool).await?;
     let before = record(&db.pool, id).await?;
@@ -539,8 +546,8 @@ async fn lifecycle_changed_ago_with_lease_lapsed_an_hour_ago_keeps_the_token() -
     );
 
     let after = record(&db.pool, id).await?;
-    assert_eq!(after.restore_lease_token, Some(token));
-    let expires = after.restore_lease_expires_at.ok_or("no lease")?;
+    assert_eq!(lease(&db.pool, id).await?.0, token);
+    let expires = deadline(&db.pool, id).await?;
     // One statement's `NOW()`: the expiry is 50 minutes before the change.
     assert_eq!(
         after.lifecycle_changed_at - expires,
@@ -573,22 +580,23 @@ async fn settled_with_lease_lapsed_an_hour_ago_ages_the_clocks_and_only_a_held_l
         .await,
     );
 
+    let leased_deadline = deadline(&db.pool, leased).await?;
+    assert_eq!(lease(&db.pool, leased).await?.0, token);
     let leased = record(&db.pool, leased).await?;
-    assert_eq!(leased.restore_lease_token, Some(token));
     assert_eq!(
         leased.lifecycle_changed_at - placement_changed_at(&leased)?,
         time::Duration::hours(1)
     );
     assert_eq!(
-        leased.lifecycle_changed_at - leased.restore_lease_expires_at.ok_or("no lease")?,
+        leased.lifecycle_changed_at - leased_deadline,
         time::Duration::minutes(30)
     );
+    assert_eq!(lease(&db.pool, unleased).await?.2, None);
     let unleased = record(&db.pool, unleased).await?;
     assert_about(
         unleased.lifecycle_changed_at,
         unleased.created_at - time::Duration::minutes(30),
     );
-    assert_eq!(unleased.restore_lease_expires_at, None);
     Ok(())
 }
 
@@ -726,26 +734,28 @@ async fn restore_lease_ages_move_only_the_expiry() -> TestResult {
     );
     assert_not_found(aged::restore_lease_lapsed_an_hour_ago(&db.pool, SandboxId::new()).await);
 
+    let (ended_epoch, _, ended_deadline, now) = lease(&db.pool, ended).await?;
+    let (lapsed_epoch, _, lapsed_deadline, _) = lease(&db.pool, lapsed).await?;
     let ended = record(&db.pool, ended).await?;
-    assert_eq!(ended.restore_lease_token, Some(token));
+    assert_eq!(ended_epoch, token);
     assert_eq!(ended.lifecycle_changed_at, before.lifecycle_changed_at);
     assert_about(
-        ended.restore_lease_expires_at.ok_or("no lease")?,
+        ended_deadline.ok_or("no lease")?,
         before.lifecycle_changed_at - time::Duration::seconds(90),
     );
     let lapsed = record(&db.pool, lapsed).await?;
-    assert_eq!(lapsed.restore_lease_token, Some(lapsed_token));
+    assert_eq!(lapsed_epoch, lapsed_token);
     assert_about(
-        lapsed.restore_lease_expires_at.ok_or("no lease")?,
+        lapsed_deadline.ok_or("no lease")?,
         lapsed.lifecycle_changed_at - time::Duration::hours(1),
     );
-    assert_eq!(
-        ended.restore_lease_expires_at,
-        Some(ended.updated_at - time::Duration::seconds(90))
+    assert_about(
+        ended_deadline.ok_or("no lease")?,
+        now - time::Duration::seconds(90),
     );
-    assert_eq!(
-        lapsed.restore_lease_expires_at,
-        Some(lapsed.updated_at - time::Duration::hours(1))
+    assert_about(
+        lapsed_deadline.ok_or("no lease")?,
+        now - time::Duration::hours(1),
     );
     Ok(())
 }
@@ -1088,61 +1098,6 @@ async fn activation_attempt_ages_run_out_the_active_lease() -> TestResult {
     Ok(())
 }
 
-/// A user restore of a Kubernetes `restoring` row whose active execution at
-/// generation 1 carries its owner's dispatch fence for a minute.
-async fn fenced_restore(pool: &PgPool) -> TestResult<SandboxId> {
-    let (sandbox_id, token) = claimed_restore(pool).await?;
-    let pod_name = format!("fenced-{sandbox_id}-g1");
-    k8s_executions::claim::insert_creating_claim(pool, sandbox_id, 1, &pod_name, "space")
-        .await?
-        .ok_or("the claim lost")?;
-    let mut tx = pool.begin().await?;
-    if !restore_dispatch_fence::fence_unsent_user_restore(&mut *tx, sandbox_id, token, 60).await? {
-        return Err("the fence found no active execution".into());
-    }
-    tx.commit().await?;
-    Ok(sandbox_id)
-}
-
-/// Whether a re-drive may take the owner's restore over, which it may only
-/// once the fence has run out; the takeover is rolled back.
-async fn fence_taken_over(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<bool> {
-    let mut tx = pool.begin().await?;
-    let taken = restore_dispatch_fence::take_over_unsent_user_restore(
-        &mut *tx,
-        sandbox_id,
-        60,
-        Uuid::now_v7(),
-    )
-    .await?
-    .is_some();
-    tx.rollback().await?;
-    Ok(taken)
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn restore_dispatch_fence_lapses_run_out_a_live_fence() -> TestResult {
-    let db = pg_test_db().await?;
-    let fenced = fenced_restore(&db.pool).await?;
-    let any = fenced_restore(&db.pool).await?;
-    assert!(
-        !fence_taken_over(&db.pool, fenced).await?,
-        "the fence is live"
-    );
-    let unfenced = with_two_executions(&db.pool).await?;
-
-    aged::restore_dispatch_fence_lapsed(&db.pool, fenced).await?;
-    aged::active_execution_fence_expiry_lapsed(&db.pool, any).await?;
-    // Only a fenced active execution counts.
-    assert_not_found(aged::restore_dispatch_fence_lapsed(&db.pool, unfenced).await);
-    assert_not_found(aged::active_execution_fence_expiry_lapsed(&db.pool, SandboxId::new()).await);
-
-    for id in [fenced, any] {
-        assert!(fence_taken_over(&db.pool, id).await?, "{id}");
-    }
-    Ok(())
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn active_execution_ages_move_only_the_active_execution() -> TestResult {
     let db = pg_test_db().await?;
@@ -1400,40 +1355,43 @@ async fn last_command_scenarios_move_only_the_command_clock() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn restore_lease_takeovers_write_the_new_token_and_expiry() -> TestResult {
+async fn restore_lease_takeovers_write_the_new_epoch_and_expiry() -> TestResult {
     let db = pg_test_db().await?;
     let (two_minutes, first) = claimed_restore(&db.pool).await?;
-    let (running_out, _) = claimed_restore(&db.pool).await?;
-    let (lapsed, _) = claimed_restore(&db.pool).await?;
+    let (running_out, running_out_epoch) = claimed_restore(&db.pool).await?;
+    let (lapsed, lapsed_epoch) = claimed_restore(&db.pool).await?;
     let before = record(&db.pool, running_out).await?;
-    let (token, node) = (Uuid::now_v7(), pplx_space_accounts::NodeId::new());
+    let node = pplx_space_accounts::NodeId::new();
 
-    aged::restore_lease_taken_over_for_two_minutes(&db.pool, two_minutes, token).await?;
-    aged::restore_lease_running_out_on_node(
-        &db.pool,
-        running_out,
-        Duration::from_millis(250),
-        token,
-        node,
-    )
-    .await?;
-    aged::restore_lease_lapsed_on_node(&db.pool, lapsed, node, token).await?;
+    let taken = aged::restore_lease_taken_over_for_two_minutes(&db.pool, two_minutes).await?;
+    // The open restore keeps its epoch: only the deadline and node move.
+    assert_eq!(
+        aged::restore_lease_running_out_on_node(
+            &db.pool,
+            running_out,
+            Duration::from_millis(250),
+            node,
+        )
+        .await?,
+        running_out_epoch
+    );
+    assert_eq!(
+        aged::restore_lease_lapsed_on_node(&db.pool, lapsed, node).await?,
+        lapsed_epoch
+    );
     let missing = SandboxId::new();
+    assert_not_found(aged::restore_lease_taken_over_for_two_minutes(&db.pool, missing).await);
     assert_not_found(
-        aged::restore_lease_taken_over_for_two_minutes(&db.pool, missing, token).await,
+        aged::restore_lease_running_out_on_node(&db.pool, missing, Duration::ZERO, node).await,
     );
-    assert_not_found(
-        aged::restore_lease_running_out_on_node(&db.pool, missing, Duration::ZERO, token, node)
-            .await,
-    );
-    assert_not_found(aged::restore_lease_lapsed_on_node(&db.pool, missing, node, token).await);
+    assert_not_found(aged::restore_lease_lapsed_on_node(&db.pool, missing, node).await);
 
     let row = record(&db.pool, two_minutes).await?;
-    assert_ne!(first, token);
-    assert_eq!(row.restore_lease_token, Some(token));
-    assert_eq!(
-        row.restore_lease_expires_at,
-        Some(row.updated_at + time::Duration::seconds(120))
+    let (epoch, _, expires, now) = lease(&db.pool, two_minutes).await?;
+    assert_eq!((taken, epoch), (first + 1, first + 1));
+    assert_about(
+        expires.ok_or("no open operation")?,
+        now + time::Duration::seconds(120),
     );
     assert_eq!(row.active_node_id, None);
     for (id, expiry) in [
@@ -1441,9 +1399,9 @@ async fn restore_lease_takeovers_write_the_new_token_and_expiry() -> TestResult 
         (lapsed, time::Duration::seconds(-1)),
     ] {
         let row = record(&db.pool, id).await?;
+        let (_, _, expires, now) = lease(&db.pool, id).await?;
         assert_eq!(row.lifecycle, "restoring");
-        assert_eq!(row.restore_lease_token, Some(token));
-        assert_eq!(row.restore_lease_expires_at, Some(row.updated_at + expiry));
+        assert_about(expires.ok_or("no open operation")?, now + expiry);
         assert_eq!(row.active_node_id, Some(node));
         assert_eq!(
             (row.placement.as_str(), row.placement_changed_at),

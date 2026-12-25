@@ -1382,7 +1382,7 @@ impl Drop for RevokedCleanupGuard {
 }
 type SubRes<T> = Result<T, SubstrateError>;
 type Ts = time::OffsetDateTime;
-pub(super) type RevOwn = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+pub(super) type RevOwn = (Option<i64>, Option<SandboxActivationAttemptId>);
 type CreatedDelOp<'a> = ((&'a str, &'static str, &'a str), &'a SandboxPodView);
 type FenceDelArg<'a> = (((SandboxId, i64, Ts), RevOwn), CreatedDelOp<'a>);
 type FenceDel = (

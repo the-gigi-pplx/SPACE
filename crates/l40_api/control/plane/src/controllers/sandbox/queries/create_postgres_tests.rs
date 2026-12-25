@@ -113,24 +113,24 @@ async fn insert_actor(pool: &PgPool) -> TestResult<User> {
 }
 
 /// Insert a Kubernetes-managed restore-shaped create, still `restoring` and
-/// unplaced under `restore_lease_token`, as a create that restores from a
+/// unplaced under `restore_owner`, as a create that restores from a
 /// snapshot inserts it.
 async fn insert_restoring_create(
     pool: &PgPool,
     actor: &User,
     sandbox_id: SandboxId,
-    restore_lease_token: Uuid,
+    restore_owner: Uuid,
 ) -> TestResult {
-    insert_unplaced_create(pool, actor, sandbox_id, Some(restore_lease_token)).await
+    insert_unplaced_create(pool, actor, sandbox_id, Some(restore_owner)).await
 }
 
 /// Insert a Kubernetes-managed create as `insert_unplaced` does: `creating`
-/// and unplaced, or, under `restore_lease_token`, `restoring`.
+/// and unplaced, or, under `restore_owner`, `restoring`.
 async fn insert_unplaced_create(
     pool: &PgPool,
     actor: &User,
     sandbox_id: SandboxId,
-    restore_lease_token: Option<Uuid>,
+    restore_owner: Option<Uuid>,
 ) -> TestResult {
     pplx_space_sandbox_store::insert_unplaced(
         pool,
@@ -154,7 +154,7 @@ async fn insert_unplaced_create(
             activating_client_id: None,
         },
         false,
-        restore_lease_token,
+        restore_owner,
         300,
     )
     .await?;
@@ -226,15 +226,23 @@ async fn insert_started_without_placement_clock(
     if !settle(pool, sandbox_id, Settle::Suspended).await? {
         return Err("the paused row takes the suspend stamp".into());
     }
-    claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 30, None)
+    claim_user_restore(pool, sandbox_id, 30)
         .await?
         .ok_or("the suspended row takes a restore claim")?;
     revert_restore_claim_clearing_placement_clock(&mut *pool.acquire().await?, sandbox_id).await?;
-    claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 30, None)
+    claim_user_restore(pool, sandbox_id, 30)
         .await?
         .ok_or("the reverted row takes a second restore claim")?;
     if !settle(pool, sandbox_id, Settle::StartedOnNode).await? {
-        return Err("the restoring row takes the start stamp".into());
+        let lease =
+            pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(pool, sandbox_id)
+                .await?;
+        let row = sandbox_row(pool, sandbox_id).await?;
+        return Err(format!(
+            "the restoring row takes the start stamp: lease {lease:?}, lifecycle {}",
+            row.lifecycle
+        )
+        .into());
     }
     Ok(())
 }
@@ -265,6 +273,16 @@ async fn sandbox_row(
     Ok(pplx_space_sandbox_store::get(pool, sandbox_id)
         .await?
         .ok_or("sandbox row is missing")?)
+}
+
+/// The kind of the lifecycle operation open on `sandbox_id`, if any.
+async fn open_operation(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Option<String>> {
+    Ok(
+        pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(pool, sandbox_id)
+            .await?
+            .ok_or("lifecycle lease row is missing")?
+            .1,
+    )
 }
 
 /// How many sandbox rows, in any lifecycle, the admin list finds for
@@ -318,14 +336,14 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
         for (shape, finalizes) in cells {
             let finalizes = finalizes.applies();
             let sandbox_id = SandboxId::new();
-            let restore_lease_token = (shape == "leased").then(OperationId::new);
+            let restore_owner = (shape == "leased").then(OperationId::new);
             let placed_on = (shape == "on_node").then_some(node_id);
             pplx_space_sandbox_test_fixtures::matrix::kubernetes_row_for_finalize(
                 &db.pool,
                 sandbox_id,
                 stored,
                 placed_on,
-                restore_lease_token.map(|token| token.as_uuid()),
+                restore_owner.map(|_| pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH),
             )
             .await?;
 
@@ -336,7 +354,7 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
                 "on_node",
                 Some(node_id),
                 false,
-                restore_lease_token,
+                restore_owner,
             )
             .await?;
 
@@ -393,23 +411,25 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
     let node_id = NodeId::new();
-    let restore_lease_token = OperationId::new();
+    let restore_owner = OperationId::new();
     insert_ready_worker_node(&db.pool, node_id).await?;
-    insert_restoring_create(&db.pool, &actor, sandbox_id, restore_lease_token.as_uuid()).await?;
+    insert_restoring_create(&db.pool, &actor, sandbox_id, restore_owner.as_uuid()).await?;
 
-    let wrong_owner_finalized = finalize_created_sandbox(
+    // The restore's owner is the lease epoch the create opened; a write
+    // under any other epoch must not finalize the row.
+    let wrong_owner_finalized = pplx_space_sandbox_store::create::finalize_created(
         &Db::from(db.pool.clone()),
         sandbox_id,
         "started",
         "on_node",
         Some(node_id),
         true,
-        Some(OperationId::new()),
+        Some(pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH + 1),
     )
     .await?;
     assert!(
         !wrong_owner_finalized,
-        "a different operation lease must not finalize the restoring row"
+        "a different operation epoch must not finalize the restoring row"
     );
 
     let finalized = finalize_created_sandbox(
@@ -419,7 +439,7 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
         "on_node",
         Some(node_id),
         false,
-        Some(restore_lease_token),
+        Some(restore_owner),
     )
     .await?;
 
@@ -429,14 +449,14 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     );
     let row = sandbox_row(&db.pool, sandbox_id).await?;
     let (remaining_restore_lease, preserve_local_artifact, command_ready_pending) = (
-        row.restore_lease_token,
+        open_operation(&db.pool, sandbox_id).await?,
         row.preserve_local_artifact_on_restore_failure,
         row.command_ready_pending,
     );
     let placement_changed_at = row.placement_changed_at;
     assert!(
-        remaining_restore_lease.is_none(),
-        "successful finalization must release the restore ownership lease"
+        remaining_restore_lease.is_some(),
+        "the create's gate, not its finalization, closes the restore operation"
     );
     assert!(
         !preserve_local_artifact,
@@ -458,13 +478,17 @@ async fn restoring_convergence_clears_fork_only_artifact_retention() -> TestResu
     let db = pg_test_db().await?;
     let actor = insert_actor(&db.pool).await?;
     let sandbox_id = SandboxId::new();
-    let restore_lease_token = Uuid::now_v7();
-    insert_restoring_create(&db.pool, &actor, sandbox_id, restore_lease_token).await?;
+    let restore_owner = Uuid::now_v7();
+    insert_restoring_create(&db.pool, &actor, sandbox_id, restore_owner).await?;
 
-    if !pplx_space_sandbox_store::lifecycle_lease::settle(
-        &db.pool,
+    // The create's own restore settles the row, closing its operation.
+    if !pplx_space_sandbox_store::test_support::lifecycle_operation::as_create_restore(
         sandbox_id,
-        pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
+        pplx_space_sandbox_store::lifecycle_lease::settle(
+            &db.pool,
+            sandbox_id,
+            pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
+        ),
     )
     .await?
     {
@@ -472,16 +496,8 @@ async fn restoring_convergence_clears_fork_only_artifact_retention() -> TestResu
     }
 
     let row = sandbox_row(&db.pool, sandbox_id).await?;
-    let (remaining_restore_lease, preserve_local_artifact) = (
-        row.restore_lease_token,
-        row.preserve_local_artifact_on_restore_failure,
-    );
     assert!(
-        remaining_restore_lease.is_none(),
-        "leaving restoring must clear the restore lease"
-    );
-    assert!(
-        !preserve_local_artifact,
+        !row.preserve_local_artifact_on_restore_failure,
         "leaving restoring must clear fork-only artifact retention"
     );
     Ok(())
@@ -3657,8 +3673,6 @@ async fn postgres_federated_restore_inserts_restore_ownership() -> TestResult {
              AS $$
              BEGIN
                  IF NEW.lifecycle = 'restoring'
-                    AND NEW.restore_lease_token IS NOT NULL
-                    AND NEW.restore_lease_expires_at IS NOT NULL
                     AND NEW.preserve_local_artifact_on_restore_failure
                     AND NEW.egress_profiles = ARRAY['sensor']::text[]
                     AND NEW.network_policy_override_json->'egress'->'allow' @> '[{\"domain\":\"sensor.example.test\"}]'::jsonb THEN

@@ -24,7 +24,6 @@ use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_sandbox_routability::routable_execution_or_non_k8s;
 use pplx_space_sql_locator::sql;
-use uuid::Uuid;
 
 use crate::lifecycle_lease;
 
@@ -115,7 +114,6 @@ fn fenced_completion_cas() -> String {
                SET lifecycle = 'started', placement = 'on_node'
              WHERE id = $1
                AND lifecycle = 'restoring'
-               AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
                AND {routable}
                AND (
                    SELECT 1
@@ -196,41 +194,26 @@ pub async fn clear_command_ready_pending(
     Ok(result.rows_affected() > 0)
 }
 
-/// Extend a restore's lease to `ttl_secs` from now while it claims the
-/// sandbox's active Kubernetes execution. Returns whether the lease was
-/// renewed; `false` means this token no longer holds an unexpired lease on
-/// the row: another restore took the row over, the lease expired, or the row
-/// left `restoring` and the `sandboxes_clear_restore_lease` trigger cleared
-/// the token.
+/// Renew the restore's lifecycle operation before it claims the sandbox's
+/// active Kubernetes execution. Returns whether it was renewed; `false`
+/// means `restore_epoch` no longer owns the row: another operation took it
+/// over or opened since, or its deadline passed. A claim made outside any
+/// operation holds while its epoch hasn't moved
+/// ([`renew_live`](crate::lifecycle_lease::renew_live)).
 ///
-/// Writes an **operation step**: the restore's ownership lease. Guarded by
-/// the lease token and its expiry only; the caller holds the sandbox row lock
+/// Writes the restore's lease only; the caller holds the sandbox row lock
 /// and has re-checked the lifecycle in the same transaction. The caller must
 /// pass its open transaction.
 pub async fn renew_restore_lease_for_execution_claim<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
-    restore_lease_token: Uuid,
+    restore_epoch: i64,
     ttl_secs: i64,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let renewed = sqlx::query_scalar::<_, bool>(sql!(
-        "UPDATE sandboxes
-                    SET restore_lease_expires_at =
-                        NOW() + make_interval(secs => $3)
-                  WHERE id = $1
-                    AND restore_lease_token = $2
-                    AND restore_lease_expires_at > NOW()
-                RETURNING TRUE"
-    ))
-    .bind(sandbox_id)
-    .bind(restore_lease_token)
-    .bind(ttl_secs)
-    .fetch_optional(tx.into_sqlx())
-    .await?;
-    Ok(renewed.is_some())
+    crate::lifecycle_lease::renew_live(&mut *tx, sandbox_id, restore_epoch, ttl_secs).await
 }
 
 /// Record the node a sandbox's Kubernetes pod was scheduled on as its active

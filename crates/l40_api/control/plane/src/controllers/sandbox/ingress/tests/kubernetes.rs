@@ -151,26 +151,14 @@ async fn stored_ingress_access_joins_a_restore_whose_lease_lapsed()
     if !settle(&db.pool, id, Settle::Suspended).await? {
         return Err("the paused row takes the suspend stamp".into());
     }
-    let restore_lease_token = uuid::Uuid::now_v7();
-    if pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        &db.pool,
-        id,
-        60,
-        restore_lease_token,
-        60,
-        None,
-    )
-    .await?
-    .is_none()
+    // A claim outside a lifecycle operation leaves no operation open: the
+    // row is `restoring` with no owner to observe.
+    if pplx_space_sandbox_store::restore_lease::claim_user_restore(&db.pool, id, 60)
+        .await?
+        .is_none()
     {
         return Err("the suspended row takes a user restore claim".into());
     }
-    pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
-        &db.pool,
-        id,
-        restore_lease_token,
-    )
-    .await?;
     let LiveExecution { pod, .. } =
         insert_live_execution(&db.pool, id, RouteIdentity::Published).await?;
     let (substrate, _) = substrate_over_pods(&db.pool, worker.port(), vec![pod])?;

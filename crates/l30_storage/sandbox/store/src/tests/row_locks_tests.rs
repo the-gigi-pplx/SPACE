@@ -3,7 +3,7 @@
 //! verb names, and that a guarded lock takes no lock on a row whose guard
 //! already fails when the statement reads it.
 use super::*;
-use crate::{restore_dispatch_fence, restore_lease, row_locks, suspend};
+use crate::{restore_lease, row_locks, suspend};
 use pplx_space_snapshot_model::ArtifactKind;
 
 /// Whether another transaction finds the row locked: its own
@@ -196,52 +196,35 @@ async fn guarded_row_locks_leave_a_row_that_already_fails_their_guard_unlocked()
         return Ok(());
     };
     let pool = &db.pool;
-    let token = Uuid::now_v7();
-    let other_token = Uuid::now_v7();
 
-    // A `restoring` row under `token`.
+    // A `restoring` row: the claim that put it there owns it at the lease's
+    // epoch.
     let restoring = insert_sandbox(pool, None, "restoring").await?;
     let restoring_id = SandboxId::from_uuid(restoring);
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '1 hour'
-          WHERE id = $1"
+    let epoch: i64 = sqlx::query_scalar(sql!(
+        "SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
     ))
     .bind(restoring)
-    .bind(token)
-    .execute(pool)
+    .fetch_one(pool)
     .await?;
 
+    // Another epoch's claim loses: the lifecycle guard holds, so the lock is
+    // taken before the epoch is compared, and the caller's rollback drops it.
     let mut tx = pool.begin().await?;
-    assert!(!restore_lease::lock_restore_claim(&mut *tx, restoring_id, Some(other_token)).await?);
-    assert!(!row_locked(pool, restoring).await?);
-    assert!(!key_share_blocked(pool, restoring).await?);
+    assert!(!restore_lease::lock_restore_claim(&mut *tx, restoring_id, Some(epoch + 1)).await?);
+    tx.rollback().await?;
+    let mut tx = pool.begin().await?;
     assert_eq!(
-        restore_lease::lock_restore_lease_token(&mut *tx, restoring_id).await?,
-        Some(Some(token))
+        restore_lease::lock_restore_epoch(&mut *tx, restoring_id).await?,
+        Some(epoch)
     );
     assert!(row_locked(pool, restoring).await?);
     assert!(key_share_blocked(pool, restoring).await?);
     tx.rollback().await?;
 
-    for claim_token in [Some(token), None] {
+    for claim_epoch in [Some(epoch), None] {
         let mut tx = pool.begin().await?;
-        assert!(restore_lease::lock_restore_claim(&mut *tx, restoring_id, claim_token).await?);
-        assert!(row_locked(pool, restoring).await?);
-        assert!(key_share_blocked(pool, restoring).await?);
-        tx.rollback().await?;
-    }
-
-    // The dispatch lock answers whether the row is still the owner's, and
-    // locks it whatever the answer.
-    for (owner_token, owned) in [(token, true), (other_token, false)] {
-        let mut tx = pool.begin().await?;
-        assert_eq!(
-            restore_dispatch_fence::lock_dispatch_ownership(&mut *tx, restoring_id, owner_token)
-                .await?,
-            Some(owned)
-        );
+        assert!(restore_lease::lock_restore_claim(&mut *tx, restoring_id, claim_epoch).await?);
         assert!(row_locked(pool, restoring).await?);
         assert!(key_share_blocked(pool, restoring).await?);
         tx.rollback().await?;
@@ -255,11 +238,7 @@ async fn guarded_row_locks_leave_a_row_that_already_fails_their_guard_unlocked()
     assert!(!row_locked(pool, suspended).await?);
     assert!(!key_share_blocked(pool, suspended).await?);
     assert_eq!(
-        restore_lease::lock_restore_lease_token(&mut *tx, SandboxId::new()).await?,
-        None
-    );
-    assert_eq!(
-        restore_dispatch_fence::lock_dispatch_ownership(&mut *tx, SandboxId::new(), token).await?,
+        restore_lease::lock_restore_epoch(&mut *tx, SandboxId::new()).await?,
         None
     );
     tx.rollback().await?;

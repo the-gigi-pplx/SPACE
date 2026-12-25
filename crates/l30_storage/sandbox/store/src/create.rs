@@ -18,10 +18,12 @@ use crate::{SandboxMetadata, SandboxRecord, SandboxStoreError};
 pub struct CreateRollbackFence {
     pub created_at: time::OffsetDateTime,
     pub active_node_id: Option<NodeId>,
-    pub restore_lease_token: Option<Uuid>,
+    /// The lifecycle-lease epoch a restoring create owns its row at
+    /// ([`CREATE_RESTORE_EPOCH`]); `None` for a plain create.
+    pub restore_epoch: Option<i64>,
     pub execution_generation: Option<i64>,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
-    /// Match only a `failed` row with `restore_lease_token IS NULL` (lost CAS).
+    /// Match only a `failed` row (lost CAS).
     pub only_failed: bool,
 }
 
@@ -254,13 +256,16 @@ impl CreateRollbackClaimSlot {
 }
 
 /// Whether `record` still matches `fence` prior to claiming `deleting`.
+///
+/// A pre-check only: the restoring create's epoch isn't on the record, so
+/// the claim's statement ([`claim_failed_create_for_delete`]) re-checks it.
 pub fn create_rollback_row_matches(r: &SandboxRecord, f: CreateRollbackFence) -> bool {
-    let (tok, ft) = (r.restore_lease_token, f.restore_lease_token);
+    let restoring = f.restore_epoch.is_some();
     let lc_ok = match r.lifecycle.as_str() {
-        "restoring" => !f.only_failed && ft.is_some() && tok == ft,
-        "failed" => tok.is_none(),
-        "started" => !f.only_failed && tok.is_none(),
-        "creating" => !f.only_failed && ft.is_none() && tok.is_none(),
+        "restoring" => !f.only_failed && restoring,
+        "failed" => true,
+        "started" => !f.only_failed,
+        "creating" => !f.only_failed && !restoring,
         _ => false,
     };
     let node_ok = f
@@ -294,13 +299,21 @@ pub struct SandboxCreate<'a> {
     pub activating_client_id: Option<&'a ClientId>,
 }
 
-/// Insert an unplaced sandbox. A restore token starts it in `restoring` and
-/// sets the lease against the database clock; otherwise it starts in `creating`.
+/// The lifecycle-lease epoch a restoring create opens its `restore`
+/// operation at, in the insert itself: a new row's first epoch, past the
+/// generation floor of a sandbox with no executions yet.
+pub const CREATE_RESTORE_EPOCH: i64 = 1;
+
+/// Insert an unplaced sandbox. A restore owner (the public operation that
+/// restores it) starts it in `restoring` with a `restore` lifecycle operation
+/// open at [`CREATE_RESTORE_EPOCH`] for `restore_lease_seconds` by the
+/// database clock, in the same statement; otherwise it starts in `creating`
+/// with nothing open.
 pub async fn insert_unplaced(
     executor: impl Executor<'_>,
     input: &SandboxCreate<'_>,
     volume_encryption: bool,
-    restore_lease_token: Option<Uuid>,
+    restore_owner: Option<Uuid>,
     restore_lease_seconds: i64,
 ) -> Result<(), SandboxStoreError> {
     insert_unplaced_at(
@@ -308,7 +321,7 @@ pub async fn insert_unplaced(
         input,
         Tenant::Unset,
         volume_encryption,
-        restore_lease_token,
+        restore_owner,
         restore_lease_seconds,
     )
     .await
@@ -321,32 +334,33 @@ pub async fn insert_unplaced_at(
     input: &SandboxCreate<'_>,
     tenant: Tenant,
     volume_encryption: bool,
-    restore_lease_token: Option<Uuid>,
+    restore_owner: Option<Uuid>,
     restore_lease_seconds: i64,
 ) -> Result<time::OffsetDateTime, SandboxStoreError> {
     Ok(sqlx::query_scalar(sql!(
-        "INSERT INTO sandboxes (
+        "WITH inserted AS (INSERT INTO sandboxes (
             id, name, user_id, org_id, managed_by, lifecycle, placement,
             template_id, content_hash, vcpu, memory_mib, disk_mib,
             disk_io_max_operations_per_sec,
             disk_io_max_bandwidth_mib_per_sec, env,
             metadata, auto_lifecycle_json, network_policy_override_json,
             network_policy_generation, volume_encryption,
-            restore_lease_token, restore_lease_expires_at,
             preserve_local_artifact_on_restore_failure, egress_profiles,
             activating_client_id, tenant_id
         ) VALUES (
             $1, $2, $3, $4, $5,
             CASE WHEN $18::uuid IS NULL THEN 'creating' ELSE 'restoring' END,
             'unplaced', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17,
-            $18,
-            CASE WHEN $18::uuid IS NULL
-                 THEN NULL
-                 ELSE NOW() + make_interval(secs => $19::double precision)
-            END,
             $18::uuid IS NOT NULL, $20, $21, $22
         )
-        RETURNING created_at"
+        RETURNING id, created_at),
+        opened AS (INSERT INTO sandbox_lifecycle_leases
+                       (sandbox_id, epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline)
+                   SELECT id, $23, 'restore', 'create:' || $18::uuid::text, 'restoring', now(),
+                          now() + make_interval(secs => $19::double precision)
+                     FROM inserted
+                    WHERE $18::uuid IS NOT NULL)
+        SELECT created_at FROM inserted"
     ))
     .bind(input.id)
     .bind(input.name)
@@ -365,11 +379,12 @@ pub async fn insert_unplaced_at(
     .bind(sqlx::types::Json(input.auto_lifecycle))
     .bind(input.network_policy_override_json)
     .bind(volume_encryption)
-    .bind(restore_lease_token)
+    .bind(restore_owner)
     .bind(restore_lease_seconds)
     .bind(input.egress_profiles)
     .bind(input.activating_client_id)
     .bind(tenant.stored())
+    .bind(CREATE_RESTORE_EPOCH)
     .fetch_one(executor.into_sqlx())
     .await?)
 }
@@ -449,10 +464,10 @@ where
 ///
 /// The `WHERE` is the guard, and it accepts three rows:
 ///
-/// * a plain create (`restore_operation_id` is `None`) still `creating` with
+/// * a plain create (`restore_epoch` is `None`) still `creating` with
 ///   no conflicting `active_node_id`;
-/// * a restoring create still `restoring` under that operation's
-///   `restore_lease_token`, finishing as `started` or `failed`;
+/// * a restoring create still `restoring` while its lifecycle lease is at
+///   `restore_epoch`, finishing as `started` or `failed`;
 /// * a row already `started` at this placement and node, which a matching
 ///   activation-completion receipt may have converged while the create waited
 ///   for command readiness. The write is then idempotent.
@@ -473,12 +488,12 @@ pub async fn finalize_created(
     placement: &str,
     active_node_id: Option<NodeId>,
     command_ready: bool,
-    restore_operation_id: Option<Uuid>,
+    restore_epoch: Option<i64>,
 ) -> Result<bool, DbError> {
-    let result = sqlx::query(sql!(
+    let result = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
          SET lifecycle = CASE
-                 WHEN $6::uuid IS NOT NULL
+                 WHEN $6::bigint IS NOT NULL
                       AND lifecycle = 'started'
                       AND placement = 'on_node'
                       AND active_node_id IS NOT NULL
@@ -486,7 +501,7 @@ pub async fn finalize_created(
                  ELSE $1
              END,
              placement = CASE
-                 WHEN $6::uuid IS NOT NULL
+                 WHEN $6::bigint IS NOT NULL
                       AND lifecycle = 'started'
                       AND placement = 'on_node'
                       AND active_node_id IS NOT NULL
@@ -494,7 +509,7 @@ pub async fn finalize_created(
                  ELSE $2
              END,
              active_node_id = CASE
-                 WHEN $6::uuid IS NOT NULL
+                 WHEN $6::bigint IS NOT NULL
                       AND lifecycle = 'started'
                       AND placement = 'on_node'
                       AND active_node_id IS NOT NULL
@@ -502,7 +517,7 @@ pub async fn finalize_created(
                  ELSE $3
              END,
              placement_changed_at = CASE
-                 WHEN $6::uuid IS NOT NULL
+                 WHEN $6::bigint IS NOT NULL
                       AND $1 = 'started'
                       AND $2 = 'on_node'
                       AND $3 IS NOT NULL
@@ -522,11 +537,13 @@ pub async fn finalize_created(
              END
          WHERE id = $4
            AND (
-               ($6::uuid IS NULL AND lifecycle = 'creating' AND (active_node_id IS NULL OR active_node_id = $3))
+               ($6::bigint IS NULL AND lifecycle = 'creating' AND (active_node_id IS NULL OR active_node_id = $3))
                OR (
-                   $6::uuid IS NOT NULL
+                   $6::bigint IS NOT NULL
                    AND lifecycle = 'restoring'
-                   AND restore_lease_token = $6
+                   AND ",
+        crate::epoch_owns!("$4", "$6"),
+        "
                    AND $1 IN ('started', 'failed')
                )
                OR (
@@ -542,7 +559,7 @@ pub async fn finalize_created(
     .bind(active_node_id)
     .bind(sandbox_id.as_uuid())
     .bind(!command_ready)
-    .bind(restore_operation_id)
+    .bind(restore_epoch)
     .execute(executor.into_sqlx())
     .await?;
 
@@ -624,7 +641,7 @@ pub async fn delete_failed_create(
 pub async fn delete_failed_create_if_unclaimed<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
@@ -635,14 +652,16 @@ where
     {
         return Ok(true);
     }
-    let deleted = sqlx::query(sql!(
+    let deleted = sqlx::query(crate::lease_sql!(
         "DELETE FROM sandboxes s
          WHERE s.id = $1
            AND s.active_node_id IS NULL
            AND s.placement = 'unplaced'
            AND (
-               ($2::uuid IS NULL AND s.lifecycle = 'creating')
-               OR ($2::uuid IS NOT NULL AND s.lifecycle = 'restoring' AND s.restore_lease_token = $2)
+               ($2::bigint IS NULL AND s.lifecycle = 'creating')
+               OR ($2::bigint IS NOT NULL AND s.lifecycle = 'restoring' AND ",
+        crate::epoch_owns!("s.id", "$2"),
+        ")
            )
            AND NOT EXISTS (
                SELECT 1 FROM sandbox_k8s_executions e
@@ -650,7 +669,7 @@ where
            )"
     ))
     .bind(sandbox_id.as_uuid())
-    .bind(restore_lease_token)
+    .bind(restore_epoch)
     .execute(tx.into_sqlx())
     .await?;
     Ok(deleted.rows_affected() > 0)
@@ -658,10 +677,11 @@ where
 
 macro_rules! rollback_ownership_where {
     () => {
+        concat!(
         "s.id = $1 AND s.created_at = $2
          AND ($3::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $3)
          AND (
-             ($6::text IS NOT NULL AND s.restore_lease_token IS NULL AND s.lifecycle = 'deleting'
+             ($6::text IS NOT NULL AND s.lifecycle = 'deleting'
               AND (COALESCE(pg_xact_status($6::xid8) = 'committed', TRUE)
                    OR $6::xid8 = pg_current_xact_id_if_assigned())
               AND s.lifecycle_changed_at = $7
@@ -671,15 +691,17 @@ macro_rules! rollback_ownership_where {
                      AND op.target_id IN (s.id::text, 'sbx_' || s.id::text)
                      AND op.kind = 'delete_sandbox' AND op.state = 'running')))
              OR ($6::text IS NULL AND (
-                 (s.lifecycle = 'restoring' AND NOT $5::bool AND $4::uuid IS NOT NULL AND s.restore_lease_token = $4)
-                 OR (s.restore_lease_token IS NULL AND (
-                     s.lifecycle = 'failed'
-                     OR (NOT $5::bool AND (s.lifecycle = 'started' OR ($4::uuid IS NULL AND s.lifecycle = 'creating')))))))
+                 (s.lifecycle = 'restoring' AND NOT $5::bool AND $4::bigint IS NOT NULL AND ",
+        crate::epoch_owns!("s.id", "$4"),
+        ")
+                 OR s.lifecycle = 'failed'
+                 OR (NOT $5::bool AND (s.lifecycle = 'started' OR ($4::bigint IS NULL AND s.lifecycle = 'creating')))))
          )
          AND ($9::bigint IS NULL OR NOT EXISTS (
              SELECT 1 FROM sandbox_k8s_executions e
               WHERE e.sandbox_id = s.id AND e.generation > $9
          ))"
+        )
     };
 }
 
@@ -693,7 +715,7 @@ fn bind_rollback_ownership(
         .bind(sandbox_id.as_uuid())
         .bind(fence.created_at)
         .bind(fence.active_node_id)
-        .bind(fence.restore_lease_token)
+        .bind(fence.restore_epoch)
         .bind(fence.only_failed)
         .bind(claim.map(|c| c.xact_id.to_string()))
         .bind(claim.map(|c| c.lifecycle_changed_at))
@@ -716,7 +738,7 @@ where
     let query = concat!(
         sql!(
             "UPDATE sandboxes s
-             SET lifecycle = 'deleting', restore_lease_token = NULL, restore_lease_expires_at = NULL
+             SET lifecycle = 'deleting'
              WHERE "
         ),
         rollback_ownership_where!(),
@@ -765,7 +787,7 @@ where
                     )) AS can_restore
                FROM sandboxes s
               WHERE s.id = $1 AND s.created_at = $2
-                AND s.restore_lease_token IS NULL AND s.lifecycle = 'deleting'
+                AND s.lifecycle = 'deleting'
                 AND ($6::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $6)
                 AND (COALESCE(pg_xact_status($3::xid8) = 'committed', TRUE)
                      OR $3::xid8 = pg_current_xact_id_if_assigned())
@@ -779,8 +801,7 @@ where
          ),
          updated AS (
              UPDATE sandboxes s
-                SET lifecycle = 'failed', lifecycle_changed_at = NOW(),
-                    restore_lease_token = NULL, restore_lease_expires_at = NULL, updated_at = NOW()
+                SET lifecycle = 'failed', lifecycle_changed_at = NOW(), updated_at = NOW()
                FROM target
               WHERE s.id = target.id AND target.can_restore AND $9::bool
              RETURNING s.id

@@ -370,7 +370,7 @@ async fn direct_restore_clock_ahead_spends_no_admission_and_admission_refusal_re
     assert_eq!(refusing.charges.load(Ordering::SeqCst), 1);
     let after = stored_sandbox(&fixture.pool, refused_sb).await?;
     assert_eq!(after.lifecycle, "suspended");
-    assert_eq!(after.restore_lease_token, None);
+    assert_eq!(lease_state(&fixture.pool, refused_sb).await?.1, None);
 
     Ok(())
 }

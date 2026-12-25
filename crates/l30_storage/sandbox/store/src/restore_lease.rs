@@ -1,35 +1,29 @@
-//! Guarded writes of the Kubernetes substrate's restore lease on `sandboxes`:
-//! the user and evacuation restore claims, the markerless re-drive's lease
-//! claim, the owned completion and the lease release, and the reverts of an
-//! abandoned claim. Also the row locks of those paths: the revert's lock on a
-//! row still `restoring` under its claim ([`lock_restore_claim`]), and the
-//! lock a create-claim cleanup takes to read the lease token it compares
-//! ([`lock_restore_lease_token`]). And the reads behind them: the evidence
-//! the revert decides on under its lock ([`restore_revert_evidence`]), and,
-//! of the restore gate, the ownership snapshot a caller reads when a claim
+//! Guarded writes of the Kubernetes substrate's restore claims on
+//! `sandboxes`: the user and evacuation restore claims, the markerless
+//! re-drive's claim, the owned completion, and the reverts of an abandoned
+//! claim. Also the row locks of those paths: the revert's lock on a row still
+//! `restoring` under its claim ([`lock_restore_claim`]), and the lock a
+//! create-claim cleanup takes to read the epoch it compares
+//! ([`lock_restore_epoch`]). And the reads behind them: the evidence the
+//! revert decides on under its lock ([`restore_revert_evidence`]), and, of
+//! the restore gate, the ownership snapshot a caller reads when a claim
 //! matches nothing and the batched observation of user restores in flight.
 //!
-//! The restore lease is the pair `restore_lease_expires_at` /
-//! `restore_lease_token`. A user claim writes both; the evacuation claim is
-//! tokenless and is fenced by the `evacuation_restore_target` marker
-//! instead. Leaving `restoring` clears the pair through the
-//! `sandboxes_clear_restore_lease` trigger. The one lease on a row outside
-//! `restoring` is a memory drop's seal on a `suspended` row
-//! (`crate::memory_drop`), which the trigger keeps while the row stays
-//! `suspended` and both claims refuse while it's live.
+//! The lifecycle lease is the only restore ownership. A user claim runs
+//! inside its restore operation and returns the lease epoch it ran under
+//! ([`RestoreClaimRow::restore_epoch`]); the owner's later writes check that
+//! epoch ([`epoch_owns!`](crate::epoch_owns)), which every newer operation,
+//! takeover and background write bumps past. The evacuation claim is a
+//! background write ([`crate::lifecycle_lease::idle_write`]) fenced by the
+//! `evacuation_restore_target` marker, and carries no epoch. A memory drop
+//! holds a `suspended` row sealed with a suspend operation on its lease
+//! (`crate::memory_drop`), which both claims refuse while it's open.
 //!
 //! The Kubernetes store keeps everything around these statements: the
 //! transactions the locks last for, the execution retirement beside the
 //! revert, and what it decides from the locks, the evidence and the gate
-//! reads. A claim, completion or guarded lock that matches no
-//! row is an outcome, not an error.
-//!
-//! The user restore's claim, completion and reverts pass the lifecycle lease
-//! ([`crate::lifecycle_lease::fence_epoch`]): under a stale epoch, or outside
-//! an operation while one is open, the claim and the completion match nothing
-//! and a revert fails with [`crate::lifecycle_lease::FENCE_REFUSED_SQLSTATE`].
-//! Evacuation and markerless claims are drain and sweeper writes that keep
-//! their own marker and token guards and don't read the lease.
+//! reads. A claim, completion or guarded lock that matches no row is an
+//! outcome, not an error.
 
 use std::sync::LazyLock;
 
@@ -227,12 +221,12 @@ pub(crate) async fn commit_fresh_restore_claim(
 }
 
 /// What a restore claim returns: the lifecycle the row had before the claim,
-/// and the lease token the claim wrote (`None` for the tokenless evacuation
-/// claim).
+/// and the lease epoch the claim ran under (`None` for the evacuation claim,
+/// a background write that owns no epoch).
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct RestoreClaimRow {
     pub lifecycle: String,
-    pub restore_lease_token: Option<Uuid>,
+    pub restore_epoch: Option<i64>,
 }
 
 /// The evacuation restore claim: flip a row that carries the node-drain
@@ -244,12 +238,11 @@ pub struct RestoreClaimRow {
 /// `restoring` one is crash recovery after the controller died between this
 /// claim and finalize), or a released stopped evacuation: lifecycle
 /// `stopped`, marker `'stopped'`, no `active_node_id`, and only when
-/// `evacuation_target` is [`SandboxLifecycle::Stopped`]. It writes no lease:
-/// the marker fences it, and the claim's `restore_lease_token` is always
-/// `NULL`. `lease_ttl_secs` is bound as `$2` but not written: it only
-/// filters the returned row. The `UPDATE` in the statement's `WITH` runs
-/// whatever its value, so a negative value still moves the row to
-/// `restoring` and returns `None`. Pass a non-negative value.
+/// `evacuation_target` is [`SandboxLifecycle::Stopped`]. It's a background
+/// write: it lands only while no lifecycle operation is open and no hold is
+/// set, and bumps the epoch, so a user restore in flight (or a memory drop's
+/// seal) refuses it and a late write of an operation that closed before it is
+/// stale. The marker fences it against the next user claim, which clears it.
 ///
 /// A claim from `suspended` advances `lifecycle_changed_at` past any lock wait
 /// and is refused, writing nothing, while a capture is stamped ahead of the
@@ -258,21 +251,14 @@ pub struct RestoreClaimRow {
 /// pins ([`crate::restore_source::stopped_evacuation_restore_source`]) and
 /// reads no cutoff, so another snapshot's timestamp can't hold it back.
 ///
-/// Refuses a `suspended` row pinned to a disk, or one a memory drop holds
-/// sealed with a live restore lease, as [`claim_user_restore`] does.
-///
-/// `execution_ownership_ttl_secs` is bound as `$4`, which this statement
-/// doesn't read; it keeps the parameter list the statement has always been
-/// prepared with.
+/// Refuses a `suspended` row pinned to a disk, as [`claim_user_restore`] does.
 pub async fn claim_evacuation_restore_checked(
     executor: impl RestoreClaimHandle<'_>,
     sandbox_id: SandboxId,
-    lease_ttl_secs: i64,
-    execution_ownership_ttl_secs: i64,
     evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
-    let updated = sqlx::query_as::<_, RestoreClaimRow>(sql!(
+    let updated = sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
                        FROM sandboxes
@@ -283,7 +269,7 @@ pub async fn claim_evacuation_restore_checked(
                             LOWER(TRIM(lifecycle)) = 'stopped'
                             AND evacuation_restore_target = 'stopped'
                             AND active_node_id IS NULL
-                            AND $5::text = 'stopped'
+                            AND $2::text = 'stopped'
                           )
                         )
                         AND evacuation_restore_target IS NOT NULL
@@ -292,15 +278,14 @@ pub async fn claim_evacuation_restore_checked(
                           AND current_local_artifact_kind IS NOT DISTINCT FROM 'disk'
                         )
                         AND (
-                          restore_lease_expires_at IS NULL
-                          OR restore_lease_expires_at <= NOW()
-                        )
-                        AND (
                           SELECT 1
                             FROM sandbox_runtime_upgrade_dispatches d
                            WHERE d.sandbox_id = sandboxes.id
                              AND d.settled_at IS NULL
                         ) IS NULL
+                        AND ",
+        crate::idle_fence!("sandboxes"),
+        "
                       FOR UPDATE
                  ),
                  updated AS (
@@ -308,18 +293,13 @@ pub async fn claim_evacuation_restore_checked(
                         SET lifecycle = 'restoring'
                        FROM candidate c
                      WHERE s.id = c.id
-                      RETURNING c.lifecycle
-                 )
-                 SELECT u.lifecycle, args.restore_lease_token
-                   FROM updated u
-                   CROSS JOIN (
-                     SELECT $2::bigint AS ttl_secs, $3::uuid AS restore_lease_token
-                   ) args"
+                      RETURNING s.id, c.lifecycle
+                 ), ",
+        crate::idle_bump!("updated", "id"),
+        "
+                 SELECT u.lifecycle, NULL::bigint AS restore_epoch FROM updated u"
     ))
     .bind(sandbox_id)
-    .bind(lease_ttl_secs)
-    .bind(None::<Uuid>)
-    .bind(execution_ownership_ttl_secs)
     .bind(evacuation_target.map(SandboxLifecycle::as_str))
     .fetch_optional(tx.as_sqlx())
     .await
@@ -334,30 +314,33 @@ pub async fn claim_evacuation_restore_checked(
     } else {
         tx.end(true).await?;
     }
-    Ok(updated.filter(|_| lease_ttl_secs >= 0))
+    Ok(updated)
 }
 
 /// Delegates to [`claim_evacuation_restore_checked`].
 pub async fn claim_evacuation_restore(
     exec: impl RestoreClaimHandle<'_>,
     id: SandboxId,
-    ttl: i64,
-    own_ttl: i64,
     target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, DbError> {
-    Ok(claim_evacuation_restore_checked(exec, id, ttl, own_ttl, target).await?)
+    Ok(claim_evacuation_restore_checked(exec, id, target).await?)
 }
 
 /// The user restore claim: flip a `suspended` row, or a markerless
-/// `restoring` row, to `restoring` under a new restore lease. Writes an
-/// **operation step** (the claim). Returns the row's lifecycle before the
-/// claim and the lease token it wrote, or `None` when the claim lost.
+/// `restoring` row, to `restoring` inside the caller's restore operation.
+/// Writes an **operation step** (the claim). Returns the row's lifecycle
+/// before the claim and the lease epoch it ran under, or `None` when the
+/// claim lost.
 ///
-/// In both cases the row must hold no live restore lease, and no active
-/// execution in `creating`/`created`/`recovering`/`running` may have been
-/// updated within `execution_ownership_ttl_secs`. A `restoring` row that
-/// still carries the `evacuation_restore_target` marker is a drain restore in
-/// flight and matches nothing. The claim clears that marker, so on a marked
+/// The lifecycle lease must allow the caller
+/// ([`crate::lifecycle_lease::fence_epoch`]): another operation's epoch, or
+/// outside any operation while one is open or a hold is set (a memory drop's
+/// seal included), matches nothing. In both cases no active execution in
+/// `creating`/`created`/`recovering`/`running` may have been updated within
+/// `execution_ownership_ttl_secs`: a superseded owner's detached Kubernetes
+/// work holds the row that long. A `restoring` row that still carries the
+/// `evacuation_restore_target` marker is a drain restore in flight and
+/// matches nothing. The claim clears that marker, so on a marked
 /// `suspended` row it is a user takeover: the drain's marker-required claim
 /// then loses.
 ///
@@ -366,11 +349,7 @@ pub async fn claim_evacuation_restore(
 /// immutable boundary between the original source window and artifacts
 /// published by a failed restore branch. For a fresh `suspended -> restoring`
 /// claim, the lifecycle trigger sets it and [`advance_fresh_restore_claim_cutoff`]
-/// advances it past any lock wait on `sandboxes`. The restore lease protects an
-/// active re-drive from the transient-lifecycle sweeper, with one exception:
-/// when the sweeper's restoring-episode deadline is configured, an overdue
-/// episode (`sweeper::restoring_episode_overdue`) passes the lease and owner
-/// guards, so the sweeper may revert the row under a live lease.
+/// advances it past any lock wait on `sandboxes`.
 ///
 /// Refuses a `suspended` row pinned to a disk: a memory drop
 /// (`crate::memory_drop`) left it there, and no restore path turns a disk
@@ -379,31 +358,13 @@ pub async fn claim_evacuation_restore(
 /// after downloading it, so claiming would strand the row in `restoring`.
 /// The check reads only row columns, so a claim blocked on a concurrent
 /// drop's row lock re-evaluates it against the committed pin and loses.
-///
-/// While a memory drop copies the row's disk it holds the row sealed with a
-/// live restore lease on the `suspended` row (`crate::memory_drop::seal`),
-/// which the live-lease guard above refuses like any other.
-///
-/// `evacuation_target` is bound as `$5`, which this statement doesn't read;
-/// it keeps the parameter list the statement has always been prepared with.
 pub async fn claim_user_restore_checked(
     executor: impl RestoreClaimHandle<'_>,
     sandbox_id: SandboxId,
-    lease_ttl_secs: i64,
-    restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
-    evacuation_target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
-    claim_user_restore_checked_with_policy(
-        executor,
-        sandbox_id,
-        lease_ttl_secs,
-        restore_lease_token,
-        execution_ownership_ttl_secs,
-        evacuation_target,
-        None,
-    )
-    .await
+    claim_user_restore_checked_with_policy(executor, sandbox_id, execution_ownership_ttl_secs, None)
+        .await
 }
 
 /// Like [`claim_user_restore_checked`], optionally enforcing an implicit-wake
@@ -412,10 +373,7 @@ pub async fn claim_user_restore_checked(
 pub async fn claim_user_restore_checked_with_policy(
     executor: impl RestoreClaimHandle<'_>,
     sandbox_id: SandboxId,
-    lease_ttl_secs: i64,
-    restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
-    evacuation_target: Option<SandboxLifecycle>,
     policy_check: Option<ImplicitWakePolicyCheck>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
@@ -436,15 +394,7 @@ pub async fn claim_user_restore_checked_with_policy(
                           OR (
                             LOWER(TRIM(lifecycle)) = 'restoring'
                             AND evacuation_restore_target IS NULL
-                            AND (
-                              restore_lease_expires_at IS NULL
-                              OR restore_lease_expires_at <= NOW()
-                            )
                           )
-                        )
-                        AND (
-                          restore_lease_expires_at IS NULL
-                          OR restore_lease_expires_at <= NOW()
                         )
                         AND NOT EXISTS (
                           SELECT 1
@@ -453,7 +403,7 @@ pub async fn claim_user_restore_checked_with_policy(
                              AND e.active
                              AND e.state IN ('creating', 'created', 'recovering', 'running')
                              AND e.updated_at >
-                                 NOW() - make_interval(secs => $4)
+                                 NOW() - make_interval(secs => $2)
                         )
                         AND NOT (
                           LOWER(TRIM(lifecycle)) = 'suspended'
@@ -466,27 +416,24 @@ pub async fn claim_user_restore_checked_with_policy(
                              AND d.settled_at IS NULL
                         ) IS NULL
                         AND ",
-        crate::lease_allows!("$1", "$6"),
+        crate::lease_allows!("$1", "$3"),
         "
                       FOR UPDATE
                  ),
                  updated AS (
                      UPDATE sandboxes s
                         SET lifecycle = 'restoring',
-                            evacuation_restore_target = NULL,
-                            restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'),
-                            restore_lease_token = $3
+                            evacuation_restore_target = NULL
                        FROM candidate c
                       WHERE s.id = c.id
                       RETURNING c.lifecycle
                  )
-                 SELECT lifecycle, $3::uuid AS restore_lease_token FROM updated"
+                 SELECT lifecycle,
+                        (SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1) AS restore_epoch
+                   FROM updated"
     ))
     .bind(sandbox_id)
-    .bind(lease_ttl_secs)
-    .bind(Some(restore_lease_token))
     .bind(execution_ownership_ttl_secs)
-    .bind(evacuation_target.map(SandboxLifecycle::as_str))
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(tx.as_sqlx())
     .await
@@ -505,33 +452,26 @@ pub async fn claim_user_restore_checked_with_policy(
 pub async fn claim_user_restore(
     exec: impl RestoreClaimHandle<'_>,
     id: SandboxId,
-    ttl: i64,
-    tok: Uuid,
     own_ttl: i64,
-    target: Option<SandboxLifecycle>,
 ) -> Result<Option<RestoreClaimRow>, DbError> {
-    Ok(claim_user_restore_checked(exec, id, ttl, tok, own_ttl, target).await?)
+    Ok(claim_user_restore_checked(exec, id, own_ttl).await?)
 }
 
-/// Take the restore lease of a markerless `restoring` row without moving its
-/// lifecycle, so a retry may re-drive it. Writes an **operation step** (the
-/// lease claim). Returns the claimed row, or `None` when the row isn't a
-/// markerless `restoring` row, its lease is still live, an active
-/// execution did work within `execution_ownership_ttl_secs`, or the
-/// lifecycle lease refuses the caller (another operation's epoch, or outside
-/// any operation while one is open or a hold is set).
+/// Claim a markerless `restoring` row for a re-drive without moving its
+/// lifecycle: lock it inside the caller's restore operation. Writes nothing.
+/// Returns the claimed row and the epoch it ran under, or `None` when the row
+/// isn't a markerless `restoring` row, an active execution did work within
+/// `execution_ownership_ttl_secs`, or the lifecycle lease refuses the caller
+/// (another operation's epoch, or outside any operation while one is open or
+/// a hold is set).
 pub async fn claim_markerless_restoring_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    lease_ttl_secs: i64,
-    restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreClaimRow>, DbError> {
     claim_markerless_restoring_lease_sqlx(
         executor.into_sqlx(),
         sandbox_id,
-        lease_ttl_secs,
-        restore_lease_token,
         execution_ownership_ttl_secs,
     )
     .await
@@ -540,53 +480,35 @@ pub async fn claim_markerless_restoring_lease(
 async fn claim_markerless_restoring_lease_sqlx(
     executor: impl sqlx::PgExecutor<'_>,
     sandbox_id: SandboxId,
-    lease_ttl_secs: i64,
-    restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreClaimRow>, DbError> {
     Ok(sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
-        "WITH candidate AS (
-                 SELECT id, lifecycle
-                   FROM sandboxes
-                  WHERE id = $1
-                    AND LOWER(TRIM(lifecycle)) = 'restoring'
-                    AND evacuation_restore_target IS NULL
-                    AND (
-                      restore_lease_expires_at IS NULL
-                      OR restore_lease_expires_at <= NOW()
-                    )
-                    AND NOT EXISTS (
-                      SELECT 1
-                        FROM sandbox_k8s_executions e
-                       WHERE e.sandbox_id = sandboxes.id
-                         AND e.active
-                         AND e.state IN ('creating', 'created', 'recovering', 'running')
-                         AND e.updated_at > NOW() - make_interval(secs => $4)
-                    )
-                    AND (
-                      SELECT 1
-                        FROM sandbox_runtime_upgrade_dispatches d
-                       WHERE d.sandbox_id = sandboxes.id
-                         AND d.settled_at IS NULL
-                    ) IS NULL
-                    AND ",
-        crate::lease_allows!("$1", "$5"),
+        "SELECT lifecycle,
+                (SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1) AS restore_epoch
+           FROM sandboxes
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) = 'restoring'
+            AND evacuation_restore_target IS NULL
+            AND NOT EXISTS (
+              SELECT 1
+                FROM sandbox_k8s_executions e
+               WHERE e.sandbox_id = sandboxes.id
+                 AND e.active
+                 AND e.state IN ('creating', 'created', 'recovering', 'running')
+                 AND e.updated_at > NOW() - make_interval(secs => $2)
+            )
+            AND (
+              SELECT 1
+                FROM sandbox_runtime_upgrade_dispatches d
+               WHERE d.sandbox_id = sandboxes.id
+                 AND d.settled_at IS NULL
+            ) IS NULL
+            AND ",
+        crate::lease_allows!("$1", "$3"),
         "
-                  FOR UPDATE
-             ),
-             updated AS (
-                 UPDATE sandboxes s
-                    SET restore_lease_expires_at = NOW() + ($2::bigint * INTERVAL '1 second'),
-                        restore_lease_token = $3
-                   FROM candidate c
-                  WHERE s.id = c.id
-                  RETURNING c.lifecycle
-             )
-             SELECT lifecycle, $3::uuid AS restore_lease_token FROM updated"
+          FOR UPDATE"
     ))
     .bind(sandbox_id)
-    .bind(lease_ttl_secs)
-    .bind(restore_lease_token)
     .bind(execution_ownership_ttl_secs)
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(executor)
@@ -595,12 +517,10 @@ async fn claim_markerless_restoring_lease_sqlx(
 
 /// Like [`claim_markerless_restoring_lease`], optionally enforcing an
 /// implicit-wake policy check atomically under the same `FOR UPDATE` row lock
-/// before taking over the restore lease.
+/// before claiming the row.
 pub async fn claim_markerless_restoring_lease_with_policy(
     executor: impl RestoreClaimHandle<'_>,
     sandbox_id: SandboxId,
-    lease_ttl_secs: i64,
-    restore_lease_token: Uuid,
     execution_ownership_ttl_secs: i64,
     policy_check: Option<ImplicitWakePolicyCheck>,
 ) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
@@ -615,8 +535,6 @@ pub async fn claim_markerless_restoring_lease_with_policy(
     let claimed = claim_markerless_restoring_lease_sqlx(
         tx.as_sqlx(),
         sandbox_id,
-        lease_ttl_secs,
-        restore_lease_token,
         execution_ownership_ttl_secs,
     )
     .await?;
@@ -624,19 +542,19 @@ pub async fn claim_markerless_restoring_lease_with_policy(
     Ok(claimed)
 }
 
-/// Commit `restoring -> started` (and `on_node`) for the restore whose lease
-/// `restore_lease_token` holds. Writes an **operation step** (the claim's
-/// completion). Returns whether the row moved.
+/// Commit `restoring -> started` (and `on_node`) for the restore that
+/// claimed the row at `restore_epoch`. Writes an **operation step** (the
+/// claim's completion). Returns whether the row moved.
 ///
-/// The row must still be `restoring` under that token, with a routable
-/// active execution behind it, or a `managed_by` other than Kubernetes
-/// ([`routable_execution_or_non_k8s`]).
+/// The row must still be `restoring`, its lease still at that epoch and
+/// allowing the caller, with a routable active execution behind it, or a
+/// `managed_by` other than Kubernetes ([`routable_execution_or_non_k8s`]).
 /// A row a rollback, the sweeper, a suspend or a delete has moved on matches
 /// nothing.
 pub async fn complete_owned_user_restore(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    restore_lease_token: Uuid,
+    restore_epoch: i64,
 ) -> Result<bool, DbError> {
     let routable = routable_execution_or_non_k8s("sandboxes", "$3");
     let query = format!(
@@ -644,44 +562,21 @@ pub async fn complete_owned_user_restore(
                 SET lifecycle = 'started', placement = 'on_node'
               WHERE id = $1
                 AND lifecycle = 'restoring'
-                AND restore_lease_token = $2
+                AND {owns}
                 AND {routable}
                 AND {allows}",
+        owns = crate::epoch_owns!("$1", "$2"),
         allows = crate::lease_allows!("$1", "$4"),
     );
     let completed = sqlx::query(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(sandbox_id)
-        .bind(restore_lease_token)
+        .bind(restore_epoch)
         .bind(SubstrateKind::Kubernetes)
         .bind(lifecycle_lease::fence_epoch(sandbox_id))
         .execute(executor.into_sqlx())
         .await?
         .rows_affected();
     Ok(completed == 1)
-}
-
-/// Expire the restore lease `restore_lease_token` holds, keeping the token
-/// and setting the expiry to the database's `NOW()`. Writes an **operation
-/// step** (the lease's release).
-///
-/// Guarded by the token alone, with no lifecycle predicate: a lease a newer
-/// claim replaced, or one the lease-clear trigger dropped, matches nothing.
-pub async fn release_user_restore_lease(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    restore_lease_token: Uuid,
-) -> Result<(), DbError> {
-    sqlx::query(sql!(
-        "UPDATE sandboxes
-                SET restore_lease_expires_at = NOW()
-              WHERE id = $1
-                AND restore_lease_token = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(restore_lease_token)
-    .execute(executor.into_sqlx())
-    .await?;
-    Ok(())
 }
 
 /// Revert an abandoned restore claim to `suspended` whose execution the
@@ -733,9 +628,7 @@ pub async fn revert_restore_claim_lifecycle<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    revert_restore_claim_lifecycle_preserving_window(tx, sandbox_id, false)
-        .await
-        .map(|_| ())
+    revert_restore_claim_lifecycle_preserving_window(tx, sandbox_id, false).await
 }
 
 /// Window-preserving variant of [`revert_restore_claim_retiring_placement`].
@@ -749,7 +642,7 @@ where
 {
     lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     let q = sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END, restore_lease_expires_at = NULL, restore_lease_token = NULL WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1"
     );
     let q = sqlx::query(q).bind(sandbox_id).bind(keep_restoring);
     Ok(q.execute((&mut *tx).into_sqlx()).await.map(|_| ())?)
@@ -766,78 +659,53 @@ where
 {
     lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     let q = sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END, restore_lease_expires_at = NULL, restore_lease_token = NULL WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1"
     );
     let q = sqlx::query(q).bind(sandbox_id).bind(keep_restoring);
     Ok(q.execute((&mut *tx).into_sqlx()).await.map(|_| ())?)
 }
 
-/// Window-preserving variant of [`revert_restore_claim_lifecycle`] (rotating
-/// `restore_lease_token` when `keep_restoring` is true).
+/// Window-preserving variant of [`revert_restore_claim_lifecycle`]. A row
+/// kept `restoring` is re-driven by the next restore operation, which bumps
+/// the epoch past this claim's.
 pub async fn revert_restore_claim_lifecycle_preserving_window<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
     keep_restoring: bool,
-) -> Result<Option<Uuid>, DbError>
+) -> Result<(), DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
     let q = sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, restore_lease_expires_at = CASE WHEN $2 AND restore_lease_token IS NOT NULL THEN NOW() ELSE NULL END, restore_lease_token = CASE WHEN $2 AND restore_lease_token IS NOT NULL THEN $3::uuid ELSE NULL END WHERE id = $1 RETURNING restore_lease_token"
+        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END WHERE id = $1"
     );
-    let q = sqlx::query_scalar::<_, Option<Uuid>>(q).bind(sandbox_id);
-    let q = q.bind(keep_restoring).bind(Uuid::now_v7());
-    Ok(q.fetch_optional((&mut *tx).into_sqlx()).await?.flatten())
+    let q = sqlx::query(q).bind(sandbox_id).bind(keep_restoring);
+    Ok(q.execute((&mut *tx).into_sqlx()).await.map(|_| ())?)
 }
 
-/// Lock the sandbox row `FOR UPDATE` while it is still `restoring` under the
-/// claim being reverted, until the caller's transaction ends. With
-/// `restore_lease_token` the row must still carry that token; `None` skips
-/// the token check. Returns whether the row matched and has no unsettled
-/// runtime-upgrade dispatch. A row that already fails the guard when the
-/// statement reads it is not locked; under READ COMMITTED, one that a
-/// concurrent writer moves off the guard while the statement waits for its
-/// lock — or, for `None`, a `restoring` row that already carries an unsettled
-/// runtime-upgrade dispatch — can stay locked until the transaction ends even
-/// though this function returns `false`.
+/// Lock the sandbox row `FOR UPDATE` while it is still `restoring`, until
+/// the caller's transaction ends. With `restore_epoch` the row's lease must
+/// still be at that epoch (the claim being reverted still owns it); `None`
+/// (the evacuation claim) skips the epoch check. Returns whether the row
+/// matched and has no unsettled runtime-upgrade dispatch. A row that already
+/// fails the lifecycle guard when the statement reads it is not locked; one
+/// that matches it stays locked until the transaction ends even when this
+/// returns `false`.
 ///
-/// The revert takes it in its own statement first, so its later statements
-/// read the snapshots and executions as of after the lock. The caller must
-/// pass its open transaction.
+/// It locks first and checks the epoch and the dispatches in a second
+/// statement, so `READ COMMITTED` reads them as of after the lock. The revert
+/// takes it in its own statement first, so its later statements read the
+/// snapshots and executions as of after the lock too. The caller must pass
+/// its open transaction.
 pub async fn lock_restore_claim<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
 ) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    // A token-scoped lock is rejected via EPQ once a concurrent runtime-upgrade
-    // producer rotates `restore_lease_token`, so it needs only one round trip.
-    // A tokenless lock (`None`) admits any `restoring` row, so it locks first
-    // and re-checks unsettled dispatches under a fresh `READ COMMITTED` snapshot.
-    if let Some(token) = restore_lease_token {
-        let locked: Option<bool> = sqlx::query_scalar(sql!(
-            "SELECT TRUE
-               FROM sandboxes
-              WHERE id = $1
-                AND lifecycle = 'restoring'
-                AND restore_lease_token = $2
-                AND (
-                    SELECT 1
-                      FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = sandboxes.id
-                       AND d.settled_at IS NULL
-                ) IS NULL
-                FOR UPDATE"
-        ))
-        .bind(sandbox_id)
-        .bind(token)
-        .fetch_optional(tx.into_sqlx())
-        .await?;
-        return Ok(locked.is_some());
-    }
     let locked: Option<bool> = sqlx::query_scalar(sql!(
         "SELECT TRUE
                FROM sandboxes
@@ -851,38 +719,45 @@ where
     if locked.is_none() {
         return Ok(false);
     }
-    // Re-check unsettled dispatches in a separate statement after the row lock
-    // so READ COMMITTED takes a fresh snapshot and cannot bypass via EPQ.
-    let no_dispatch: bool = sqlx::query_scalar(sql!(
+    let owned: bool = sqlx::query_scalar(crate::lease_sql!(
         "SELECT (
              SELECT 1
                FROM sandbox_runtime_upgrade_dispatches d
               WHERE d.sandbox_id = $1
                 AND d.settled_at IS NULL
-         ) IS NULL"
+         ) IS NULL
+         AND ($2::bigint IS NULL OR ",
+        crate::epoch_owns!("$1", "$2"),
+        ")"
     ))
     .bind(sandbox_id)
+    .bind(restore_epoch)
     .fetch_one(tx.into_sqlx())
     .await?;
-    Ok(no_dispatch)
+    Ok(owned)
 }
 
-/// Lock the sandbox row `FOR UPDATE` until the caller's transaction ends and
-/// read its `restore_lease_token`: `None` when no row exists, `Some(None)`
-/// when the row carries no token.
+/// Lock the sandbox row `FOR UPDATE`, and its lease `FOR SHARE`, until the
+/// caller's transaction ends, and read the lease's epoch: `None` when no row
+/// exists.
 ///
-/// The caller compares the token under the lock, so a cleanup by a lapsed
-/// lease owner serializes against the lease takeover, which locks the row
-/// before it writes a new token. The caller must pass its open transaction.
-pub async fn lock_restore_lease_token<C>(
+/// The caller compares the epoch under the lock, so a cleanup by a superseded
+/// owner serializes against the operation that took over, whose acquire
+/// updates the lease row. The caller must pass its open transaction.
+pub async fn lock_restore_epoch<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
-) -> Result<Option<Option<Uuid>>, DbError>
+) -> Result<Option<i64>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_scalar::<_, Option<Uuid>>(sql!(
-        "SELECT restore_lease_token FROM sandboxes WHERE id = $1 FOR UPDATE"
+    Ok(sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT l.epoch
+           FROM sandboxes s
+           JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
+          WHERE s.id = $1
+            FOR UPDATE OF s
+            FOR SHARE OF l"
     ))
     .bind(sandbox_id)
     .fetch_optional(tx.into_sqlx())
@@ -915,7 +790,7 @@ pub struct RestoreRevertEvidence {
 /// The claimed execution is an active one created at or after the row's
 /// `lifecycle_changed_at` that carries `activation_attempt` (its attempt id
 /// and generation) or, with no attempt, any such execution when the claim
-/// wrote `restore_lease_token`. Under the caller's row lock no other claim
+/// owns an epoch (`restore_epoch`). Under the caller's row lock no other claim
 /// can replace the execution, and `lifecycle_changed_at` still reads this
 /// claim's `restoring` transition, so that execution is the one this claim
 /// created. Both `source_proven` and `retry_source_proven` require agreement
@@ -926,7 +801,7 @@ pub struct RestoreRevertEvidence {
 pub async fn restore_revert_evidence<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
     activation_attempt: Option<(SandboxActivationAttemptId, i64)>,
 ) -> Result<RestoreRevertEvidence, DbError>
 where
@@ -964,7 +839,7 @@ where
                               WHEN $3::uuid IS NOT NULL
                                   THEN e.activation_attempt_id = $3
                                        AND e.generation = $4
-                              ELSE $2::uuid IS NOT NULL
+                              ELSE $2::bigint IS NOT NULL
                           END
                ) claimed ON TRUE
               WHERE s.id = $1"
@@ -981,7 +856,7 @@ where
     ): (Option<i64>, Option<String>, bool, bool, bool, bool, bool) =
         sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
             .bind(sandbox_id)
-            .bind(restore_lease_token)
+            .bind(restore_epoch)
             .bind(activation_attempt.map(|(attempt, _)| attempt))
             .bind(activation_attempt.map(|(_, generation)| generation))
             .fetch_one(tx.into_sqlx())
@@ -998,15 +873,17 @@ where
 }
 
 /// What [`restore_ownership_snapshot`] reads of one row: its lifecycle and
-/// evacuation marker, and the seconds left on its restore lease and on its
-/// active execution's ownership window, each floored at zero.
+/// evacuation marker, and the seconds left on another restore operation open
+/// on its lease and on its active execution's ownership window, each floored
+/// at zero.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RestoreOwnershipSnapshot {
     pub lifecycle: String,
     pub evacuation_restore_target: Option<String>,
     /// True when `suspended` with a `disk`-only pin.
     pub memory_dropped: bool,
-    /// True while `suspended` with `restore_lease_expires_at > clock_timestamp()`.
+    /// True while `suspended` with a memory drop's seal open on its lease
+    /// (`crate::memory_drop::sealed`).
     pub memory_drop_sealed: bool,
     pub lease_remaining_secs: f64,
     pub execution_remaining_secs: f64,
@@ -1015,8 +892,10 @@ pub struct RestoreOwnershipSnapshot {
 /// Read the restore gate of one row, as a caller does after a restore claim
 /// matched nothing. `None` when no row exists.
 ///
-/// The execution's window counts only an active execution in `creating`,
-/// `created`, `recovering` or `running`, and runs
+/// The lease remainder counts only a restore operation at an epoch other
+/// than the caller's ([`lifecycle_lease::fence_epoch`]): the caller's own is
+/// no rival. The execution's window counts only an active execution in
+/// `creating`, `created`, `recovering` or `running`, and runs
 /// `execution_ownership_ttl_secs` past its `updated_at`. A plain read: it
 /// takes no lock, and both remainders are against the database's `NOW()`.
 pub async fn restore_ownership_snapshot(
@@ -1024,15 +903,16 @@ pub async fn restore_ownership_snapshot(
     sandbox_id: SandboxId,
     execution_ownership_ttl_secs: i64,
 ) -> Result<Option<RestoreOwnershipSnapshot>, DbError> {
-    let row: Option<(String, Option<String>, bool, bool, f64, f64)> = sqlx::query_as(sql!(
+    let row: Option<(String, Option<String>, bool, bool, f64, f64)> = sqlx::query_as(crate::lease_sql!(
         "SELECT s.lifecycle,
                     s.evacuation_restore_target,
                     COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk', FALSE),
-                    COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.restore_lease_expires_at > clock_timestamp(), FALSE),
-                    GREATEST(
-                        EXTRACT(EPOCH FROM (s.restore_lease_expires_at - NOW())),
-                        0.0
-                    )::float8,
+                    COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND ",
+        crate::sealed_by_drop!("s.id"),
+        ", FALSE),
+                    ",
+        crate::foreign_op_remaining!("s.id", "'restore'", "$3"),
+        ",
                     GREATEST(
                         CASE
                           WHEN e.state IN ('creating', 'created', 'recovering', 'running')
@@ -1050,6 +930,7 @@ pub async fn restore_ownership_snapshot(
     ))
     .bind(sandbox_id.as_uuid())
     .bind(execution_ownership_ttl_secs)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(row.map(
@@ -1093,8 +974,11 @@ pub struct UserRestoreObservationRow {
 /// in one statement, so each row's lifecycle, lease, marker and execution
 /// are read together. Rows that don't exist are missing from the result.
 ///
-/// The remainders are as [`restore_ownership_snapshot`] computes them. A
-/// plain read: it takes no lock.
+/// The remainders are as [`restore_ownership_snapshot`] computes them, except
+/// that an observer owns no epoch, so every open restore operation counts,
+/// and a `suspended` row's open suspend operation (a memory drop's seal)
+/// counts too: the row is in flight until the seal ends. A plain read: it
+/// takes no lock.
 pub async fn observe_user_restores(
     executor: impl Executor<'_>,
     sandbox_ids: &[SandboxId],
@@ -1112,12 +996,16 @@ pub async fn observe_user_restores(
         Option<String>,
         Option<String>,
     );
-    let rows = sqlx::query_as::<_, Row>(sql!(
+    let rows = sqlx::query_as::<_, Row>(crate::lease_sql!(
         "SELECT s.id,
                     s.lifecycle,
                     s.evacuation_restore_target,
                     COALESCE(LOWER(TRIM(s.lifecycle)) = 'suspended' AND s.current_local_artifact_kind IS NOT DISTINCT FROM 'disk', FALSE),
-                    GREATEST(EXTRACT(EPOCH FROM (s.restore_lease_expires_at - NOW())), 0.0)::float8,
+                    GREATEST(",
+        crate::foreign_op_remaining!("s.id", "'restore'", "NULL"),
+        ", CASE WHEN LOWER(TRIM(s.lifecycle)) = 'suspended' THEN ",
+        crate::foreign_op_remaining!("s.id", "'suspend'", "NULL"),
+        " ELSE 0.0 END),
                     GREATEST(
                         CASE
                           WHEN e.state IN ('creating', 'created', 'recovering', 'running')

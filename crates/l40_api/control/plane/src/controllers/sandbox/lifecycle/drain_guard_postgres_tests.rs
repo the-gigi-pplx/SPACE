@@ -219,16 +219,9 @@ async fn insert_sandbox(
             match lifecycle {
                 "suspended" => {}
                 "started" => {
-                    if sandbox_store::restore_lease::claim_user_restore(
-                        pool,
-                        sandbox_id,
-                        60,
-                        uuid::Uuid::now_v7(),
-                        60,
-                        None,
-                    )
-                    .await?
-                    .is_none()
+                    if sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 60)
+                        .await?
+                        .is_none()
                     {
                         return Err(format!("{sandbox_id} takes the restore claim").into());
                     }
@@ -265,16 +258,9 @@ async fn suspend_keeping_nodes(
     let Some(node) = node else {
         return Ok(());
     };
-    if sandbox_store::restore_lease::claim_user_restore(
-        pool,
-        sandbox_id,
-        60,
-        uuid::Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?
-    .is_none()
+    if sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 60)
+        .await?
+        .is_none()
     {
         return Err(format!("{sandbox_id} takes the restore claim").into());
     }

@@ -28,8 +28,6 @@ use pplx_space_template_store::templates::{self, NewTemplate, insert_if_absent};
 
 use std::sync::{Arc, Mutex};
 
-use uuid::Uuid;
-
 use pplx_space_db_test_fixtures::{
     SEED_ORG_ID, insert_pool_slot_receipt, pg_test_db, pool_slot_receipt_state,
     publish_ready_disk_artifact, try_pg_test_db,
@@ -582,7 +580,7 @@ async fn store_keeps_direct_tombstone_pinned_only_by_target_node() -> TestResult
     // restore claim (`direct::claim_restore_lease`) moves it to `restoring`,
     // and an hour later, its lease lapsed, the transient-lifecycle sweeper
     // fails it (`sweeper::fail_aged_candidate`), keeping its target node.
-    pplx_space_sandbox_store::direct::claim_restore_lease(&db.pool, sandbox_id, 60, Uuid::now_v7())
+    pplx_space_sandbox_store::direct::claim_restore_lease(&db.pool, sandbox_id)
         .await?
         .ok_or("the restore lease wasn't claimed")?;
     aged::lifecycle_changed_an_hour_ago(&db.pool, sandbox_id).await?;

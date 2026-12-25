@@ -57,7 +57,6 @@ mod client_live_pods;
 mod pod_reflector;
 mod pod_sandbox_rejections;
 mod pod_worker_channels;
-mod restore_dispatch_fence;
 mod restore_waiters;
 mod sandbox_pod_view;
 mod store;
@@ -80,7 +79,6 @@ pub use sandbox_pod_view::{
 // cold-vs-genuinely-empty distinction the readiness flag exists to make.
 pub use caches::K8sCaches;
 use cancel_rate_tracker::CancelRateTracker;
-pub use restore_dispatch_fence::RestoreDispatchFence;
 use restore_waiters::RestoreWaiters;
 use store::{
     ActiveExecutionState, K8sNodeRoleUpsert, K8sStore, NodeLifecycleState, NodeStateWrite,
@@ -497,9 +495,6 @@ pub struct KubernetesState {
     /// Whether pods are labeled and the record written
     /// (`SPACE_ACTIVATION_CLIENT_ATTRIBUTION_ENABLED`, default off).
     pub activation_client_attribution: pplx_space_substrate::ActivationClientAttribution,
-    /// Whether user restores fence their unsent Wake and re-drives take over
-    /// an expired fence (`SPACE_RESTORE_DISPATCH_FENCE_ENABLED`, default off).
-    pub restore_dispatch_fence: RestoreDispatchFence,
     /// Cluster-level gVisor pod rendering config (`RuntimeClass` and node
     /// readiness selector). Applied only when a sandbox requests
     /// `RuntimeKind::Gvisor`.
@@ -588,7 +583,6 @@ impl KubernetesState {
                     &pplx_space_env_vars::ProcessEnvironment,
                 )?,
             activation_client_attribution: pplx_space_substrate::ActivationClientAttribution::from_env(),
-            restore_dispatch_fence: RestoreDispatchFence::from_env(),
             gvisor_pod_config: gvisor_pod_config_from_env(),
             default_gpu_queue_name: non_empty_env("SPACE_GPU_KUEUE_QUEUE_NAME"),
             default_gpu_priority_class_name: non_empty_env("SPACE_GPU_KUEUE_PRIORITY_CLASS"),
@@ -1139,8 +1133,7 @@ impl KubernetesSubstrate {
                     pool.clone(),
                     k8s.sandbox_namespace.clone(),
                     k8s.activation_client_attribution,
-                )
-                .with_restore_dispatch_fence(k8s.restore_dispatch_fence);
+                );
                 // Read before `k8s` is moved into the struct below.
                 let node_group_placement = NodeGroupPlacementResolver::new(
                     pool.clone(),

@@ -1,6 +1,7 @@
 //! Restore-time memory drop: a user restore that claimed a `restoring` row
-//! whose environment's memory is retired drops the checkpoint's memory under
-//! that same restore lease before any pod is created.
+//! whose environment's memory is retired drops the checkpoint's memory inside
+//! that same restore operation, under the lease epoch its claim ran under,
+//! before any pod is created.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -12,7 +13,6 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::restore_retry_suspended_revert_snapshot_exists;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
-use uuid::Uuid;
 
 mod open_tx {
     use super::{Executor, SqlxExecutor, Tx};
@@ -66,14 +66,18 @@ use super::{
     candidate_from_row, durable_copy, millis, newest_full_snapshot, refusal_from_tail,
 };
 
-const LIVE_RESTORE_LEASE: &str = "s.lifecycle = 'restoring' AND s.restore_lease_token = $3 AND s.restore_lease_expires_at > clock_timestamp()";
+const LIVE_RESTORE_LEASE: &str = concat!(
+    "s.lifecycle = 'restoring' AND ",
+    crate::restore_live!("s.id", "$3")
+);
 
-/// Why a `restoring` row can't have its memory dropped under `token`.
+/// Why a `restoring` row can't have its memory dropped under `restore_epoch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RestoreDropRefusal {
     /// The row's memory is already dropped (`current_local_artifact_kind = 'disk'`).
     AlreadyDropped,
-    /// The caller no longer holds a live restore lease on a `restoring` row.
+    /// The caller's restore operation no longer holds a `restoring` row: its
+    /// epoch is stale or its deadline passed.
     LostLease,
     /// Another memory-drop precondition failed on the row.
     Refused(MemoryDropRefusal),
@@ -152,14 +156,11 @@ static COMMIT_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
                 placement_changed_at = NULL,
                 current_local_artifact_id = $2,
                 current_local_artifact_kind = 'disk',
-                current_local_artifact_origin = 'stop',
-                restore_lease_token = NULL,
-                restore_lease_expires_at = NULL
+                current_local_artifact_origin = 'stop'
           WHERE s.id = $1
             AND s.lifecycle = 'restoring'
             AND {UNPLACED}
-            AND s.restore_lease_token = $4
-            AND s.restore_lease_expires_at > clock_timestamp()
+            AND {live}
             AND s.current_local_artifact_id = $3
             AND s.current_local_artifact_kind = 'full'
             AND EXISTS (
@@ -175,7 +176,8 @@ static COMMIT_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
                    AND ssl.orphaned_at IS NULL
             )
             AND {NODE_GONE}
-            AND {safe_revert}"
+            AND {safe_revert}",
+        live = crate::restore_live!("s.id", "$4"),
     ))
 });
 
@@ -185,12 +187,10 @@ static PARK_UNPLACED_RESTORE_AS_SUSPENDED_SQL: LazyLock<String> = LazyLock::new(
         "UPDATE sandboxes s
             SET lifecycle = 'suspended',
                 placement = 'unplaced',
-                placement_changed_at = NULL,
-                restore_lease_token = NULL,
-                restore_lease_expires_at = NULL
+                placement_changed_at = NULL
           WHERE s.id = $1
             AND s.lifecycle = 'restoring'
-            AND s.restore_lease_token = $2
+            AND {owns}
             AND {UNPLACED}
             AND (
                 {safe_revert}
@@ -210,30 +210,31 @@ static PARK_UNPLACED_RESTORE_AS_SUSPENDED_SQL: LazyLock<String> = LazyLock::new(
                            AND ssl.orphaned_at IS NULL
                     )
                 )
-            )"
+            )",
+        owns = crate::epoch_owns!("s.id", "$2"),
     ))
 });
 
 async fn fetch_candidate_for_restore(
     exec: SqlxExecutor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
 ) -> Result<Option<MemoryDropCandidate>, DbError> {
     type Row = (OrgId, LocalArtifactId, SnapshotId, String);
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(CANDIDATE_FOR_RESTORE_SQL.as_str()))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
-        .bind(token)
+        .bind(restore_epoch)
         .fetch_optional(exec)
         .await?;
     Ok(row.map(candidate_from_row))
 }
 
-/// Plain unlocked read of the memory-drop candidate of a `restoring` row owned
-/// by `token`.
+/// Plain unlocked read of the memory-drop candidate of a `restoring` row whose
+/// live restore operation is still at `restore_epoch`.
 ///
 /// The caller already claimed `suspended` → `restoring` (or re-claimed a
-/// markerless `restoring` row) under `token` and hasn't created a pod yet.
+/// markerless `restoring` row) at `restore_epoch` and hasn't created a pod yet.
 /// Requires the row's current pin to match a pre-`lifecycle_changed_at`
 /// revertable checkpoint ([`restore_retry_suspended_revert_snapshot_exists`]),
 /// so a `restoring` row whose `current_local_artifact_id` was overwritten by a
@@ -244,9 +245,9 @@ async fn fetch_candidate_for_restore(
 pub async fn candidate_for_restore(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
 ) -> Result<Option<MemoryDropCandidate>, DbError> {
-    fetch_candidate_for_restore(executor.into_sqlx(), sandbox_id, token).await
+    fetch_candidate_for_restore(executor.into_sqlx(), sandbox_id, restore_epoch).await
 }
 
 /// Return `current_local_artifact_id` when `sandbox_id` is currently pinned to
@@ -270,36 +271,36 @@ pub async fn full_pinned_artifact_id(
 }
 
 /// Lock `sandbox_id` `FOR UPDATE` inside the caller's open `READ COMMITTED`
-/// transaction and then read [`candidate_for_restore`] under `token` against a
-/// fresh post-lock command snapshot and current database clock.
+/// transaction and then read [`candidate_for_restore`] at `restore_epoch`
+/// against a fresh post-lock command snapshot and current database clock.
 ///
 /// Locking in an earlier statement guarantees that if `FOR UPDATE` waits on a
-/// concurrent holder until `restore_lease_expires_at` passes (or a child row
+/// concurrent holder until the operation's deadline passes (or a child row
 /// changes), the candidate read sees the post-wait clock and committed state;
 /// the lock lasts until the caller's transaction ends.
 pub async fn lock_candidate_for_restore(
     tx: &mut impl OpenRestoreTx,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
 ) -> Result<Option<MemoryDropCandidate>, DbError> {
     if !lock_sandbox_read_committed(tx, sandbox_id).await? {
         return Ok(None);
     }
-    fetch_candidate_for_restore(tx.as_sqlx(), sandbox_id, token).await
+    fetch_candidate_for_restore(tx.as_sqlx(), sandbox_id, restore_epoch).await
 }
 
-/// Why the row isn't a [`candidate_for_restore`] under `token`, or `None` when
+/// Why the row isn't a [`candidate_for_restore`] at `restore_epoch`, or `None` when
 /// it is one. Plain diagnostic read.
 pub async fn refusal_for_restore(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
 ) -> Result<Option<RestoreDropRefusal>, DbError> {
     type Row = (bool, bool, bool, bool, bool, bool, bool, bool, bool);
     let row: Option<Row> = sqlx::query_as(sqlx::AssertSqlSafe(REFUSAL_FOR_RESTORE_SQL.as_str()))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
-        .bind(token)
+        .bind(restore_epoch)
         .fetch_optional(executor.into_sqlx())
         .await?;
     let Some((k8s, drop, live, unp, unenc, full, dur, new, gone)) = row else {
@@ -321,57 +322,45 @@ pub async fn refusal_for_restore(
     Ok(refusal_from_tail((unp, unenc, full, dur, new, gone)).map(RestoreDropRefusal::Refused))
 }
 
-/// **Guarded transition.** Extend the caller's live restore lease on `restoring`
-/// by at least `ttl` from now while the disk copy runs, never shortening an
-/// existing longer user-restore lease. Returns `false` when the row is no
-/// longer `restoring` under a live `token`.
+/// **Guarded transition.** Extend the caller's live restore operation on
+/// `restoring` by at least `ttl` from now while the disk copy runs, never
+/// shortening its deadline. Returns `false` when the row is no longer
+/// `restoring` under a live operation at `restore_epoch`. The row lock comes
+/// first (the subquery runs once, ahead of the lease scan), so a renewal that
+/// waited on it checks the deadline against the clock after the wait.
 pub async fn renew_for_restore(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
     ttl: Duration,
 ) -> Result<bool, DbError> {
-    // Repeat the liveness predicates on the outer `UPDATE` as well as the
-    // `FOR UPDATE` CTE: a concurrent lock-only `SELECT ... FOR UPDATE` on
-    // `sandboxes` doesn't bump `xmin`, so if the lease expires while `FOR UPDATE`
-    // waits on that lock, Postgres doesn't trigger an EPQ recheck of `locked`'s
-    // `WHERE` clause and only the outer `WHERE` sees the post-wait `clock_timestamp()`.
-    let renewed = sqlx::query(sql!(
-        "WITH locked_row AS MATERIALIZED (
-             SELECT id
-               FROM sandboxes
-              WHERE id = $1
-                AND lifecycle = 'restoring'
-                AND restore_lease_token = $2
-                AND restore_lease_expires_at > clock_timestamp()
-              FOR UPDATE
-         ),
-         locked AS MATERIALIZED (
-             SELECT id, clock_timestamp() AS locked_at
-               FROM locked_row
-         )
-         UPDATE sandboxes s
-            SET restore_lease_expires_at = GREATEST(
-                    s.restore_lease_expires_at,
-                    locked.locked_at + ($3::bigint * INTERVAL '1 millisecond')
+    let renewed: Option<bool> = sqlx::query_scalar(crate::lease_sql!(
+        "UPDATE sandbox_lifecycle_leases l
+            SET op_deadline = GREATEST(l.op_deadline, clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond'))
+          WHERE l.sandbox_id = (
+                    SELECT id
+                      FROM sandboxes
+                     WHERE id = $1
+                       AND lifecycle = 'restoring'
+                       FOR UPDATE
                 )
-           FROM locked
-          WHERE s.id = locked.id
-            AND s.lifecycle = 'restoring'
-            AND s.restore_lease_token = $2
-            AND s.restore_lease_expires_at > locked.locked_at"
+            AND l.epoch = $2
+            AND l.op_kind IS NOT NULL
+            AND l.op_deadline > clock_timestamp()
+         RETURNING TRUE"
     ))
     .bind(sandbox_id)
-    .bind(token)
+    .bind(restore_epoch)
     .bind(millis(ttl))
-    .execute(executor.into_sqlx())
+    .fetch_optional(executor.into_sqlx())
     .await?;
-    Ok(renewed.rows_affected() == 1)
+    Ok(renewed.is_some())
 }
 
-/// **Guarded transition.** Re-pin the `restoring` row owned by a live `token`
-/// to the ready, unorphaned `disk` `stop` artifact `disk_artifact_id` and park
-/// it back in `suspended`, releasing the restore lease in the same statement.
+/// **Guarded transition.** Re-pin the `restoring` row whose live restore
+/// operation is at `restore_epoch` to the ready, unorphaned `disk` `stop`
+/// artifact `disk_artifact_id` and park it back in `suspended`. The operation
+/// then closes as its owner's call returns.
 ///
 /// Locks `sandbox_id` `FOR UPDATE` in its own statement before running the
 /// guarded `UPDATE` so `{UNPLACED}`, `{NODE_GONE}`, the replacement disk
@@ -380,7 +369,7 @@ pub async fn renew_for_restore(
 pub async fn commit_for_restore(
     tx: &mut impl OpenRestoreTx,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
     candidate: &MemoryDropCandidate,
     disk_artifact_id: LocalArtifactId,
 ) -> Result<bool, DbError> {
@@ -391,13 +380,14 @@ pub async fn commit_for_restore(
         .bind(sandbox_id)
         .bind(disk_artifact_id)
         .bind(candidate.pinned_artifact_id)
-        .bind(token)
+        .bind(restore_epoch)
         .execute(tx.as_sqlx())
         .await?;
     Ok(result.rows_affected() == 1)
 }
 
-/// **Guarded transition.** Park an unplaced `restoring` row owned by `token`
+/// **Guarded transition.** Park an unplaced `restoring` row still owned at
+/// `restore_epoch`
 /// back to `suspended` without changing its artifact pin when a pre-pod
 /// restore-time memory drop fails retryably and either its pre-restore snapshot
 /// is still revertable or the row is already pinned to a ready, unorphaned
@@ -407,7 +397,7 @@ pub async fn commit_for_restore(
 pub async fn park_unplaced_restore_as_suspended(
     tx: &mut impl OpenRestoreTx,
     sandbox_id: SandboxId,
-    token: Uuid,
+    restore_epoch: i64,
 ) -> Result<bool, DbError> {
     if !lock_sandbox_read_committed(tx, sandbox_id).await? {
         return Ok(false);
@@ -416,7 +406,7 @@ pub async fn park_unplaced_restore_as_suspended(
         PARK_UNPLACED_RESTORE_AS_SUSPENDED_SQL.as_str(),
     ))
     .bind(sandbox_id)
-    .bind(token)
+    .bind(restore_epoch)
     .execute(tx.as_sqlx())
     .await?;
     Ok(result.rows_affected() == 1)

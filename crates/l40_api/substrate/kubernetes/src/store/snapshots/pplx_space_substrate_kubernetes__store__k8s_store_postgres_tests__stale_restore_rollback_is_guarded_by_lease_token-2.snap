@@ -4,4 +4,5 @@ expression: "sandbox_lease_row(&fixture.pool, id).await?"
 ---
 lifecycle: suspended
 evacuation_restore_target: ~
-restore_lease_token: ~
+lease_epoch: 1
+open_operation: ~

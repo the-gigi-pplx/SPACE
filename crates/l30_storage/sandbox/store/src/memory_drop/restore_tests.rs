@@ -34,7 +34,13 @@ type Pool = sqlx::PgPool;
 type ArtId = LocalArtifactId;
 type Cand = MemoryDropCandidate;
 type Group = MemoryDropCoverageGroup;
-type LeaseRow = (String, Option<String>, Option<Uuid>, Option<OffsetDateTime>);
+/// Lifecycle, pinned artifact kind, the lease's open operation and its deadline.
+type LeaseRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<OffsetDateTime>,
+);
 
 async fn insert_with_meta(pool: &Pool, meta: &Value) -> TestResult<Fixture> {
     let f = Fixture::insert(pool).await?;
@@ -59,22 +65,43 @@ async fn insert_ready_disk_stop(p: &Pool, id: SandboxId) -> TestResult<(ArtId, U
     Ok((art, snap))
 }
 
-async fn commit_tx(p: &Pool, id: SandboxId, tok: Uuid, c: &Cand, art: ArtId) -> TestResult<bool> {
+async fn commit_tx(p: &Pool, id: SandboxId, tok: i64, c: &Cand, art: ArtId) -> TestResult<bool> {
     let mut tx = p.begin().await?;
     let ok = commit_for_restore(&mut tx, id, tok, c, art).await?;
     tx.commit().await?;
     Ok(ok)
 }
 
-async fn claim_restore(p: &Pool, id: SandboxId) -> Uuid {
-    let (tok, res) = (Uuid::now_v7(), crate::restore_lease::claim_user_restore);
-    res(p, id, 300, tok, 60, None).await.unwrap().unwrap();
-    tok
+/// Opens a restore operation with five minutes to run and claims the restore
+/// inside it, as the lifecycle gate and the substrate do. Returns its epoch.
+async fn claim_restore(p: &Pool, id: SandboxId) -> i64 {
+    let open = crate::test_support::lifecycle_operation::open_restore;
+    let epoch = open(p, id, Duration::from_secs(300))
+        .await
+        .unwrap()
+        .unwrap();
+    let claim = crate::restore_lease::claim_user_restore(p, id, 300);
+    let row = crate::lifecycle_lease::fenced(id, epoch, claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.restore_epoch, Some(epoch.get()));
+    epoch.get()
+}
+
+/// An epoch no lease is ever at.
+const OTHER: i64 = -1;
+
+/// Opens a restore operation on a row the test already moved to
+/// `restoring`, running for `deadline`. Returns its epoch.
+async fn open_for(p: &Pool, id: SandboxId, deadline: Duration) -> TestResult<i64> {
+    let open = crate::test_support::lifecycle_operation::open_restore;
+    Ok(open(p, id, deadline).await?.expect("opened").get())
 }
 
 async fn lease_state(pool: &Pool, id: SandboxId) -> Result<LeaseRow, sqlx::Error> {
     let q = sql!(
-        "SELECT lifecycle, current_local_artifact_kind, restore_lease_token, restore_lease_expires_at FROM sandboxes WHERE id = $1"
+        "SELECT s.lifecycle, s.current_local_artifact_kind, l.op_kind, l.op_deadline FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id WHERE s.id = $1"
     );
     sqlx::query_as(q).bind(id).fetch_one(pool).await
 }
@@ -95,7 +122,7 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let (p, other) = (&db.pool, Uuid::now_v7());
+    let (p, other) = (&db.pool, OTHER);
     let f = Fixture::insert(p).await?;
     let (id, lost) = (f.sandbox_id, Some(RestoreDropRefusal::LostLease));
     assert_eq!(full_pinned_artifact_id(p, id).await?, Some(f.artifact_id));
@@ -122,13 +149,13 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
     assert!(lease_state(p, id).await?.3.unwrap() > before);
 
     let (disk_art, disk_snap) = insert_ready_disk_stop(p, id).await?;
-    exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", id };
+    exec! { p, "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1", id };
     assert!(!renew_for_restore(p, id, tok, Duration::from_secs(60)).await?);
     assert!(!commit_tx(p, id, tok, &cand, disk_art).await? && !dropped(p, id).await?);
     let (lc, kind, _, _) = lease_state(p, id).await?;
     assert_eq!((lc.as_str(), kind.as_deref()), ("restoring", Some("full")));
 
-    exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $1", id };
+    exec! { p, "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() + INTERVAL '5 minutes' WHERE sandbox_id = $1", id };
     assert!(!commit_tx(p, id, other, &cand, disk_art).await?);
     assert!(!commit_tx(p, id, tok, &cand, ArtId::new()).await?);
     exec! { p, "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1", disk_snap };
@@ -141,17 +168,21 @@ async fn restore_drop_lifecycle_lease_guards_and_unplaced_park() -> TestResult {
     assert!(dropped(p, id).await?);
     let dropped_err = Some(RestoreDropRefusal::AlreadyDropped);
     assert_eq!(refusal_for_restore(p, id, tok).await?, dropped_err);
-    let (lc, kind, ltok, _) = lease_state(p, id).await?;
+    // The drop parks the row; its operation closes as the owner returns.
+    let (lc, kind, lop, _) = lease_state(p, id).await?;
     assert_eq!((lc.as_str(), kind.as_deref()), ("suspended", Some("disk")));
-    assert_eq!(ltok, None);
+    assert_eq!(lop.as_deref(), Some("restore"));
 
     let (parked, mut ptx) = (Fixture::insert(p).await?, p.begin().await?);
     let park_tok = claim_restore(p, parked.sandbox_id).await;
     assert!(!park_unplaced_restore_as_suspended(&mut ptx, parked.sandbox_id, other).await?);
     assert!(park_unplaced_restore_as_suspended(&mut ptx, parked.sandbox_id, park_tok).await?);
     ptx.commit().await?;
-    let (p_lc, _, p_tok, p_exp) = lease_state(p, parked.sandbox_id).await?;
-    assert_eq!((p_lc.as_str(), p_tok, p_exp), ("suspended", None, None));
+    let (p_lc, _, p_op, _) = lease_state(p, parked.sandbox_id).await?;
+    assert_eq!(
+        (p_lc.as_str(), p_op.as_deref()),
+        ("suspended", Some("restore"))
+    );
     Ok(())
 }
 
@@ -250,7 +281,7 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
     };
     let (ow_disk, _) = insert_ready_disk_stop(p, ow.sandbox_id).await?;
     assert!(!commit_tx(p, ow.sandbox_id, ow_tok, &synth, ow_disk).await?);
-    exec! { p, "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second' WHERE id = $1", ow.sandbox_id };
+    exec! { p, "UPDATE sandbox_lifecycle_leases SET op_deadline = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1", ow.sandbox_id };
 
     let uri_m = json!({"e": 4});
     let uf = insert_with_meta(p, &uri_m).await?;
@@ -297,10 +328,11 @@ async fn coverage_and_restore_drop_enforce_lease_clocks_uri_policies_and_pin_inv
         json!({"environment": {"runtime": "firecracker"}, "guest_kernel_release": "6.1-l"});
     let (probe, mut open_tx) = (insert_with_meta(p, &lease_m).await?, p.begin().await?);
     exec! { &mut *open_tx, "SELECT 1" };
-    exec! { p, "UPDATE sandboxes SET lifecycle = 'restoring', lifecycle_changed_at = clock_timestamp() + INTERVAL '5 seconds', restore_lease_token = $2, restore_lease_expires_at = clock_timestamp() + INTERVAL '50 milliseconds' WHERE id = $1", probe.sandbox_id, Uuid::now_v7() };
+    exec! { p, "UPDATE sandboxes SET lifecycle = 'restoring', lifecycle_changed_at = clock_timestamp() + INTERVAL '5 seconds' WHERE id = $1", probe.sandbox_id };
+    open_for(p, probe.sandbox_id, Duration::from_millis(50)).await?;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     let q = sql!(
-        "SELECT transaction_timestamp() < restore_lease_expires_at, statement_timestamp() > restore_lease_expires_at FROM sandboxes WHERE id = $1"
+        "SELECT transaction_timestamp() < op_deadline, statement_timestamp() > op_deadline FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
     );
     loop {
         let (tx_ok, stmt_exp): (bool, bool) = sqlx::query_as(q)
@@ -339,11 +371,12 @@ async fn renew_and_lock_candidate_refuse_lease_expired_under_row_lock() -> TestR
         return Ok(());
     };
     let poll_q = sql!(
-        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))), clock_timestamp() > restore_lease_expires_at FROM sandboxes WHERE id = $1"
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))), clock_timestamp() > op_deadline FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
     );
     for check_cand in [false, true] {
-        let (f, tok) = (Fixture::insert(&db.pool).await?, Uuid::now_v7());
-        exec! { &db.pool, "UPDATE sandboxes SET lifecycle = 'restoring', restore_lease_token = $2, restore_lease_expires_at = clock_timestamp() + INTERVAL '400 milliseconds' WHERE id = $1", f.sandbox_id, tok };
+        let f = Fixture::insert(&db.pool).await?;
+        exec! { &db.pool, "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1", f.sandbox_id };
+        let tok = open_for(&db.pool, f.sandbox_id, Duration::from_millis(400)).await?;
         let mut lock_tx = db.pool.begin().await?;
         exec! { &mut *lock_tx, "SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE", f.sandbox_id };
         let (pool, sbx) = (db.pool.clone(), f.sandbox_id);

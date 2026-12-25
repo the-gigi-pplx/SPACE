@@ -172,18 +172,17 @@ async fn seal_then_claim_and_dropped_then_claim_refuse_without_inserting_executi
     );
     assert_eq!(active_execution_count(pool, sandbox_id).await?, 0);
 
-    let restore_token = Uuid::now_v7();
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'restoring',
-                restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '60 seconds'
-          WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
     ))
     .bind(sandbox_id)
-    .bind(restore_token)
     .execute(pool)
     .await?;
+    let restore_token =
+        pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(pool, sandbox_id)
+            .await?
+            .ok_or("the sandbox has no lifecycle lease")?
+            .0;
     let restoring_disk_err = fixture
         .store
         .ensure_active_execution_claim_for_lifecycle(

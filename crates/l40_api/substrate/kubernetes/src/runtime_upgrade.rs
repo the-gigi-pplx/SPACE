@@ -846,13 +846,11 @@ impl KubernetesSubstrate {
         &self,
         sandbox_id: SandboxId,
         restore_claim: Option<RestoreClaim>,
-        fence_renewal: &mut Option<tokio_util::sync::DropGuard>,
         to_default: EnvironmentMove,
         owned_by_task: &std::sync::atomic::AtomicBool,
         phase_deadline: Instant,
     ) -> Result<T, SubstrateError> {
-        let Some(restore_lease_token) = restore_claim.and_then(RestoreClaim::restore_lease_token)
-        else {
+        let Some(restore_epoch) = restore_claim.and_then(RestoreClaim::restore_epoch) else {
             let recovery = if matches!(restore_claim, Some(RestoreClaim::FreshFromSuspended { .. }))
             {
                 "or restore/wake/delete the sandbox"
@@ -862,7 +860,7 @@ impl KubernetesSubstrate {
             return Err(SubstrateError::FailedPrecondition {
                 message: format!(
                     "sandbox {sandbox_id} cannot drop retired checkpoint memory from {} to {} \
-                     without a user restore lease; unretire with \
+                     without a user restore claim; unretire with \
                      PUT /admin/api/v1/runtime-environments/{}/memory (action: \"unretire\", \
                      moving the environment to deprecated first if blocked) {recovery}",
                     to_default.from, to_default.to, to_default.from
@@ -876,9 +874,6 @@ impl KubernetesSubstrate {
                 to_default.from, to_default.to
             )));
         };
-        // No execution dispatch fence exists before pod creation; drop any guard
-        // now so the detached drop task doesn't poll `sandbox_k8s_executions`.
-        *fence_renewal = None;
         let store = self.store.clone();
         let restore_waiters = self.restore_waiters.clone();
         let shutdown_token = self.shutdown_token.clone();
@@ -894,16 +889,16 @@ impl KubernetesSubstrate {
                     memory_drop.as_ref(),
                     &shutdown_token,
                     sandbox_id,
-                    restore_lease_token,
+                    restore_epoch,
                     to_default,
                 )
                 .await;
                 if !committed_drop {
-                    park_or_release_after_restore_drop_failure(
+                    park_after_restore_drop_failure(
                         &store,
                         sandbox_id,
                         restore_claim,
-                        restore_lease_token,
+                        restore_epoch,
                     )
                     .await;
                 }
@@ -1023,18 +1018,18 @@ impl KubernetesSubstrate {
         wake_dispatch: super::pod_ops::WakeDispatchStatus,
     ) {
         if memory_drop_entered
-            && let Some(token) = restore_claim.and_then(RestoreClaim::restore_lease_token)
+            && let Some(restore_epoch) = restore_claim.and_then(RestoreClaim::restore_epoch)
         {
             let store = self.store.clone();
             let waiters = self.restore_waiters.clone();
             let task = self.task_tracker.spawn(pplx_space_fencing_token::scope(
                 pplx_space_fencing_token::current(),
                 async move {
-                    park_or_release_after_restore_drop_failure(
+                    park_after_restore_drop_failure(
                         &store,
                         sandbox_id,
                         restore_claim,
-                        token,
+                        restore_epoch,
                     )
                     .await;
                     waiters.notify_poller();
@@ -1050,44 +1045,27 @@ impl KubernetesSubstrate {
                 err,
                 wake_dispatch,
             );
-        let confirmed_refusal =
-            super::execution::wake_failure_should_release_restore_lease(err, wake_dispatch);
-        let should_release = !should_revert && (wait_budget_elapsed || confirmed_refusal);
-        let Some(restore_claim) = restore_claim.filter(|_| should_revert || should_release) else {
+        // A claim that isn't reverted needs nothing more: its lifecycle
+        // operation closes with the attempt, and the retry claims afresh.
+        let Some(restore_claim) = restore_claim.filter(|_| should_revert) else {
             return;
         };
-        let check_redrive_execution =
-            !confirmed_refusal && matches!(restore_claim, RestoreClaim::RedroveRestoring { .. });
         let substrate = self.clone();
         let task = self.task_tracker.spawn(pplx_space_fencing_token::scope(
             pplx_space_fencing_token::current(),
             async move {
-            run_bounded_cleanup(sandbox_id, async {
-                if should_revert {
-                    substrate
-                        .revert_failed_restore_claim(sandbox_id, restore_claim, assigned_attempt)
-                        .await;
-                } else if let Some(token) = restore_claim.restore_lease_token() {
-                    if check_redrive_execution {
-                        match substrate.store.active_execution_status(sandbox_id).await {
-                            Ok(None) => {}
-                            Ok(Some(_)) => return,
-                            Err(error) => {
-                                tracing::warn!(
-                                    sandbox_id = %sandbox_id,
-                                    %error,
-                                    "failed to inspect active execution before pre-pod redrive lease release; keeping lease"
-                                );
-                                return;
-                            }
-                        }
-                    }
-                    release_lease_logged(&substrate.store, sandbox_id, token).await;
-                }
-            })
-            .await;
-            substrate.restore_waiters.notify_poller();
-        }));
+                run_bounded_cleanup(
+                    sandbox_id,
+                    substrate.revert_failed_restore_claim(
+                        sandbox_id,
+                        restore_claim,
+                        assigned_attempt,
+                    ),
+                )
+                .await;
+                substrate.restore_waiters.notify_poller();
+            },
+        ));
         let _ = tokio::time::timeout(FINAL_RESTORE_OBSERVATION_MAX_RESERVE, task).await;
     }
 }
@@ -1097,7 +1075,7 @@ async fn run_restore_memory_drop_task(
     memory_drop: &dyn RestoreMemoryDrop,
     shutdown_token: &tokio_util::sync::CancellationToken,
     sandbox_id: SandboxId,
-    restore_lease_token: uuid::Uuid,
+    restore_epoch: i64,
     to_default: EnvironmentMove,
 ) -> (SubstrateError, bool) {
     let outcome = tokio::select! {
@@ -1117,7 +1095,7 @@ async fn run_restore_memory_drop_task(
             memory_drop.drop_for_restore(
                 store.pool(),
                 sandbox_id,
-                restore_lease_token,
+                restore_epoch,
                 Some(to_default.from),
             ),
         ) => match timed {
@@ -1180,12 +1158,6 @@ fn retryable_timeout(message: String) -> SubstrateError {
     }
 }
 
-async fn release_lease_logged(store: &K8sStore, sandbox_id: SandboxId, token: uuid::Uuid) {
-    if let Err(error) = store.release_user_restore_lease(sandbox_id, token).await {
-        tracing::warn!(%sandbox_id, %error, "failed to release restore lease after pre-pod failure");
-    }
-}
-
 async fn run_bounded_cleanup(sandbox_id: SandboxId, fut: impl std::future::Future<Output = ()>) {
     if tokio::time::timeout(RESTORE_DROP_CLEANUP_TIMEOUT, fut)
         .await
@@ -1194,43 +1166,43 @@ async fn run_bounded_cleanup(sandbox_id: SandboxId, fut: impl std::future::Futur
         tracing::warn!(
             %sandbox_id,
             timeout_secs = RESTORE_DROP_CLEANUP_TIMEOUT.as_secs(),
-            "timed out reverting or releasing restore lease after pre-pod failure"
+            "timed out reverting restore claim after pre-pod failure"
         );
     }
 }
 
-pub(super) async fn park_or_release_after_restore_drop_failure(
+pub(super) async fn park_after_restore_drop_failure(
     store: &K8sStore,
     sandbox_id: SandboxId,
     restore_claim: Option<RestoreClaim>,
-    restore_lease_token: uuid::Uuid,
+    restore_epoch: i64,
 ) {
+    // Revert to `suspended` only for a fresh claim from `suspended`: parking a
+    // redrive of an already-`restoring` row would reset `lifecycle_changed_at`
+    // and defeat `restoring_episode_deadline`. Anything else is left to the
+    // operation's close.
+    if !matches!(restore_claim, Some(RestoreClaim::FreshFromSuspended { .. })) {
+        return;
+    }
     run_bounded_cleanup(sandbox_id, async {
-        // Revert to `suspended` only for a fresh claim from `suspended`: parking a
-        // redrive of an already-`restoring` row would reset `lifecycle_changed_at`
-        // and defeat `restoring_episode_deadline`.
-        if matches!(restore_claim, Some(RestoreClaim::FreshFromSuspended { .. })) {
-            match store
-                .park_unplaced_restore_as_suspended(sandbox_id, restore_lease_token)
-                .await
-            {
-                Ok(true) => {
-                    crate::metrics::sandbox::restore::claim_reverted(
-                        RestoreClaimRevert::LifecycleOnly.metric_outcome(),
-                    );
-                    return;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(
-                        %sandbox_id,
-                        %error,
-                        "failed to park unplaced restore as suspended after restore-time memory drop failure"
-                    );
-                }
+        match store
+            .park_unplaced_restore_as_suspended(sandbox_id, restore_epoch)
+            .await
+        {
+            Ok(true) => {
+                crate::metrics::sandbox::restore::claim_reverted(
+                    RestoreClaimRevert::LifecycleOnly.metric_outcome(),
+                );
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    %sandbox_id,
+                    %error,
+                    "failed to park unplaced restore as suspended after restore-time memory drop failure"
+                );
             }
         }
-        release_lease_logged(store, sandbox_id, restore_lease_token).await;
     })
     .await;
 }

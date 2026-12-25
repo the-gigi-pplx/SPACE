@@ -98,8 +98,8 @@ pub async fn activation_record(
     .await?)
 }
 
-/// Seconds left on `sandbox_id`'s restore lease by the database clock:
-/// `0.0` once it has expired or when the row holds no lease expiry
+/// Seconds left on the operation open on `sandbox_id`'s lifecycle lease by
+/// the database clock: `0.0` once its deadline passed or when none is open
 /// (`GREATEST` skips the NULL). Fails with a [`DbError`] of kind `NotFound`
 /// (the driver's `RowNotFound`) when the row is gone.
 pub async fn restore_lease_remaining_secs(
@@ -108,11 +108,11 @@ pub async fn restore_lease_remaining_secs(
 ) -> Result<f64, DbError> {
     Ok(sqlx::query_scalar::<_, f64>(sql!(
         "SELECT GREATEST(
-                                EXTRACT(EPOCH FROM (restore_lease_expires_at - NOW())),
+                                EXTRACT(EPOCH FROM (op_deadline - NOW())),
                                 0.0
                             )::float8
-                       FROM sandboxes
-                      WHERE id = $1"
+                       FROM sandbox_lifecycle_leases
+                      WHERE sandbox_id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(executor.into_sqlx())

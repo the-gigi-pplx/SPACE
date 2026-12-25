@@ -1,7 +1,8 @@
 ---
 source: crates/l40_api/substrate/kubernetes/src/store/k8s_store_postgres_tests.rs
-expression: "sandbox_lease_row(&fixture.pool, user_id).await?"
+expression: "sandbox_lease_row(&fixture.pool, user_sandbox_id).await?"
 ---
 lifecycle: restoring
 evacuation_restore_target: ~
-restore_lease_token: "[lease_token]"
+lease_epoch: 2
+open_operation: ~

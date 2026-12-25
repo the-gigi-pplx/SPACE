@@ -1,7 +1,6 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_sandbox_model::SandboxId;
 use sqlx::PgPool;
-use uuid::Uuid;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -160,15 +159,12 @@ async fn insert_sandbox_managed_by(
             if !settle(pool, sandbox_id, Settle::Suspended).await? {
                 return Err("the paused row takes the suspend stamp".into());
             }
-            let token = Uuid::now_v7();
             if managed_by == "k8s" {
-                pplx_space_sandbox_store::restore_lease::claim_user_restore(
-                    pool, sandbox_id, 0, token, 0, None,
-                )
-                .await?
-                .is_some()
+                pplx_space_sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 0)
+                    .await?
+                    .is_some()
             } else {
-                pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id, 0, token)
+                pplx_space_sandbox_store::direct::claim_restore_lease(pool, sandbox_id)
                     .await?
                     .is_some()
             }
@@ -482,8 +478,6 @@ async fn redrive_completes_a_restoring_row_with_no_restore_lease() -> TestResult
     pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
         pool,
         sandbox_id,
-        60,
-        60,
         Some(SandboxLifecycle::Paused),
     )
     .await?
@@ -510,8 +504,8 @@ async fn redrive_completes_a_restoring_row_with_no_restore_lease() -> TestResult
 /// retry that fired after our caller hung up) is actively driving the
 /// row and will finalize it itself. The redrive must not converge under
 /// it — same invariant the sweeper's converge CAS and
-/// `begin_restore_lifecycle` enforce — and must converge once the lease
-/// expires with nothing driving the row.
+/// `begin_restore_lifecycle` enforce — and must converge once that operation
+/// closes with nothing driving the row.
 #[tokio::test(flavor = "current_thread")]
 async fn redrive_cas_respects_unexpired_restore_lease() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -521,16 +515,14 @@ async fn redrive_cas_respects_unexpired_restore_lease() -> TestResult {
     let sandbox_id = SandboxId::new();
     insert_k8s_sandbox(pool, sandbox_id, "restoring").await?;
     insert_running_execution(pool, sandbox_id, "10.90.0.22").await?;
-    let lease_token = Uuid::now_v7();
-    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+    // Another attempt's restore operation holds the lifecycle lease.
+    let epoch = pplx_space_sandbox_store::test_support::lifecycle_operation::open_restore(
         pool,
         sandbox_id,
-        60 * 60,
-        lease_token,
-        0,
+        Duration::from_secs(3600),
     )
     .await?
-    .ok_or("the restoring row, its lease run out, takes the lease")?;
+    .ok_or("the restoring row's lease opens a restore operation")?;
 
     let outcome = redrive_wake_completion(
         &Db::from(pool.clone()),
@@ -549,14 +541,15 @@ async fn redrive_cas_respects_unexpired_restore_lease() -> TestResult {
     );
     assert_eq!(lifecycle_of(pool, sandbox_id).await?, "restoring");
 
-    // End the lease: nothing is driving the row any more, so the
+    // Close the operation: nothing is driving the row any more, so the
     // redrive converges.
-    pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
-        pool,
-        sandbox_id,
-        lease_token,
+    if !pplx_space_sandbox_store::test_support::lifecycle_operation::close_completed(
+        pool, sandbox_id, epoch,
     )
-    .await?;
+    .await?
+    {
+        return Err("the restore operation closes".into());
+    }
     let outcome = redrive_wake_completion(
         &Db::from(pool.clone()),
         sandbox_id,

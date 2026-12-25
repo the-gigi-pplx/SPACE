@@ -209,16 +209,9 @@ async fn an_ineligible_sandbox_is_refused_with_the_reason() -> TestResult {
     // completion CAS (`wake::complete_wake`), which leaves it `started` and
     // `on_node`.
     let sandbox_id = SandboxId::from_uuid(sandbox.as_uuid());
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        &harness.db.pool,
-        sandbox_id,
-        60,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?
-    .ok_or("the wake claims the row")?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(&harness.db.pool, sandbox_id, 60)
+        .await?
+        .ok_or("the wake claims the row")?;
     if !pplx_space_sandbox_store::wake::complete_wake(&harness.db.pool, sandbox_id, true).await? {
         return Err("the wake completes".into());
     }

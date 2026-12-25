@@ -26,7 +26,7 @@ pub(crate) enum StalePodCreateErrorCleanup {
 
 type Ts = time::OffsetDateTime;
 type SubRes<T> = Result<T, SubstrateError>;
-type RevOwn = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+type RevOwn = (Option<i64>, Option<SandboxActivationAttemptId>);
 type PrepRev<'a> = ((SandboxId, i64), (Option<&'a str>, Ts), RevOwn);
 type CleanRes = SubRes<PodTrackingCleanup>;
 pub(in super::super) const REVOKED_POD_TTL: std::time::Duration =
@@ -38,7 +38,7 @@ enum GenerationCleanupGuard<'a> {
     Unchecked,
     CreatedPod((&'a PodUid, Ts)),
     MissingPod(&'a ActiveExecutionStatusRow, Option<&'a str>),
-    Revoked((Option<&'a str>, Ts), Option<Uuid>),
+    Revoked((Option<&'a str>, Ts), Option<i64>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

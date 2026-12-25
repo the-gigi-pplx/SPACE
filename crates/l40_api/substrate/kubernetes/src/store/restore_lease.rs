@@ -1,7 +1,6 @@
-//! User restore lease: beginning, observing, and releasing restore ownership,
+//! User restore claims: beginning and observing restore ownership,
 //! rollback reverts, and preparing a sandbox for wake.
 
-use super::restore_dispatch_fence::UnsentRestore;
 use super::*;
 use pplx_space_sandbox_store::restore_lease;
 
@@ -244,34 +243,29 @@ impl K8sStore {
     /// created by it), only the lifecycle reverts and the execution is left as
     /// it was.
     ///
-    /// `restore_lease_token` binds the revert to the claim that owns the row:
-    /// a rollback delayed past the lease TTL must not flip a retry that holds
-    /// a newer token back to `suspended` (the lease-clear trigger would also
-    /// drop that retry's lease). `None` is the tokenless evacuation claim.
-    /// Either way the row must still be `restoring`; a row another writer
-    /// moved on, including one a node converged to `started`, is left alone.
+    /// `restore_epoch` binds the revert to the claim that owns the row: the
+    /// lifecycle-lease epoch the claim landed at. A rollback delayed past a
+    /// takeover must not flip the retry that took the row over back to
+    /// `suspended`, and the takeover bumped the epoch. `None` is the evacuation
+    /// claim, which no lease epoch identifies. Either way the row must still be
+    /// `restoring`; a row another writer moved on, including one a node
+    /// converged to `started`, is left alone.
     ///
     /// `activation_attempt` is the attempt and generation this claim was
     /// assigned, if it got that far. The execution is retired only if it
     /// still carries them, because a redrive of the same `restoring` row
     /// reuses the execution under a new attempt. A claim with no attempt is
-    /// identified by its lease token alone, so a tokenless one retires
-    /// nothing: a delayed evacuation rollback can't tell its execution from a
-    /// later evacuation redrive's.
+    /// identified by its epoch alone, so an evacuation claim retires nothing:
+    /// a delayed evacuation rollback can't tell its execution from a later
+    /// evacuation redrive's.
     ///
     /// With `retirement` disabled, only the lifecycle reverts, whatever the
     /// proof says: the execution, placement and placement clock stay as the
     /// restore left them (see [`AbandonedRestoreRetirement`]).
-    ///
-    /// Whenever the execution stays active, a dispatch fence the claim still
-    /// holds on it, proof that it sent no Wake, expires in the same
-    /// transaction, so the next user claim takes the row over and adopts the
-    /// execution instead of waiting out its execution-age window (see
-    /// `pplx_space_sandbox_store::restore_dispatch_fence`).
     pub(crate) async fn revert_restore_claim_to_suspended(
         &self,
         sandbox_id: SandboxId,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
         activation_attempt: Option<(SandboxActivationAttemptId, i64)>,
         retirement: pplx_space_substrate::AbandonedRestoreRetirement,
     ) -> Result<RestoreClaimRevert, SubstrateError> {
@@ -286,7 +280,7 @@ impl K8sStore {
         let locked = pplx_space_sandbox_store::restore_lease::lock_restore_claim(
             &mut tx,
             sandbox_id,
-            restore_lease_token,
+            restore_epoch,
         )
         .await
         .db_context("failed to lock sandbox for restore revert")?;
@@ -301,7 +295,7 @@ impl K8sStore {
         // claimed execution the evidence names is the one this claim created
         // (see `restore_revert_evidence`). When reverting to `suspended` would
         // forfeit the pre-claim source window to a post-claim snapshot, keep
-        // `lifecycle = 'restoring'` with the lease cleared and evaluate
+        // `lifecycle = 'restoring'` and evaluate
         // execution retirement against the `restoring` retry proof instead.
         let pplx_space_sandbox_store::restore_lease::RestoreRevertEvidence {
             claimed_generation,
@@ -314,7 +308,7 @@ impl K8sStore {
         } = pplx_space_sandbox_store::restore_lease::restore_revert_evidence(
             &mut tx,
             sandbox_id,
-            restore_lease_token,
+            restore_epoch,
             activation_attempt,
         )
         .await
@@ -372,28 +366,13 @@ impl K8sStore {
                 RestoreClaimRevert::LifecycleOnly
             }
             (claimed, _) => {
-                let rotated_token =
-                    restore_lease::revert_restore_claim_lifecycle_preserving_window(
-                        &mut tx,
-                        sandbox_id,
-                        forfeits_window_retaining_placement,
-                    )
-                    .await
-                    .db_context("failed to revert sandbox lifecycle to suspended")?;
-                // An execution left active holds the row behind the user
-                // claim's execution-age guard for its whole window, although
-                // this claim sent no Wake. Releasing the claim's fence on it
-                // lets a re-drive take the row over instead; with no such
-                // fence this matches nothing.
-                if let Some(restore_lease_token) = restore_lease_token {
-                    self.release_reverted_user_restore_fence_in(
-                        &mut tx,
-                        sandbox_id,
-                        restore_lease_token,
-                        rotated_token,
-                    )
-                    .await?;
-                }
+                restore_lease::revert_restore_claim_lifecycle_preserving_window(
+                    &mut tx,
+                    sandbox_id,
+                    forfeits_window_retaining_placement,
+                )
+                .await
+                .db_context("failed to revert sandbox lifecycle to suspended")?;
                 if claimed.is_some() || any_active {
                     RestoreClaimRevert::ExecutionLeftActive
                 } else {
@@ -452,10 +431,10 @@ impl K8sStore {
         // conditions. The evacuation claim accepts a `restoring` row with the
         // marker still set — crash recovery after the controller dies between
         // this claim and finalize. The user claim accepts a markerless
-        // `restoring` row only when no live restore lease exists: an expired
-        // lease means a prior user attempt timed out and retry may re-drive,
-        // while an unexpired lease means a restore is still active and must be
-        // reported as retryable rather than driven twice. A `restoring` row
+        // `restoring` row under its own lifecycle operation: the lease
+        // admitted it only once no other operation was open, so a prior
+        // attempt that timed out was taken over, and one still running refused
+        // this operation before it got here. A `restoring` row
         // that still carries the marker is a drain restore in flight, and the
         // user path must NOT grab it. (A `suspended` row with a marker is still
         // a clean user takeover: the user wins `suspended → restoring`, clears
@@ -471,8 +450,6 @@ impl K8sStore {
             restore_lease::claim_evacuation_restore_checked(
                 &self.pool,
                 sandbox_id,
-                recovery_lease_ttl_secs(),
-                super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
                 evacuation_target,
             )
             .await
@@ -480,30 +457,12 @@ impl K8sStore {
             restore_lease::claim_user_restore_checked_with_policy(
                 &self.pool,
                 sandbox_id,
-                recovery_lease_ttl_secs(),
-                Uuid::now_v7(),
                 super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
-                evacuation_target,
                 policy_check,
             )
             .await
         }
         .map_err(|error| restore_claim_error("failed to begin sandbox restore", error))?;
-        // An owner that died before sending its Wake, or rolled its claim back
-        // to `suspended` before it, leaves the guards above closed for their
-        // whole window; its expired dispatch fence lets the user claim take
-        // the restore over.
-        let restore_claim = match restore_claim {
-            None if !require_evacuation_marker => {
-                self.take_over_unsent_user_restore(
-                    sandbox_id,
-                    UnsentRestore::RestoringOrReverted,
-                    policy_check,
-                )
-                .await?
-            }
-            restore_claim => restore_claim,
-        };
 
         let Some(restore_claim) = restore_claim else {
             // Single atomic snapshot of lifecycle, marker, disk pin, seal, and
@@ -594,11 +553,11 @@ impl K8sStore {
 
         match restore_claim.lifecycle.trim().to_ascii_lowercase().as_str() {
             "suspended" => Ok(RestoreClaim::FreshFromSuspended {
-                restore_lease_token: restore_claim.restore_lease_token,
+                restore_epoch: restore_claim.restore_epoch,
             }),
             "stopped" => Ok(RestoreClaim::FreshFromStopped),
             "restoring" => Ok(RestoreClaim::RedroveRestoring {
-                restore_lease_token: restore_claim.restore_lease_token,
+                restore_epoch: restore_claim.restore_epoch,
             }),
             lifecycle => Err(SubstrateError::Failed {
                 message: format!("restore claim returned unexpected lifecycle {lifecycle}"),
@@ -622,8 +581,6 @@ impl K8sStore {
         let restore_claim = restore_lease::claim_markerless_restoring_lease_with_policy(
             &self.pool,
             sandbox_id,
-            recovery_lease_ttl_secs(),
-            Uuid::now_v7(),
             super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
             policy_check,
         )
@@ -631,22 +588,11 @@ impl K8sStore {
         .map_err(|error| {
             restore_claim_error("failed to claim restoring sandbox restore lease", error)
         })?;
-        let restore_claim = match restore_claim {
-            None => {
-                self.take_over_unsent_user_restore(
-                    sandbox_id,
-                    UnsentRestore::Restoring,
-                    policy_check,
-                )
-                .await?
-            }
-            restore_claim => restore_claim,
-        };
 
         if let Some(restore_claim) = restore_claim {
             return match restore_claim.lifecycle.trim().to_ascii_lowercase().as_str() {
                 "restoring" => Ok(Some(RestoreClaim::RedroveRestoring {
-                    restore_lease_token: restore_claim.restore_lease_token,
+                    restore_epoch: restore_claim.restore_epoch,
                 })),
                 lifecycle => Err(SubstrateError::Failed {
                     message: format!(
@@ -686,13 +632,11 @@ impl K8sStore {
     /// This is the cancelled-wake redrive's fenced completion CAS
     /// (`pplx_space_sandbox_store::wake::complete_redriven_wake`): the row
     /// must still be `restoring` with a routable active execution behind it.
-    /// Where the redrive waits for the lease to expire, so that no live
-    /// attempt is overridden, this requires the lease to be the caller's own:
-    /// the owner is that live attempt. A row a rollback, the sweeper, a
-    /// suspend or a delete has moved on matches nothing (leaving `restoring`
-    /// also clears the token, through the `sandboxes_clear_restore_lease`
-    /// trigger), and once it is `started` neither the API rollback nor the
-    /// sweeper's revert (both `restoring`-guarded) can move it back.
+    /// It requires the lifecycle lease to be at the caller's epoch: the owner
+    /// is that live attempt. A row a rollback, the sweeper, a suspend or a
+    /// delete has moved on matches nothing, and once it is `started` neither
+    /// the API rollback nor the sweeper's revert (both `restoring`-guarded)
+    /// can move it back.
     ///
     /// Without this, a Kubernetes restore driven from an access path, which
     /// runs no lifecycle-controller completion, stays `restoring` until the
@@ -701,9 +645,9 @@ impl K8sStore {
     pub(crate) async fn complete_owned_user_restore(
         &self,
         sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
+        restore_epoch: i64,
     ) -> Result<bool, SubstrateError> {
-        restore_lease::complete_owned_user_restore(&self.pool, sandbox_id, restore_lease_token)
+        restore_lease::complete_owned_user_restore(&self.pool, sandbox_id, restore_epoch)
             .await
             .db_context("failed to complete owned sandbox restore")
     }
@@ -720,7 +664,7 @@ impl K8sStore {
     pub(crate) async fn park_unplaced_restore_as_suspended(
         &self,
         sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
+        restore_epoch: i64,
     ) -> Result<bool, SubstrateError> {
         let mut tx = self
             .pool
@@ -731,7 +675,7 @@ impl K8sStore {
             pplx_space_sandbox_store::memory_drop::restore::park_unplaced_restore_as_suspended(
                 &mut tx,
                 sandbox_id,
-                restore_lease_token,
+                restore_epoch,
             )
             .await
             .db_context("failed to park unplaced restore as suspended")?;
@@ -739,20 +683,6 @@ impl K8sStore {
             .await
             .db_context("failed to commit transaction to park unplaced restore as suspended")?;
         Ok(parked)
-    }
-
-    pub(crate) async fn release_user_restore_lease(
-        &self,
-        sandbox_id: SandboxId,
-        restore_lease_token: Uuid,
-    ) -> Result<(), SubstrateError> {
-        // Expire ownership so a clean pre-work failure can retry immediately,
-        // but retain the paired token and attempt clock at NOW(). The transient
-        // sweeper requires a full quiet window after that clock before changing
-        // `restoring`, while the next retry atomically replaces the stale pair.
-        restore_lease::release_user_restore_lease(&self.pool, sandbox_id, restore_lease_token)
-            .await
-            .db_context("failed to release sandbox restore lease")
     }
 
     #[cfg(test)]
@@ -805,8 +735,8 @@ impl K8sStore {
             // can re-drive. A suspended evacuation's marker keeps the
             // preexisting bounded takeover behavior, with the marker owner
             // still in control; a stopped re-placement's refuses the wake.
-            let (restore_claim, acquired_locally) = match preclaimed_restore_claim {
-                Some(restore_claim) => (Some(restore_claim), false),
+            let restore_claim = match preclaimed_restore_claim {
+                Some(restore_claim) => Some(restore_claim),
                 None => {
                     let restore_claim = self
                         .claim_markerless_restoring_restore_lease_with_policy(
@@ -818,28 +748,12 @@ impl K8sStore {
                         self.refuse_user_wake_of_stopped_re_placement(sandbox_id)
                             .await?;
                     }
-                    (restore_claim, true)
+                    restore_claim
                 }
             };
-            let sandbox = match self.require_sandbox(sandbox_id).await {
-                Ok(sandbox) => sandbox,
-                Err(error) => {
-                    if acquired_locally
-                        && let Some(RestoreClaim::RedroveRestoring {
-                            restore_lease_token: Some(token),
-                        }) = restore_claim
-                        && let Err(release_error) =
-                            self.release_user_restore_lease(sandbox_id, token).await
-                    {
-                        tracing::warn!(
-                            sandbox_id = %sandbox_id,
-                            error = %release_error,
-                            "failed to release restoring lease after sandbox reload failure"
-                        );
-                    }
-                    return Err(error);
-                }
-            };
+            // A claim this call took and then failed to reload under is
+            // released with the operation: nothing outlives it to expire.
+            let sandbox = self.require_sandbox(sandbox_id).await?;
             return Ok(PreparedWakeSandbox {
                 sandbox,
                 restore_started: false,

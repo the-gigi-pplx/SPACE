@@ -27,9 +27,9 @@ struct Restoring {
     substrate: KubernetesSubstrate,
     pod_name: String,
     sandbox: Sandbox,
-    /// The user restore's lease token; `None` for a drain's evacuation
-    /// restore, which the marker fences instead.
-    lease_token: Option<Uuid>,
+    /// The lease epoch that owns the user restore; `None` for a drain's
+    /// evacuation restore, which the marker fences instead.
+    lease_token: Option<i64>,
     kube_log: KubeLog,
     worker: ScriptedWorker,
 }
@@ -37,9 +37,9 @@ struct Restoring {
 /// Who holds the `restoring` row.
 #[derive(Debug, Clone, Copy)]
 enum RestoreOwner {
-    /// A user restore whose lease is live.
+    /// A user restore inside an open restore operation.
     LiveLease,
-    /// A user restore whose lease lapsed: the row has no live owner.
+    /// A user restore with no operation open: the row has no live owner.
     LapsedLease,
     /// A drain's evacuation restore, fenced by the evacuation marker.
     Evacuation,
@@ -131,32 +131,25 @@ async fn restoring_with_pod(
     })
 }
 
-/// A user restore of a `suspended` sandbox, its lease live or, for
-/// [`RestoreOwner::LapsedLease`], released so nothing owns the row. Returns
-/// the lease token.
+/// A user restore of a `suspended` sandbox, inside an open restore
+/// operation or, for [`RestoreOwner::LapsedLease`], with none open so
+/// nothing owns the row. Returns the lease epoch that owns the restore.
 async fn user_restoring_row(
     pool: &PgPool,
     sandbox_id: SandboxId,
     owner: RestoreOwner,
-) -> Result<Uuid, BoxError> {
-    use pplx_space_sandbox_store::restore_lease;
+) -> Result<i64, BoxError> {
+    use pplx_space_sandbox_store::{restore_lease, test_support::lifecycle_operation};
 
     insert_unplaced_k8s_sandbox(pool, sandbox_id, "suspended").await?;
-    let lease_token = Uuid::now_v7();
-    restore_lease::claim_user_restore(
-        pool,
-        sandbox_id,
-        RESTORE_LEASE_SECS,
-        lease_token,
-        RESTORE_LEASE_SECS,
-        None,
-    )
-    .await?
-    .ok_or("the restore claim lost")?;
-    if matches!(owner, RestoreOwner::LapsedLease) {
-        restore_lease::release_user_restore_lease(pool, sandbox_id, lease_token).await?;
-    }
-    Ok(lease_token)
+    let epoch = if matches!(owner, RestoreOwner::LapsedLease) {
+        restore_lease::claim_user_restore(pool, sandbox_id, RESTORE_LEASE_SECS)
+            .await?
+            .and_then(|claim| claim.restore_epoch)
+    } else {
+        lifecycle_operation::claim_user_restore(pool, sandbox_id, RESTORE_LEASE_SECS).await?
+    };
+    Ok(epoch.ok_or("the restore claim lost")?)
 }
 
 /// A drain's evacuation of a `started` sandbox off a force-draining node:
@@ -189,7 +182,7 @@ async fn evacuation_restoring_row(pool: &PgPool, sandbox_id: SandboxId) -> TestR
         return Err("the evacuation suspend claim lost".into());
     }
     drain::commit_evacuation_suspend(pool, sandbox_id).await?;
-    restore_lease::claim_evacuation_restore(pool, sandbox_id, 0, 0, None)
+    restore_lease::claim_evacuation_restore(pool, sandbox_id, None)
         .await?
         .ok_or("the evacuation restore claim lost")?;
     Ok(())
@@ -198,8 +191,8 @@ async fn evacuation_restoring_row(pool: &PgPool, sandbox_id: SandboxId) -> TestR
 /// How the restore's owner finishes it.
 #[derive(Debug, Clone, Copy)]
 enum RestoreCompletion {
-    /// The user restore commits `started` under its lease token.
-    UserRestore(Uuid),
+    /// The user restore commits `started` under its lease epoch.
+    UserRestore(i64),
     /// The drain finalizes its evacuation restore.
     Evacuation,
 }
@@ -221,12 +214,23 @@ async fn complete_restore(
 ) -> TestResult {
     let completed = match completion {
         RestoreCompletion::UserRestore(lease_token) => {
-            pplx_space_sandbox_store::restore_lease::complete_owned_user_restore(
-                pool,
+            use pplx_space_sandbox_store::test_support::lifecycle_operation;
+            // The owner commits inside its operation, then its gate closes
+            // it (a lapsed owner has none open to close).
+            let completed = lifecycle_operation::as_owner(
                 sandbox_id,
                 lease_token,
+                pplx_space_sandbox_store::restore_lease::complete_owned_user_restore(
+                    pool,
+                    sandbox_id,
+                    lease_token,
+                ),
             )
-            .await?
+            .await?;
+            if completed {
+                lifecycle_operation::close_owner_completed(pool, sandbox_id, lease_token).await?;
+            }
+            completed
         }
         RestoreCompletion::Evacuation => {
             pplx_space_sandbox_store::drain::finalize_evacuation_restore(
@@ -648,18 +652,27 @@ async fn a_joined_restore_that_its_owner_abandons_starts_no_restore(
     let owner_pool = db.pool.clone();
     let lease_token = restoring.lease_token;
     let owner = tokio::spawn(async move {
+        use pplx_space_sandbox_store::test_support::lifecycle_operation;
         tokio::time::sleep(Duration::from_millis(300)).await;
+        let epoch = lease_token.ok_or("a user restore has an owning epoch")?;
         if abandoned_to == "suspended" {
-            owner_substrate
-                .store
-                .revert_restore_claim_to_suspended(
+            // The owner reverts inside its operation, then its gate closes it.
+            lifecycle_operation::as_owner(
+                sandbox_id,
+                epoch,
+                owner_substrate.store.revert_restore_claim_to_suspended(
                     sandbox_id,
                     lease_token,
                     None,
                     pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
-                )
-                .await?;
+                ),
+            )
+            .await?;
+            lifecycle_operation::close_owner_failed(&owner_pool, sandbox_id, epoch).await?;
         } else if let Some(node_id) = restore_node {
+            // The owner gave up (its gate closed the operation), then the
+            // node reports the restore failed.
+            lifecycle_operation::close_owner_failed(&owner_pool, sandbox_id, epoch).await?;
             let failed = pplx_space_sandbox_store::ingest::mark_published_failed(
                 &owner_pool,
                 node_id,
@@ -740,16 +753,19 @@ async fn a_rolled_back_restore_discards_no_request_it_served() -> TestResult {
         .expect_err("a restoring pod must not be dialed");
     assert_retryable_restore_in_flight(&refused);
 
-    let revert = restoring
-        .substrate
-        .store
-        .revert_restore_claim_to_suspended(
+    let revert = pplx_space_sandbox_store::test_support::lifecycle_operation::as_owner(
+        sandbox_id,
+        restoring
+            .lease_token
+            .ok_or("a user restore has an owning epoch")?,
+        restoring.substrate.store.revert_restore_claim_to_suspended(
             sandbox_id,
             restoring.lease_token,
             None,
             pplx_space_substrate::AbandonedRestoreRetirement::Enabled,
-        )
-        .await?;
+        ),
+    )
+    .await?;
 
     assert_eq!(
         revert,
@@ -787,16 +803,20 @@ async fn a_failed_restore_rollback_deletes_its_pod_only_with_retirement_enabled(
         )
         .await?;
 
-        restoring
-            .substrate
-            .revert_failed_restore_claim(
+        pplx_space_sandbox_store::test_support::lifecycle_operation::as_owner(
+            sandbox_id,
+            restoring
+                .lease_token
+                .ok_or("a user restore has an owning epoch")?,
+            restoring.substrate.revert_failed_restore_claim(
                 sandbox_id,
                 super::super::store::RestoreClaim::FreshFromSuspended {
-                    restore_lease_token: restoring.lease_token,
+                    restore_epoch: restoring.lease_token,
                 },
                 None,
-            )
-            .await;
+            ),
+        )
+        .await;
 
         let deleted = restoring
             .kube_log

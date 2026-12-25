@@ -799,15 +799,9 @@ async fn back_off(pool: &PgPool, sandbox_id: SandboxId, attempts: u32) -> TestRe
 /// Claim a released stopped evacuation's re-placement, as the restore sweep
 /// does: the row moves to `restoring`, keeping its marker.
 async fn claim_re_placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    restore_lease::claim_evacuation_restore(
-        pool,
-        sandbox_id,
-        60,
-        60,
-        Some(SandboxLifecycle::Stopped),
-    )
-    .await?
-    .ok_or_else(|| format!("sandbox {sandbox_id}: the re-placement claim refused"))?;
+    restore_lease::claim_evacuation_restore(pool, sandbox_id, Some(SandboxLifecycle::Stopped))
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id}: the re-placement claim refused"))?;
     Ok(())
 }
 

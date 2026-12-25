@@ -129,7 +129,7 @@ static COVERAGE_QUERY: LazyLock<String> = LazyLock::new(|| {
         pick("state_format_name"),
         pick("state_format_version"),
     );
-    let lease_expired_now = "(s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= statement_timestamp())";
+    let lease_expired_now = crate::no_live_op_at_statement!("s.id");
     let stopped_or_stopped_replacement = "(s.managed_by = $2 AND (s.lifecycle = 'stopped' OR (s.lifecycle = 'restoring' AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped')))";
     let sn_cols = "sn.id, sn.execution_metadata, sn.runtime, sn.runtime_version, sn.state_format_name, sn.state_format_version";
     let ready_loc = "sn.state = 'ready' AND EXISTS (SELECT 1 FROM snapshot_storage_locations ssl WHERE ssl.snapshot_id = sn.id AND ssl.orphaned_at IS NULL)";

@@ -20,9 +20,7 @@ use sqlx::PgPool;
 use tokio::time::Instant;
 
 use super::*;
-use crate::execution::{
-    wake_failure_should_release_restore_lease, wake_failure_should_revert_to_suspended,
-};
+use crate::execution::{wake_failure_should_revert_to_suspended, wake_failure_was_clean};
 use crate::test_fixtures::POD_IP;
 use crate::test_fixtures::pooled_adoption::WAKE;
 
@@ -182,7 +180,6 @@ impl UnaddressedExecution {
                 sandbox_id,
                 action,
                 Instant::now() + deadline,
-                None,
                 |route_identity, policy| sbx::WakeRequest {
                     sandbox_id: sandbox_id.to_string(),
                     blocking: true,
@@ -452,7 +449,7 @@ async fn a_pod_ip_refresh_that_keeps_losing_ends_as_an_unsent_wake() -> TestResu
         "a fresh restore must revert on it"
     );
     assert!(
-        wake_failure_should_release_restore_lease(Some(&failure.error), failure.dispatch),
+        wake_failure_was_clean(Some(&failure.error), failure.dispatch),
         "a restore must release its lease on it"
     );
     assert!(

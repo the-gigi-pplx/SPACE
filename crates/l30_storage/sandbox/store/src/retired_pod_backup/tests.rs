@@ -154,11 +154,12 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
             false,
         ),
         (
-            "restore lease held",
-            sandbox(
-                "restore_lease_token = gen_random_uuid(),
-                 restore_lease_expires_at = NOW() + INTERVAL '1 minute'",
-            ),
+            "lifecycle operation open",
+            "UPDATE sandbox_lifecycle_leases
+                SET op_kind = 'restore', op_owner = 'test', op_origin = 'suspended',
+                    op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '1 minute'
+              WHERE sandbox_id = $1"
+                .to_owned(),
             false,
         ),
         // An operation that hasn't changed the row yet.

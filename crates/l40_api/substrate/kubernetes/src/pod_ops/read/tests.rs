@@ -528,14 +528,14 @@ async fn fetch_sandbox_pod_bounded_maps_transient_and_timeout_to_kube_marked_una
             "KubeApiUnavailable must keep restoring state rather than reverting to suspended: {err:?}"
         );
         assert!(
-            crate::execution::wake_failure_should_release_restore_lease(
+            crate::execution::wake_failure_was_clean(
                 Some(&err),
                 crate::pod_ops::WakeDispatchStatus::NotDispatched,
             ),
             "pre-Wake KubeApiUnavailable must expire the owned restore lease: {err:?}"
         );
         assert!(
-            !crate::execution::wake_failure_should_release_restore_lease(
+            !crate::execution::wake_failure_was_clean(
                 Some(&err),
                 crate::pod_ops::WakeDispatchStatus::MayHaveLanded,
             ),

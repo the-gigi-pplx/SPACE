@@ -13,24 +13,25 @@ use pplx_space_sandbox_store::StoredSandboxLifecycle;
 
 use super::*;
 
-/// The Postgres `sandboxes` columns the completion writes, and the lease
-/// columns the triggers move with its lifecycle.
+/// The Postgres `sandboxes` columns the completion writes, and the row's
+/// lifecycle lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     lifecycle: String,
     placement: String,
-    restore_lease_token: Option<Uuid>,
-    lease_expires: bool,
+    lease_epoch: i64,
+    open_operation: Option<String>,
     preserve_local_artifact_on_restore_failure: bool,
 }
 
 async fn row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Row> {
     let record = stored_sandbox(pool, sandbox_id).await?;
+    let (lease_epoch, open_operation) = lease_state(pool, sandbox_id).await?;
     Ok(Row {
         lifecycle: record.lifecycle,
         placement: record.placement,
-        restore_lease_token: record.restore_lease_token,
-        lease_expires: record.restore_lease_expires_at.is_some(),
+        lease_epoch,
+        open_operation,
         preserve_local_artifact_on_restore_failure: record
             .preserve_local_artifact_on_restore_failure,
     })
@@ -47,7 +48,7 @@ async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) ->
 
 /// A claimed restore completes to `started` / `on_node`, releasing its lease,
 /// only while the row is still `restoring`: a move to any other stored
-/// lifecycle cleared the token, so the completion is refused as a lost
+/// lifecycle ended the restore, so the completion is refused as a lost
 /// restore and the row keeps what that move wrote. Only the completion
 /// returns `Ok`, and every refusal is `RestoreInFlight`.
 #[tokio::test(flavor = "current_thread")]
@@ -76,9 +77,8 @@ async fn completion_applies_only_while_the_claimed_row_is_still_restoring() -> T
             Row {
                 lifecycle: "started".to_owned(),
                 placement: "on_node".to_owned(),
-                restore_lease_token: None,
-                lease_expires: false,
                 preserve_local_artifact_on_restore_failure: false,
+                ..before.clone()
             }
         } else {
             before
@@ -94,7 +94,7 @@ async fn completion_applies_only_while_the_claimed_row_is_still_restoring() -> T
 }
 
 /// A lease that expired and was claimed again no longer completes: the
-/// newer claim's token stands, and the row stays `restoring` under it.
+/// newer claim's epoch stands, and the row stays `restoring` under it.
 #[tokio::test(flavor = "current_thread")]
 async fn completion_refuses_a_lease_another_claim_replaced() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
@@ -106,13 +106,13 @@ async fn completion_refuses_a_lease_another_claim_replaced() -> TestResult {
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
-    expire_restore_lease(&fixture.pool, sandbox_id, stale.token).await?;
+    expire_restore_lease(&fixture.pool, sandbox_id, stale.epoch).await?;
     let current = fixture
         .substrate
         .claim_direct_restore_lease(sandbox_id)
         .await?;
     let before = row(&fixture.pool, sandbox_id).await?;
-    assert_eq!(before.restore_lease_token, Some(current.token));
+    assert_eq!(before.lease_epoch, current.epoch);
 
     let error = fixture
         .substrate

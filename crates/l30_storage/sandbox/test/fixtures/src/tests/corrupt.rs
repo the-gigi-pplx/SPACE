@@ -9,7 +9,7 @@ use pplx_space_sandbox_store::{StoredSandboxLifecycle, debug_reads, get};
 use pplx_space_test_env::TestResult;
 use uuid::Uuid;
 
-use super::assert_not_found;
+use super::{about, assert_not_found, lease};
 use crate::{ExecutionSeed, SandboxSeed, corrupt, seed_execution, seed_sandbox};
 
 #[tokio::test(flavor = "current_thread")]
@@ -79,21 +79,19 @@ async fn rolled_back_restore_scenarios_write_only_their_columns() -> TestResult 
 
     let row = get(&db.pool, sealed).await?.ok_or("missing")?;
     assert_eq!(row.lifecycle, "suspended");
-    assert_eq!(row.restore_lease_token, Some(token));
-    assert_eq!(
-        row.restore_lease_expires_at,
-        Some(row.updated_at + time::Duration::seconds(60))
-    );
+    let (_, owner, expires, now) = lease(&db.pool, sealed).await?;
+    assert_eq!(owner, Some(format!("memory-drop:{token}")));
+    assert!(about(
+        expires.ok_or("no seal")?,
+        now + time::Duration::seconds(60)
+    ));
     let row = get(&db.pool, marked).await?.ok_or("missing")?;
     assert_eq!(row.evacuation_restore_target.as_deref(), Some("started"));
     assert_eq!(
-        (
-            row.lifecycle,
-            row.lifecycle_changed_at,
-            row.restore_lease_token
-        ),
-        (before.lifecycle, before.lifecycle_changed_at, None)
+        (row.lifecycle, row.lifecycle_changed_at),
+        (before.lifecycle, before.lifecycle_changed_at)
     );
+    assert_eq!(lease(&db.pool, marked).await?.1, None);
     for id in [sealed, marked] {
         let executions = debug_reads::executions(&db.pool, id).await?;
         assert!(executions.iter().all(|execution| execution.active));

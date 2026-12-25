@@ -94,7 +94,7 @@ impl RestoreMemoryDrop for StubRestoreDrop {
         &self,
         _db: &Db,
         id: SandboxId,
-        token: Uuid,
+        token: i64,
         retiring_env: Option<EnvironmentReference>,
     ) -> Result<RestoreMemoryDropOutcome, SubstrateError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
@@ -128,10 +128,17 @@ impl RestoreMemoryDrop for StubRestoreDrop {
         {
             return Err(timeout_err("unretired before commit"));
         }
-        let cand = lock_candidate_for_restore(&mut tx, id, token)
+        let Some(cand) = lock_candidate_for_restore(&mut tx, id, token)
             .await
             .map_err(db_err)?
-            .ok_or_else(|| timeout_err("candidate vanished"))?;
+        else {
+            let refusal = refusal_for_restore(&self.pool, id, token)
+                .await
+                .map_err(db_err)?;
+            return Err(timeout_err(&format!(
+                "candidate vanished at epoch {token}: {refusal:?}"
+            )));
+        };
         let art = LocalArtifactId::from_uuid(Uuid::now_v7());
         insert_disk_snapshot(&mut *tx, id, art)
             .await
@@ -253,15 +260,58 @@ fn opts(ms: u64) -> ActivationOptions {
     }
 }
 
-async fn restore_err(sub: &KubernetesSubstrate, id: SandboxId, ms: u64) -> SubstrateError {
-    sub.restore_execution(
+/// A restore as the control plane's gate runs it: inside a restore
+/// operation it opens, or, while another is open, outside one, as a joiner.
+/// The gate closes the operation it opened once the restore returns, unless
+/// the restore's own continuation still owns it (`RestoreInFlight`).
+async fn restore_err(
+    pool: &PgPool,
+    sub: &KubernetesSubstrate,
+    id: SandboxId,
+    ms: u64,
+) -> SubstrateError {
+    let (err, opened) = restore_err_open(pool, sub, id, ms).await;
+    if let Some(epoch) = opened
+        && !matches!(err, SubstrateError::RestoreInFlight { .. })
+    {
+        close_restore_op(pool, id, epoch).await;
+    }
+    err
+}
+
+/// [`restore_err`] that leaves the operation it opened open, returning its
+/// epoch, for a caller whose row lock the close would wait on.
+async fn restore_err_open(
+    pool: &PgPool,
+    sub: &KubernetesSubstrate,
+    id: SandboxId,
+    ms: u64,
+) -> (SubstrateError, Option<i64>) {
+    use pplx_space_sandbox_store::test_support::lifecycle_operation;
+    let restore = sub.restore_execution(
         SandboxApiMetricIdentity::native("restore"),
         id,
         opts(ms),
         RecoveryCharge::exempt_for_tests(),
+    );
+    let opened = lifecycle_operation::open_restore(pool, id, Duration::from_secs(300))
+        .await
+        .expect("open the restore operation")
+        .map(|epoch| epoch.get());
+    let err = match opened {
+        Some(epoch) => lifecycle_operation::as_owner(id, epoch, restore).await,
+        None => restore.await,
+    }
+    .unwrap_err();
+    (err, opened)
+}
+
+async fn close_restore_op(pool: &PgPool, id: SandboxId, epoch: i64) {
+    pplx_space_sandbox_store::test_support::lifecycle_operation::close_owner_failed(
+        pool, id, epoch,
     )
     .await
-    .unwrap_err()
+    .expect("close the restore operation");
 }
 
 async fn decide_restore(
@@ -276,8 +326,8 @@ async fn decide_restore(
 async fn pin_state(
     pool: &PgPool,
     id: SandboxId,
-) -> Result<(String, Option<Uuid>, Option<String>, Option<Uuid>), sqlx::Error> {
-    sqlx::query_as(sql!("SELECT lifecycle, current_local_artifact_id, current_local_artifact_kind, restore_lease_token FROM sandboxes WHERE id = $1"))
+) -> Result<(String, Option<Uuid>, Option<String>, Option<String>), sqlx::Error> {
+    sqlx::query_as(sql!("SELECT s.lifecycle, s.current_local_artifact_id, s.current_local_artifact_kind, l.op_kind FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id WHERE s.id = $1"))
         .bind(id).fetch_one(pool).await
 }
 
@@ -307,7 +357,7 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     let (db, drop, sub) = setup_cluster(None).await?;
     let (id, snap, art, _) = seed_sandbox_on_env(&db.pool, E0).await?;
 
-    let err = restore_err(&sub.clone().with_memory_drop(None), id, 2000).await;
+    let err = restore_err(&db.pool, &sub.clone().with_memory_drop(None), id, 2000).await;
     assert!(
         matches!(&err, SubstrateError::Timeout { message, .. } if message.contains("disabled"))
     );
@@ -320,7 +370,7 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     wait_until(|| async { Ok(pin_state(&db.pool, id).await? == expected_full) }).await?;
 
     drop.fail_io.store(true, Ordering::SeqCst);
-    let err = restore_err(&sub, id, 2000).await;
+    let err = restore_err(&db.pool, &sub, id, 2000).await;
     assert!(
         matches!(&err, SubstrateError::Timeout { message, .. } if message.contains("disk artifact"))
     );
@@ -328,21 +378,20 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
 
     *drop.next_ineligible.lock().unwrap() = Some(("placed", true));
     assert!(matches!(
-        restore_err(&sub, id, 2000).await,
+        restore_err(&db.pool, &sub, id, 2000).await,
         SubstrateError::Timeout { .. }
     ));
     *drop.next_ineligible.lock().unwrap() = Some(("encrypted", false));
-    let err = restore_err(&sub, id, 2000).await;
+    let err = restore_err(&db.pool, &sub, id, 2000).await;
     assert!(
         matches!(err, SubstrateError::FailedPrecondition { message } if message.contains("encrypted"))
     );
     assert_eq!(pin_state(&db.pool, id).await?.0, "suspended");
 
-    // Redrive of an already-`restoring` row releases the lease on drop failure
-    // without reverting to `suspended` or resetting `lifecycle_changed_at`.
+    // Redrive of an already-`restoring` row fails the drop without reverting
+    // to `suspended` or resetting `lifecycle_changed_at`.
     sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'restoring',
-             restore_lease_token = NULL, restore_lease_expires_at = NULL WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
     ))
     .bind(id)
     .execute(&db.pool)
@@ -355,24 +404,20 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     .await?;
     drop.fail_io.store(true, Ordering::SeqCst);
     assert!(matches!(
-        restore_err(&sub, id, 2000).await,
+        restore_err(&db.pool, &sub, id, 2000).await,
         SubstrateError::Timeout { .. }
     ));
     drop.fail_io.store(false, Ordering::SeqCst);
-    let (redrive_lc, aged, lease_expired): (String, bool, bool) = sqlx::query_as(sql!(
-        "SELECT lifecycle, lifecycle_changed_at < NOW() - INTERVAL '30 minutes',
-                restore_lease_expires_at <= NOW() FROM sandboxes WHERE id = $1"
+    let (redrive_lc, aged): (String, bool) = sqlx::query_as(sql!(
+        "SELECT lifecycle, lifecycle_changed_at < NOW() - INTERVAL '30 minutes'
+           FROM sandboxes WHERE id = $1"
     ))
     .bind(id)
     .fetch_one(&db.pool)
     .await?;
-    assert_eq!(
-        (redrive_lc.as_str(), aged, lease_expired),
-        ("restoring", true, true)
-    );
+    assert_eq!((redrive_lc.as_str(), aged), ("restoring", true));
     sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended',
-             restore_lease_token = NULL, restore_lease_expires_at = NULL WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
     ))
     .bind(id)
     .execute(&db.pool)
@@ -399,7 +444,10 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     let mut s_conn = sqlx::PgConnection::connect(&db.database_url).await?;
     sqlx::query(sql!("BEGIN")).execute(&mut s_conn).await?;
     let sub_t = sub.clone();
-    let mut h = tokio::spawn(async move { restore_err(&sub_t, id, 300).await });
+    let mut h = {
+        let pool = db.pool.clone();
+        tokio::spawn(async move { restore_err_open(&pool, &sub_t, id, 300).await })
+    };
     wait_until(|| async {
         let blocked: bool = sqlx::query_scalar(sql!(
             "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid)))"
@@ -417,9 +465,12 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     .fetch_one(&mut s_conn)
     .await?;
     assert_eq!(locked_lc, "restoring");
-    let timed_out = tokio::time::timeout(Duration::from_secs(7), &mut h).await??;
+    let (timed_out, opened) = tokio::time::timeout(Duration::from_secs(7), &mut h).await??;
     sqlx::query(sql!("ROLLBACK")).execute(&mut s_conn).await?;
     s_conn.close().await?;
+    if let Some(epoch) = opened {
+        close_restore_op(&db.pool, id, epoch).await;
+    }
     assert!(matches!(timed_out, SubstrateError::Timeout { .. }));
     wait_until(|| async {
         Ok(matches!(pin_state(&db.pool, id).await?, (ref lc, _, _, None) if lc == "suspended"))
@@ -452,7 +503,7 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     .with_memory_drop(Some(drop.clone()));
     sub_redrive.budgets.create_ready_phase_margin = Duration::from_millis(50);
     sqlx::query(sql!("ROLLBACK")).execute(&mut p_conn).await?;
-    for (keep_active_exec, expect_live_lease) in [(true, true), (false, false)] {
+    for keep_active_exec in [true, false] {
         if keep_active_exec {
             sqlx::query(sql!(
                 "INSERT INTO sandbox_k8s_executions (
@@ -472,8 +523,7 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
             .await?;
         }
         sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle = 'restoring',
-                 restore_lease_token = NULL, restore_lease_expires_at = NULL WHERE id = $1"
+            "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
         ))
         .bind(id)
         .execute(&db.pool)
@@ -490,24 +540,24 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
         ))
         .fetch_one(&mut p_conn)
         .await?;
-        let err = restore_err(&sub_redrive, id, 300).await;
+        let err = restore_err(&db.pool, &sub_redrive, id, 300).await;
         sqlx::query(sql!("ROLLBACK")).execute(&mut p_conn).await?;
         assert!(matches!(err, SubstrateError::Timeout { .. }), "{err:?}");
         wait_until(|| async {
-            let live_lease: bool = sqlx::query_scalar(sql!(
-                "SELECT restore_lease_token IS NOT NULL AND restore_lease_expires_at > NOW()
-                   FROM sandboxes WHERE id = $1"
+            // The substrate's re-drive opens no lifecycle operation of its
+            // own, whether or not an execution still holds the row.
+            let open: bool = sqlx::query_scalar(sql!(
+                "SELECT op_kind IS NOT NULL FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
             ))
             .bind(id)
             .fetch_one(&db.pool)
             .await?;
-            Ok(live_lease == expect_live_lease)
+            Ok(!open)
         })
         .await?;
     }
     sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'suspended',
-             restore_lease_token = NULL, restore_lease_expires_at = NULL WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
     ))
     .bind(id)
     .execute(&db.pool)
@@ -515,7 +565,7 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     let _ = sqlx::query(sql!("ROLLBACK")).execute(&mut p_conn).await;
     p_conn.close().await?;
 
-    assert_memory_dropped(&restore_err(&sub, id, 2000).await);
+    assert_memory_dropped(&restore_err(&db.pool, &sub, id, 2000).await);
     let (lc, pin_id, kind, tok) = pin_state(&db.pool, id).await?;
     assert_eq!(
         (lc.as_str(), kind.as_deref(), tok),
@@ -621,7 +671,10 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
     let (db, drop, mut sub) = setup_cluster(Some((entered.clone(), release.clone()))).await?;
     let (id1, ..) = seed_sandbox_on_env(&db.pool, E0).await?;
     let sub1 = sub.clone();
-    let mut first = tokio::spawn(async move { restore_err(&sub1, id1, 200).await });
+    let mut first = {
+        let pool = db.pool.clone();
+        tokio::spawn(async move { restore_err(&pool, &sub1, id1, 200).await })
+    };
     tokio::select! {
         res = tokio::time::timeout(Duration::from_secs(5), entered.notified()) => { res?; }
         early = &mut first => panic!("restore exited before drop started: {:?}", early?),
@@ -633,7 +686,10 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
     assert_eq!(pin_state(&db.pool, id1).await?.0, "restoring");
 
     let sub2 = sub.clone();
-    let retry = tokio::spawn(async move { restore_err(&sub2, id1, 2000).await });
+    let retry = {
+        let pool = db.pool.clone();
+        tokio::spawn(async move { restore_err(&pool, &sub2, id1, 2000).await })
+    };
     wait_until(|| async { Ok(sub.restore_waiters.waiter_in_flight(id1).is_some()) }).await?;
     release.notify_one();
     assert_memory_dropped(&retry.await?);
@@ -655,7 +711,7 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
         .await?
         .expect("seal");
     tx.commit().await?;
-    let mut wait_fut = Box::pin(restore_err(&sub_fast, id2, 2000));
+    let mut wait_fut = Box::pin(restore_err(&db.pool, &sub_fast, id2, 2000));
     let obs_dl = tokio::time::Instant::now() + Duration::from_secs(1);
     while sub_fast.restore_waiters.waiter_in_flight(id2) != Some(true) {
         assert!(tokio::time::Instant::now() < obs_dl);
@@ -746,7 +802,7 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
         assert!(matches!(
             &err,
             SubstrateError::FailedPrecondition { message }
-                if message.contains("without a user restore lease")
+                if message.contains("without a user restore claim")
                     && message.contains(expected_hint)
         ));
         let post = read_until_settled(

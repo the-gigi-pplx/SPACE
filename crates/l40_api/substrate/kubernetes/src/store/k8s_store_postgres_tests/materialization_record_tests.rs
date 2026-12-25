@@ -240,16 +240,14 @@ async fn every_clearing_writer_stamps_the_pod_it_clears() -> TestResult {
         .await?
         .row
         .generation;
-    let owner = Uuid::now_v7();
-    // An ownership window of 0 takes the lease over the claim just made.
-    pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
+    // An ownership window of 0 takes the restore over the claim just made.
+    let owner = pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease(
         &fixture.pool,
         reset,
-        120,
-        owner,
         0,
     )
     .await?
+    .and_then(|claim| claim.restore_epoch)
     .ok_or("the markerless restoring row takes the lease")?;
     record_unstamped_pod_uid(&fixture.pool, reset, generation, "pinned-pod", "created").await?;
     assert!(
@@ -258,7 +256,7 @@ async fn every_clearing_writer_stamps_the_pod_it_clears() -> TestResult {
             .reset_active_execution_to_creating_if_generation(
                 reset,
                 generation,
-                Some(Uuid::now_v7()),
+                Some(owner + 1),
                 None,
             )
             .await?
@@ -723,7 +721,11 @@ async fn restoring_pod_materialization_requires_matching_lease_and_attempt() -> 
     let su = sid.as_uuid();
     insert_sandbox(pl, sid, "restoring").await?;
     let g = st.ensure_active_execution_claim(sid).await?.row.generation;
-    let (tok_a, tok_b) = (Uuid::now_v7(), Uuid::now_v7());
+    let tok_a = pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(pl, sid)
+        .await?
+        .ok_or("the sandbox has no lifecycle lease")?
+        .0;
+    let tok_b = tok_a + 1;
     let (att_a, att_b) = (
         SandboxActivationAttemptId::new(),
         SandboxActivationAttemptId::new(),
@@ -735,7 +737,7 @@ async fn restoring_pod_materialization_requires_matching_lease_and_attempt() -> 
         att_b.as_uuid(),
     );
     sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_token = $1, restore_lease_expires_at = NOW() + INTERVAL '5 minutes' WHERE id = $2"
+        "UPDATE sandbox_lifecycle_leases SET epoch = $1 WHERE sandbox_id = $2"
     ))
     .bind(tok_b)
     .bind(su)
@@ -779,7 +781,7 @@ async fn restoring_pod_materialization_requires_matching_lease_and_attempt() -> 
     }
     assert!(persist_m(own_b, "owner-pod", "10.0.0.11").await?.is_some());
     sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started', restore_lease_token = NULL, restore_lease_expires_at = NULL WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"
     ))
     .bind(su)
     .execute(pl)

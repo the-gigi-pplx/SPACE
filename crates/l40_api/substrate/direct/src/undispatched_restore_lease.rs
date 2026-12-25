@@ -68,7 +68,7 @@ impl Drop for UndispatchedRestoreLease {
             let released = sandbox_direct::release_undispatched_restore_lease(
                 &pool,
                 sandbox_id,
-                lease.token,
+                lease.epoch,
                 lease.restore_retry,
             )
             .await;

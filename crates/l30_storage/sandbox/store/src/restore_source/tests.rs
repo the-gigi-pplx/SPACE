@@ -197,11 +197,7 @@ async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes()
     tx.commit().await?;
     let references = node_references(h.0, node, None, 5).await?;
     for ((csb, want_id, pinned, want_unord, durable), verdict) in cases.into_iter().zip(verdicts) {
-        assert!(
-            claim_user_restore(h.0, csb, 60, Uuid::now_v7(), 30, None)
-                .await?
-                .is_some()
-        );
+        assert!(claim_user_restore(h.0, csb, 60).await?.is_some());
         for mode in [PlacementFresh, NewestFull, Retry, NodeLookup] {
             let res = select_restore_source(h.0, csb, mode, RestoreSourcePlacement::Any).await?;
             if want_unord {
@@ -338,11 +334,7 @@ async fn freshness_inflight_retry_window_node_lookup_and_placement_filters() -> 
         let pin = Uuid::now_v7();
         let ready = h.rd(sb, pin, Some(5), 30).await?;
         h.pin(sb, pin).await?;
-        assert!(
-            claim_user_restore(h.0, sb, 60, Uuid::now_v7(), 30, None)
-                .await?
-                .is_some()
-        );
+        assert!(claim_user_restore(h.0, sb, 60).await?.is_some());
         let mut tx = h.0.begin().await?;
         assert!(crate::row_locks::lock_exists(&mut *tx, sb).await?);
         crate::wake::record_pod_node_placement(&mut *tx, sb, nb).await?;
@@ -608,11 +600,7 @@ async fn retry_window_fences_pre_relocation_reuploads_and_preserves_markerless_a
         let pin = Uuid::now_v7();
         let ready = h.rd(id, pin, initial, 10).await?;
         h.pin(id, pin).await?;
-        assert!(
-            claim_user_restore(h.0, id, 60, Uuid::now_v7(), 30, None)
-                .await?
-                .is_some()
-        );
+        assert!(claim_user_restore(h.0, id, 60).await?.is_some());
         h.bk(id, (Some(pin), "suspend", "creating", later, 0))
             .await?;
         assert_eq!(h.sel(id, Retry).await?, Some(ready));

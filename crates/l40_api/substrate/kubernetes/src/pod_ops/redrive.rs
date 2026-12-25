@@ -29,7 +29,7 @@ pub(crate) enum RedriveOutcome {
 
 pub(crate) type RedriveSource<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
 pub(crate) type RedriveCaller<'a> = (
-    Option<Uuid>,
+    Option<i64>,
     Option<&'a ClientId>,
     Option<&'a super::super::pod_runtime_upgrade::PodUpgrade>,
 );
@@ -192,7 +192,7 @@ pub(super) struct RedriveClaimGuard {
     pod_name: String,
     generation: i64,
     claim_updated_at: time::OffsetDateTime,
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
     activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     pub(super) pod: RedriveGuardPod,
     #[cfg(test)]
@@ -210,7 +210,7 @@ impl RedriveClaimGuard {
         sandbox_id: SandboxId,
         claim: &SandboxExecutionClaim,
         claim_updated_at: time::OffsetDateTime,
-        (restore_lease_token, activation_attempt_id): super::delete::RevOwn,
+        (restore_epoch, activation_attempt_id): super::delete::RevOwn,
     ) -> Self {
         Self {
             sub: Some(sub.clone()),
@@ -219,7 +219,7 @@ impl RedriveClaimGuard {
             pod_name: claim.row.pod_name.clone(),
             generation: claim.row.generation,
             claim_updated_at,
-            restore_lease_token,
+            restore_epoch,
             activation_attempt_id,
             pod: RedriveGuardPod::NotSent,
             #[cfg(test)]
@@ -248,7 +248,7 @@ impl Drop for RedriveClaimGuard {
         let sandbox_id = self.sandbox_id;
         let generation = self.generation;
         let claim_updated_at = self.claim_updated_at;
-        let restore_lease_token = self.restore_lease_token;
+        let restore_epoch = self.restore_epoch;
         let activation_attempt_id = self.activation_attempt_id;
         let pod_name = std::mem::take(&mut self.pod_name);
         let guard_pod = std::mem::replace(&mut self.pod, RedriveGuardPod::NotSent);
@@ -294,7 +294,7 @@ impl Drop for RedriveClaimGuard {
                         _ => return,
                     },
                 };
-                let own = (restore_lease_token, activation_attempt_id);
+                let own = (restore_epoch, activation_attempt_id);
                 let Some(uid) = del_uid else {
                     let ab = ((sandbox_id, generation), own, Some(claim_updated_at));
                     if let Err(err) = sub.store.abandon_claim_at(ab).await {
@@ -357,7 +357,7 @@ impl Drop for RedriveClaimGuard {
     }
 }
 
-type RedriveOwn = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+type RedriveOwn = (Option<i64>, Option<SandboxActivationAttemptId>);
 type RedriveCtx = (SandboxId, i64, time::OffsetDateTime, SandboxLifecycle);
 pub(super) type RedrivePod<'a> = (
     bool,
@@ -372,13 +372,13 @@ struct RedriveArg {
     generation: i64,
     updated_at: time::OffsetDateTime,
     lifecycle: SandboxLifecycle,
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
     activation_attempt_id: Option<SandboxActivationAttemptId>,
 }
 
 impl RedriveArg {
     fn owner(self) -> RedriveOwn {
-        (self.restore_lease_token, self.activation_attempt_id)
+        (self.restore_epoch, self.activation_attempt_id)
     }
 
     fn as_tuple(self) -> (RedriveCtx, RedriveOwn) {
@@ -406,7 +406,7 @@ struct FailKey {
     sandbox_id: SandboxId,
     generation: i64,
     claim_updated_at: time::OffsetDateTime,
-    restore_lease_token: Option<Uuid>,
+    restore_epoch: Option<i64>,
     activation_attempt_id: Option<SandboxActivationAttemptId>,
 }
 
@@ -414,7 +414,7 @@ impl FailKey {
     fn as_tuple(&self) -> ((SandboxId, i64, time::OffsetDateTime), RedriveOwn) {
         (
             (self.sandbox_id, self.generation, self.claim_updated_at),
-            (self.restore_lease_token, self.activation_attempt_id),
+            (self.restore_epoch, self.activation_attempt_id),
         )
     }
 }
@@ -495,7 +495,7 @@ impl KubernetesSubstrate {
         claim_lifecycle: SandboxLifecycle,
         caller_source_node: Option<&str>,
         suspend_restore_storage_uri: Option<&str>,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
         client_id: Option<&ClientId>,
         runtime_upgrade: Option<&super::super::pod_runtime_upgrade::PodUpgrade>,
     ) -> Result<RedriveOutcome, SubstrateError> {
@@ -505,7 +505,7 @@ impl KubernetesSubstrate {
             claim,
             claim_lifecycle,
             (caller_source_node, None, suspend_restore_storage_uri),
-            (restore_lease_token, client_id, runtime_upgrade),
+            (restore_epoch, client_id, runtime_upgrade),
         )
         .await
     }
@@ -517,7 +517,7 @@ impl KubernetesSubstrate {
         claim: &SandboxExecutionClaim,
         claim_lifecycle: SandboxLifecycle,
         (caller_source_node, predecessor_uid, suspend_restore_storage_uri): RedriveSource<'_>,
-        (restore_lease_token, client_id, runtime_upgrade): RedriveCaller<'_>,
+        (restore_epoch, client_id, runtime_upgrade): RedriveCaller<'_>,
     ) -> Result<RedriveOutcome, SubstrateError> {
         let mut metric = RedriveMetricGuard {
             path,
@@ -530,7 +530,7 @@ impl KubernetesSubstrate {
                 claim_lifecycle,
                 (caller_source_node, predecessor_uid),
                 suspend_restore_storage_uri,
-                restore_lease_token,
+                restore_epoch,
                 client_id,
                 runtime_upgrade,
             )
@@ -709,7 +709,7 @@ impl KubernetesSubstrate {
         } = req;
         let id = key.sandbox_id;
         let g = key.generation;
-        let own = (key.restore_lease_token, key.activation_attempt_id);
+        let own = (key.restore_epoch, key.activation_attempt_id);
         let (inf, pfx) = (SubstrateError::restore_in_flight, format!("{e}; "));
         let rsn = "materialization_persistence_failure";
         let op = ((pod_name, rsn, pfx.as_str()), &pod);
@@ -773,7 +773,7 @@ impl KubernetesSubstrate {
         claim_lifecycle: SandboxLifecycle,
         (caller_source_node, predecessor_uid): (Option<&str>, Option<&str>),
         suspend_restore_storage_uri: Option<&str>,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
         // The label of the successor pod: the client of the activation that
         // drives this re-drive.
         client_id: Option<&ClientId>,
@@ -795,7 +795,7 @@ impl KubernetesSubstrate {
             generation: claim.row.generation,
             updated_at: claim.row.updated_at,
             lifecycle: claim_lifecycle,
-            restore_lease_token,
+            restore_epoch,
             activation_attempt_id,
         };
         if live
@@ -818,7 +818,7 @@ impl KubernetesSubstrate {
         }
         let st = self
             .store
-            .active_execution_status_if_lease_owned(sandbox.id, restore_lease_token)
+            .active_execution_status_if_lease_owned(sandbox.id, restore_epoch)
             .await?;
         let matches_known_uid = |uid: &PodUid| {
             let u = Some(uid.as_str());
@@ -1049,7 +1049,7 @@ impl KubernetesSubstrate {
             .reset_active_execution_to_creating_at(
                 sandbox.id,
                 claim.row.generation,
-                restore_lease_token,
+                restore_epoch,
                 activation_attempt_id,
                 reset_pred_uid,
                 Some(claim.row.updated_at),
@@ -1087,7 +1087,7 @@ impl KubernetesSubstrate {
             sandbox.id,
             claim,
             claim_updated_at,
-            (restore_lease_token, activation_attempt_id),
+            (restore_epoch, activation_attempt_id),
         );
         // Set once a create rendering a runtime upgrade is sent: its pod may
         // exist and its shim may be booting the upgrade or rolling it back,
@@ -1161,7 +1161,7 @@ impl KubernetesSubstrate {
                 generation: g,
                 updated_at: claim_updated_at,
                 lifecycle: claim_lifecycle,
-                restore_lease_token,
+                restore_epoch,
                 activation_attempt_id,
             };
             let cross_node_pod = match create_sandbox_pod(
@@ -1258,7 +1258,7 @@ impl KubernetesSubstrate {
             };
 
             use RedriveOutcome::{OwnershipLost, Redriven};
-            let own = (restore_lease_token, activation_attempt_id);
+            let own = (restore_epoch, activation_attempt_id);
             let pr =
                 self.persist_redrive_pod((false, rarg.as_tuple(), (pod_name, &cross_node_pod)));
             match pr.await {
@@ -1291,7 +1291,7 @@ impl KubernetesSubstrate {
                             sandbox_id: sandbox.id,
                             generation: g,
                             claim_updated_at,
-                            restore_lease_token,
+                            restore_epoch,
                             activation_attempt_id,
                         },
                         pod_name,
@@ -1334,7 +1334,7 @@ impl KubernetesSubstrate {
                         .store
                         .abandon_claim_at((
                             (sandbox.id, claim.row.generation),
-                            (restore_lease_token, claim.row.activation_attempt_id),
+                            (restore_epoch, claim.row.activation_attempt_id),
                             Some(claim_updated_at),
                         ))
                         .await

@@ -477,7 +477,6 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
     use pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox;
     use pplx_space_sql_locator::sql;
     use pplx_space_substrate::ActivationClientAttribution;
-    use uuid::Uuid;
 
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     let st = K8sStore::new(
@@ -562,17 +561,17 @@ async fn revoked_pod_preserves_adopted_successor_and_rotated_restore_lease() -> 
         )
         .await?
         .unwrap();
-    let (pool_svc, new_lease) = (db.pool.clone(), Uuid::now_v7());
+    // The restore's lease moves to the next epoch mid-delete: a takeover.
+    let (pool_svc, new_lease) = (db.pool.clone(), old_lease + 1);
     let g_l = row_l.generation;
     let (client_l, _) = rev_sd::scripted_kube_client_async(move |req| {
         let pool_svc = pool_svc.clone();
         async move {
             if req.method == Method::DELETE {
                 sqlx::query(sql!(
-                    "UPDATE sandboxes SET restore_lease_token = $2 WHERE id = $1"
+                    "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1 WHERE sandbox_id = $1"
                 ))
                 .bind(sid_l)
-                .bind(new_lease)
                 .execute(&pool_svc)
                 .await
                 .unwrap();

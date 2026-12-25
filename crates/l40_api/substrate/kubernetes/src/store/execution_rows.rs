@@ -5,7 +5,7 @@ use super::*;
 use pplx_space_node_model::NodeDrain;
 
 type SubRes<T> = Result<T, SubstrateError>;
-type RedriveOwner = (Option<Uuid>, Option<SandboxActivationAttemptId>);
+type RedriveOwner = (Option<i64>, Option<SandboxActivationAttemptId>);
 type AdoptHead = (SandboxId, i64, SandboxLifecycle);
 type AdoptIn<'a> = (AdoptHead, RedriveOwner, Option<&'a str>);
 type AdoptOut = Option<(time::OffsetDateTime, Option<Option<String>>)>;
@@ -619,7 +619,7 @@ impl K8sStore {
         &self,
         sandbox_id: SandboxId,
         expected_lifecycle: SandboxLifecycle,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
         activation_attempt: Option<(
             pplx_space_sandbox_model::SandboxActivationAttemptId,
             SandboxTransitionTargetState,
@@ -666,11 +666,11 @@ impl K8sStore {
         {
             return Err(super::restore_lease::memory_drop_in_progress());
         }
-        if let Some(restore_lease_token) = restore_lease_token {
+        if let Some(restore_epoch) = restore_epoch {
             let renewed = pplx_space_sandbox_store::wake::renew_restore_lease_for_execution_claim(
                 &mut tx,
                 sandbox_id,
-                restore_lease_token,
+                restore_epoch,
                 super::super::RESTORE_EXECUTION_OWNERSHIP_TTL_SECS,
             )
             .await
@@ -697,10 +697,6 @@ impl K8sStore {
                 owed_backup_enqueued,
             )
             .await?;
-        if let Some(restore_lease_token) = restore_lease_token {
-            self.fence_unsent_user_restore_in(&mut tx, sandbox_id, restore_lease_token)
-                .await?;
-        }
 
         tx.commit()
             .await
@@ -1059,19 +1055,18 @@ impl K8sStore {
     /// `Drop` impl and cannot borrow the claim.
     ///
     /// The activation-attempt identity fences retries that reuse a generation.
-    /// `restore_lease_token` additionally ownership-fences restore takeover
+    /// `restore_epoch` additionally ownership-fences restore takeover
     /// (with the same `None`-is-unguarded contract as
     /// [`Self::revert_restore_claim_to_suspended`]). A dropped leader
     /// can outlive its lease; once a follower adopts the still-`creating`
     /// generation, either changed fence makes the delayed retirement a no-op.
     ///
-    /// The token is read after locking the sandbox row `FOR UPDATE`, following
-    /// the sandbox -> execution lock order the rest of this store uses. The
-    /// lease takeover in [`Self::begin_restore_lifecycle`] locks this same row
-    /// `FOR UPDATE` before overwriting `restore_lease_token`, so taking the lock
-    /// here serializes A's cleanup against B's takeover: either A reads the row
+    /// The epoch is read after locking the sandbox row `FOR UPDATE`, and the
+    /// lease row `FOR SHARE`, following the sandbox -> execution lock order the
+    /// rest of this store uses. A takeover's epoch bump updates that lease row,
+    /// so taking the locks here serializes A's cleanup against B's takeover: either A reads the row
     /// first and retires its own still-`creating` generation, or A blocks until
-    /// B commits, then reads B's token and no-ops. An unlocked read (the token
+    /// B commits, then reads B's epoch and no-ops. An unlocked read (the epoch
     /// as a subquery inside the retirement UPDATE) instead lets A retire B's
     /// adopted claim on a stale READ COMMITTED snapshot while B's own
     /// materialization races on a different row and affects zero rows.
@@ -1079,7 +1074,7 @@ impl K8sStore {
         &self,
         sandbox_id: SandboxId,
         generation: i64,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
         activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     ) -> Result<bool, SubstrateError> {
         let mut tx = self
@@ -1087,7 +1082,7 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start Kubernetes create claim transaction")?;
-        if !Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_lease_token).await? {
+        if !Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_epoch).await? {
             tx.commit()
                 .await
                 .db_context("failed to commit Kubernetes create claim transaction")?;
@@ -1131,14 +1126,13 @@ impl K8sStore {
 
     pub(in super::super) async fn abandon_claim_at(&self, args: AbandonAt) -> SubRes<bool> {
         use pplx_space_sandbox_store::k8s_executions::retire::abandon_unmaterialized_create_claim;
-        let ((sandbox_id, generation), (restore_lease_token, activation_attempt_id), expected_ts) =
-            args;
+        let ((sandbox_id, generation), (restore_epoch, activation_attempt_id), expected_ts) = args;
         let Some(expected_ts) = expected_ts else {
             return self
                 .abandon_unmaterialized_create_claim_by_generation(
                     sandbox_id,
                     generation,
-                    restore_lease_token,
+                    restore_epoch,
                     activation_attempt_id,
                 )
                 .await;
@@ -1149,7 +1143,7 @@ impl K8sStore {
             .await
             .db_context("failed to start Kubernetes create claim transaction")?;
         let owns_lease =
-            Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_lease_token).await?;
+            Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_epoch).await?;
         let tracked = if owns_lease {
             self.lock_tracked_pod_in(&mut tx, sandbox_id, generation)
                 .await?
@@ -1186,27 +1180,26 @@ impl K8sStore {
         Ok(abandoned)
     }
 
-    /// Lock the sandbox row `FOR UPDATE` and report whether `restore_lease_token`
-    /// still owns the restore lease. `None` is the unfenced in-request contract
-    /// (owner alive, lease held) and always matches. Locking here — instead of
-    /// reading the token in an unlocked subquery — serializes the re-drive
-    /// cancellation cleanup against the `FOR UPDATE` lease takeover in
-    /// [`Self::begin_restore_lifecycle`], following the sandbox -> execution
-    /// lock order: a lapsed leader either wins the lock and cleans its own
-    /// generation, or blocks until the follower commits and then reads the
-    /// follower's token and no-ops.
+    /// Lock the sandbox row `FOR UPDATE` and report whether the lifecycle lease
+    /// is still at `restore_epoch`, the epoch the caller's restore claim landed
+    /// at. `None` is the unfenced in-request contract (owner alive, claim held)
+    /// and always matches. Locking here, instead of reading the epoch in an
+    /// unlocked subquery, serializes the re-drive cancellation cleanup against
+    /// a takeover's claim in [`Self::begin_restore_lifecycle`], following the
+    /// sandbox -> execution lock order: a lapsed leader either wins the lock
+    /// and cleans its own generation, or blocks until the follower commits and
+    /// then reads the follower's epoch and no-ops.
     pub(super) async fn locked_lease_owner_matches(
         tx: &mut Tx<'_>,
         sandbox_id: SandboxId,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
     ) -> Result<bool, SubstrateError> {
-        let current_token =
-            pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut *tx, sandbox_id)
+        let current_epoch =
+            pplx_space_sandbox_store::restore_lease::lock_restore_epoch(&mut *tx, sandbox_id)
                 .await
-                .db_context("failed to lock sandbox for create claim cleanup")?
-                .flatten();
-        Ok(match restore_lease_token {
-            Some(expected) => current_token == Some(expected),
+                .db_context("failed to lock sandbox for create claim cleanup")?;
+        Ok(match restore_epoch {
+            Some(expected) => current_epoch == Some(expected),
             None => true,
         })
     }
@@ -1231,7 +1224,7 @@ impl K8sStore {
         &self,
         sandbox_id: SandboxId,
         generation: i64,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
         activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
         predecessor_uid: Option<&str>,
         claim_updated_at: Option<time::OffsetDateTime>,
@@ -1242,7 +1235,7 @@ impl K8sStore {
             .await
             .db_context("failed to start create claim reset transaction")?;
         let owns_lease =
-            Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_lease_token).await?;
+            Self::locked_lease_owner_matches(&mut tx, sandbox_id, restore_epoch).await?;
         let expected_uid = super::normalize_pod_uid(predecessor_uid);
         let locked_ok = if owns_lease && (expected_uid.is_some() || claim_updated_at.is_some()) {
             match self
@@ -1295,14 +1288,14 @@ impl K8sStore {
         &self,
         sandbox_id: SandboxId,
         generation: i64,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
         activation_attempt_id: Option<SandboxActivationAttemptId>,
     ) -> SubRes<bool> {
         Ok(self
             .reset_active_execution_to_creating_at(
                 sandbox_id,
                 generation,
-                restore_lease_token,
+                restore_epoch,
                 activation_attempt_id,
                 None,
                 None,
@@ -1314,7 +1307,7 @@ impl K8sStore {
     pub(in super::super) async fn redrive_adopt(&self, args: AdoptIn<'_>) -> SubRes<AdoptOut> {
         use SandboxLifecycle as L;
         use {super::runtime_attribution::TrackedPod, ActiveExecutionState as S};
-        let ((sandbox_id, generation, expected_lc), (lease_token, attempt_id), pod_uid) = args;
+        let ((sandbox_id, generation, expected_lc), (lease_epoch, attempt_id), pod_uid) = args;
         let mut tx = self
             .pool
             .begin()
@@ -1322,7 +1315,7 @@ impl K8sStore {
             .db_context("failed to start redrive adoption transaction")?;
         let cur_lc = Self::lock_sandbox_execution_lifecycle_in(&mut tx, sandbox_id).await?;
         let owns_lc = cur_lc == Some(expected_lc)
-            && Self::locked_lease_owner_matches(&mut tx, sandbox_id, lease_token).await?;
+            && Self::locked_lease_owner_matches(&mut tx, sandbox_id, lease_epoch).await?;
         let allowed_lc = owns_lc
             || (cur_lc == Some(L::Started) && matches!(expected_lc, L::Starting | L::Restoring));
         let mut locked_pair = None;
@@ -1410,9 +1403,9 @@ impl K8sStore {
     pub(crate) async fn active_execution_status_if_lease_owned(
         &self,
         sandbox_id: SandboxId,
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
     ) -> Result<Option<ActiveExecutionStatusRow>, SubstrateError> {
-        let Some(token) = restore_lease_token else {
+        let Some(epoch) = restore_epoch else {
             return Self::active_status_in(&self.pool, sandbox_id).await;
         };
         let mut tx = self
@@ -1420,7 +1413,7 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start lease-owned execution status transaction")?;
-        let status = if Self::locked_lease_owner_matches(&mut tx, sandbox_id, Some(token)).await? {
+        let status = if Self::locked_lease_owner_matches(&mut tx, sandbox_id, Some(epoch)).await? {
             Self::active_status_in(&mut tx, sandbox_id).await?
         } else {
             None

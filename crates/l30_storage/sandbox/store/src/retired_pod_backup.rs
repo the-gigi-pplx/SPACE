@@ -74,6 +74,7 @@ where
 /// than for every other snapshot of the sandbox.
 pub(super) fn evidence_query() -> &'static str {
     static QUERY: LazyLock<String> = LazyLock::new(|| {
+        let no_open_op = crate::no_open_op!("s.id");
         let captured = capture_registered_at("sn");
         sql!(format!(
             "SELECT EXISTS (
@@ -88,7 +89,7 @@ pub(super) fn evidence_query() -> &'static str {
                     AND s.lifecycle = 'suspended'
                     AND s.placement = 'unplaced'
                     AND s.active_node_id IS NULL
-                    AND s.restore_lease_token IS NULL
+                    AND {no_open_op}
                     AND s.evacuation_restore_target IS NULL
                     AND NOT EXISTS (
                         SELECT 1 FROM public_operations op

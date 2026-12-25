@@ -329,27 +329,20 @@ const RESTORE_TTL_SECS: i64 = 300;
 /// The node drain's restore claim on an evacuated sandbox: `restoring`,
 /// still carrying its `evacuation_restore_target` marker.
 async fn claim_evacuation_restoring(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    claim_evacuation_restore(pool, sandbox_id, RESTORE_TTL_SECS, RESTORE_TTL_SECS, None)
+    claim_evacuation_restore(pool, sandbox_id, None)
         .await?
         .ok_or_else(|| format!("the evacuation restore claim of {sandbox_id} lost"))?;
     Ok(())
 }
 
 /// A user's restore claim on a suspended sandbox, `restoring` with no marker.
-/// Returns the claim's lease token.
-async fn claim_user_restoring(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Uuid> {
-    let token = Uuid::now_v7();
-    claim_user_restore(
-        pool,
-        sandbox_id,
-        RESTORE_TTL_SECS,
-        token,
-        RESTORE_TTL_SECS,
-        None,
-    )
-    .await?
-    .ok_or_else(|| format!("the user restore claim of {sandbox_id} lost"))?;
-    Ok(token)
+/// Returns the lifecycle lease epoch the claim ran under.
+async fn claim_user_restoring(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    Ok(claim_user_restore(pool, sandbox_id, RESTORE_TTL_SECS)
+        .await?
+        .ok_or_else(|| format!("the user restore claim of {sandbox_id} lost"))?
+        .restore_epoch
+        .ok_or("the claimed row has a lifecycle lease")?)
 }
 
 /// Put suspended `sandbox_id` back `suspended` the way an abandoned restore's

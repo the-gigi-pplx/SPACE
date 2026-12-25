@@ -202,15 +202,16 @@ pub async fn stopped_row_unplaced_by_pod_teardown(
     )
 }
 
-/// Put a restore lease under `token`, expiring five minutes from now, on
-/// `sandbox_id`'s row, but only while it is `restoring` with an evacuation
-/// marker. Fails with `DbErrorKind::NotFound` when no such row exists.
+/// Leave a memory drop's seal under `token` open, expiring five minutes from
+/// now, on `sandbox_id`'s row, but only while it is `restoring` with an
+/// evacuation marker. Fails with `DbErrorKind::NotFound` when no such row
+/// exists.
 ///
 /// Stands in for an earlier release's evacuation restore claim, which kept
-/// the lease a memory drop's seal (`memory_drop::seal`) held on the
-/// `suspended` row as it moved the row to `restoring`. This release's claim
+/// the seal a memory drop (`memory_drop::seal`) held on the `suspended` row
+/// as it moved the row to `restoring`. This release's claim
 /// (`restore_lease::claim_evacuation_restore`) refuses a sealed row, so no
-/// current verb leaves a marked `restoring` row leased.
+/// current verb leaves a marked `restoring` row sealed.
 pub async fn evacuation_restore_kept_seal_lease(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -218,12 +219,15 @@ pub async fn evacuation_restore_kept_seal_lease(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandboxes
-            SET restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
-          WHERE id = $1
-            AND lifecycle = 'restoring'
-            AND evacuation_restore_target IS NOT NULL"
+            "UPDATE sandbox_lifecycle_leases l
+            SET epoch = l.epoch + 1, op_kind = 'suspend',
+                op_owner = 'memory-drop:' || $2::TEXT, op_origin = 'suspended',
+                op_opened_at = NOW(), op_deadline = NOW() + INTERVAL '5 minutes'
+           FROM sandboxes s
+          WHERE l.sandbox_id = $1
+            AND s.id = l.sandbox_id
+            AND s.lifecycle = 'restoring'
+            AND s.evacuation_restore_target IS NOT NULL"
         ))
         .bind(sandbox_id)
         .bind(token)

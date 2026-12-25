@@ -847,8 +847,6 @@ async fn restore_as_evacuation(
     pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
         pool,
         sandbox_id,
-        ACTIVATION_ATTEMPT_LEASE_SECS,
-        ACTIVATION_ATTEMPT_LEASE_SECS,
         Some(SandboxLifecycle::Started),
     )
     .await?
@@ -923,16 +921,9 @@ async fn restore_after_local_suspend_handoff(
 /// with no execution-ownership window, so an execution created just before
 /// doesn't block the claim as it would a wake's; fail unless the claim took.
 async fn claim_user_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    pplx_space_sandbox_store::restore_lease::claim_user_restore(
-        pool,
-        sandbox_id,
-        ACTIVATION_ATTEMPT_LEASE_SECS,
-        Uuid::now_v7(),
-        0,
-        None,
-    )
-    .await?
-    .ok_or_else(|| format!("sandbox {sandbox_id}'s restore was not claimed"))?;
+    pplx_space_sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 0)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id}'s restore was not claimed"))?;
     Ok(())
 }
 

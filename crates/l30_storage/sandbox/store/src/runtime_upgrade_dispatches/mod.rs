@@ -298,12 +298,10 @@ pub async fn fence_epoch(ex: impl Executor<'_>, id: SandboxId) -> StoreRes<u64> 
 ///   single-statement writers ([`crate::wake::complete_wake`], the action
 ///   stamps) lock the lease row in their `WHERE`, so they wait for the
 ///   producer and then see the open operation and match nothing;
-/// - **W1**: move `sandboxes.lifecycle` to `'restoring'`, set a live
-///   `restore_lease_expires_at > NOW()`, and rotate `restore_lease_token` to a
-///   fresh UUID;
+/// - **W1**: move `sandboxes.lifecycle` to `'restoring'`;
 /// - **W1 persistence**: keep that disqualifying row state intact until
-///   [`settle`] commits (no intervening writer may clear the lease while leaving
-///   `lifecycle = 'restoring'` with an unsettled dispatch); and
+///   [`settle`] commits (no intervening writer may close the operation while
+///   leaving `lifecycle = 'restoring'` with an unsettled dispatch); and
 /// - **W2_unplace** (for background drains/sweeps): clear `active_node_id` and
 ///   commit before placing onto a target node.
 pub async fn record_dispatch(ex: impl Executor<'_>, d: &NewRow) -> StoreRes<Option<Row>> {

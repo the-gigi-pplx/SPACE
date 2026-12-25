@@ -67,7 +67,7 @@ fn a_contended_wake_does_not_revert_the_row_to_suspended() {
         assert!(
             !restore_failure_should_revert_to_suspended(
                 Some(RestoreClaim::FreshFromSuspended {
-                    restore_lease_token: Some(uuid::Uuid::now_v7()),
+                    restore_epoch: Some(7),
                 }),
                 Some(&transient_err),
                 WakeDispatchStatus::NotDispatched,
@@ -161,20 +161,11 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
     let (substrate, _feed) =
         substrate_with_pod_cache_feed(db.pool.clone(), client, 9090, Vec::new(), true);
 
-    let initial_claim = substrate
+    // The first attempt claims the restore and exits.
+    substrate
         .store
         .begin_restore_lifecycle(sandbox_id, false)
         .await?;
-    let initial_token = initial_claim
-        .restore_lease_token()
-        .expect("fresh restore claim carries a lease token");
-    // The attempt exits, releasing its lease.
-    pplx_space_sandbox_store::restore_lease::release_user_restore_lease(
-        &db.pool,
-        sandbox_id,
-        initial_token,
-    )
-    .await?;
     let exec = substrate
         .store
         .ensure_active_execution_row(sandbox_id)
@@ -214,27 +205,17 @@ async fn pre_wake_restore_annotation_get_503_keeps_restoring_and_releases_lease(
 
     let after_503 = substrate.store.require_sandbox(sandbox_id).await?;
     assert_eq!(after_503.lifecycle, "restoring");
-    let mut tx = db.pool.begin().await?;
-    let failed_redrive_token =
-        pplx_space_sandbox_store::restore_lease::lock_restore_lease_token(&mut *tx, sandbox_id)
-            .await?
-            .ok_or("no sandbox row")?;
-    tx.commit().await?;
-    assert_ne!(failed_redrive_token, Some(initial_token));
 
-    // Once the scripted pod GET recovers, the next attempt immediately claims a
-    // fresh redrive lease rather than joining the exited attempt's 60s TTL.
+    // Once the scripted pod GET recovers, the next attempt immediately
+    // re-drives the restore rather than waiting out the exited attempt.
     let next_claim = substrate
         .store
         .begin_restore_lifecycle(sandbox_id, false)
         .await?;
-    let next_token = match next_claim {
-        RestoreClaim::RedroveRestoring {
-            restore_lease_token: Some(token),
-        } => token,
-        other => panic!("expected RedroveRestoring with lease token, got {other:?}"),
-    };
-    assert_ne!(Some(next_token), failed_redrive_token);
+    assert!(
+        matches!(next_claim, RestoreClaim::RedroveRestoring { .. }),
+        "expected RedroveRestoring, got {next_claim:?}"
+    );
     let recovered_plan = substrate
         .suspend_restore_plan(&after_503, RestoreSnapshotChoice::SourceNodeOrFresh)
         .await?;

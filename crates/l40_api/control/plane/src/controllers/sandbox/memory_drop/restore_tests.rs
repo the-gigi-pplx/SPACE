@@ -17,7 +17,6 @@ use pplx_space_runtime_environment_policy_store::{
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::memory_drop::coverage::MemoryDropEndpointPolicy;
 use pplx_space_sandbox_store::memory_drop::{self, CandidateRead, MemoryDropRefusal};
-use pplx_space_sandbox_store::restore_lease;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -95,14 +94,34 @@ fn test_env(hex_digit: char) -> EnvironmentReference {
         .expect("env ref")
 }
 
-async fn claim_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Uuid> {
-    let token = Uuid::now_v7();
-    assert!(
-        restore_lease::claim_user_restore(pool, sandbox_id, 60, token, 60, None)
-            .await?
-            .is_some()
-    );
-    Ok(token)
+async fn claim_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    use pplx_space_sandbox_store::test_support::{lifecycle_operation, reads};
+    // An earlier restore's gate closes its operation once that restore
+    // returns.
+    if let Some((epoch, Some(kind))) = reads::lifecycle_lease_state(pool, sandbox_id).await?
+        && kind == "restore"
+    {
+        lifecycle_operation::close_owner_completed(pool, sandbox_id, epoch).await?;
+    }
+    // Inside a restore operation, as the api's gate claims it.
+    match lifecycle_operation::claim_user_restore(pool, sandbox_id, 60).await? {
+        Some(epoch) => Ok(epoch),
+        None => {
+            let lease = pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(
+                pool, sandbox_id,
+            )
+            .await?;
+            let lifecycle: Option<String> =
+                sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+                    .bind(sandbox_id)
+                    .fetch_optional(pool)
+                    .await?;
+            Err(
+                format!("the restore claim didn't land: lease {lease:?}, lifecycle {lifecycle:?}")
+                    .into(),
+            )
+        }
+    }
 }
 
 async fn set_memory_retired(pool: &PgPool, env: EnvironmentReference, retired: bool) -> TestResult {
@@ -182,14 +201,16 @@ async fn drop_for_restore_repins_parks_and_reuses_registered_disk() -> TestResul
             "disk".to_string()
         )
     );
-    let lease_cleared: bool = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_token IS NULL AND restore_lease_expires_at IS NULL
-           FROM sandboxes WHERE id = $1"
-    ))
-    .bind(fixture.sandbox_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert!(lease_cleared);
+    // Parking the row leaves the restore's operation to its caller (the
+    // api's gate closes it): the drop neither closes nor bumps it.
+    assert_eq!(
+        pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(
+            &db.pool,
+            fixture.sandbox_id
+        )
+        .await?,
+        Some((token, Some("restore".to_string())))
+    );
 
     let dest_uri = StorageUri::parse(&storage_uri(fixture.sandbox_id, dropped.disk_snapshot_id))?;
     let written: Value =
@@ -229,7 +250,7 @@ async fn drop_for_restore_covers_refusals_endpoints_and_normalized_v1_metadata()
     let (drop, db_ref) = (MemoryDrop::new(objects.clone()), Db::from(db.pool.clone()));
 
     let wrong = drop
-        .drop_for_restore(&db_ref, fixture.sandbox_id, Uuid::now_v7(), None)
+        .drop_for_restore(&db_ref, fixture.sandbox_id, token + 7, None)
         .await
         .unwrap_err();
     assert_eq!(
@@ -529,12 +550,19 @@ async fn drop_for_restore_lease_loss_aborts_and_joins_copy_before_retiring_stage
     })
     .await
     .expect("copy must start before the deadline");
-    sqlx::query(sql!("UPDATE sandboxes SET restore_lease_token = $2, current_local_artifact_id = $3 WHERE id = $1"))
-        .bind(fixture.sandbox_id)
-        .bind(Uuid::now_v7())
-        .bind(LocalArtifactId::from_uuid(Uuid::now_v7()))
-        .execute(&db.pool)
-        .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1 WHERE sandbox_id = $1"
+    ))
+    .bind(fixture.sandbox_id)
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET current_local_artifact_id = $2 WHERE id = $1"
+    ))
+    .bind(fixture.sandbox_id)
+    .bind(LocalArtifactId::from_uuid(Uuid::now_v7()))
+    .execute(&db.pool)
+    .await?;
 
     let err = tokio::time::timeout(Duration::from_secs(5), task)
         .await
@@ -577,8 +605,7 @@ async fn restore_memory_drop_trait_maps_outcomes_and_retryability() -> TestResul
 
     let tok1 = claim_restore(&db.pool, f1.sandbox_id).await?;
     assert!(matches!(
-        RestoreMemoryDrop::drop_for_restore(&drop, &db_ref, f1.sandbox_id, Uuid::now_v7(), None)
-            .await,
+        RestoreMemoryDrop::drop_for_restore(&drop, &db_ref, f1.sandbox_id, tok1 + 7, None).await,
         Err(SubstrateError::Timeout { .. })
     ));
     assert_eq!(
@@ -589,7 +616,6 @@ async fn restore_memory_drop_trait_maps_outcomes_and_retryability() -> TestResul
         RestoreMemoryDrop::drop_for_restore(&drop, &db_ref, f1.sandbox_id, tok1, None).await?,
         RestoreMemoryDropOutcome::AlreadyDropped
     );
-    let disk_tok = Uuid::now_v7();
     sqlx::query(sql!(
         "UPDATE snapshot_storage_locations SET orphaned_at = NOW() WHERE snapshot_id = $1"
     ))
@@ -597,15 +623,17 @@ async fn restore_memory_drop_trait_maps_outcomes_and_retryability() -> TestResul
     .execute(&db.pool)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'restoring',
-                restore_lease_token = $2,
-                restore_lease_expires_at = NOW() + INTERVAL '5 minutes'
-          WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1"
     ))
     .bind(f1.sandbox_id)
-    .bind(disk_tok)
     .execute(&db.pool)
+    .await?;
+    let disk_tok: i64 = sqlx::query_scalar(sql!(
+        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1 WHERE sandbox_id = $1
+         RETURNING epoch"
+    ))
+    .bind(f1.sandbox_id)
+    .fetch_one(&db.pool)
     .await?;
     sqlx::query(sql!(
         "UPDATE snapshot_storage_locations

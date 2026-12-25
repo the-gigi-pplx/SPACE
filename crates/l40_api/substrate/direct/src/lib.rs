@@ -370,7 +370,9 @@ const DIRECT_SOURCE_RECORD_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DirectRestoreLease {
-    token: Uuid,
+    /// The lifecycle-lease epoch the restore claim landed at; every owner
+    /// check of the restore compares it.
+    epoch: i64,
     restore_retry: bool,
 }
 
@@ -1462,7 +1464,7 @@ impl DirectSubstrate {
             .db_context("failed to begin owned direct restore transaction")?;
         Self::assert_receipt_fence(&mut transaction, sandbox_id).await?;
         let owns_restore =
-            sandbox_direct::lock_restore_lease_owner(&mut transaction, sandbox_id, lease.token)
+            sandbox_direct::lock_restore_lease_owner(&mut transaction, sandbox_id, lease.epoch)
                 .await
                 .db_context("failed to validate direct restore ownership")?;
         if !owns_restore {
@@ -1482,7 +1484,7 @@ impl DirectSubstrate {
             &mut transaction,
             sandbox_id,
             expected_node_id,
-            lease.token,
+            lease.epoch,
         )
         .await
         .db_context("failed to persist owned direct restore placement")?;
@@ -2977,23 +2979,16 @@ impl DirectSubstrate {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<DirectRestoreLease, SubstrateError> {
-        let token = Uuid::now_v7();
-        let claimed = sandbox_direct::claim_restore_lease_checked(
-            &self.pool,
-            sandbox_id,
-            i64::try_from(DIRECT_NODE_RPC_TIMEOUT.as_secs()).expect("node timeout fits i64"),
-            token,
-        )
-        .await
-        .map_err(|error| restore_claim_error("failed to claim direct restore lease", error))?;
+        let claimed = sandbox_direct::claim_restore_lease_checked(&self.pool, sandbox_id)
+            .await
+            .map_err(|error| restore_claim_error("failed to claim direct restore lease", error))?;
         if let Some(sandbox_direct::ClaimedRestoreLease {
-            token: claimed_token,
+            epoch,
             restore_retry,
         }) = claimed
         {
-            debug_assert_eq!(claimed_token, token);
             return Ok(DirectRestoreLease {
-                token,
+                epoch,
                 restore_retry,
             });
         }
@@ -3034,7 +3029,7 @@ impl DirectSubstrate {
         let released = sandbox_direct::release_restore_lease(
             &self.pool,
             sandbox_id,
-            lease.token,
+            lease.epoch,
             lease.restore_retry,
         )
         .await
@@ -3060,7 +3055,7 @@ impl DirectSubstrate {
         let released = sandbox_direct::release_undispatched_restore_lease(
             &self.pool,
             sandbox_id,
-            lease.token,
+            lease.epoch,
             lease.restore_retry,
         )
         .await;
@@ -3118,7 +3113,7 @@ impl DirectSubstrate {
         let renewed = sandbox_direct::renew_restore_lease(
             &self.pool,
             sandbox_id,
-            lease.token,
+            lease.epoch,
             i64::try_from(DIRECT_NODE_RPC_TIMEOUT.as_secs() * 2)
                 .expect("renewed node timeout fits i64"),
         )
@@ -3137,7 +3132,7 @@ impl DirectSubstrate {
         sandbox_id: SandboxId,
         lease: DirectRestoreLease,
     ) -> Result<(), SubstrateError> {
-        let completed = sandbox_direct::complete_restore_lease(&self.pool, sandbox_id, lease.token)
+        let completed = sandbox_direct::complete_restore_lease(&self.pool, sandbox_id, lease.epoch)
             .await
             .db_context("failed to complete direct restore lease")?;
         if !completed {

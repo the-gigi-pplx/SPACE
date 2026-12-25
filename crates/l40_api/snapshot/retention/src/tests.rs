@@ -1698,12 +1698,13 @@ mod postgres {
     }
 
     /// Create `sandbox_id` on the `managed_by` substrate, `creating`, or with
-    /// `restore_lease_token`, `restoring` from a snapshot under that lease.
+    /// `restore_owner`, `restoring` from a snapshot under that owner's
+    /// restore operation.
     async fn create_sandbox(
         pool: &PgPool,
         sandbox_id: SandboxId,
         managed_by: &str,
-        restore_lease_token: Option<Uuid>,
+        restore_owner: Option<Uuid>,
     ) -> TestResult {
         let env = BTreeMap::new();
         let metadata = SandboxMetadata::new();
@@ -1730,18 +1731,19 @@ mod postgres {
                 activating_client_id: None,
             },
             false,
-            restore_lease_token,
+            restore_owner,
             300,
         )
         .await?;
         Ok(())
     }
 
-    /// A sandbox created from a snapshot whose restore was abandoned before
-    /// it placed anything: `suspended`, unplaced, with no placement clock.
+    /// A sandbox whose restore was abandoned before it placed anything:
+    /// `suspended`, unplaced, with no placement clock, and no lifecycle
+    /// operation open.
     async fn insert_suspended_sandbox(pool: &PgPool) -> TestResult<SandboxId> {
         let sandbox_id = SandboxId::new();
-        create_sandbox(pool, sandbox_id, "space", Some(Uuid::now_v7())).await?;
+        create_sandbox(pool, sandbox_id, "space", None).await?;
         let mut tx = pool.begin().await?;
         pplx_space_sandbox_store::restore_lease::revert_restore_claim_clearing_placement_clock(
             &mut *tx, sandbox_id,
@@ -1753,16 +1755,9 @@ mod postgres {
 
     /// Restore suspended `sandbox_id` for its user: `restoring`, from now.
     async fn start_user_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-        pplx_space_sandbox_store::restore_lease::claim_user_restore(
-            pool,
-            sandbox_id,
-            300,
-            Uuid::now_v7(),
-            60,
-            None,
-        )
-        .await?
-        .ok_or_else(|| format!("sandbox {sandbox_id} was not suspended"))?;
+        pplx_space_sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 60)
+            .await?
+            .ok_or_else(|| format!("sandbox {sandbox_id} was not suspended"))?;
         Ok(())
     }
 

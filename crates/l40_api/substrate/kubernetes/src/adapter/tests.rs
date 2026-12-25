@@ -962,16 +962,16 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
-    let (control_lifecycle, control_lease): (String, Option<uuid::Uuid>) = sqlx::query_as(sql!(
-        "SELECT lifecycle, restore_lease_token FROM sandboxes WHERE id = $1"
-    ))
-    .bind(unsealed_id)
-    .fetch_one(pool)
-    .await?;
-    assert_eq!(control_lifecycle, "restoring");
-    assert!(
-        control_lease.is_some(),
-        "wake-on-access of re-fetched suspended row must hold a restore lease"
+    // The control plane's gate opens the restore operation; this substrate
+    // call runs outside one, so the claim alone moves the row.
+    let control_lifecycle: String =
+        sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
+            .bind(unsealed_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(
+        control_lifecycle, "restoring",
+        "wake-on-access of a re-fetched suspended row must claim it"
     );
     let active_on_control: i64 = sqlx::query_scalar(sql!(
         "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"

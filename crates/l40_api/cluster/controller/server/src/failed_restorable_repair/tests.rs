@@ -571,7 +571,9 @@ async fn f2_repair_flips_row_and_preserves_marker() -> TestResult {
         .await?
         .expect("sandbox row");
     let (lease_cleared, marker) = (
-        stored.restore_lease_expires_at.is_none(),
+        sandbox_store::test_support::reads::lifecycle_lease_state(&db.pool, spec.sandbox_id)
+            .await?
+            .is_none_or(|(_, open)| open.is_none()),
         stored.current_local_artifact_id,
     );
     assert_eq!(

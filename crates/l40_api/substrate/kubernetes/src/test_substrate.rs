@@ -138,7 +138,6 @@ pub(super) fn assemble_substrate(
             environment_placement:
                 pplx_space_substrate_placement::environment_placement::EnvironmentPlacementGate::Off,
             activation_client_attribution: ActivationClientAttribution::Enabled,
-            restore_dispatch_fence: super::RestoreDispatchFence::Disabled,
             gvisor_pod_config: super::SandboxGvisorPodConfig::default(),
             default_gpu_queue_name: None,
             default_gpu_priority_class_name: None,

@@ -538,8 +538,8 @@ async fn a_suspended_sandbox_off_a_gone_node_keeps_its_disk_and_retains_its_full
         before,
         "the drop doesn't move the lifecycle clock"
     );
-    let lease: Option<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT restore_lease_token FROM sandboxes WHERE id = $1"
+    let lease: Option<String> = sqlx::query_scalar(sql!(
+        "SELECT op_kind FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
     ))
     .bind(fixture.sandbox_id)
     .fetch_one(&db.pool)
@@ -1378,7 +1378,13 @@ async fn a_drop_that_lost_its_seal_on_the_same_pin_keeps_its_prefix() -> TestRes
             pplx_space_sandbox_test_fixtures::aged::restore_lease_lapsed(&pool, sandbox_id)
                 .await
                 .expect("the seal lapses");
-            restore_lease::claim_user_restore(&pool, sandbox_id, 60, Uuid::now_v7(), 60, None)
+            // The reconciler closes the lapsed seal before the wake claims.
+            pplx_space_sandbox_store::test_support::lifecycle_operation::reconciler_rolled_back(
+                &pool, sandbox_id,
+            )
+            .await
+            .expect("the reconciler closes the seal");
+            restore_lease::claim_user_restore(&pool, sandbox_id, 60)
                 .await
                 .expect("claim the row")
                 .expect("the wake claims the row");
@@ -1658,12 +1664,11 @@ async fn copy_past_the_seal_ttl(
                 let mut first_expiry: Option<f64> = None;
                 while tokio::time::Instant::now() < give_up {
                     let (live, expiry, now): (bool, f64, f64) = sqlx::query_as(sql!(
-                        "SELECT restore_lease_token IS NOT NULL
-                                    AND restore_lease_expires_at > read.at,
-                                EXTRACT(EPOCH FROM restore_lease_expires_at)::float8,
+                        "SELECT COALESCE(op_kind IS NOT NULL AND op_deadline > read.at, false),
+                                COALESCE(EXTRACT(EPOCH FROM op_deadline)::float8, 0),
                                 EXTRACT(EPOCH FROM read.at)::float8
-                           FROM sandboxes, (SELECT clock_timestamp() AS at) AS read
-                          WHERE id = $1"
+                           FROM sandbox_lifecycle_leases, (SELECT clock_timestamp() AS at) AS read
+                          WHERE sandbox_id = $1"
                     ))
                     .bind(sandbox_id)
                     .fetch_one(&pool)

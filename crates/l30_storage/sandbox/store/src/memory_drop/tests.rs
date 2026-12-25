@@ -9,6 +9,8 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::lifecycle_lease::seal_owner;
+
 use std::time::Duration;
 
 use super::{
@@ -254,10 +256,7 @@ const DISQUALIFIERS: &[(&str, MemoryDropRefusal, &str)] = &[
     (
         "restore lease",
         MemoryDropRefusal::NotSuspended,
-        "UPDATE sandboxes
-            SET lifecycle = 'restoring', restore_lease_token = gen_random_uuid(),
-                restore_lease_expires_at = NOW() + INTERVAL '1 minute'
-          WHERE id = $1 AND $2::UUID IS NOT NULL",
+        "UPDATE sandboxes SET lifecycle = 'restoring' WHERE id = $1 AND $2::UUID IS NOT NULL",
     ),
     (
         "evacuation claim",
@@ -308,14 +307,17 @@ const DISQUALIFIERS: &[(&str, MemoryDropRefusal, &str)] = &[
         "UPDATE sandboxes SET active_node_id = target_node_id
           WHERE id = $1 AND $2::UUID IS NOT NULL",
     ),
-    // Another drop's live seal: a lease on a row that stays `suspended`.
+    // Another drop's live seal: an open suspend on a row that stays
+    // `suspended`.
     (
         "sealed",
         MemoryDropRefusal::Sealed,
-        "UPDATE sandboxes
-            SET restore_lease_token = gen_random_uuid(),
-                restore_lease_expires_at = NOW() + INTERVAL '1 minute'
-          WHERE id = $1 AND $2::UUID IS NOT NULL",
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = 'suspend',
+                op_owner = 'memory-drop:' || gen_random_uuid()::TEXT,
+                op_origin = 'suspended', op_opened_at = NOW(),
+                op_deadline = NOW() + INTERVAL '1 minute'
+          WHERE sandbox_id = $1 AND $2::UUID IS NOT NULL",
     ),
     // Retention keeps the newest full snapshot, which wouldn't be the pinned
     // one, so the drop can't promise to retain it.
@@ -472,15 +474,21 @@ async fn seal_row(
     Ok(sealed)
 }
 
-/// The row's lifecycle, lifecycle clock and restore lease.
+/// The row's lifecycle and lifecycle clock, and its lease's open operation
+/// owner and deadline: a seal is a suspend owned by [`seal_owner`].
 async fn lease_row(
     pool: &PgPool,
     sandbox_id: SandboxId,
-) -> TestResult<(String, OffsetDateTime, Option<Uuid>, Option<OffsetDateTime>)> {
+) -> TestResult<(
+    String,
+    OffsetDateTime,
+    Option<String>,
+    Option<OffsetDateTime>,
+)> {
     Ok(sqlx::query_as(sql!(
-        "SELECT lifecycle, lifecycle_changed_at, restore_lease_token,
-                restore_lease_expires_at
-           FROM sandboxes WHERE id = $1"
+        "SELECT s.lifecycle, s.lifecycle_changed_at, l.op_owner, l.op_deadline
+           FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
+          WHERE s.id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(pool)
@@ -517,8 +525,8 @@ async fn a_seal_expires_ttl_after_its_write_not_its_transaction_start() -> TestR
         .expect("sealed");
 
     let sealed_at: f64 = sqlx::query_scalar(sql!(
-        "SELECT EXTRACT(EPOCH FROM restore_lease_expires_at)::float8
-           FROM sandboxes WHERE id = $1"
+        "SELECT EXTRACT(EPOCH FROM op_deadline)::float8
+           FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
     ))
     .bind(fixture.sandbox_id)
     .fetch_one(&mut *tx)
@@ -591,8 +599,8 @@ async fn a_renewal_that_waits_on_the_row_lock_expires_ttl_after_the_wait() -> Te
     assert!(renewal.await??);
 
     let renewed_at: f64 = sqlx::query_scalar(sql!(
-        "SELECT EXTRACT(EPOCH FROM restore_lease_expires_at)::float8
-           FROM sandboxes WHERE id = $1"
+        "SELECT EXTRACT(EPOCH FROM op_deadline)::float8
+           FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
     ))
     .bind(fixture.sandbox_id)
     .fetch_one(&db.pool)
@@ -627,7 +635,7 @@ async fn a_seal_takes_the_restore_lease_and_leaves_the_lifecycle_alone() -> Test
         changed_at, changed_before,
         "the lifecycle clock didn't move"
     );
-    assert_eq!(lease, Some(token));
+    assert_eq!(lease, Some(seal_owner(token)));
     assert!(expires.is_some(), "the seal has an expiry");
     // Live by the database's clock, which wrote the expiry.
     assert!(super::sealed(&db.pool, fixture.sandbox_id).await?);
@@ -643,7 +651,7 @@ async fn a_seal_takes_the_restore_lease_and_leaves_the_lifecycle_alone() -> Test
     );
     assert_eq!(
         lease_row(&db.pool, fixture.sandbox_id).await?.2,
-        Some(token)
+        Some(seal_owner(token))
     );
     Ok(())
 }
@@ -676,7 +684,7 @@ async fn an_expired_seal_is_taken_over_and_only_the_new_token_renews() -> TestRe
     assert!(!release(&db.pool, fixture.sandbox_id, dead).await?);
     assert_eq!(
         lease_row(&db.pool, fixture.sandbox_id).await?.2,
-        Some(retry)
+        Some(seal_owner(retry))
     );
     Ok(())
 }
@@ -848,8 +856,19 @@ async fn commit_loses_to_a_wake_that_reverted() -> TestResult {
     let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
         .await?
         .expect("eligible");
-    // A wake claimed the row and a failed restore put it back: same lifecycle
-    // and pin, and the write that left `restoring` cleared the lease.
+    // The seal lapsed, a wake's restore took the row over and a failed
+    // restore put it back: same lifecycle and pin, and the restore's
+    // operation, not the seal, opened and closed on the lease.
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = 'failed', last_outcome_at = NOW()
+          WHERE sandbox_id = $1"
+    ))
+    .bind(fixture.sandbox_id)
+    .execute(&db.pool)
+    .await?;
     for lifecycle in ["restoring", "suspended"] {
         sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
             .bind(fixture.sandbox_id)
@@ -884,14 +903,14 @@ async fn a_write_that_keeps_the_row_suspended_keeps_the_seal() -> TestResult {
     .execute(&db.pool)
     .await?;
 
-    let (lease, preserve): (Option<Uuid>, bool) = sqlx::query_as(sql!(
-        "SELECT restore_lease_token, preserve_local_artifact_on_restore_failure
-           FROM sandboxes WHERE id = $1"
+    let preserve: bool = sqlx::query_scalar(sql!(
+        "SELECT preserve_local_artifact_on_restore_failure FROM sandboxes WHERE id = $1"
     ))
     .bind(fixture.sandbox_id)
     .fetch_one(&db.pool)
     .await?;
-    assert_eq!(lease, Some(token));
+    let lease = lease_row(&db.pool, fixture.sandbox_id).await?.2;
+    assert_eq!(lease, Some(seal_owner(token)));
     assert!(!preserve, "the trigger still resets the restore-only flag");
     Ok(())
 }
@@ -909,22 +928,13 @@ async fn no_restore_claim_takes_a_dropped_row() -> TestResult {
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
     assert!(commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
 
-    let user = crate::restore_lease::claim_user_restore(
-        &db.pool,
-        fixture.sandbox_id,
-        60,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?;
+    let user = crate::restore_lease::claim_user_restore(&db.pool, fixture.sandbox_id, 60).await?;
     assert!(user.is_none(), "user claim");
 
     // A drain marker doesn't open the evacuation claim either.
     set_drain_marker(&db.pool, fixture.sandbox_id).await?;
     let evacuation =
-        crate::restore_lease::claim_evacuation_restore(&db.pool, fixture.sandbox_id, 60, 60, None)
-            .await?;
+        crate::restore_lease::claim_evacuation_restore(&db.pool, fixture.sandbox_id, None).await?;
     assert!(evacuation.is_none(), "evacuation claim");
 
     let lifecycle: String =
@@ -957,22 +967,13 @@ async fn no_restore_claim_takes_a_sealed_row_until_the_seal_expires() -> TestRes
         .await?
         .expect("eligible");
 
-    let user = crate::restore_lease::claim_user_restore(
-        &db.pool,
-        fixture.sandbox_id,
-        60,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?;
+    let user = crate::restore_lease::claim_user_restore(&db.pool, fixture.sandbox_id, 60).await?;
     assert!(user.is_none(), "user claim");
     // The drain marker sits on placed rows only, but the claim refuses a
     // sealed row regardless.
     set_drain_marker(&db.pool, fixture.sandbox_id).await?;
     let evacuation =
-        crate::restore_lease::claim_evacuation_restore(&db.pool, fixture.sandbox_id, 60, 60, None)
-            .await?;
+        crate::restore_lease::claim_evacuation_restore(&db.pool, fixture.sandbox_id, None).await?;
     assert!(evacuation.is_none(), "evacuation claim");
     sqlx::query(sql!(
         "UPDATE sandboxes SET evacuation_restore_target = NULL WHERE id = $1"
@@ -981,24 +982,19 @@ async fn no_restore_claim_takes_a_sealed_row_until_the_seal_expires() -> TestRes
     .execute(&db.pool)
     .await?;
 
-    // Once the seal lapses, a user claim takes the row, and the drop's commit
-    // loses.
+    // Once the seal lapses and the reconciler closes it, a user claim takes
+    // the row, and the drop's commit loses.
     sqlx::query(sql!(
-        "UPDATE sandboxes SET restore_lease_expires_at = NOW() - INTERVAL '1 second'
-          WHERE id = $1"
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = 'failed', last_outcome_at = NOW()
+          WHERE sandbox_id = $1"
     ))
     .bind(fixture.sandbox_id)
     .execute(&db.pool)
     .await?;
-    let user = crate::restore_lease::claim_user_restore(
-        &db.pool,
-        fixture.sandbox_id,
-        60,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?;
+    let user = crate::restore_lease::claim_user_restore(&db.pool, fixture.sandbox_id, 60).await?;
     assert!(user.is_some(), "user claim after the seal lapsed");
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
     assert!(!commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
@@ -1092,7 +1088,7 @@ async fn seal_requires_read_committed_and_observes_active_claim_after_row_lock_w
     assert_eq!(
         lease_row(&db.pool, fixture.sandbox_id).await?.2,
         None,
-        "restore_lease_token must remain unset"
+        "no seal opened"
     );
     assert_eq!(
         fixture.refusal(&db.pool).await?,

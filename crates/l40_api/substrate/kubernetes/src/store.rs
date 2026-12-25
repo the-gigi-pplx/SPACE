@@ -64,8 +64,6 @@ mod restore_lease;
 mod restore_source;
 mod runtime_attribution;
 pub(super) use runtime_attribution::attribution_update;
-mod restore_dispatch_fence;
-pub(crate) use restore_dispatch_fence::RestoreDispatch;
 mod runtime_upgrade;
 mod started_recovery;
 mod stopped_evacuation;
@@ -89,8 +87,6 @@ pub(super) struct K8sStore {
     namespace: String,
     /// Off, pod tracking never writes the sandbox's record.
     attribution: pplx_space_substrate::ActivationClientAttribution,
-    /// Off, user restores write no dispatch fence and claims take none over.
-    restore_dispatch_fence: super::RestoreDispatchFence,
     pub(super) revoked_pods: std::sync::Arc<std::sync::Mutex<RevMap>>,
     #[cfg(test)]
     pub(super) revoked_cleanup_notify: std::sync::Arc<tokio::sync::Notify>,
@@ -860,11 +856,11 @@ pub(super) struct PreparedWakeSandbox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RestoreClaim {
     FreshFromSuspended {
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
     },
     /// An evacuation claim that took a released `stopped` row (marker
     /// `'stopped'`, no `active_node_id`) to `restoring`. Evacuation-only, so
-    /// it never carries a lease token.
+    /// it never carries a lease epoch.
     ///
     /// Its own variant because a clean failure must not roll it back:
     /// `restore_failure_should_revert_to_suspended` matches only
@@ -883,19 +879,15 @@ pub(super) enum RestoreClaim {
     /// 'stopped'`.
     FreshFromStopped,
     RedroveRestoring {
-        restore_lease_token: Option<Uuid>,
+        restore_epoch: Option<i64>,
     },
 }
 
 impl RestoreClaim {
-    pub(super) fn restore_lease_token(self) -> Option<Uuid> {
+    pub(super) fn restore_epoch(self) -> Option<i64> {
         match self {
-            Self::FreshFromSuspended {
-                restore_lease_token,
-            }
-            | Self::RedroveRestoring {
-                restore_lease_token,
-            } => restore_lease_token,
+            Self::FreshFromSuspended { restore_epoch }
+            | Self::RedroveRestoring { restore_epoch } => restore_epoch,
             Self::FreshFromStopped => None,
         }
     }
@@ -967,25 +959,12 @@ impl K8sStore {
             pool: pool.into(),
             namespace,
             attribution,
-            restore_dispatch_fence: super::RestoreDispatchFence::Disabled,
             revoked_pods: Default::default(),
             #[cfg(test)]
             revoked_cleanup_notify: Default::default(),
             #[cfg(test)]
             revoked_cleanup_max_delay: None,
         }
-    }
-
-    pub(super) fn with_restore_dispatch_fence(
-        mut self,
-        restore_dispatch_fence: super::RestoreDispatchFence,
-    ) -> Self {
-        self.restore_dispatch_fence = restore_dispatch_fence;
-        self
-    }
-
-    pub(super) fn restore_dispatch_fence(&self) -> super::RestoreDispatchFence {
-        self.restore_dispatch_fence
     }
 
     pub(super) fn pool(&self) -> &Db {

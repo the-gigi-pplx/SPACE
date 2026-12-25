@@ -105,9 +105,7 @@ where
                         AND placement_changed_at < lifecycle_changed_at
                     ) THEN NULL
                     ELSE placement_changed_at
-                END,
-                restore_lease_expires_at = CASE WHEN $5 THEN NULL ELSE restore_lease_expires_at END,
-                restore_lease_token = CASE WHEN $5 THEN NULL ELSE restore_lease_token END
+                END
           WHERE id = $1
             AND active_node_id = $2
             AND lifecycle NOT IN ('quarantined', 'deleted', 'deleting')

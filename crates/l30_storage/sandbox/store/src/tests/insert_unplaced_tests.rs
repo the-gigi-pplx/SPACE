@@ -43,8 +43,9 @@ struct Row {
     network_policy_override_json: Option<JsonValue>,
     network_policy_generation: i64,
     volume_encryption: Option<bool>,
-    restore_lease_token: Option<Uuid>,
-    /// Seconds from now until `restore_lease_expires_at`, on the database
+    /// The open restore operation's owner, from the lifecycle lease.
+    restore_owner: Option<String>,
+    /// Seconds from now until the open operation's deadline, on the database
     /// clock.
     lease_remaining_secs: Option<f64>,
     preserve_local_artifact_on_restore_failure: bool,
@@ -54,16 +55,18 @@ struct Row {
 
 async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
     Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT id, name, user_id, org_id, managed_by, lifecycle, placement, template_id,
-                content_hash, vcpu, memory_mib, disk_mib, disk_io_max_operations_per_sec,
-                disk_io_max_bandwidth_mib_per_sec, env, metadata, auto_lifecycle_json,
-                network_policy_override_json, network_policy_generation, volume_encryption,
-                restore_lease_token,
-                EXTRACT(EPOCH FROM (restore_lease_expires_at - NOW()))::float8
+        "SELECT s.id, s.name, s.user_id, s.org_id, s.managed_by, s.lifecycle, s.placement,
+                s.template_id, s.content_hash, s.vcpu, s.memory_mib, s.disk_mib,
+                s.disk_io_max_operations_per_sec, s.disk_io_max_bandwidth_mib_per_sec, s.env,
+                s.metadata, s.auto_lifecycle_json, s.network_policy_override_json,
+                s.network_policy_generation, s.volume_encryption,
+                l.op_owner AS restore_owner,
+                EXTRACT(EPOCH FROM (l.op_deadline - NOW()))::float8
                     AS lease_remaining_secs,
-                preserve_local_artifact_on_restore_failure, egress_profiles,
-                activating_client_id
-           FROM sandboxes WHERE id = $1"
+                s.preserve_local_artifact_on_restore_failure, s.egress_profiles,
+                s.activating_client_id
+           FROM sandboxes s JOIN sandbox_lifecycle_leases l ON l.sandbox_id = s.id
+          WHERE s.id = $1"
     ))
     .bind(id)
     .fetch_one(pool)
@@ -228,7 +231,7 @@ async fn insert_unplaced_stores_every_input_and_starts_by_restore_token() -> Tes
                 network_policy_override_json: Some(inputs.network_policy_override_json.clone()),
                 network_policy_generation: 1,
                 volume_encryption: Some(volume_encryption),
-                restore_lease_token: token,
+                restore_owner: token.map(|token| format!("create:{token}")),
                 lease_remaining_secs: None,
                 preserve_local_artifact_on_restore_failure: restores,
                 egress_profiles: inputs.egress_profiles.clone(),

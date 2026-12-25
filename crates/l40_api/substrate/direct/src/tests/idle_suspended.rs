@@ -107,7 +107,7 @@ struct Placement {
     lifecycle: String,
     placement: String,
     active_node_id: Option<NodeId>,
-    restore_lease_token: Option<Uuid>,
+    restore_operation_open: bool,
 }
 
 async fn placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Placement> {
@@ -116,7 +116,7 @@ async fn placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Placement
         lifecycle: record.lifecycle,
         placement: record.placement,
         active_node_id: record.active_node_id,
-        restore_lease_token: record.restore_lease_token,
+        restore_operation_open: lease_state(pool, sandbox_id).await?.1.is_some(),
     })
 }
 
@@ -181,7 +181,7 @@ async fn wake_restores_an_idle_suspended_sandbox_on_its_artifact_node(
             lifecycle: "started".to_owned(),
             placement: "on_node".to_owned(),
             active_node_id: Some(node_id),
-            restore_lease_token: None,
+            restore_operation_open: false,
         }
     );
     drop(server);
@@ -233,10 +233,9 @@ async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() 
             Some(local_policy),
         )
         .await?;
-        let lease_token = Uuid::now_v7();
         if restore_in_flight {
             state.set_status(&sandbox_id.to_string(), "running").await?;
-            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
+            claim_restore_under_operation(&fixture.pool, sandbox_id, 60 * 60).await?;
         }
         let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
             .await?
@@ -278,7 +277,7 @@ async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() 
                         lifecycle: "suspended".to_owned(),
                         placement: "unplaced".to_owned(),
                         active_node_id: None,
-                        restore_lease_token: None,
+                        restore_operation_open: false,
                     },
                     "{label}"
                 );
@@ -299,7 +298,7 @@ async fn implicit_wake_of_an_idle_suspended_sandbox_honors_the_local_override() 
                         lifecycle: "restoring".to_owned(),
                         placement: "unplaced".to_owned(),
                         active_node_id: None,
-                        restore_lease_token: Some(lease_token),
+                        restore_operation_open: true,
                     },
                     "{label}"
                 );
@@ -374,7 +373,7 @@ async fn implicit_access_wake_of_a_target_only_row_honors_the_local_override() -
                 "{label}: the record must stay suspended"
             );
             assert_eq!(row.lifecycle, "suspended", "{label}");
-            assert_eq!(row.restore_lease_token, None, "{label}");
+            assert!(!row.restore_operation_open, "{label}");
         }
     }
     drop(server);
@@ -635,14 +634,13 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
     if !case.source_is_candidate {
         pplx_space_sandbox_teardown::observed_states::delete(&fixture.pool, sandbox_id).await?;
     }
-    let lease_token = Uuid::now_v7();
     match case.row {
         Row::RestoreLeaseHeld => {
-            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
+            claim_restore_under_operation(&fixture.pool, sandbox_id, 60 * 60).await?;
         }
         Row::RestoringExpiredLease => {
-            claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, lease_token).await?;
-            expire_restore_lease(&fixture.pool, sandbox_id, lease_token).await?;
+            let epoch = claim_restore_lease(&fixture.pool, sandbox_id).await?;
+            expire_restore_lease(&fixture.pool, sandbox_id, epoch).await?;
         }
         Row::Suspended | Row::Deleting => {}
     }
@@ -683,7 +681,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
         lifecycle: "started".to_owned(),
         placement: "on_node".to_owned(),
         active_node_id: Some(other_id),
-        restore_lease_token: None,
+        restore_operation_open: false,
     };
     match case.expect {
         Expect::Adopted => {
@@ -704,7 +702,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
                     lifecycle: "started".to_owned(),
                     placement: "on_node".to_owned(),
                     active_node_id: Some(source_id),
-                    restore_lease_token: None,
+                    restore_operation_open: false,
                 },
                 "{label}"
             );
@@ -742,7 +740,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
                     lifecycle: "restoring".to_owned(),
                     placement: "unplaced".to_owned(),
                     active_node_id: None,
-                    restore_lease_token: Some(lease_token),
+                    restore_operation_open: true,
                 },
                 "{label}"
             );
@@ -759,7 +757,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
                     lifecycle: "deleting".to_owned(),
                     placement: "unplaced".to_owned(),
                     active_node_id: None,
-                    restore_lease_token: None,
+                    restore_operation_open: false,
                 },
                 "{label}"
             );
@@ -884,7 +882,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
                 lifecycle: "started".to_owned(),
                 placement: "on_node".to_owned(),
                 active_node_id: Some(source_id),
-                restore_lease_token: None,
+                restore_operation_open: false,
             },
             "{label}"
         );
@@ -960,8 +958,7 @@ async fn lookup_of_a_started_row_without_an_active_node_adopts_its_live_record()
         // The woken worker's completion lands after the suspend projection
         // cleared the active node, and clears the lease a restore had
         // claimed: `started` and `on_node`, with none.
-        let token = Uuid::now_v7();
-        claim_restore_lease(&fixture.pool, sandbox_id, 60, token).await?;
+        claim_restore_lease(&fixture.pool, sandbox_id).await?;
         if !pplx_space_sandbox_store::wake::complete_wake(&fixture.pool, sandbox_id, false).await? {
             return Err(format!("{label}: the wake did not complete").into());
         }
@@ -1037,7 +1034,7 @@ async fn wake_of_a_placed_suspended_sandbox_still_asks_its_worker() -> TestResul
             lifecycle: "suspended".to_owned(),
             placement: "on_node".to_owned(),
             active_node_id: Some(node_id),
-            restore_lease_token: None,
+            restore_operation_open: false,
         }
     );
     drop(server);

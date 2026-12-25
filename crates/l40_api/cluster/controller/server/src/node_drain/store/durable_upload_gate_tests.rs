@@ -264,7 +264,7 @@ async fn evacuation_restoring(pool: &PgPool, sandbox_id: SandboxId, node: NodeId
 
 /// The drain's restore claim on a marked row.
 async fn claim_evacuation_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    restore_lease::claim_evacuation_restore(pool, sandbox_id, 60, 60, None)
+    restore_lease::claim_evacuation_restore(pool, sandbox_id, None)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id}: the evacuation restore claim lost"))?;
     Ok(())
@@ -273,7 +273,7 @@ async fn claim_evacuation_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestR
 /// A user restore's claim, under a lease already expired (a zero TTL), so
 /// no lease protects the row from what a test runs next.
 async fn claim_user_restore(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    restore_lease::claim_user_restore(pool, sandbox_id, 0, Uuid::now_v7(), 60, None)
+    restore_lease::claim_user_restore(pool, sandbox_id, 60)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id}: the user restore claim lost"))?;
     Ok(())
@@ -1613,16 +1613,9 @@ async fn suspended_still_active_on(
     sandbox_id: SandboxId,
     node: NodeId,
 ) -> TestResult {
-    sandbox_store::restore_lease::claim_user_restore(
-        pool,
-        sandbox_id,
-        60,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?
-    .ok_or_else(|| format!("sandbox {sandbox_id}: the restore claim matched no row"))?;
+    sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 60)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id}: the restore claim matched no row"))?;
     seed::place_pod(pool, sandbox_id, node).await?;
     let mut tx = pool.begin().await?;
     if sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
@@ -1647,16 +1640,9 @@ async fn restore_scheduled_then_reverted(
     sandbox_id: SandboxId,
     k8s_node_name: &str,
 ) -> TestResult {
-    sandbox_store::restore_lease::claim_user_restore(
-        pool,
-        sandbox_id,
-        60,
-        Uuid::now_v7(),
-        60,
-        None,
-    )
-    .await?
-    .ok_or_else(|| format!("sandbox {sandbox_id}: the restore claim matched no row"))?;
+    sandbox_store::restore_lease::claim_user_restore(pool, sandbox_id, 60)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id}: the restore claim matched no row"))?;
     let mut tx = pool.begin().await?;
     sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
         .await?

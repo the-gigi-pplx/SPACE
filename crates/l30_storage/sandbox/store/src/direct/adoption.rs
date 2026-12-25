@@ -37,7 +37,7 @@ pub async fn route_identity_trails_record(
                 AND s.managed_by = $4
                 AND s.active_node_id IS NULL
                 AND LOWER(TRIM(s.lifecycle)) = $5
-                AND s.restore_lease_token IS NULL
+                AND LOWER(TRIM(s.lifecycle)) <> 'restoring'
                 AND route.current_node_id = $2
                 AND route.execution_generation < $3
                 AND provenance.last_execution_generation >= $3"
@@ -69,12 +69,12 @@ pub struct LiveAdoptionGenerations {
 ///
 /// Guarded in the statement: Direct's row, no active node, still in
 /// `read_lifecycle` (compared case- and whitespace-insensitively), no live
-/// restore lease, a route identity on `node_id` no newer than
-/// `execution_generation`, a provenance that has reserved it, and either no
-/// restore-lease token or all three at that one generation. A row that
-/// fails the guard in the statement's snapshot returns no row without
-/// waiting, so a row another restore owns under a live lease is not waited
-/// on. A row that passes it after a wait is re-checked against its new
+/// lifecycle operation but the caller's own, a route identity on `node_id`
+/// no newer than `execution_generation`, a provenance that has reserved it,
+/// and either a row not `restoring` or all three at that one generation. A
+/// row that fails the guard in the statement's snapshot returns no row
+/// without waiting, so a row another operation owns inside its deadline is
+/// not waited on. A row that passes it after a wait is re-checked against its new
 /// version.
 ///
 /// Only the `sandboxes` row is locked. `NO KEY UPDATE` is the lock an update
@@ -94,8 +94,9 @@ pub async fn lock_live_adoption_candidate<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_as::<_, LiveAdoptionGenerations>(sql!(
-        "SELECT route.execution_generation,
+    Ok(
+        sqlx::query_as::<_, LiveAdoptionGenerations>(crate::lease_sql!(
+            "SELECT route.execution_generation,
                     provenance.last_execution_generation
                FROM sandboxes s
                JOIN sandbox_direct_route_identities route ON route.sandbox_id = s.id
@@ -104,22 +105,26 @@ where
                 AND s.managed_by = $2
                 AND s.active_node_id IS NULL
                 AND LOWER(TRIM(s.lifecycle)) = $3
-                AND (s.restore_lease_expires_at IS NULL OR s.restore_lease_expires_at <= NOW())
+                AND ",
+            crate::no_foreign_live_op!("s.id", "$6"),
+            "
                 AND route.current_node_id = $4
                 AND route.execution_generation <= $5
                 AND provenance.last_execution_generation >= $5
                 AND (
-                    s.restore_lease_token IS NULL
+                    LOWER(TRIM(s.lifecycle)) <> 'restoring'
                     OR (route.execution_generation = $5
                         AND provenance.last_execution_generation = $5)
                 )
               FOR NO KEY UPDATE OF s"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(SubstrateKind::Space)
-    .bind(read_lifecycle.as_str())
-    .bind(node_id)
-    .bind(execution_generation)
-    .fetch_optional(transaction.into_sqlx())
-    .await?)
+        ))
+        .bind(sandbox_id.as_uuid())
+        .bind(SubstrateKind::Space)
+        .bind(read_lifecycle.as_str())
+        .bind(node_id)
+        .bind(execution_generation)
+        .bind(crate::lifecycle_lease::fence_epoch(sandbox_id))
+        .fetch_optional(transaction.into_sqlx())
+        .await?,
+    )
 }

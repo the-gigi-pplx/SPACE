@@ -145,8 +145,6 @@ async fn evacuate_stopped(pool: &PgPool, sandbox_id: SandboxId, artifact_id: Uui
     pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
         pool,
         sandbox_id,
-        300,
-        60,
         Some(pplx_space_sandbox_model::SandboxLifecycle::Stopped),
     )
     .await?

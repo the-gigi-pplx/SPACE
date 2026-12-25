@@ -11,9 +11,8 @@ use pplx_space_test_env::TestResult;
 /// leave one: a create inserts it `creating` (and its finalize can report
 /// `created`), `delete::mark_deleting` writes `deleting`, and the post-action stamp that ends in `started`, `paused`,
 /// `stopped` or `suspended` writes that. A `restoring` row is a suspended
-/// one whose user restore claimed it and then released its lease
-/// (`restore_lease::claim_user_restore`, `release_user_restore_lease`), so
-/// no live lease owns it. Any other lifecycle is a sweep over the stored
+/// one a plain user restore claim (`restore_lease::claim_user_restore`)
+/// moved there outside any lifecycle operation, so no live lease owns it. Any other lifecycle is a sweep over the stored
 /// vocabulary, written over the inserted row.
 ///
 /// On a Kubernetes row the suspend stamp stands in for the Kubernetes
@@ -64,14 +63,10 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
         return Err(format!("the creating row {sandbox_id} takes {stamp:?}").into());
     }
     if lifecycle == "restoring" {
-        use pplx_space_sandbox_store::restore_lease::{
-            claim_user_restore, release_user_restore_lease,
-        };
-        let token = uuid::Uuid::now_v7();
-        claim_user_restore(pool, sandbox_id, 60, token, 60, None)
+        use pplx_space_sandbox_store::restore_lease::claim_user_restore;
+        claim_user_restore(pool, sandbox_id, 60)
             .await?
             .ok_or("the suspended row takes the user restore claim")?;
-        release_user_restore_lease(pool, sandbox_id, token).await?;
     } else if lifecycle == "deleting" {
         pplx_space_sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, sandbox_id)
             .await?;
@@ -185,8 +180,6 @@ async fn insert_evacuation_restoring(pool: &PgPool, sandbox_id: SandboxId) -> Te
     pplx_space_sandbox_store::restore_lease::claim_evacuation_restore(
         pool,
         sandbox_id,
-        60,
-        60,
         Some(SandboxLifecycle::Paused),
     )
     .await?

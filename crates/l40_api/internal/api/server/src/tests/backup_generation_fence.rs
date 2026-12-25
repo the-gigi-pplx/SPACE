@@ -911,7 +911,7 @@ async fn apply_rollback_of_a_restore_with_a_durable_source(
     // The wake claims the row, creates generation 3's execution under an
     // activation attempt, and its pod is placed on the source node, which
     // moves the placement clock past the pre-restore snapshot.
-    restore_lease::claim_user_restore(pool, sandbox_id, 300, Uuid::now_v7(), 60, None)
+    restore_lease::claim_user_restore(pool, sandbox_id, 60)
         .await?
         .ok_or("the wake didn't claim the row")?;
     claim_execution(pool, sandbox_id, 3).await?;

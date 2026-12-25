@@ -127,7 +127,8 @@ async fn insert_stopped_evacuation(
 struct StoppedClaimRow {
     lifecycle: String,
     evacuation_restore_target: Option<String>,
-    restore_lease_token: Option<Uuid>,
+    /// The lifecycle lease's open operation, if any.
+    open_operation: Option<String>,
     restore_attempt_count: i32,
     backoff_scheduled: bool,
 }
@@ -139,7 +140,11 @@ async fn claim_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<StoppedCl
     Ok(StoppedClaimRow {
         lifecycle: row.lifecycle,
         evacuation_restore_target: row.evacuation_restore_target,
-        restore_lease_token: row.restore_lease_token,
+        open_operation: pplx_space_sandbox_store::test_support::reads::lifecycle_lease_state(
+            pool, sandbox_id,
+        )
+        .await?
+        .and_then(|(_, operation)| operation),
         restore_attempt_count: row.restore_attempt_count,
         backoff_scheduled: row.next_restore_attempt_at.is_some(),
     })
@@ -177,8 +182,8 @@ pub(super) async fn evacuation_claim_takes_only_a_released_stopped_evacuation(
          gated on it"
     );
     assert_eq!(
-        row.restore_lease_token, None,
-        "an evacuation claim must not mint a user restore lease"
+        row.open_operation, None,
+        "an evacuation claim must not open a lifecycle operation"
     );
 
     // A user who started and stopped the sandbox again has it back; the
@@ -242,7 +247,7 @@ pub(super) async fn evacuation_claim_takes_only_a_released_stopped_evacuation(
             "a refused claim must not move {sandbox_id}"
         );
         assert_eq!(row.evacuation_restore_target.as_deref(), expected_marker);
-        assert_eq!(row.restore_lease_token, None);
+        assert_eq!(row.open_operation, None);
     }
 
     // Crash recovery: a controller that died after the claim re-drives the
@@ -297,7 +302,7 @@ pub(super) async fn a_fresh_stopped_claim_is_not_rolled_back_on_a_clean_failure(
     assert!(
         restore_failure_should_revert_to_suspended(
             Some(RestoreClaim::FreshFromSuspended {
-                restore_lease_token: None
+                restore_epoch: None
             }),
             Some(&clean_err),
             WakeDispatchStatus::NotDispatched,
@@ -309,12 +314,12 @@ pub(super) async fn a_fresh_stopped_claim_is_not_rolled_back_on_a_clean_failure(
         StoppedClaimRow {
             lifecycle: "restoring".to_string(),
             evacuation_restore_target: Some("stopped".to_string()),
-            restore_lease_token: None,
+            open_operation: None,
             restore_attempt_count: 3,
             backoff_scheduled: true,
         },
-        "the claim keeps the drain's retry bookkeeping, and with no token there \
-         is no lease for the failure path to release"
+        "the claim keeps the drain's retry bookkeeping and opens no operation \
+         for the failure path to close"
     );
 
     if !pplx_space_sandbox_store::lifecycle_lease::settle(
@@ -331,7 +336,7 @@ pub(super) async fn a_fresh_stopped_claim_is_not_rolled_back_on_a_clean_failure(
         StoppedClaimRow {
             lifecycle: "stopped".to_string(),
             evacuation_restore_target: None,
-            restore_lease_token: None,
+            open_operation: None,
             restore_attempt_count: 0,
             backoff_scheduled: false,
         },
