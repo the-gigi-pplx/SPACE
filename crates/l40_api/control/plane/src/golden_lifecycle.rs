@@ -284,9 +284,28 @@ impl Gate {
     where
         F: Future<Output = Result<T, ControllerError>>,
     {
+        self.guard_seen(db, sandbox_id, None, kind, operation).await
+    }
+
+    /// [`Self::guard`] with `seen`, the lease columns and lifecycle of
+    /// `sandbox_id`'s row as the caller already read it: the gate's first
+    /// check of the lease answers from that row ([`lease::peeked_from`])
+    /// instead of reading it again.
+    pub async fn guard_seen<T, F>(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        seen: Option<lease::Seen<'_>>,
+        kind: Option<OperationKind>,
+        operation: F,
+    ) -> Result<T, ControllerError>
+    where
+        F: Future<Output = Result<T, ControllerError>>,
+    {
         self.run(
             db,
             sandbox_id,
+            seen,
             kind,
             |_| operation,
             None::<(String, fn() -> T, Duration)>,
@@ -334,9 +353,35 @@ impl Gate {
         F: Future<Output = Result<T, ControllerError>>,
         J: FnOnce() -> T,
     {
+        self.guard_joining_seen(db, sandbox_id, None, kind, join_key, operation, within, joined)
+            .await
+    }
+
+    /// [`Self::guard_joining`] with `seen`, as in [`Self::guard_seen`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the join's key, budget and answer are separate inputs of one call"
+    )]
+    pub async fn guard_joining_seen<T, O, F, J>(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        seen: Option<lease::Seen<'_>>,
+        kind: Option<OperationKind>,
+        join_key: impl Into<String>,
+        operation: O,
+        within: Duration,
+        joined: J,
+    ) -> Result<T, ControllerError>
+    where
+        O: FnOnce(Duration) -> F,
+        F: Future<Output = Result<T, ControllerError>>,
+        J: FnOnce() -> T,
+    {
         self.run(
             db,
             sandbox_id,
+            seen,
             kind,
             operation,
             Some((join_key.into(), joined, within)),
@@ -348,6 +393,7 @@ impl Gate {
         &self,
         db: &Db,
         sandbox_id: SandboxId,
+        seen: Option<lease::Seen<'_>>,
         kind: Option<OperationKind>,
         operation: O,
         joining: Option<(String, J, Duration)>,
@@ -390,12 +436,19 @@ impl Gate {
         // back here after it ran, and anything that would run it again
         // answers with that refusal instead.
         let again = |refusal: &str| ControllerError::conflict(refusal.to_owned());
+        // The first check answers from the row the caller read, when it
+        // read one; a check after a refusal reads the row again.
+        let mut seen = seen.map(|(columns, lifecycle)| {
+            lease::peeked_from(sandbox_id, columns, lifecycle)
+        });
         let refusal = loop {
             // A pause or a resume is one node call and one result write, as
             // on main: the write opens and closes in one statement, so it
             // reads nothing first.
             let peeked = if matches!(kind, OperationKind::Pause | OperationKind::Resume) {
                 Ok(lease::Peeked::Free)
+            } else if let Some(peeked) = seen.take() {
+                peeked
             } else {
                 match caller_until {
                     Some(until) => {
@@ -938,3 +991,6 @@ fn suspend_in_flight(sandbox_id: SandboxId) -> ControllerError {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod first_write_tests;

@@ -103,10 +103,12 @@ pub async fn claim(
 }
 
 /// **Operation step.** [`claim`] from whichever of `previous` the row holds,
-/// in one statement. A deferred suspend
-/// ([`lifecycle_lease::open_must_run`]) opens in the same transaction, so
-/// the open and the claim share one commit; otherwise the claim is the one
-/// statement. Returns whether the row flipped.
+/// in one statement. A deferred suspend ([`lifecycle_lease::open_must_run`])
+/// opens in that same statement ([`lifecycle_lease::first_write`]): it
+/// opens on a row in `previous` or already `suspending` (a retried suspend
+/// continues that claim, the caller's `Existing`, under a real epoch), and
+/// flips it only when the execution is the one it claims. Returns whether
+/// the row flipped.
 pub async fn claim_from(
     db: &Db,
     sandbox_id: SandboxId,
@@ -115,20 +117,80 @@ pub async fn claim_from(
     previous: &[SandboxLifecycle],
 ) -> Result<bool, DbError> {
     let previous: Vec<String> = previous.iter().map(|l| l.as_str().to_owned()).collect();
-    // A refused or cancelled scope takes the open path too, which raises
-    // the refusal: its claim mustn't land unfenced.
-    if !lifecycle_lease::open_must_run(sandbox_id) {
-        return claim_any(db, sandbox_id, generation, pod_uid, &previous).await;
-    }
-    let mut tx = db.begin().await?;
-    // The open also takes a row already `suspending`: a retried suspend
-    // continues that claim (the caller's `Existing`) under a real epoch.
+    let Some(mut first) = lifecycle_lease::first_write::take(sandbox_id) else {
+        if !lifecycle_lease::open_must_run(sandbox_id) {
+            return claim_any(db, sandbox_id, generation, pod_uid, &previous).await;
+        }
+        // A refused or cancelled scope: the open raises the refusal, so the
+        // claim mustn't land unfenced.
+        let mut tx = db.begin().await?;
+        let mut from: Vec<&str> = previous.iter().map(String::as_str).collect();
+        from.push(SandboxLifecycle::Suspending.as_str());
+        lifecycle_lease::open_pending_from(&mut tx, sandbox_id, &from).await?;
+        let claimed = claim_any(&mut tx, sandbox_id, generation, pod_uid, &previous).await?;
+        tx.commit().await?;
+        return Ok(claimed);
+    };
     let mut from: Vec<&str> = previous.iter().map(String::as_str).collect();
     from.push(SandboxLifecycle::Suspending.as_str());
-    lifecycle_lease::open_pending_from(&mut tx, sandbox_id, &from).await?;
-    let claimed = claim_any(&mut tx, sandbox_id, generation, pod_uid, &previous).await?;
-    tx.commit().await?;
-    Ok(claimed)
+    loop {
+        let row: Result<Option<OpenedClaim>, DbError> = first
+            .bind(sqlx::query_as(sqlx::AssertSqlSafe(OPEN_AND_CLAIM_SQL.as_str())))
+            .bind(sandbox_id.as_uuid())
+            .bind(generation.get())
+            .bind(pod_uid.as_str())
+            .bind(&previous)
+            .fetch_optional(db.into_sqlx())
+            .await
+            .map_err(DbError::from);
+        let claimed = row.as_ref().ok().and_then(|row| row.as_ref().map(|row| row.claimed));
+        let opened = row.map(|row| row.map(|row| (row.opened_epoch, row.opened_in)));
+        match first
+            .resolve_on(db, sandbox_id, opened, Some(&from))
+            .await?
+        {
+            lifecycle_lease::first_write::Resolved::Opened => return Ok(claimed == Some(true)),
+            lifecycle_lease::first_write::Resolved::Missed => return Ok(false),
+            lifecycle_lease::first_write::Resolved::Retry(again) => first = again,
+        }
+    }
+}
+
+/// [`claim_from`]'s fused statement: `$1` to `$7` the open
+/// ([`lifecycle_lease::first_write::FirstOpen::bind`]), `$8` the sandbox,
+/// `$9` the generation, `$10` the pod UID, `$11` the lifecycles it claims
+/// from. The lifecycle the open records as its origin is the one it found,
+/// so `claimed` reads it back.
+static OPEN_AND_CLAIM_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    sql!(concat!(
+        "UPDATE sandboxes s
+            SET lifecycle = CASE
+                    WHEN s.lifecycle = ANY($11::TEXT[])
+                     AND s.execution_generation = $9
+                     AND s.execution_active
+                     AND s.execution_pod_uid = $10
+                     AND s.execution_state = 'running'
+                    THEN 'suspending'
+                    ELSE s.lifecycle
+                END, ",
+        crate::open_set!("s"),
+        "
+          WHERE s.id = $8
+            AND (s.lifecycle = ANY($11::TEXT[]) OR s.lifecycle = 'suspending')
+            AND ",
+        crate::open_guard!("s"),
+        "
+         RETURNING ",
+        crate::open_returning!("s"),
+        ", s.lifecycle = 'suspending' AND s.op_origin <> 'suspending' AS claimed"
+    ))
+});
+
+#[derive(sqlx::FromRow)]
+struct OpenedClaim {
+    opened_epoch: i64,
+    opened_in: Option<String>,
+    claimed: bool,
 }
 
 async fn claim_any(

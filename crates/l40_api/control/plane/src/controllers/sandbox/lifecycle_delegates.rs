@@ -43,7 +43,7 @@ impl SandboxController {
     ) -> Result<(), ControllerError> {
         let delete = self.lifecycle.delete(db, id, sandbox);
         self.golden_lifecycle
-            .guard(db, id, Some(OperationKind::Delete), delete)
+            .guard_seen(db, id, sandbox.and_then(|s| s.seen_lease(id)), Some(OperationKind::Delete), delete)
             .await
     }
 
@@ -56,7 +56,7 @@ impl SandboxController {
     ) -> Result<(), ControllerError> {
         let delete = self.lifecycle.delete_control_plane(db, id, sandbox);
         self.golden_lifecycle
-            .guard(db, id, Some(OperationKind::Delete), delete)
+            .guard_seen(db, id, sandbox.and_then(|s| s.seen_lease(id)), Some(OperationKind::Delete), delete)
             .await
     }
 
@@ -72,7 +72,7 @@ impl SandboxController {
             .lifecycle
             .delete_control_plane_with_guard(db, id, sandbox, idle_guard);
         self.golden_lifecycle
-            .guard(db, id, Some(OperationKind::Delete), delete)
+            .guard_seen(db, id, sandbox.and_then(|s| s.seen_lease(id)), Some(OperationKind::Delete), delete)
             .await
     }
 
@@ -118,13 +118,14 @@ impl SandboxController {
         if !kind.is_some_and(crate::golden_lifecycle::is_wake) {
             return self
                 .golden_lifecycle
-                .guard(db, id, kind, run(activation, std::time::Duration::ZERO))
+                .guard_seen(db, id, sandbox.and_then(|s| s.seen_lease(id)), kind, run(activation, std::time::Duration::ZERO))
                 .await;
         }
         self.golden_lifecycle
-            .guard_joining(
+            .guard_joining_seen(
                 db,
                 id,
+                sandbox.and_then(|s| s.seen_lease(id)),
                 kind,
                 join_key,
                 // A wake that starts after a failed join only waits what's
@@ -171,9 +172,10 @@ impl SandboxController {
             // left.
             let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
             // The connect's tracked action already spends from `started`.
-            gate.guard_joining(
+            gate.guard_joining_seen(
                 db,
                 sandbox.id,
+                sandbox.seen_lease(sandbox.id),
                 operation_for(action, stored),
                 join_key(action, true),
                 move |_| Box::pin(tracked),

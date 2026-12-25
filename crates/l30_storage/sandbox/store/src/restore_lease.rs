@@ -74,6 +74,20 @@ pub(crate) mod claim_handle {
                 }
             }
         }
+        /// [`crate::lifecycle_lease::first_write::FirstOpen::resolve_in`]
+        /// inside this transaction.
+        pub async fn resolve_first(
+            &mut self,
+            first: crate::lifecycle_lease::first_write::FirstOpen,
+            sandbox_id: pplx_space_sandbox_model::SandboxId,
+            opened: Result<Option<(i64, Option<String>)>, DbError>,
+            from: Option<&[&str]>,
+        ) -> Result<crate::lifecycle_lease::first_write::Resolved, DbError> {
+            match self {
+                Self::Pool(tx) => first.resolve_in(tx, sandbox_id, opened, from).await,
+                Self::Sqlx(tx) => first.resolve_in(&mut **tx, sandbox_id, opened, from).await,
+            }
+        }
         pub async fn end(self, ok: bool) -> Result<(), DbError> {
             match (self, ok) {
                 (Self::Pool(tx), true) => tx.commit().await,
@@ -401,8 +415,38 @@ pub async fn claim_user_restore_checked_with_policy(
         tx.end(false).await?;
         return Err(err);
     }
-    // A deferred restore opens here, in the claim's own commit, from the
+    // A deferred restore opens here, in the claim's own statement, from the
     // lifecycles the claim takes.
+    if let Some(mut first) = lifecycle_lease::first_write::take(sandbox_id) {
+        let from = ["suspended", "restoring"];
+        loop {
+            let row = first
+                .bind(sqlx::query_as::<_, OpenedRestoreClaim>(sqlx::AssertSqlSafe(
+                    OPEN_AND_CLAIM_USER_RESTORE_SQL.as_str(),
+                )))
+                .bind(sandbox_id)
+                .bind(execution_ownership_ttl_secs)
+                .fetch_optional(tx.as_sqlx())
+                .await
+                .map_err(DbError::from);
+            let claimed = row.as_ref().ok().and_then(|row| {
+                row.as_ref().filter(|row| row.claimed).map(|row| RestoreClaimRow {
+                    lifecycle: row.lifecycle.clone(),
+                    restore_epoch: Some(row.opened_epoch),
+                })
+            });
+            let opened = row.map(|row| row.map(|row| (row.opened_epoch, row.opened_in)));
+            match tx.resolve_first(first, sandbox_id, opened, Some(&from)).await? {
+                lifecycle_lease::first_write::Resolved::Opened => {
+                    return finish_user_restore_claim(tx, sandbox_id, claimed).await;
+                }
+                lifecycle_lease::first_write::Resolved::Missed => {
+                    return finish_user_restore_claim(tx, sandbox_id, None).await;
+                }
+                lifecycle_lease::first_write::Resolved::Retry(again) => first = again,
+            }
+        }
+    }
     tx.open_pending_from(sandbox_id, &["suspended", "restoring"])
         .await?;
     let claimed = sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
@@ -455,6 +499,16 @@ pub async fn claim_user_restore_checked_with_policy(
     .fetch_optional(tx.as_sqlx())
     .await
     .map_err(DbError::from)?;
+    finish_user_restore_claim(tx, sandbox_id, claimed).await
+}
+
+/// Ends a user restore claim's transaction: a fresh `suspended ->
+/// restoring` claim commits through [`commit_fresh_restore_claim`].
+async fn finish_user_restore_claim(
+    tx: claim_handle::ClaimTx<'_>,
+    sandbox_id: SandboxId,
+    claimed: Option<RestoreClaimRow>,
+) -> Result<Option<RestoreClaimRow>, RestoreClaimError> {
     if let Some(row) = &claimed
         && !row.lifecycle.trim().eq_ignore_ascii_case("restoring")
     {
@@ -463,6 +517,70 @@ pub async fn claim_user_restore_checked_with_policy(
         tx.end(true).await?;
     }
     Ok(claimed)
+}
+
+/// The user restore claim's tests on sandbox row `$row`, besides its
+/// lifecycle: no fresh live execution (`$9` the ownership TTL in seconds),
+/// no disk-only artifact behind a `suspended` row, no unsettled runtime
+/// upgrade dispatch, and no evacuation target on a `restoring` row.
+macro_rules! user_restore_claimable {
+    ($row:literal) => {
+        concat!(
+            "(LOWER(TRIM(", $row, ".lifecycle)) = 'suspended' OR ", $row, ".evacuation_restore_target IS NULL)
+             AND NOT (", $row, ".execution_generation IS NOT NULL
+                  AND ", $row, ".execution_active
+                  AND ", $row, ".execution_state IN ('creating', 'created', 'recovering', 'running')
+                  AND ", $row, ".execution_updated_at > NOW() - make_interval(secs => $9))
+             AND NOT (LOWER(TRIM(", $row, ".lifecycle)) = 'suspended'
+                  AND ", $row, ".current_local_artifact_kind IS NOT DISTINCT FROM 'disk')
+             AND (SELECT 1 FROM sandbox_runtime_upgrade_dispatches d
+                   WHERE d.sandbox_id = ", $row, ".id AND d.settled_at IS NULL) IS NULL"
+        )
+    };
+}
+
+/// [`claim_user_restore_checked_with_policy`]'s claim when it opens the
+/// operation: `$1` to `$7` the open
+/// ([`lifecycle_lease::first_write::FirstOpen::bind`]), `$8` the sandbox,
+/// `$9` the ownership TTL. It opens on a `suspended` or `restoring` row and
+/// claims it only when the claim's own tests hold, read under the row lock
+/// the candidate takes (Postgres returns the newest version after a wait).
+static OPEN_AND_CLAIM_USER_RESTORE_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        sql!(concat!(
+            "WITH candidate AS (
+                 SELECT id, lifecycle, ",
+            user_restore_claimable!("sandboxes"),
+            " AS claimable
+                   FROM sandboxes
+                  WHERE id = $8
+                    AND LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')
+                  FOR UPDATE
+             )
+             UPDATE sandboxes s
+                SET lifecycle = CASE WHEN c.claimable THEN 'restoring' ELSE s.lifecycle END,
+                    evacuation_restore_target = CASE
+                        WHEN c.claimable THEN NULL ELSE s.evacuation_restore_target
+                    END, ",
+            crate::open_set!("s"),
+            "
+               FROM candidate c
+              WHERE s.id = c.id
+                AND ",
+            crate::open_guard!("s"),
+            "
+          RETURNING ",
+            crate::open_returning!("s"),
+            ", c.claimable AS claimed, c.lifecycle"
+        ))
+    });
+
+#[derive(sqlx::FromRow)]
+struct OpenedRestoreClaim {
+    opened_epoch: i64,
+    opened_in: Option<String>,
+    claimed: bool,
+    lifecycle: String,
 }
 
 /// Delegates to [`claim_user_restore_checked`].

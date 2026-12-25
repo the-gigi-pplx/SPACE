@@ -1,0 +1,358 @@
+//! A [`deferred`](super::deferred) scope's open inside its first write's own
+//! `UPDATE` of the sandbox row: the open's columns join that statement's
+//! `SET` and its guard joins the `WHERE`, so the open costs no statement of
+//! its own. [`super::open_pending`] stays for a first write that isn't an
+//! update of the sandbox row, and for a scope whose open already ran.
+//!
+//! The statement binds the open first, `$1` to `$7` ([`FirstOpen::bind`]),
+//! and its own parameters from `$8`:
+//!
+//! * [`open_set!`](crate::open_set) is the `SET` items that open, with
+//!   [`open_epoch!`](crate::open_epoch) the epoch they open at (other `SET`
+//!   items see the old row, so one that needs the new epoch repeats it);
+//! * [`open_guard!`](crate::open_guard) is the `WHERE` test the open lands
+//!   under: no operation open, no hold, a known lifecycle, and the caller's
+//!   own deadline not passed;
+//! * [`OPEN_RETURNING`] is the `RETURNING` items [`FirstOpen::resolve`]
+//!   reads.
+//!
+//! The guard is on the row the update locks, so Postgres rechecks it on the
+//! newest version after a lock wait, the way a standalone open's update
+//! does. A standalone open ([`super::acquire`]) also refuses as contended
+//! when the epoch moved between its snapshot read and the lock, to report
+//! the origin it read; this one records the origin from the row version it
+//! writes, so it has no such check and lands on what an operation that
+//! opened and closed in between left.
+
+use pplx_space_golden_lifecycle::lease::Epoch;
+use pplx_space_postgres_pool::{Db, DbError, Executor};
+use pplx_space_sandbox_model::SandboxId;
+use sqlx::postgres::PgArguments;
+use sqlx::query::QueryAs;
+
+use super::{
+    Acquired, Deferral, DeferredState, LeaseError, OPEN_CONTENDED_RETRIES, Peeked, PendingOpen,
+    deferral, fence_unheld, known_lifecycles, peek_lifecycle, refuse, secs,
+};
+
+/// The epoch the open in [`open_set!`](crate::open_set) takes on sandbox
+/// row `$row`: the epoch it holds when the same key retries an operation
+/// that failed at it, otherwise one bumped past the floor
+/// ([`epoch_floor!`](crate::epoch_floor)).
+#[macro_export]
+macro_rules! open_epoch {
+    ($row:literal) => {
+        concat!(
+            "(CASE WHEN $4::TEXT IS NOT NULL AND ",
+            $row,
+            ".op_key = $4 AND ",
+            $row,
+            ".op_key_epoch = ",
+            $row,
+            ".lifecycle_epoch AND ",
+            $row,
+            ".last_outcome = 'failed' THEN ",
+            $row,
+            ".lifecycle_epoch ELSE ",
+            $crate::epoch_floor!($row),
+            " END)"
+        )
+    };
+}
+
+/// The `SET` items that open the pending operation on sandbox row `$row`
+/// ([`FirstOpen::bind`]'s `$1` to `$5`).
+#[macro_export]
+macro_rules! open_set {
+    ($row:literal) => {
+        concat!(
+            "lifecycle_epoch = ",
+            $crate::open_epoch!($row),
+            ", op_key_epoch = ",
+            $crate::open_epoch!($row),
+            ", op_kind = $1, op_owner = $2, op_origin = ",
+            $row,
+            ".lifecycle, op_opened_at = clock_timestamp(), \
+             op_deadline = clock_timestamp() + make_interval(secs => $3::DOUBLE PRECISION), \
+             op_key = $4, op_join = $5"
+        )
+    };
+}
+
+/// The `WHERE` test the open in [`open_set!`](crate::open_set) lands under,
+/// on sandbox row `$row` ([`FirstOpen::bind`]'s `$6` and `$7`).
+#[macro_export]
+macro_rules! open_guard {
+    ($row:literal) => {
+        concat!(
+            "(",
+            $row,
+            ".op_kind IS NULL AND ",
+            $row,
+            ".hold_reason IS NULL AND ",
+            $row,
+            ".lifecycle = ANY($6::TEXT[]) AND ($7::DOUBLE PRECISION IS NULL \
+             OR clock_timestamp() < statement_timestamp() + make_interval(secs => $7::DOUBLE PRECISION)))"
+        )
+    };
+}
+
+/// The `RETURNING` items [`FirstOpen::resolve`] reads, over the updated row:
+/// the epoch it opened at and the transaction it ran in.
+#[macro_export]
+macro_rules! open_returning {
+    ($row:literal) => {
+        concat!(
+            $row,
+            ".lifecycle_epoch AS opened_epoch, pg_current_xact_id_if_assigned()::text AS opened_in"
+        )
+    };
+}
+
+/// [`open_returning!`](crate::open_returning) over the unaliased table.
+pub const OPEN_RETURNING: &str = crate::open_returning!("sandboxes");
+
+/// A pending open taken for a first write that opens it in its own
+/// statement ([`take`]).
+#[derive(Debug)]
+pub struct FirstOpen {
+    deferral: std::sync::Arc<Deferral>,
+    /// `Some` until it resolves; dropped unresolved (the write failed or
+    /// its future was dropped), it's pending again.
+    open: Option<PendingOpen>,
+    known: Vec<String>,
+    tries: u32,
+}
+
+impl Drop for FirstOpen {
+    fn drop(&mut self) {
+        if let Some(open) = self.open.take() {
+            *self.deferral.state() = DeferredState::Pending(open);
+        }
+    }
+}
+
+/// What a fused first write's open did ([`FirstOpen::resolve`]).
+#[derive(Debug)]
+pub enum Resolved {
+    /// The open landed with the write, at the epoch now in scope.
+    Opened,
+    /// The row isn't one the write lands on (gone, or outside the
+    /// lifecycles it lands from): nothing opened. A claim's scope is fenced
+    /// at an epoch no lease holds, so its later writes match nothing; a
+    /// later opening write tries again.
+    Missed,
+    /// Free on the read after the miss: an operation opened and closed
+    /// while the write waited. Run the write again with the same open.
+    Retry(FirstOpen),
+}
+
+/// Takes the pending open of the [`deferred`](super::deferred) scope for
+/// `sandbox_id`, if it's still to come, for a first write that opens it in
+/// its own statement. `None`: no scope, nothing pending, or the gate is gone
+/// (then the scope is refused): the caller takes its usual path, which
+/// opens with [`super::open_pending`] where that's still needed and raises a
+/// refusal.
+pub fn take(sandbox_id: SandboxId) -> Option<FirstOpen> {
+    let deferral = deferral(sandbox_id)?;
+    let open = {
+        let mut state = deferral.state();
+        match std::mem::replace(&mut *state, DeferredState::Opening) {
+            DeferredState::Pending(_)
+                if deferral.ended.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                *state = DeferredState::Refused(None);
+                return None;
+            }
+            // `Opening` while the write runs; a dropped or failed write
+            // leaves it pending for the next one ([`FirstOpen`]'s drop).
+            DeferredState::Pending(open) => open,
+            other => {
+                *state = other;
+                return None;
+            }
+        }
+    };
+    Some(FirstOpen {
+        deferral,
+        open: Some(open),
+        known: known_lifecycles(),
+        tries: 0,
+    })
+}
+
+impl FirstOpen {
+    /// Binds the open's `$1` to `$7`: kind, owner, deadline (seconds), key,
+    /// join, the known lifecycles, and the seconds left before the caller's
+    /// own deadline (`NULL` for none).
+    pub fn bind<'q, O>(
+        &'q self,
+        query: QueryAs<'q, sqlx::Postgres, O, PgArguments>,
+    ) -> QueryAs<'q, sqlx::Postgres, O, PgArguments> {
+        let open = self.pending();
+        let open_by = open.open_by.map(|by| {
+            by.saturating_duration_since(std::time::Instant::now())
+                .as_secs_f64()
+        });
+        query
+            .bind(open.kind.as_str())
+            .bind(open.owner.as_str())
+            .bind(secs(open.deadline))
+            .bind(open.key.as_deref())
+            .bind(open.join.as_deref())
+            .bind(&self.known)
+            .bind(open_by)
+    }
+
+    /// Resolves the scope from the fused write's result, run in the
+    /// caller's transaction `conn`: `opened`, the
+    /// [`open_returning!`](crate::open_returning) items when it updated the
+    /// row. A miss reads the row once (only then) to tell a refusal, which
+    /// raises the lease's refusal (`LF001`) on `conn`, from a row the write
+    /// doesn't land on. `from`: the lifecycles the write lands from, for a
+    /// claim; `None` for a write that lands from any.
+    pub async fn resolve_in<C>(
+        self,
+        conn: &mut C,
+        sandbox_id: SandboxId,
+        opened: Result<Option<(i64, Option<String>)>, DbError>,
+        from: Option<&[&str]>,
+    ) -> Result<Resolved, DbError>
+    where
+        for<'a> &'a mut C: Executor<'a>,
+    {
+        let missed = match self.landed(sandbox_id, opened)? {
+            Ok(resolved) => return Ok(resolved),
+            Err(missed) => missed,
+        };
+        let peeked = peek_lifecycle(&mut *conn, sandbox_id).await;
+        match missed.classify(sandbox_id, peeked, from)? {
+            Miss::Resolved(resolved) => Ok(resolved),
+            Miss::Refuse => {
+                refuse(&mut *conn, sandbox_id).await?;
+                Ok(refusal_did_not_raise(sandbox_id))
+            }
+        }
+    }
+
+    /// [`Self::resolve_in`] for a fused write that ran as a statement of its
+    /// own on `db`.
+    pub async fn resolve_on(
+        self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        opened: Result<Option<(i64, Option<String>)>, DbError>,
+        from: Option<&[&str]>,
+    ) -> Result<Resolved, DbError> {
+        let missed = match self.landed(sandbox_id, opened)? {
+            Ok(resolved) => return Ok(resolved),
+            Err(missed) => missed,
+        };
+        let peeked = peek_lifecycle(db, sandbox_id).await;
+        match missed.classify(sandbox_id, peeked, from)? {
+            Miss::Resolved(resolved) => Ok(resolved),
+            Miss::Refuse => {
+                refuse(db, sandbox_id).await?;
+                Ok(refusal_did_not_raise(sandbox_id))
+            }
+        }
+    }
+
+    /// The open landed (`Ok(Ok)`), or the write missed and `Ok(Err(self))`
+    /// is left to classify; a failed write leaves the open pending.
+    fn landed(
+        mut self,
+        sandbox_id: SandboxId,
+        opened: Result<Option<(i64, Option<String>)>, DbError>,
+    ) -> Result<Result<Resolved, Self>, DbError> {
+        let Some((epoch, opened_in)) = opened? else {
+            return Ok(Err(self));
+        };
+        let epoch = Epoch::new(epoch);
+        if let Ok(value) = u64::try_from(epoch.get()) {
+            pplx_space_fencing_token::set(pplx_space_fencing_token::Token::new(
+                sandbox_id.as_uuid(),
+                value,
+            ));
+        }
+        let open = self.open.take().expect("an unresolved open holds its pending open");
+        *self.deferral.state() = DeferredState::Opened {
+            epoch,
+            opened_in,
+            open,
+        };
+        Ok(Ok(Resolved::Opened))
+    }
+
+    fn pending(&self) -> &PendingOpen {
+        self.open
+            .as_ref()
+            .expect("an unresolved open holds its pending open")
+    }
+
+    /// What a missed write's row, as [`peek_lifecycle`] read it, says.
+    fn classify(
+        mut self,
+        sandbox_id: SandboxId,
+        peeked: Result<(Peeked, Option<String>), LeaseError>,
+        from: Option<&[&str]>,
+    ) -> Result<Miss, DbError> {
+        let (peeked, lifecycle) = match peeked {
+            Ok(peeked) => peeked,
+            Err(LeaseError::Db(error)) => return Err(error),
+            Err(other) => return Ok(self.refused(Some(Err(other)))),
+        };
+        let lifecycle = match peeked {
+            Peeked::Refused(Acquired::NotFound) => None,
+            Peeked::Refused(refusal) => return Ok(self.refused(Some(Ok(refusal)))),
+            Peeked::Free => lifecycle,
+        };
+        let lands = lifecycle.as_deref().is_some_and(|lifecycle| {
+            from.is_none_or(|from| from.contains(&lifecycle.trim().to_lowercase().as_str()))
+        });
+        if !lands {
+            if from.is_some() {
+                fence_unheld(sandbox_id);
+            } else {
+                self.open = None;
+                *self.deferral.state() = DeferredState::NotFound;
+            }
+            return Ok(Miss::Resolved(Resolved::Missed));
+        }
+        if self
+            .pending()
+            .open_by
+            .is_some_and(|by| std::time::Instant::now() >= by)
+        {
+            self.deferral
+                .late
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(self.refused(None));
+        }
+        if self.tries < OPEN_CONTENDED_RETRIES {
+            self.tries += 1;
+            return Ok(Miss::Resolved(Resolved::Retry(self)));
+        }
+        Ok(self.refused(Some(Ok(Acquired::Contended))))
+    }
+
+    fn refused(mut self, refusal: Option<Result<Acquired, LeaseError>>) -> Miss {
+        self.open = None;
+        *self.deferral.state() = DeferredState::Refused(refusal);
+        Miss::Refuse
+    }
+}
+
+/// What [`FirstOpen::classify`] decided.
+enum Miss {
+    Resolved(Resolved),
+    /// Raise the lease's refusal.
+    Refuse,
+}
+
+/// The refusal raises; were it not to, the write still lands nothing
+/// unfenced: the scope is fenced at an epoch no lease holds.
+fn refusal_did_not_raise(sandbox_id: SandboxId) -> Resolved {
+    fence_unheld(sandbox_id);
+    Resolved::Missed
+}

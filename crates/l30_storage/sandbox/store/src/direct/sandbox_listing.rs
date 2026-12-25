@@ -150,6 +150,23 @@ pub struct Sandbox {
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+    /// The lifecycle lease columns as this read found them, for the
+    /// golden-lifecycle gate's first check
+    /// ([`crate::lifecycle_lease::peeked_from`]): `None` for a sandbox built
+    /// some other way. Not part of the response.
+    #[serde(skip)]
+    pub lease: Option<crate::lifecycle_lease::LeaseColumns>,
+}
+
+impl Sandbox {
+    /// This read's lease columns and lifecycle when it's `sandbox_id`'s row
+    /// ([`crate::lifecycle_lease::Seen`]), for the gate's first check.
+    pub fn seen_lease(&self, sandbox_id: SandboxId) -> Option<crate::lifecycle_lease::Seen<'_>> {
+        if self.id != sandbox_id {
+            return None;
+        }
+        Some((self.lease.as_ref()?, self.lifecycle.as_str()))
+    }
 }
 
 /// [`Sandbox`] as Postgres returns it: the documents still wrapped for
@@ -205,6 +222,10 @@ struct SandboxRow {
     last_command_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
     updated_at: OffsetDateTime,
+    lifecycle_epoch: i64,
+    op_kind: Option<String>,
+    op_join: Option<String>,
+    hold_reason: Option<String>,
 }
 
 impl From<SandboxRow> for Sandbox {
@@ -259,6 +280,12 @@ impl From<SandboxRow> for Sandbox {
             last_command_at: row.last_command_at,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            lease: Some(crate::lifecycle_lease::LeaseColumns {
+                epoch: row.lifecycle_epoch,
+                op_kind: row.op_kind,
+                op_join: row.op_join,
+                hold_reason: row.hold_reason,
+            }),
         }
     }
 }
@@ -353,6 +380,10 @@ const SANDBOX_COLUMNS: &str = "
     s.last_command_at,
     s.created_at,
     s.updated_at,
+    s.lifecycle_epoch,
+    s.op_kind,
+    s.op_join,
+    s.hold_reason,
     COALESCE(release_tags.tags, ARRAY[]::TEXT[]) AS release_tags
 ";
 

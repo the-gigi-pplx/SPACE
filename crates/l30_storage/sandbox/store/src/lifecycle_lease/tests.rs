@@ -1332,8 +1332,10 @@ fn an_idle_write_keeps_the_filter_whole_and_bumps_in_its_own_set() {
     assert_eq!(rewritten.matches("WITH").count(), 1, "{rewritten}");
     assert!(
         rewritten.contains(
-            "UPDATE sandboxes s SET lifecycle_epoch = GREATEST(s.lifecycle_epoch + 1, \
-             public.sandbox_lifecycle_generation_floor(s.id)), lifecycle = 'failed' WHERE"
+            &format!(
+                "UPDATE sandboxes s SET lifecycle_epoch = {}, lifecycle = 'failed' WHERE",
+                crate::epoch_floor!("s")
+            )
         ),
         "{rewritten}"
     );
@@ -1345,4 +1347,12 @@ fn an_idle_write_keeps_the_filter_whole_and_bumps_in_its_own_set() {
         "{rewritten}"
     );
     assert!(rewritten.ends_with("RETURNING s.id"), "{rewritten}");
+}
+
+/// The floor's macro (for statements built with `concat!`) and its function
+/// (for statements built with `format!`) write the same expression.
+#[test]
+fn the_epoch_floor_macro_and_function_agree() {
+    assert_eq!(super::epoch_floor("s"), crate::epoch_floor!("s"));
+    assert_eq!(super::epoch_floor("sb"), crate::epoch_floor!("sb"));
 }

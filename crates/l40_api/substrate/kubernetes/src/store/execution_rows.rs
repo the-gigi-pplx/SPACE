@@ -704,12 +704,10 @@ impl K8sStore {
         // as surely as minting one.
         {
             let fenced = async {
-                pplx_space_sandbox_store::lifecycle_lease::open_pending(&mut *tx, sandbox_id)
-                    .await?;
-                if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
-                    pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut *tx, sandbox_id)
-                        .await?;
-                }
+                pplx_space_sandbox_store::lifecycle_lease::open_pending_fenced(
+                    &mut *tx, sandbox_id,
+                )
+                .await?;
                 Ok::<(), pplx_space_postgres_pool::DbError>(())
             };
             match fenced.await {

@@ -14,6 +14,7 @@ use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
 use pplx_space_sql_locator::sql;
 
 use super::ActiveExecutionRecord;
+use crate::lifecycle_lease::first_write::Resolved;
 
 /// Record generation 1 of `sandbox_id`, named `pod_name` in `pod_namespace`,
 /// as already retired (`replaced`, inactive), so its first execution takes
@@ -72,7 +73,32 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     // A deferred start or restore opens here, under the caller's row lock,
-    // in the claim's own commit; one that opened earlier checks its fence.
+    // in the claim's own commit: one update that opens and returns the
+    // generation, with no fence check after it (the open just set the epoch
+    // under the lock this transaction holds).
+    if let Some(mut first) = crate::lifecycle_lease::first_write::take(sandbox_id) {
+        loop {
+            let row: Result<Option<OpenedMint>, DbError> = first
+                .bind(sqlx::query_as(sqlx::AssertSqlSafe(OPEN_AND_MINT_SQL.as_str())))
+                .bind(sandbox_id)
+                .fetch_optional((&mut *conn).into_sqlx())
+                .await
+                .map_err(DbError::from);
+            let minted = row
+                .as_ref()
+                .ok()
+                .and_then(|row| row.as_ref().map(|row| row.generation));
+            let opened = row.map(|row| row.map(|row| (row.opened_epoch, row.opened_in)));
+            match first.resolve_in(&mut *conn, sandbox_id, opened, None).await? {
+                Resolved::Opened => {
+                    return Ok(minted.expect("an open that landed returns its generation"));
+                }
+                // Gone: the mint below reports it, as before.
+                Resolved::Missed => break,
+                Resolved::Retry(again) => first = again,
+            }
+        }
+    }
     crate::lifecycle_lease::open_pending_fenced(&mut *conn, sandbox_id).await?;
     let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
     Ok(sqlx::query_scalar::<_, i64>(sql!(
@@ -87,6 +113,35 @@ where
     .bind(epoch)
     .fetch_one(conn.into_sqlx())
     .await?)
+}
+
+/// [`mint_generation`]'s update when it opens the operation: `$1` to `$7`
+/// the open ([`crate::lifecycle_lease::first_write::FirstOpen::bind`]), `$8`
+/// the sandbox. `RETURNING` reads the written row: the epoch it opened at
+/// and the generation that epoch mints.
+static OPEN_AND_MINT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    sql!(concat!(
+        "UPDATE sandboxes s SET ",
+        crate::open_set!("s"),
+        "
+          WHERE s.id = $8
+            AND ",
+        crate::open_guard!("s"),
+        "
+         RETURNING ",
+        crate::open_returning!("s"),
+        ", CASE
+               WHEN s.execution_generation IS NULL THEN 1
+               ELSE GREATEST(s.execution_generation + 1, s.lifecycle_epoch)
+           END AS generation"
+    ))
+});
+
+#[derive(sqlx::FromRow)]
+struct OpenedMint {
+    opened_epoch: i64,
+    opened_in: Option<String>,
+    generation: i64,
 }
 
 /// Make the active `creating` execution at the `generation`

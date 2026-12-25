@@ -177,9 +177,10 @@ fn secs(duration: Duration) -> f64 {
 /// one clock, and an execution's generation is the epoch that created it
 /// ([`crate::k8s_executions::claim::mint_generation`]), except generation 1:
 /// a sandbox's first execution is always 1, whichever epoch mints it. The
-/// floor (`sandbox_lifecycle_generation_floor`) locks the row before it
-/// reads the generations, so a mint still in flight under the current epoch
-/// commits first and the jump clears it too.
+/// floor ([`epoch_floor!`](crate::epoch_floor)) reads the generation from
+/// the row version the update locks, so a mint still in flight under the
+/// current epoch (it holds the row lock) commits first and the jump clears
+/// it too.
 ///
 /// The origin is the lifecycle of the row version the update writes, which
 /// Postgres rereads after waiting for a concurrent writer, so it never trails
@@ -220,10 +221,9 @@ macro_rules! acquire_sql {
                                             AND s.op_key_epoch = s.lifecycle_epoch
                                             AND s.last_outcome = 'failed'
                                            THEN s.lifecycle_epoch
-                                           ELSE GREATEST(
-                                                    s.lifecycle_epoch + 1,
-                                                    public.sandbox_lifecycle_generation_floor(s.id)
-                                                )
+                                           ELSE ",
+            crate::epoch_floor!("s"),
+            "
                                        END AS epoch) bump
                     ),
                     op_kind = $2,
@@ -514,7 +514,7 @@ macro_rules! sealed_by_drop {
 pub(crate) fn seal_open_statement(row_guard: &str) -> String {
     format!(
         "UPDATE sandboxes s
-            SET lifecycle_epoch = GREATEST(s.lifecycle_epoch + 1, public.sandbox_lifecycle_generation_floor(s.id)),
+            SET lifecycle_epoch = {floor},
                 op_kind = 'suspend', op_owner = $2, op_origin = 'suspended',
                 op_opened_at = now(),
                 op_deadline = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond'),
@@ -524,6 +524,7 @@ pub(crate) fn seal_open_statement(row_guard: &str) -> String {
             AND {row_guard}
          RETURNING s.lifecycle_epoch",
         free = crate::seal_free!("s"),
+        floor = crate::epoch_floor!("s"),
     )
 }
 
@@ -688,9 +689,11 @@ pub async fn take_over(
     owner: &str,
     deadline: Duration,
 ) -> Result<Option<Epoch>, LeaseError> {
-    let epoch: Option<i64> = sqlx::query_scalar(sql!(
+    let epoch: Option<i64> = sqlx::query_scalar(sql!(concat!(
         "UPDATE sandboxes
-            SET lifecycle_epoch = GREATEST(lifecycle_epoch + 1, public.sandbox_lifecycle_generation_floor($1)),
+            SET lifecycle_epoch = ",
+        crate::epoch_floor!("sandboxes"),
+        ",
                 op_owner = $3,
                 op_key = NULL,
                 op_join = NULL,
@@ -700,7 +703,7 @@ pub async fn take_over(
             AND op_kind IS NOT NULL
             AND op_deadline < now()
          RETURNING lifecycle_epoch"
-    ))
+    )))
     .bind(sandbox_id)
     .bind(expected.get())
     .bind(owner)
@@ -905,10 +908,10 @@ fn write_when_idle(statement: &str, row: &str, idle: &str, close: &str) -> Strin
         .and_then(|at| assignments.split_at_checked(*at))
         .expect("a background lifecycle write filters its rows");
     format!(
-        "{head}{target} lifecycle_epoch = GREATEST({row}.lifecycle_epoch + 1, \
-         public.sandbox_lifecycle_generation_floor({row}.id)){close},{assignments}WHERE ({}\n) \
+        "{head}{target} lifecycle_epoch = {floor}{close},{assignments}WHERE ({}\n) \
          AND {idle} AND {row}.hold_reason IS NULL\n{returning}",
-        filter.trim_start_matches("WHERE")
+        filter.trim_start_matches("WHERE"),
+        floor = epoch_floor(row),
     )
 }
 
@@ -1304,6 +1307,14 @@ pub async fn peek(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Peeked, LeaseError> {
+    Ok(peek_lifecycle(executor, sandbox_id).await?.0)
+}
+
+/// [`peek`], with the stored lifecycle of a row it found.
+async fn peek_lifecycle(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(Peeked, Option<String>), LeaseError> {
     let row: Option<PeekRow> = sqlx::query_as(sql!(
         "SELECT lifecycle_epoch, op_kind, op_join, hold_reason, lifecycle
                FROM sandboxes
@@ -1313,8 +1324,19 @@ pub async fn peek(
     .fetch_optional(executor.into_sqlx())
     .await?;
     let Some((epoch, open_kind, join, hold, lifecycle)) = row else {
-        return Ok(Peeked::Refused(Acquired::NotFound));
+        return Ok((Peeked::Refused(Acquired::NotFound), None));
     };
+    Ok((peeked(sandbox_id, epoch, open_kind, join, hold, &lifecycle)?, Some(lifecycle)))
+}
+
+fn peeked(
+    sandbox_id: SandboxId,
+    epoch: i64,
+    open_kind: Option<String>,
+    join: Option<String>,
+    hold: Option<String>,
+    lifecycle: &str,
+) -> Result<Peeked, LeaseError> {
     if let Some(reason) = hold {
         return Ok(Peeked::Refused(Acquired::Held { reason }));
     }
@@ -1328,13 +1350,46 @@ pub async fn peek(
             join,
         }));
     }
-    if is_tombstone(&lifecycle) {
+    if is_tombstone(lifecycle) {
         return Ok(Peeked::Refused(Acquired::NotFound));
     }
     if lifecycle.parse::<SandboxLifecycle>().is_err() {
-        return Err(unreadable(sandbox_id, "lifecycle", &lifecycle));
+        return Err(unreadable(sandbox_id, "lifecycle", lifecycle));
     }
     Ok(Peeked::Free)
+}
+
+/// The lease columns of a sandbox row a caller already read (the API's
+/// sandbox read), for [`peeked_from`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeaseColumns {
+    pub epoch: i64,
+    pub op_kind: Option<String>,
+    pub op_join: Option<String>,
+    pub hold_reason: Option<String>,
+}
+
+/// A row's lease columns and stored lifecycle as the caller read them, for
+/// a gate's first check ([`peeked_from`]).
+pub type Seen<'a> = (&'a LeaseColumns, &'a str);
+
+/// [`peek`]'s answer from a row the caller already read, with `lifecycle`
+/// its stored lifecycle: no statement of its own. The operation's first
+/// write checks the lease again when it opens, so a read a moment old
+/// answers the same as a fresh one would have.
+pub fn peeked_from(
+    sandbox_id: SandboxId,
+    lease: &LeaseColumns,
+    lifecycle: &str,
+) -> Result<Peeked, LeaseError> {
+    peeked(
+        sandbox_id,
+        lease.epoch,
+        lease.op_kind.clone(),
+        lease.op_join.clone(),
+        lease.hold_reason.clone(),
+        lifecycle,
+    )
 }
 
 /// An operation whose open its gate defers to the operation's own first
@@ -1524,27 +1579,32 @@ pub async fn open_pending<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), 
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    
     open_with(conn, sandbox_id, None).await.map(|_| ())
 }
 
 /// [`open_pending`], then the fence check of a write with no row count to
 /// refuse through ([`assert_fence`]), for a first write that needs both. An
-/// open that lands here, in the caller's transaction, already holds the
-/// lease row at the scope's epoch until that transaction ends, so the check
-/// only runs when nothing opened here: an operation that opened in an
-/// earlier write, or a scope that's fenced without opening.
+/// open that lands here, in the caller's transaction, set the scope's epoch
+/// under the row lock that transaction now holds, so the check only runs
+/// when nothing opened here: an operation that opened in an earlier write,
+/// or a scope that's fenced without opening.
 pub async fn open_pending_fenced<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    if open_with(&mut *conn, sandbox_id, None, false).await? {
+    if open_with(&mut *conn, sandbox_id, None).await? {
         return Ok(());
     }
     if fence_epoch(sandbox_id).is_some() {
-        assert_fence(&mut *conn, sandbox_id).await?;
+        assert_fence(conn, sandbox_id).await?;
     }
     Ok(())
+}
+
+/// Whether the [`deferred`] scope for `sandbox_id` has opened.
+pub fn scope_opened(sandbox_id: SandboxId) -> bool {
+    deferral(sandbox_id)
+        .is_some_and(|deferral| matches!(*deferral.state(), DeferredState::Opened { .. }))
 }
 
 /// [`open_pending`] for a first write that doesn't already run under the
@@ -1889,15 +1949,31 @@ pub async fn scope_open_status(db: &Db, sandbox_id: SandboxId) -> Result<ScopeOp
 
 /// Raises the lease's refusal (`LF001`) for `sandbox_id`: an epoch no lease
 /// holds.
-async fn refuse<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
+async fn refuse(executor: impl Executor<'_>, sandbox_id: SandboxId) -> Result<(), DbError> {
     sqlx::query(sql!("SELECT sandbox_lifecycle_fence_assert($1, $2)"))
         .bind(sandbox_id)
         .bind(i64::MAX)
-        .execute(conn.into_sqlx())
+        .execute(executor.into_sqlx())
         .await?;
+    Ok(())
+}
+
+/// Raises the lease's refusal (`LF001`) for `sandbox_id` while its row is
+/// there, and does nothing for a gone row: for a write whose only test
+/// besides the id is the lease's ([`fence_row!`](crate::fence_row)), under
+/// the caller's row lock, when it matched no row. One statement, only on
+/// that path.
+pub async fn refuse_if_present(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "SELECT sandbox_lifecycle_fence_assert(id, $2) FROM sandboxes WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(i64::MAX)
+    .execute(executor.into_sqlx())
+    .await?;
     Ok(())
 }
 
@@ -2546,14 +2622,47 @@ macro_rules! idle_fence {
 #[macro_export]
 macro_rules! idle_bump {
     ($row:literal) => {
+        concat!("lifecycle_epoch = ", $crate::epoch_floor!($row))
+    };
+}
+
+/// The epoch an open or a background write bumps sandbox row `$row` to, as
+/// SQL: past the row's own epoch and execution generation and Direct's route
+/// provenance (generations and epochs are one clock). Inline in the
+/// statement that writes the row, so no function call or second lock: the
+/// row's own columns are read from the version the statement locked
+/// (Postgres rereads them after a lock wait), and the provenance row by
+/// primary key on the statement's snapshot. A provenance write is made
+/// under an open operation on the sandbox (a Direct activation's
+/// reservation), which refuses this write, or as a statement of its own
+/// that takes no sandbox row lock, so the lock wait never hides one that
+/// committed behind it. [`epoch_floor`] builds the same text for a row
+/// name known only at run time.
+#[macro_export]
+macro_rules! epoch_floor {
+    ($row:literal) => {
         concat!(
-            "lifecycle_epoch = GREATEST(",
+            "GREATEST(",
             $row,
-            ".lifecycle_epoch + 1, public.sandbox_lifecycle_generation_floor(",
+            ".lifecycle_epoch + 1, COALESCE(",
+            $row,
+            ".execution_generation, 0) + 1, (SELECT COALESCE(GREATEST(floor_p.last_route_generation, \
+             floor_p.last_execution_generation), 0) + 1 FROM sandbox_direct_route_provenance floor_p \
+             WHERE floor_p.sandbox_id = ",
             $row,
             ".id))"
         )
     };
+}
+
+/// [`epoch_floor!`] for sandbox row `row`.
+pub(crate) fn epoch_floor(row: &str) -> String {
+    format!(
+        "GREATEST({row}.lifecycle_epoch + 1, COALESCE({row}.execution_generation, 0) + 1, \
+         (SELECT COALESCE(GREATEST(floor_p.last_route_generation, \
+         floor_p.last_execution_generation), 0) + 1 FROM sandbox_direct_route_provenance floor_p \
+         WHERE floor_p.sandbox_id = {row}.id))"
+    )
 }
 
 /// The `SET` items that close the open operation of sandbox row `$row` as
@@ -2610,6 +2719,8 @@ macro_rules! closing_write {
         )
     };
 }
+
+pub mod first_write;
 
 #[cfg(test)]
 mod tests;

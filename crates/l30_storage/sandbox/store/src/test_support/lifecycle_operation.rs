@@ -165,9 +165,11 @@ pub async fn open_restore_in(
     sandbox_id: SandboxId,
     deadline: Duration,
 ) -> Result<Option<Epoch>, LeaseError> {
-    let epoch: Option<i64> = sqlx::query_scalar(pplx_space_sql_locator::sql!(
+    let epoch: Option<i64> = sqlx::query_scalar(pplx_space_sql_locator::sql!(concat!(
         "UPDATE sandboxes s
-            SET lifecycle_epoch = GREATEST(s.lifecycle_epoch + 1, public.sandbox_lifecycle_generation_floor(s.id)),
+            SET lifecycle_epoch = ",
+        crate::epoch_floor!("s"),
+        ",
                 op_kind = 'restore', op_owner = 'test-restore-owner',
                 op_origin = s.lifecycle,
                 op_opened_at = now(),
@@ -176,7 +178,7 @@ pub async fn open_restore_in(
             AND s.op_kind IS NULL
             AND s.hold_reason IS NULL
           RETURNING s.lifecycle_epoch"
-    ))
+    )))
     .bind(sandbox_id)
     .bind(i64::try_from(deadline.as_secs()).unwrap_or(i64::MAX))
     .fetch_optional(conn)
@@ -192,15 +194,17 @@ pub async fn reconciler_rolled_back(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<bool, LeaseError> {
-    let closed = sqlx::query(pplx_space_sql_locator::sql!(
+    let closed = sqlx::query(pplx_space_sql_locator::sql!(concat!(
         "UPDATE sandboxes s
-            SET lifecycle_epoch = GREATEST(s.lifecycle_epoch + 1, public.sandbox_lifecycle_generation_floor(s.id)),
+            SET lifecycle_epoch = ",
+        crate::epoch_floor!("s"),
+        ",
                 op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
                 last_outcome = 'rolled_back', last_outcome_at = now()
           WHERE s.id = $1
             AND s.op_kind IS NOT NULL"
-    ))
+    )))
     .bind(sandbox_id)
     .execute(executor.into_sqlx())
     .await

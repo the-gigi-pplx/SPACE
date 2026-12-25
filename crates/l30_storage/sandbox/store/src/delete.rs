@@ -27,6 +27,7 @@ use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 
 use crate::lifecycle_lease;
+use crate::lifecycle_lease::first_write::Resolved;
 
 use crate::StoredSandboxLifecycle;
 
@@ -60,25 +61,77 @@ pub async fn mark_deleting<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), D
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    // A deferred delete opens here, in its intent's own commit.
+    // A deferred delete opens here, in its intent's own update.
+    if let Some(mut first) = lifecycle_lease::first_write::take(sandbox_id) {
+        loop {
+            let opened: Result<Option<(i64, Option<String>)>, DbError> = first
+                .bind(sqlx::query_as(sqlx::AssertSqlSafe(
+                    OPEN_AND_MARK_DELETING_SQL.as_str(),
+                )))
+                .bind(sandbox_id)
+                .fetch_optional((&mut *tx).into_sqlx())
+                .await
+                .map_err(DbError::from);
+            match first.resolve_in(&mut *tx, sandbox_id, opened, None).await? {
+                Resolved::Opened | Resolved::Missed => return Ok(()),
+                Resolved::Retry(again) => first = again,
+            }
+        }
+    }
     lifecycle_lease::open_pending(&mut *tx, sandbox_id).await?;
-    sqlx::query(sql!(
+    let marked = sqlx::query(crate::lease_sql!(concat!(
         "UPDATE sandboxes
-         SET lifecycle = 'deleting',
+         SET ",
+        mark_deleting_set!(),
+        "
+         WHERE id = $1
+           AND ",
+        crate::fence_row!("sandboxes", "$2")
+    )))
+    .bind(sandbox_id)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    .execute((&mut *tx).into_sqlx())
+    .await?;
+    // The fence is the row count: the update's only other test is the id,
+    // so a row it left alone is one the lease refused, which raises the
+    // refusal as the check in the statement did. A gone row isn't one.
+    if marked.rows_affected() == 0 {
+        lifecycle_lease::refuse_if_present(&mut *tx, sandbox_id).await?;
+    }
+    Ok(())
+}
+
+/// [`mark_deleting`]'s `SET` items.
+macro_rules! mark_deleting_set {
+    () => {
+        "lifecycle = 'deleting',
              lifecycle_changed_at = CASE
                  WHEN lifecycle = 'deleting'
                  THEN GREATEST(NOW(), lifecycle_changed_at + INTERVAL '1 microsecond')
                  ELSE NOW()
-             END
-         WHERE id = $1
-           AND public.sandbox_lifecycle_fence_assert($1, $2)"
-    ))
-    .bind(sandbox_id)
-    .bind(lifecycle_lease::fence_epoch(sandbox_id))
-    .execute(tx.into_sqlx())
-    .await?;
-    Ok(())
+             END"
+    };
 }
+use mark_deleting_set;
+
+/// [`mark_deleting`]'s update when it opens the operation: `$1` to `$7` the
+/// open ([`lifecycle_lease::first_write::FirstOpen::bind`]), `$8` the
+/// sandbox.
+static OPEN_AND_MARK_DELETING_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    sql!(concat!(
+        "UPDATE sandboxes s SET ",
+        mark_deleting_set!(),
+        ", ",
+        crate::open_set!("s"),
+        "
+          WHERE s.id = $8
+            AND ",
+        crate::open_guard!("s"),
+        "
+         RETURNING ",
+        crate::open_returning!("s")
+    ))
+});
 
 #[derive(sqlx::FromRow)]
 pub struct DeletePreconditionRow {
@@ -229,15 +282,20 @@ where
     // A delete finalizing under a superseded lease epoch must not erase the
     // row, and with it the newer lease, after a takeover; the fence raises
     // and the caller's transaction rolls back everything above.
-    sqlx::query(sql!(
+    let deleted = sqlx::query(crate::lease_sql!(concat!(
         "DELETE FROM sandboxes
           WHERE id = $1
-            AND public.sandbox_lifecycle_fence_assert($1, $2)"
-    ))
+            AND ",
+        crate::fence_row!("sandboxes", "$2")
+    )))
     .bind(sandbox_id.as_uuid())
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
-    .execute(tx.into_sqlx())
+    .execute((&mut *tx).into_sqlx())
     .await?;
+    // The fence is the row count, as in [`mark_deleting`].
+    if deleted.rows_affected() == 0 {
+        lifecycle_lease::refuse_if_present(&mut *tx, sandbox_id).await?;
+    }
     // The lease is the row's own columns, so the delete closed it.
     lifecycle_lease::note_closed(sandbox_id, true);
     Ok(())

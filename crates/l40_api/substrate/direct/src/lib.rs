@@ -1861,10 +1861,14 @@ impl DirectSubstrate {
         // reservation lands only while no operation is open and no hold is
         // set, like any write outside an operation, so the node call after it
         // never runs under an operation or a hold it doesn't belong to.
+        // An open that just landed here set the epoch under this
+        // transaction's row lock, so it needs no check of its own.
         let epoch = pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id);
-        pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id)
-            .await
-            .map_err(err)?;
+        if !(opens_here && pplx_space_sandbox_store::lifecycle_lease::scope_opened(sandbox_id)) {
+            pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id)
+                .await
+                .map_err(err)?;
+        }
         let reserved = route_provenance::advance_generations_at_least(&mut tx, sandbox_id, epoch)
             .await
             .map_err(err)?;
@@ -2116,19 +2120,14 @@ impl DirectSubstrate {
             .db_context("failed to begin direct route identity clear")?;
         // A deferred suspend or stop opens here, in the clear's own commit,
         // locking the sandbox row first like every open.
-        pplx_space_sandbox_store::lifecycle_lease::open_pending_locked(
+        // Inside a lifecycle operation (a suspend, a stop), the clear lands
+        // only while the lease is still at the operation's epoch.
+        pplx_space_sandbox_store::lifecycle_lease::open_pending_fenced(
             &mut transaction,
             sandbox_id,
         )
         .await
         .db_context("direct route identity clear refused by the lifecycle lease")?;
-        // Inside a lifecycle operation (a suspend, a stop), the clear lands
-        // only while the lease is still at the operation's epoch.
-        if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
-            pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut transaction, sandbox_id)
-                .await
-                .db_context("direct route identity clear refused by the lifecycle lease")?;
-        }
         if let Some(max_gen) = max_generation {
             if pplx_space_sandbox_store::row_locks::lock_lifecycle(&mut transaction, sandbox_id)
                 .await

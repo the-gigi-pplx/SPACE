@@ -205,7 +205,10 @@ ALTER TABLE sandboxes VALIDATE CONSTRAINT sandboxes_execution_runtime_upgrade_de
 
 -- The floor reads the row's own epoch and generation (one row, already
 -- locked by the caller's open or by this read) and Direct's route provenance
--- (one row by primary key), not a MAX over executions.
+-- (one row by primary key), not a MAX over executions. This release computes
+-- the same floor inline in each statement that bumps the epoch and doesn't
+-- call the function; it stays for a binary from before this release still
+-- running during the rollout, and a later migration drops it.
 CREATE OR REPLACE FUNCTION public.sandbox_lifecycle_generation_floor(p_sandbox_id UUID)
     RETURNS BIGINT
     LANGUAGE plpgsql
