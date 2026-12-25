@@ -799,7 +799,10 @@ async fn the_reconciler_fences_a_late_api_completion() -> TestResult {
     );
 
     let _ = release.send(());
-    api.await??;
+    let late = api
+        .await?
+        .expect_err("a taken-over operation doesn't report success");
+    assert_eq!(late.status(), StatusCode::CONFLICT);
     assert_eq!(
         lease_row(pool, id).await?,
         (2, Some("rolled_back".into()), None),
@@ -821,6 +824,77 @@ async fn the_reconciler_fences_a_late_api_completion() -> TestResult {
             reused: false,
         }
     );
+    Ok(())
+}
+
+/// A report from the node a sandbox moved off is no evidence about its
+/// current runtime: the reconciler doesn't repair the expired operation on
+/// it, and repairs once the current placement reports.
+#[tokio::test]
+async fn a_report_from_a_previous_placement_doesnt_repair() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    observe(pool, id, "started").await?;
+    let placed = pplx_space_accounts::NodeId::new();
+    pplx_space_db_test_fixtures::insert_ready_worker_node(pool, placed).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(placed)
+    .execute(pool)
+    .await?;
+    let gate = gate(Duration::ZERO);
+
+    let (release, hold) = tokio::sync::oneshot::channel();
+    let ran = Arc::new(AtomicBool::new(false));
+    let api = {
+        let (gate, db, ran) = (gate.clone(), db.clone(), ran.clone());
+        tokio::spawn(async move {
+            gate.guard(&db, id, Some(OperationKind::Suspend), held_open(ran, hold))
+                .await
+        })
+    };
+    while !ran.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let config = Config {
+        op_deadline: Duration::from_secs(60),
+        ..gate.config().clone()
+    };
+    let report = tick(&db, &config, "reconciler").await?;
+    assert_eq!(
+        report.repairs.get("awaiting_report"),
+        Some(&1),
+        "{report:?}"
+    );
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (1, None, None),
+        "nothing repaired"
+    );
+
+    sqlx::query(sql!(
+        "UPDATE sandbox_observed_states SET node_id = $2 WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .bind(placed)
+    .execute(pool)
+    .await?;
+    let report = tick(&db, &config, "reconciler").await?;
+    assert_eq!(report.repairs.get("roll_back"), Some(&1), "{report:?}");
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (2, Some("rolled_back".into()), None)
+    );
+    let _ = release.send(());
+    let _ = api.await?;
     Ok(())
 }
 

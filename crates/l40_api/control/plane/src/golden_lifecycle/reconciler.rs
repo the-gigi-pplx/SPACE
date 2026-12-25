@@ -85,6 +85,13 @@ pub async fn tick(db: &Db, config: &Config, owner: &str) -> Result<TickReport, L
         let Some(open) = facts.lease.as_ref().and_then(|l| l.open.clone()) else {
             continue;
         };
+        // An expired operation whose only report is from a node the sandbox
+        // no longer runs on waits for its current placement to report.
+        if let Cell::Converging(waiting) = classify(&facts, expired.now, config.bounds) {
+            tracing::debug!(%sandbox_id, ?waiting, "golden lifecycle: awaiting a current report");
+            *report.repairs.entry("awaiting_report").or_default() += 1;
+            continue;
+        }
         match repair_expired(db, config.op_deadline, owner, sandbox_id, open).await? {
             Some(label) => *report.repairs.entry(label).or_default() += 1,
             None => report.lost_takeovers += 1,

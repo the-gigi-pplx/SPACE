@@ -3753,6 +3753,76 @@ async fn direct_route_provenance_survives_active_receipt_clear() -> TestResult {
     Ok(())
 }
 
+/// A route reservation outside a lifecycle operation (an implicit wake from
+/// runtime access, say) lands only while no operation is open and no hold is
+/// set, so the wake's node call never runs under someone else's operation.
+#[tokio::test(flavor = "current_thread")]
+async fn an_unfenced_route_reservation_waits_for_a_free_lease() -> TestResult {
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let node_id = NodeId::new();
+    insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
+    fixture
+        .substrate
+        .persist_route_identity_receipt(
+            sandbox_id,
+            node_id,
+            &sandbox_id.to_string(),
+            Some(pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity {
+                route_generation: Some(7),
+                current_node_id: Some(node_id.to_string()),
+                substrate_kind: pplx_space_sbx_mgr_client::proto::SandboxSubstrateKind::Direct
+                    as i32,
+                execution_generation: Some(7),
+                activation_attempt_id: Some(Uuid::now_v7().to_string()),
+                ..Default::default()
+            }),
+            DirectRouteIdentityOperation::Start,
+            ReceiptRecord::Unchanged,
+        )
+        .await?;
+    for owned in [
+        sql!(
+            "UPDATE sandbox_lifecycle_leases
+                SET op_kind = 'stop', op_owner = 'api', op_origin = 'started',
+                    op_opened_at = now(), op_deadline = now() + interval '60 seconds'
+              WHERE sandbox_id = $1"
+        ),
+        sql!("UPDATE sandbox_lifecycle_leases SET hold_reason = 'operator' WHERE sandbox_id = $1"),
+    ] {
+        sqlx::query(owned)
+            .bind(sandbox_id)
+            .execute(&fixture.pool)
+            .await?;
+        let refused = fixture
+            .substrate
+            .reserve_direct_activation_route_identity(sandbox_id, NodeId::new())
+            .await
+            .expect_err("an owned lease refuses the reservation");
+        assert!(
+            matches!(refused, SubstrateError::Conflict { .. }),
+            "{owned}: {refused:?}"
+        );
+        sqlx::query(sql!(
+            "UPDATE sandbox_lifecycle_leases
+                SET op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL,
+                    op_deadline = NULL, hold_reason = NULL
+              WHERE sandbox_id = $1"
+        ))
+        .bind(sandbox_id)
+        .execute(&fixture.pool)
+        .await?;
+    }
+    let reserved = fixture
+        .substrate
+        .reserve_direct_activation_route_identity(sandbox_id, NodeId::new())
+        .await?;
+    assert_eq!(reserved.route_generation, Some(8));
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn direct_receipt_clear_backfills_missing_provenance_before_delete() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {

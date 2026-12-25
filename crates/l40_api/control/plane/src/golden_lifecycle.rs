@@ -320,8 +320,17 @@ impl Gate {
         let budget_bound = within < self.config.op_deadline;
         let join_until = tokio::time::Instant::now() + within.min(self.config.op_deadline);
         let mut contended = 0;
+        // Set once a joined wake failed to land: from then on the caller's
+        // own budget bounds the reacquisition and the wake it runs, so a
+        // failed join doesn't start a second full-length wake.
+        let mut rejoined = false;
+        let elapsed = || {
+            ControllerError::service_unavailable(
+                "wake deadline elapsed after the wake it joined didn't land",
+            )
+        };
         let refusal = loop {
-            let acquired = lease::acquire_joinable(
+            let acquiring = lease::acquire_joinable(
                 db,
                 sandbox_id,
                 kind,
@@ -329,8 +338,15 @@ impl Gate {
                 key.as_deref(),
                 self.config.op_deadline,
                 join_key.as_deref().filter(|_| is_wake(kind)),
-            )
-            .await;
+            );
+            let acquired = if rejoined && budget_bound {
+                match tokio::time::timeout_at(join_until, acquiring).await {
+                    Ok(acquired) => acquired,
+                    Err(_) => return Err(elapsed()),
+                }
+            } else {
+                acquiring.await
+            };
             break match acquired {
                 Ok(Acquired::Opened {
                     epoch,
@@ -341,8 +357,16 @@ impl Gate {
                         %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %origin, reused,
                         "golden lifecycle: lease opened"
                     );
-                    let (result, closed) =
-                        lease::fenced_closing(sandbox_id, epoch, operation).await;
+                    let bounded = async {
+                        if rejoined && budget_bound {
+                            tokio::time::timeout_at(join_until, operation)
+                                .await
+                                .unwrap_or_else(|_| Err(elapsed()))
+                        } else {
+                            operation.await
+                        }
+                    };
+                    let (result, closed) = lease::fenced_closing(sandbox_id, epoch, bounded).await;
                     if closed && result.is_ok() {
                         return result;
                     }
@@ -407,7 +431,10 @@ impl Gate {
                             }
                             continue;
                         }
-                        Ok(Joined::Retry) if tokio::time::Instant::now() < join_until => continue,
+                        Ok(Joined::Retry) if tokio::time::Instant::now() < join_until => {
+                            rejoined = true;
+                            continue;
+                        }
                         Ok(Joined::Gone) => return operation.await,
                         Ok(Joined::Retry | Joined::TimedOut) if budget_bound => {
                             tracing::info!(

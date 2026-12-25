@@ -39,6 +39,12 @@ pub enum ObservedFact {
     Absent,
     Reported(SandboxLifecycle),
     Unknown(String),
+    /// A report from a node other than the sandbox's current placement (the
+    /// source of a cross-node move, say). It's evidence of nothing about the
+    /// placed runtime, so it never agrees with a state, and an expired
+    /// operation waits for a report from the current placement, up to the
+    /// lag bound, before a repair reads it.
+    Stale,
 }
 
 impl ObservedFact {
@@ -116,6 +122,13 @@ pub enum Converging {
         lifecycle: SandboxLifecycle,
         until: OffsetDateTime,
     },
+    /// An expired operation whose only node report is [`ObservedFact::Stale`]:
+    /// no repair until the current placement reports, or `until`.
+    AwaitingReport {
+        kind: OperationKind,
+        epoch: Epoch,
+        until: OffsetDateTime,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +196,7 @@ pub enum Agreement {
 pub fn node_agrees(state: GoldenState, observed: &ObservedFact) -> Agreement {
     let reported = match observed {
         ObservedFact::Unknown(_) => return Agreement::Unknown,
+        ObservedFact::Stale => return Agreement::Disagrees,
         ObservedFact::Absent => None,
         ObservedFact::Reported(lifecycle) => Some(*lifecycle),
     };
@@ -267,6 +281,14 @@ pub fn classify(facts: &Facts, now: OffsetDateTime, bounds: Bounds) -> Cell {
                     kind: open.kind,
                     epoch: open.epoch,
                     deadline: open.deadline,
+                });
+            }
+            let until = after(open.deadline, bounds.lag);
+            if facts.observed == ObservedFact::Stale && now <= until {
+                return Cell::Converging(Converging::AwaitingReport {
+                    kind: open.kind,
+                    epoch: open.epoch,
+                    until,
                 });
             }
             return Cell::Problem(Problem {

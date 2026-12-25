@@ -60,13 +60,21 @@ fn an_unfenced_call_is_admitted_and_leaves_the_floor_alone() {
 }
 
 #[test]
-fn forgetting_a_sandbox_drops_its_floor() {
+fn a_deleted_sandboxs_floor_outlives_the_delete_until_its_tombstone_expires() {
     let floors = EpochFloors::default();
     floors
-        .admit("Wake", SANDBOX, &at(SANDBOX, 9))
+        .admit("Delete", SANDBOX, &at(SANDBOX, 9))
         .expect("fenced");
-    floors.forget(SANDBOX);
+    let deleted = Instant::now();
+    floors.forget_at(SANDBOX, deleted);
+    floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 8))
+        .expect_err("a delayed call from an older epoch is still refused");
+    floors
+        .admit("Wake", OTHER, &at(OTHER, 3))
+        .expect("another sandbox");
+    floors.forget_at(OTHER, deleted + TOMBSTONE_TTL);
     floors
         .admit("Wake", SANDBOX, &at(SANDBOX, 1))
-        .expect("a fresh floor");
+        .expect("an expired tombstone is dropped at the next delete");
 }

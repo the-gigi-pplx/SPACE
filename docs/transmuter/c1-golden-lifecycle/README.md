@@ -34,6 +34,10 @@ release inserts the row, and the migration backfills the existing ones. Its
   match nothing.
 - A write outside any operation (a pause's or a resume's stamp, a pooled
   create's wake) lands only while no operation is open and no hold is set.
+  So does a Direct route reservation outside one, which is how an implicit
+  wake from runtime access or a control verb's fallback wake stays out of
+  an open operation's or a hold's way: its node call comes after the
+  reservation.
 - An operation's final write closes the lease in the same statement
   (`closing_write!`): the guarded `UPDATE` runs as a data-modifying `WITH`,
   and the close reads the written rows, so it only runs when the write
@@ -166,6 +170,7 @@ in a statement costs nothing extra. Main's counts come from a survey of
 | Restore and wake outer completion | 4 | 1 | closing write, no prelock |
 | Restore, whole path | claim, owner completion, outer completion and dispatch | about -2 (Kubernetes about -1) | +1 acquire, -3 on the outer completion; on Kubernetes, +1 for a fence assert in the user dispatch confirm's transaction |
 | Direct activation route reservation and receipt, inside an operation | 2 transactions | +2 | a fence assert in each |
+| Direct activation route reservation outside an operation (an implicit or fallback wake, a pooled create's wake) | 1 transaction | +1 | a fence assert that the lease is free |
 | Delete | intent + finalize transactions | +1 | acquire; asserts inline, cascade closes |
 | Create | unchanged | unchanged | the trigger inserts the lease row inside the create's own `INSERT` |
 
@@ -197,6 +202,13 @@ compares them with the operation's graph:
 - Anything else, including every transitional row: quarantine. That sets
   `hold_reason`, and every operation is refused until an operator clears
   it.
+
+A node report only counts as evidence when it comes from the sandbox's
+current placement (`active_node_id`). A report the previous node left after
+a cross-node move is stale: it never agrees with a state, and an expired
+operation whose only report is stale waits up to the lag bound for the
+current placement to report (`awaiting_report` in the tick), then
+quarantines if it still hasn't.
 
 Converge and roll back are one `close_at`, which only lands while the row
 still rests where the repair read it. The reconciler never writes
@@ -340,6 +352,14 @@ floor migrations, now folded into one.
   task, and the waiter carries that close back to the gate), and the
   mapping test checks that a wake or a start of a `paused` row opens a
   start.
+- New after the sixth review: `an_unfenced_route_reservation_waits_for_a_free_lease`
+  (Direct), `a_report_from_a_previous_placement_doesnt_repair` (the
+  reconciler), `a_stale_report_never_repairs_an_expired_operation` (the
+  classifier sweep, which now covers stale reports), and
+  `a_deleted_sandboxs_floor_outlives_the_delete_until_its_tombstone_expires`
+  (the worker floor, replacing `forgetting_a_sandbox_drops_its_floor`).
+  `the_reconciler_fences_a_late_api_completion` now expects the late API
+  call to answer `409`.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes
@@ -376,6 +396,11 @@ covers the user lifecycle operations end to end; these are the next slice.
   before create), the fork-source and orphan-observation advisory locks, and
   `row_locks::lock_id` with the row locks that keep foreign keys and
   execution rows atomic.
+- Implicit wakes from runtime access (the spaced and port paths, a control
+  verb's fallback wake) don't open an operation. On Direct their route
+  reservation refuses while one is open or a hold is set, and a Kubernetes
+  restore claim does the same, but a Kubernetes recreate of a lost pod for
+  a `started` sandbox (`ensure_pod_exists`) is still unfenced.
 - The restore dispatch fence, which tells unsent node work from work that
   may be running. Its user dispatch confirm also asserts the lease fence
   now, but the fence itself stays.
@@ -403,7 +428,9 @@ SCORECARD_PLACEHOLDER
   the node call can still meet a VM the pause or resume just changed; its
   own node call and final write sort that out, as on main.
 - The worker floor is an admission check with an in-memory floor, not a
-  fence at the node's mutation point. A sandbox-manager restart forgets it,
+  fence at the node's mutation point. A delete keeps the floor as a
+  tombstone for 15 minutes, so a delayed older call is still refused right
+  after it. A sandbox-manager restart forgets it,
   and a call already admitted runs to completion. The database fence still
   refuses that call's writes.
 - An operation whose request is cancelled mid-flight leaves its lease open

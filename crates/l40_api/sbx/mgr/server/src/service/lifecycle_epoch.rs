@@ -20,18 +20,29 @@
 //! - A call with no token (a pause or a resume, a background caller, an
 //!   older control plane) is admitted and leaves the floor alone.
 //!   So is one whose token names another sandbox or doesn't parse.
+//! - A delete keeps the sandbox's floor as a tombstone for
+//!   [`TOMBSTONE_TTL`], so a delayed call from an older epoch is still
+//!   refused right after it; tombstones past that are dropped at the next
+//!   delete.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use pplx_space_fencing_token::{GRPC_METADATA_KEY, Token};
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 use uuid::Uuid;
 
+/// How long a deleted sandbox's floor outlives its delete: longer than a
+/// lifecycle operation's default deadline, so a stale call from an operation
+/// the delete superseded arrives while the floor still refuses it.
+pub(crate) const TOMBSTONE_TTL: Duration = Duration::from_secs(15 * 60);
+
 #[derive(Debug, Default)]
 pub(crate) struct EpochFloors {
-    floors: Mutex<HashMap<Uuid, u64>>,
+    /// The floor, and when the sandbox was deleted here, if it was.
+    floors: Mutex<HashMap<Uuid, (u64, Option<Instant>)>>,
 }
 
 impl EpochFloors {
@@ -51,7 +62,7 @@ impl EpochFloors {
             .floors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let floor = floors.entry(token.key).or_insert(token.value);
+        let (floor, _) = floors.entry(token.key).or_insert((token.value, None));
         if token.value < *floor {
             tracing::warn!(
                 sandbox_id,
@@ -69,13 +80,25 @@ impl EpochFloors {
         Ok(())
     }
 
-    /// Drops the sandbox's floor once it's deleted here.
+    /// Marks the sandbox deleted here: its floor stays, whatever a call
+    /// admitted meanwhile raised it to, as a tombstone until
+    /// [`TOMBSTONE_TTL`]. Drops the tombstones that are past it.
     pub(crate) fn forget(&self, sandbox_id: &str) {
-        if let Ok(key) = Uuid::parse_str(sandbox_id.trim()) {
-            self.floors
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&key);
+        self.forget_at(sandbox_id, Instant::now());
+    }
+
+    fn forget_at(&self, sandbox_id: &str, now: Instant) {
+        let mut floors = self
+            .floors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        floors.retain(|_, (_, deleted)| {
+            deleted.is_none_or(|at| now.saturating_duration_since(at) < TOMBSTONE_TTL)
+        });
+        if let Ok(key) = Uuid::parse_str(sandbox_id.trim())
+            && let Some((_, deleted)) = floors.get_mut(&key)
+        {
+            deleted.get_or_insert(now);
         }
     }
 }

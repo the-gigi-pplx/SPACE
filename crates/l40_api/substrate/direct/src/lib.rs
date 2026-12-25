@@ -544,6 +544,13 @@ fn direct_route_generation_reservation_error(error: DbError) -> SubstrateError {
             message: format!("failed to reserve Direct route identity: {error}"),
         };
     }
+    // The lifecycle lease refused: another operation is open, a hold is set,
+    // or this call's epoch was taken over.
+    if pplx_space_sandbox_store::lifecycle_lease::is_fence_refusal(&error) {
+        return SubstrateError::Conflict {
+            message: format!("the lifecycle lease refuses the Direct route reservation: {error}"),
+        };
+    }
     // The contention SQLSTATEs, and every other database error, from here.
     substrate_db_error("failed to reserve Direct route identity", &error)
 }
@@ -1760,14 +1767,15 @@ impl DirectSubstrate {
         Self::ensure_not_deleting_for_route_reservation(&mut tx, sandbox_id).await?;
         // Inside a lifecycle operation the generation is the lease epoch the
         // activation runs under, and an epoch the lease has moved past
-        // reserves nothing. A reservation outside one isn't a lifecycle
-        // write, so it doesn't wait for an open operation, as on main.
+        // reserves nothing. Outside one (an implicit wake from runtime access,
+        // a control verb's fallback wake, a pooled create's wake) the
+        // reservation lands only while no operation is open and no hold is
+        // set, like any write outside an operation, so the node call after it
+        // never runs under an operation or a hold it doesn't belong to.
         let epoch = pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id);
-        if epoch.is_some() {
-            pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id)
-                .await
-                .map_err(err)?;
-        }
+        pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id)
+            .await
+            .map_err(err)?;
         let reserved = route_provenance::advance_generations_at_least(&mut tx, sandbox_id, epoch)
             .await
             .map_err(err)?;

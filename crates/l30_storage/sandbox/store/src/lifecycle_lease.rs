@@ -503,6 +503,8 @@ struct FactsRow {
     lifecycle: String,
     lifecycle_changed_at: OffsetDateTime,
     observed_status: Option<String>,
+    /// The report came from a node other than the current placement.
+    observed_stale: bool,
     epoch: Option<i64>,
     op_kind: Option<String>,
     op_owner: Option<String>,
@@ -542,7 +544,11 @@ impl FactsRow {
             Facts {
                 stored,
                 lifecycle_changed_at: self.lifecycle_changed_at,
-                observed: ObservedFact::parse(self.observed_status.as_deref()),
+                observed: if self.observed_stale {
+                    ObservedFact::Stale
+                } else {
+                    ObservedFact::parse(self.observed_status.as_deref())
+                },
                 lease,
             },
         ))
@@ -584,6 +590,7 @@ async fn scan(executor: impl Executor<'_> + Copy, rows: Vec<FactsRow>) -> Result
 pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
+                COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
            FROM sandboxes s
@@ -605,6 +612,7 @@ pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Sc
 pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
+                COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
            FROM sandbox_lifecycle_leases l
@@ -661,6 +669,7 @@ pub async fn facts_of(
 ) -> Result<Option<Facts>, LeaseError> {
     let row: Option<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
+                COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
            FROM sandboxes s

@@ -199,6 +199,7 @@ fn observed_facts() -> Vec<ObservedFact> {
     let mut all = vec![
         ObservedFact::Absent,
         ObservedFact::Unknown("mystery".into()),
+        ObservedFact::Stale,
     ];
     all.extend(
         SandboxLifecycle::all()
@@ -282,7 +283,7 @@ fn open_of(facts: &Facts) -> Option<&OpenOperation> {
 fn the_sweep_covers_every_combination() {
     let expected = stored_facts().len() * observed_facts().len() * leases().len() * 3;
     assert_eq!(sweep(|_, _, _| {}), expected);
-    // 18 stored x 18 observed x 115 lease shapes x 3 instants.
+    // 18 stored x 19 observed x 115 lease shapes x 3 instants.
     assert!(expected > 100_000, "{expected}");
 }
 
@@ -317,6 +318,13 @@ fn an_open_operation_converges_until_its_deadline_and_is_a_problem_after() {
             assert!(
                 matches!(cell, Cell::Converging(Converging::Operation { epoch, .. }) if *epoch == open.epoch),
                 "{facts:?} {cell:?}"
+            );
+        } else if facts.observed == ObservedFact::Stale
+            && now <= open.deadline + time::Duration::try_from(Bounds::default().lag).expect("lag")
+        {
+            assert!(
+                matches!(cell, Cell::Converging(Converging::AwaitingReport { epoch, .. }) if *epoch == open.epoch),
+                "a stale report waits for the current placement: {facts:?} {cell:?}"
             );
         } else {
             let Cell::Problem(problem) = cell else {
@@ -392,6 +400,28 @@ fn unknown_facts_never_produce_a_convergent_action() {
         let unknown = matches!(facts.stored, StoredFact::Unknown(_))
             || matches!(facts.observed, ObservedFact::Unknown(_));
         if !unknown {
+            return;
+        }
+        if let Cell::Problem(problem) = cell {
+            assert!(
+                matches!(
+                    problem.repair,
+                    Repair::Quarantine { .. } | Repair::OperatorHold
+                ),
+                "{facts:?} {cell:?}"
+            );
+        }
+        assert!(!matches!(cell, Cell::Golden(_)), "{facts:?}");
+    });
+}
+
+/// A report from a node the sandbox no longer runs on never converges or rolls
+/// an expired operation back: it waits up to the lag bound for the current
+/// placement, then quarantines.
+#[test]
+fn a_stale_report_never_repairs_an_expired_operation() {
+    sweep(|facts, _, cell| {
+        if facts.observed != ObservedFact::Stale {
             return;
         }
         if let Cell::Problem(problem) = cell {
