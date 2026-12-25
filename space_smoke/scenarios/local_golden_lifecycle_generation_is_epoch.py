@@ -9,8 +9,12 @@ CYCLES = 2
 # epoch of the lifecycle operation that created it, not one past the last
 # generation. The create's execution, minted before any lease exists, stays
 # generation 1. Each suspend opens an epoch and mints nothing, so the restore
-# after it opens the next epoch and its execution skips a generation: two
-# cycles leave generations 1, 3 and 5 where a release without the lease leaves 1, 2 and 3.
+# after it opens a later epoch and its execution skips at least one
+# generation, where a release without the lease leaves 1, 2 and 3. Background
+# writes (node reports, sweepers) take epochs too, so the lease can move past
+# the restore's epoch once it closes: the generation lies after the suspend's
+# epoch and no later than the lease's epoch after the restore. The database
+# tests pin the exact equality.
 @smoke.scenario(
     "local.golden_lifecycle_generation_is_epoch",
     sandbox=smoke.SandboxConfig(timeout=900),
@@ -20,7 +24,7 @@ CYCLES = 2
 def golden_lifecycle_generation_is_epoch(test: smoke.KindEcw) -> None:
     """Two suspend and restore cycles with the lifecycle lease enforced: each
     restore's execution takes the restore's lease epoch as its generation,
-    skipping the epoch its suspend used, and the create's execution stays
+    after the epoch its suspend used, and the create's execution stays
     generation 1."""
 
     sid = test.sandbox.sandbox_id
@@ -54,9 +58,10 @@ def golden_lifecycle_generation_is_epoch(test: smoke.KindEcw) -> None:
                 view = [(r.generation, r.state, r.active) for r in rows]
                 test.verify(len(active) == 1, "the restore didn't leave exactly one active execution", executions=view)
                 test.verify(
-                    active[0].generation == restored.epoch,
-                    "the restored execution's generation isn't the epoch that created it",
+                    suspended.epoch < active[0].generation <= restored.epoch,
+                    "the restored execution's generation isn't an epoch between its suspend and the lease after it",
                     generation=active[0].generation,
+                    suspend_epoch=suspended.epoch,
                     epoch=restored.epoch,
                     executions=view,
                 )

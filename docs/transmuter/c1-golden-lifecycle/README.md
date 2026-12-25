@@ -451,7 +451,27 @@ Gates at the final head, on a Linux/KVM Kind bench:
 - Migration version checks and squawk (PostgreSQL 17) on the three up
   migrations: no issues.
 - Latency against main: pending (the benchmark runs on this head).
-- Kind end-to-end and incident replays: pending (they run on this head next).
+- Kind end-to-end and incident replays, at `72f3d6b628` on a fresh Kind
+  stack, all pass:
+  - `generation_is_epoch`: generations 1, 3, 6 over two suspend and restore
+    cycles. Each restore's execution takes an epoch after its suspend's.
+    The first run failed on the scenario's old expectation (generation
+    equal to the lease epoch read after the restore). Background writes
+    now take epochs too, so the scenario checks that the generation lies
+    between the suspend's epoch and the lease's epoch after the restore.
+  - `held_operation_is_repaired`: while an operation is left open on the
+    lease, a suspend doesn't apply. Past its deadline the reconciler takes
+    it over and rolls it back, then a suspend and a restore each take a new
+    epoch, and nothing is left open or held.
+  - `reconnect_after_suspend_rollback`: a suspend that fails before or
+    after backup registration rolls back to the running VM, and the lease
+    settles.
+  - `concurrent_restore_converges`: 20 concurrent connects to a suspended
+    sandbox all get 200 (slowest 1.4 s), and so do 20 more after its pod
+    vanishes, with one new generation.
+  - `interrupted_cross_node_restore`: killing the sandbox manager mid-download
+    of a cross-node restore leaves a retry that lands on the destination
+    with the payload intact.
 
 ## Simplification scorecard
 
