@@ -296,4 +296,39 @@ Gates on the code head (`05661f74fa`), on the build box:
    Pass 3's only P1 is the migration-isolation rule above, handled by the
    migration-only branch.
 
-Perf (main against this branch on the same grid) and the KinD runs follow.
+On a six-node KinD stack built from this branch (`infra/space/kind/scripts/up.sh`
+with `SPACE_KIND_IMAGE_BUILDER=docker`), December 24, 2026, 11:46 PM to
+11:57 PM Pacific. The stack's migrate job applied `20261225061719`.
+
+| Run | Result |
+| --- | --- |
+| `scripts/tests/smoke-kind-e2e.sh` | pass |
+| `local.ecw_reconnect_after_suspend_rollback` (`smoke-kind-typed.sh`) | pass, 38 s |
+| `local.concurrent_restore_converges_to_one_execution` | pass, 51 s: 20 concurrent connects after a suspend; active generations 5 (after the suspend), 8 (pod vanished, one new generation) and 14 (admission refused, one winner); no late `500` |
+| `local.interrupted_streamed_restore_retries_with_new_scope` | pass, 51 s |
+| Epoch probe: one sandbox through suspend, start, stop, start, pause, resume, suspend, start | all succeed; see below |
+
+The probe printed the lifecycle, the epoch and the execution generations
+(`*` is the active one) after each step:
+
+| Step | Lifecycle | Epoch | Generations |
+| --- | --- | --- | --- |
+| create | started | 2 | 1* |
+| suspend | suspended | 4 | 1 |
+| start | started | 6 | 1, 5* |
+| stop | stopped | 7 | 1, 5* |
+| start | started | 8 | 1, 5, 7* |
+| pause | paused | 9 | 1, 5, 7* |
+| resume | started | 10 | 1, 5, 7* |
+| suspend | suspended | 12 | 1, 5, 7 |
+| start | started | 14 | 1, 5, 7, 13* |
+
+Each new generation is the epoch the claim read: a restore claims after
+it moves to `restoring` (epochs 5 and 13), and a start from `stopped`
+claims before its one lifecycle change (epoch 7). Generations and
+lifecycle steps share one clock. Each step moved the epoch only by its
+own lifecycle changes: one for pause, resume, stop and a start from
+`stopped`, two for a suspend or a restore.
+
+The perf comparison with main runs separately, in a quiet window on the
+build box.
