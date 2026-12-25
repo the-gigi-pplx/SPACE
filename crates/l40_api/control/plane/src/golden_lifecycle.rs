@@ -321,9 +321,12 @@ impl Gate {
         let now = tokio::time::Instant::now();
         let join_until = now + within.min(self.config.op_deadline);
         // The caller's own deadline, whatever the lease's deadline is. A
-        // caller that brings one (a wake, a start or a restore with a ready
-        // timeout) is bounded by it from the first acquisition through the
-        // operation, so the gate's waits come out of its budget.
+        // caller that brings one (a wake with a ready timeout) is bounded by
+        // it in the gate's own waits: every acquisition, a failed join's
+        // reacquisition included. The operation itself keeps its
+        // substrate's timeouts and cancellation handling (a Direct restore
+        // converges or rolls back under its own budget), so the gate never
+        // cuts it off.
         let caller_until = now + within;
         let caller_bounded = join_key.is_some();
         let mut contended = 0;
@@ -357,25 +360,8 @@ impl Gate {
                         %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %origin, reused,
                         "golden lifecycle: lease opened"
                     );
-                    let bounded = async {
-                        if caller_bounded {
-                            tokio::time::timeout_at(caller_until, operation).await
-                        } else {
-                            Ok(operation.await)
-                        }
-                    };
-                    let (result, closed) = lease::fenced_closing(sandbox_id, epoch, bounded).await;
-                    // The caller's deadline cut the operation off: that's a
-                    // cancellation, so the operation stays open for a
-                    // wake's redrive, or the reconciler at its deadline, as
-                    // when a request is cancelled.
-                    let Ok(result) = result else {
-                        tracing::info!(
-                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-                            "golden lifecycle: the caller's deadline elapsed mid-operation"
-                        );
-                        return Err(elapsed());
-                    };
+                    let (result, closed) =
+                        lease::fenced_closing(sandbox_id, epoch, operation).await;
                     if closed && result.is_ok() {
                         return result;
                     }
@@ -452,9 +438,7 @@ impl Gate {
                             }
                             continue;
                         }
-                        // The caller's deadline bounds the reacquisition and
-                        // the wake it runs, so a failed join doesn't start a
-                        // second full-length wake.
+                        // The caller's deadline bounds the reacquisition.
                         Ok(Joined::Retry) if tokio::time::Instant::now() < join_until => continue,
                         Ok(Joined::Gone) => return operation.await,
                         Ok(Joined::Retry | Joined::TimedOut) if budget_bound => {
@@ -544,7 +528,7 @@ pub fn opens_lease(kind: OperationKind) -> bool {
     !matches!(kind, OperationKind::Pause | OperationKind::Resume)
 }
 
-fn is_wake(kind: OperationKind) -> bool {
+pub(crate) fn is_wake(kind: OperationKind) -> bool {
     matches!(
         kind,
         OperationKind::Start | OperationKind::Resume | OperationKind::Restore

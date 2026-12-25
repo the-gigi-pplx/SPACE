@@ -101,10 +101,13 @@ validates its activation options first, as the action does, and waits no
 longer than its own budget: the request's ready timeout, or a connect's 135
 seconds less what it has spent. Its last poll sleeps only what's left, less
 a short reserve for one more read, and it answers `503` when the budget
-runs out first. If the joined wake didn't land, the joiner's own deadline
-bounds its reacquisition and the wake it runs; when that deadline cuts the
-wake off, the operation stays open for the wake's redrive, as a cancelled
-request's does.
+runs out first. The caller's deadline bounds every acquisition a wake
+makes in the gate, a failed join's reacquisition included. The gate never
+cuts a running operation off, though: the wake keeps its substrate's own
+timeouts and cancellation handling, as the substrate contract requires (a
+Direct restore converges or rolls back under its own budget). A suspend or
+a stop never joins and never takes the ready timeout; it keeps its
+substrate's budget.
 Every other operation is refused while one is open.
 
 A wake opens an operation from every lifecycle: a `restoring` sandbox's
@@ -390,9 +393,10 @@ floor migrations, now folded into one.
   (Kubernetes; the execution claim checks the fence before it reuses the
   active execution or mints one). An acquisition now opens only while the
   epoch and last close it read still stand, so an operation that opened and
-  closed before the row lock can't lend it a stale origin; and a caller
-  with a deadline (a wake, a start or a restore with a ready timeout) is
-  bounded by it from the first acquisition through the operation.
+  closed before the row lock can't lend it a stale origin; and a wake's
+  ready timeout bounds every acquisition it makes in the gate (the tenth
+  review took back an earlier bound on the running operation, which broke
+  the substrates' own timeout handling).
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes

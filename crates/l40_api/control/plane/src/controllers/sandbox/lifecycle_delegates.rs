@@ -110,6 +110,14 @@ impl SandboxController {
             activation,
             activating_client,
         );
+        // Only a wake joins and waits within the caller's ready timeout; a
+        // suspend or a stop keeps its substrate's own budget.
+        if !kind.is_some_and(crate::golden_lifecycle::is_wake) {
+            return self
+                .golden_lifecycle
+                .guard(db, id, kind, Box::pin(run))
+                .await;
+        }
         self.golden_lifecycle
             .guard_joining(
                 db,
