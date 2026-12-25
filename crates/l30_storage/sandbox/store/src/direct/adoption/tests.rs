@@ -251,3 +251,56 @@ async fn lock_live_adoption_candidate_refuses_without_waiting() -> TestDbResult<
     holder.rollback().await?;
     Ok(())
 }
+
+/// The adoption publishes a placement and maybe `started`, so it lands only
+/// under the lifecycle lease: outside an operation while none is open, and
+/// inside one only at the lease's current epoch, so a wake the reconciler
+/// took over can't publish its placement.
+#[tokio::test(flavor = "current_thread")]
+async fn adopt_live_execution_lands_only_under_the_lifecycle_lease() -> TestDbResult<()> {
+    use crate::lifecycle_lease;
+    use crate::test_support::lifecycle_operation::open_restore;
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let node_id = NodeId::new();
+    let sandbox_id = unplaced(pool, node_id, 2, 3).await?;
+    let adopt = || async {
+        let mut transaction = pool.begin().await?;
+        let adopted = crate::direct::adopt_live_execution(
+            &mut *transaction,
+            sandbox_id,
+            node_id,
+            SandboxLifecycle::Suspended,
+            true,
+            true,
+        )
+        .await?;
+        transaction.commit().await?;
+        TestDbResult::Ok(adopted)
+    };
+
+    let Some(stale) = open_restore(pool, sandbox_id, std::time::Duration::ZERO).await? else {
+        return Err("the restore didn't open".into());
+    };
+    assert!(!adopt().await?, "outside the open restore");
+    let Some(current) = lifecycle_lease::take_over(
+        pool,
+        sandbox_id,
+        stale,
+        "test-reconciler",
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    else {
+        return Err("the takeover didn't land".into());
+    };
+    assert!(
+        !lifecycle_lease::fenced(sandbox_id, stale, adopt()).await?,
+        "under the superseded epoch"
+    );
+    assert!(
+        lifecycle_lease::fenced(sandbox_id, current, adopt()).await?,
+        "under the current epoch"
+    );
+    Ok(())
+}

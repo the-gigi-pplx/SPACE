@@ -76,11 +76,17 @@ fn every_lifecycle_action_maps_to_one_operation() {
         operation_for(A::Start, Some(L::Stopped)),
         Some(OperationKind::Start)
     );
-    assert_eq!(
-        operation_for(A::Wake, Some(L::Started)),
-        None,
-        "nothing to open"
-    );
+    for action in [
+        A::Wake,
+        A::Start,
+        A::ImplicitWake(pplx_space_substrate::ExecutionActivityKind::Access),
+    ] {
+        assert_eq!(
+            operation_for(action, Some(L::Started)),
+            Some(OperationKind::Start),
+            "a wake of a started sandbox can redispatch it: {action:?}"
+        );
+    }
     for action in [A::Stats, A::OpenPort, A::Checkpoint, A::Update, A::Spaced] {
         assert_eq!(operation_for(action, Some(L::Started)), None, "{action:?}");
     }
@@ -368,6 +374,7 @@ fn joiner(
                 flag.store(true, Ordering::SeqCst);
                 Ok(())
             },
+            Duration::from_secs(60),
             || (),
         )
         .await
@@ -507,8 +514,9 @@ async fn a_joiner_doesnt_run_past_a_newer_operation() -> TestResult {
 }
 
 /// The join is bounded by the operation deadline: a wake still open past it
-/// refuses the joiner with `409`, as before. Other kinds never join, so
-/// they're refused without waiting.
+/// refuses the joiner with `409`, as before. A caller's blocking budget
+/// shorter than that bounds it too, and runs out as a `503`. Other kinds
+/// never join, so they're refused without waiting.
 #[tokio::test]
 async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -531,7 +539,14 @@ async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestRes
 
     let started = tokio::time::Instant::now();
     let refused = gate
-        .guard_joining(&db, id, Some(OperationKind::Start), async { Ok(()) }, || ())
+        .guard_joining(
+            &db,
+            id,
+            Some(OperationKind::Start),
+            async { Ok(()) },
+            Duration::from_secs(60),
+            || (),
+        )
         .await
         .expect_err("the join gives up");
     assert_eq!(refused.status(), StatusCode::CONFLICT);
@@ -541,6 +556,23 @@ async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestRes
         "waited {waited:?}"
     );
     assert!(waited < deadline * 2, "waited {waited:?}");
+
+    let budget = Duration::from_millis(500);
+    let started = tokio::time::Instant::now();
+    let elapsed = gate
+        .guard_joining(
+            &db,
+            id,
+            Some(OperationKind::Start),
+            async { Ok(()) },
+            budget,
+            || (),
+        )
+        .await
+        .expect_err("the caller's budget runs out");
+    assert_eq!(elapsed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let waited = started.elapsed();
+    assert!(waited < deadline - budget, "waited {waited:?}");
 
     let _ = release.send(());
     within("the first wake", first).await??;

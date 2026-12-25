@@ -1258,7 +1258,7 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("action_stamp::stamp_action_lifecycle(Resume)"; 1.0; &format!("'started', '{u_pa}', NULL, ARRAY['paused']::text[]"); tx => stamp::stamp_action_lifecycle(&mut *tx, paused_id, ActionStamp::Resume).await?);
     check!("action_stamp::stamp_started_after_start"; 1.0; &format!("'{u_p2}', NULL, ARRAY['restoring']::text[]"); tx => stamp::stamp_started_after_start(&mut *tx, p2).await?);
     check!("direct::claim_restore_lease_checked"; 1.0; &format!("'{u_dir}', 60, '{tok}', NULL"); tx => direct::claim_restore_lease_checked(&mut tx, dir, 60, tok).await?.is_some());
-    check!("direct::adopt_live_execution"; 1.0; &format!("'{u_dir}', '{u_nd}', 'restoring', TRUE, TRUE, 'space'"); tx => direct::adopt_live_execution(&mut *tx, dir, node, Life::Restoring, true, true).await?);
+    check!("direct::adopt_live_execution"; 1.0; &format!("'{u_dir}', '{u_nd}', 'restoring', TRUE, TRUE, 'space', NULL"); tx => direct::adopt_live_execution(&mut *tx, dir, node, Life::Restoring, true, true).await?);
     check!("take_over_unsent_user_restore"; 1.0; &format!("'{u_fun}'"); tx => rdf::take_over_unsent_user_restore(&mut *tx, f_un, 60, tok).await?.is_some());
     check!("take_over_reverted_user_restore"; 1.0; &format!("'{u_frev}', '{tok}', 60.0"); tx => rdf::take_over_reverted_user_restore(&mut *tx, f_rev, 60, tok, 60).await?.is_some());
     check!("drain::finalize_evacuation_restore"; 1.0; &format!("'{u_p2}', 'started'"); tx => drain::finalize_evacuation_restore(&mut *tx, p2, Life::Started).await?);

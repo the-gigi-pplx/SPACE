@@ -908,3 +908,67 @@ pub(super) async fn a_taken_over_restore_stays_refused_once_its_re_drive_activat
     }
     Ok(())
 }
+
+/// The takeover is the restore's claim, so it lands only under the lifecycle
+/// lease. A restore the reconciler took over from a stale actor leaves the
+/// expired fence to the operation at the new epoch: the stale actor's
+/// re-drive takes nothing over and the fence stays, and the current one
+/// takes it over.
+pub(super) async fn a_superseded_actor_cannot_take_over_an_unsent_restore(
+    fixture: &PostgresStore,
+) -> TestResult {
+    use pplx_space_sandbox_store::lifecycle_lease;
+    use pplx_space_sandbox_store::test_support::lifecycle_operation::open_restore;
+
+    // Arrange.
+    let store = fenced(fixture);
+    let pool = &fixture.pool;
+    let sandbox_id = SandboxId::new();
+    let owner_token = owner_claims_restore_and_execution(&store, pool, sandbox_id).await?;
+    expire_fence(pool, sandbox_id).await?;
+    let stale = open_restore(pool, sandbox_id, std::time::Duration::ZERO)
+        .await?
+        .ok_or("the restore didn't open")?;
+    let current = lifecycle_lease::take_over(
+        pool,
+        sandbox_id,
+        stale,
+        "test-reconciler",
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    .ok_or("the takeover didn't land")?;
+
+    // Act.
+    let refused = lifecycle_lease::fenced(
+        sandbox_id,
+        stale,
+        store.begin_restore_lifecycle(sandbox_id, false),
+    )
+    .await;
+
+    // Assert.
+    assert!(
+        refused.is_err(),
+        "the superseded actor took the restore over: {refused:?}"
+    );
+    let generation = active_generation(pool, sandbox_id).await?;
+    assert!(
+        pplx_space_sandbox_store::restore_dispatch_fence::holds_fence(
+            pool,
+            sandbox_id,
+            generation,
+            owner_token,
+        )
+        .await?,
+        "the refused takeover left the owner's fence"
+    );
+    let takeover = lifecycle_lease::fenced(
+        sandbox_id,
+        current,
+        store.begin_restore_lifecycle(sandbox_id, false),
+    )
+    .await?;
+    assert_ne!(user_redrive_restore_token(takeover), owner_token);
+    Ok(())
+}

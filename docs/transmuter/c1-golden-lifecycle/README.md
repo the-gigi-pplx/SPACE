@@ -62,19 +62,30 @@ Every stamp writes only over the lifecycles its action can be in flight
 over (main's per-stamp sets: the running ones, plus `stopped` and
 `restoring` for a start or a stop, and `suspended` for a suspend), in or out
 of its operation, because the background writers below don't take the lease
-yet. The one addition: inside its operation, a start also writes over a
-`suspended` row its operation opened from, as long as the row's lifecycle
-hasn't changed since the operation opened (`lifecycle_changed_at <=
-op_opened_at`). That's the Direct cold boot of a suspended sandbox, which
-claims no `restoring`. A drain that evacuates the sandbox during the start's
-node call and finalizes `suspended` changes the row after the operation
-opened, so the start keeps its hands off it, as on main.
+yet. A start's `suspended` is the one case main split by substrate (a
+Direct cold boot of a suspended sandbox claims no `restoring`; a Kubernetes
+one does). Here there's no split. Inside its operation, a start writes over
+a `suspended` row only if its operation opened from it and the row's
+lifecycle hasn't changed since (`lifecycle_changed_at <= op_opened_at`). A
+drain that evacuates the sandbox during the start's node call and finalizes
+`suspended` changes the row after the operation opened, so the start keeps
+its hands off it, as on main. Outside an operation, which a start only is
+when its gate found no lease row (and in tests), it can't tell its origin
+and writes over `suspended` as main's Direct start did.
+
+A wake of a sandbox that's already `started` opens a start operation too.
+It isn't a no-op: a started-sandbox recovery redispatches its wake, and a
+Kubernetes start recreates a missing pod, so it mustn't run while a stop,
+a delete or a hold owns the sandbox. A connect that finds the guest running
+in place only touches it and opens nothing, as on main.
 
 A wake that finds the same wake open (concurrent connects) joins it instead
 of failing. Once the joined wake lands, the joiner answers the same success
 body without running the operation again (`Gate::guard_joining`), so it
-makes no second node call or route reservation. Every other operation is
-refused while one is open.
+makes no second node call or route reservation. The join waits no longer
+than the caller's remaining blocking budget (a connect's 135 seconds, less
+what it has spent), and answers `503` when that runs out first. Every other
+operation is refused while one is open.
 
 ## What's here
 
@@ -83,7 +94,7 @@ refused while one is open.
 | Domain (pure) | `crates/l20_domain/golden/lifecycle` | Golden states, each operation as a graph of sub-operations (`graph`), the lease vocabulary and a reference model (`lease`), and the classifier with its repair table (`classify`). No I/O. |
 | Schema | `db/postgres/20261224014306_sandbox_lifecycle_leases.*.sql` | The lease table, the insert trigger and backfill, `sandbox_lifecycle_fence_assert`, and `sandbox_lifecycle_generation_floor`. One migration. |
 | Store | `crates/l30_storage/sandbox/store/src/lifecycle_lease.rs` | `acquire`, `close`, `close_at`, `quarantine`, `take_over`, `clear_hold`, the reconciler's `census` and `expired` scans, and the check macros (`lease_allows!`, `closing_write!`). |
-| Hot-path writes | `action_stamp.rs`, `wake.rs`, `suspend.rs`, `restore_lease.rs`, `direct.rs`, `delete.rs`, `k8s_executions/claim.rs` in the same crate | Each lifecycle write of the gated operations checks the lease in its own statement. The stamps and the wake completion are closing writes. |
+| Hot-path writes | `action_stamp.rs`, `wake.rs`, `suspend.rs`, `restore_lease.rs`, `direct.rs` (the restore lease and the live adoption), `delete.rs`, `k8s_executions/claim.rs` in the same crate, and the Kubernetes store's unsent-restore takeover | Each lifecycle write of the gated operations checks the lease in its own statement, or asserts the fence in its transaction. The stamps and the wake completion are closing writes. |
 | API gate | `crates/l40_api/control/plane/src/golden_lifecycle.rs` | The action to operation mapping and `Gate::guard`, which opens the lease and runs the operation inside its fencing token. Always on. |
 | Reconciler | `crates/l40_api/control/plane/src/golden_lifecycle/reconciler.rs` | Classifies every leased sandbox, and takes over each expired operation to converge it, roll it back or quarantine it. |
 | Fencing token | `crates/l10_foundation/fencing/token` | A task-local `(sandbox, epoch)` token, with a flag the store sets when a closing write closed the lease (`scope_releasing`, `mark_released`). |
@@ -109,12 +120,11 @@ On each path, the lease took over the job the old guard did.
 | Delete intent and hard delete | The fork advisory lock and `sandboxes FOR UPDATE`. | The same, with `sandbox_lifecycle_fence_assert` inlined in the intent and the hard delete, whose cascade closes the operation. |
 | Execution generation mint | `MAX(generation) + 1`. | `GREATEST(epoch, MAX + 1)` inside an operation, checked against the lease: one clock for epochs and generations. |
 
-The stamps inside an operation still refuse a short list of lifecycles
-(`failed`, `quarantined`, `deleting`, `deleted`, `suspending`, `stopping`,
-and `suspended` for a stop). No lifecycle operation can leave them while
-the lease is open, but the background writers that don't take the lease yet
-can. The list replaces main's per-stamp, per-substrate admits table, and it
-goes once those writers take the lease.
+Inside an operation the stamps still keep main's per-stamp admitted sets.
+No lifecycle operation can move the row out of them while the lease is
+open, but the background writers that don't take the lease yet can. The
+sets lose main's substrate split here, and they go once those writers take
+the lease.
 
 ## Round trips, main vs this branch
 
@@ -126,6 +136,7 @@ in a statement costs nothing extra. Main's counts come from a survey of
 | Verb | Main | This branch | Change |
 |---|---:|---:|---|
 | Pause, resident resume | 1 | 2 | +1: a lock-free primary-key read of the lease before the node call |
+| Wake or start of a sandbox already `started` (not running in place) | the wake's own writes | +2 | acquire, and the gate's close when no final write closed it |
 | Stop | 4 | 2 | acquire + closing stamp |
 | Start, result phase | 4 | 2 | acquire + closing stamp |
 | Direct suspend | stamp 1 + route clear + artifact write | +3 | acquire; the stamp closes; a fence assert in the route clear's and the artifact write's transactions |
@@ -232,7 +243,7 @@ Main code deleted, not bypassed:
 | What | Where |
 |---|---|
 | `StartSubstrate` (`ClaimsRestoring`, `LeavesSuspended`) and every use of it, 24 files | `sandbox/store/src/action_stamp.rs`, callers in the substrates, the lifecycle crate and test support |
-| `ActionStamp::admits` and `admitted_values`, the per-stamp, per-substrate admits table | `sandbox/store/src/action_stamp.rs` |
+| `ActionStamp::admits` and `admitted_values`, the per-substrate admits table (the per-stamp lists stay, as `ActionStamp::admitted`) | `sandbox/store/src/action_stamp.rs` |
 | The stop and start stamps' guard transaction and `sandboxes FOR NO KEY UPDATE` prelock | `sandbox/store/src/action_stamp.rs` |
 | `complete_wake`'s guard transaction and prelock, and the `GuardedWriteHandle` bound on the three stamp and wake functions | `sandbox/store/src/wake.rs`, `action_stamp.rs` |
 | `start_substrate()` and the substrate argument of `maybe_mark_started_after_start` | `sandbox/lifecycle/src/stamps.rs` |
@@ -254,15 +265,23 @@ floor migrations, now folded into one.
   `inside_its_operation_a_stamp_refuses_a_writer_outside_the_lease`,
   `inside_its_operation_a_start_writes_over_the_suspended_row_it_opened_from`)
   and a stale or unfenced one. The stamps keep main's per-stamp admitted
-  sets, so the lifecycle characterization tests (`case_6_suspend`,
-  `case_2_start_after_wake_ack`, `post_action_stamps_write_only_over_an_in_flight_lifecycle`)
-  pass unchanged.
+  sets, so the lifecycle characterization tests `case_6_suspend` and
+  `case_2_start_after_wake_ack` pass unchanged. In
+  `post_action_stamps_write_only_over_an_in_flight_lifecycle`, the
+  `state_stamp` column (a start's stamp outside any operation) now writes
+  over `suspended`, which main only did for a Direct start; the Kubernetes
+  start that claimed `restoring` is covered by the characterization below it
+  and by the store's in-operation tests.
 - The runtime-upgrade guard tests' producer now opens the lease first (W0)
   in every mode. Their lease-checked writers (`complete_wake`, the start and
   stop stamps, `stamp_started_after_start`) refuse the producer's open
   operation. In the settle race, `complete_wake` now refuses at once instead
   of queueing on the settle's row lock, since it's one statement whose
-  snapshot sees the dispatch unsettled.
+  snapshot sees the dispatch unsettled. The no-admission-widening case (3e)
+  opens the concurrent claim's restore operation first, as the gate commits
+  it before any claim runs, so a start's stamp outside it refuses on the
+  open operation instead of queueing on the claim's row lock. The EXPLAIN
+  sweep binds the live adoption's new epoch parameter.
 - `owned_restore_does_not_resurrect_concurrent_delete` (Kubernetes): a
   delete outside any operation is now refused with `LF001` while the
   restore's operation is open, instead of queueing on the restore's row
@@ -280,7 +299,14 @@ floor migrations, now folded into one.
   wake again. A new test checks that a pause or a resume is refused before
   it runs while an operation is open or a hold is set, and another that a
   start writes over the `suspended` row its operation opened from, but not
-  over one that changed after it opened.
+  over one that changed after it opened. The join-deadline test also checks
+  that a shorter caller budget ends the join with `503`, and the mapping
+  test that a wake or a start of a `started` sandbox opens a start.
+- New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
+  live adoption) and
+  `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes
+  takeover fallback): a superseded epoch takes nothing over and leaves the
+  owner's fence, and the current epoch takes it over.
 - `concurrent_acquirers_have_exactly_one_winner_per_round` counts `Contended`
   as a refusal, since a racer whose snapshot saw the lease free no longer
   reports `Busy`.

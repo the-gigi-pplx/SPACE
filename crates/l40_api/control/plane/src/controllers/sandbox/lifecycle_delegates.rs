@@ -102,9 +102,14 @@ impl SandboxController {
             activating_client,
         );
         self.golden_lifecycle
-            .guard_joining(db, id, kind, Box::pin(run), move || {
-                joined_wake_body(id, action)
-            })
+            .guard_joining(
+                db,
+                id,
+                kind,
+                Box::pin(run),
+                super::DEFAULT_BLOCKING_WAIT_TIMEOUT,
+                move || joined_wake_body(id, action),
+            )
             .await
     }
 
@@ -129,11 +134,15 @@ impl SandboxController {
         let run = |action| {
             let tracked =
                 lifecycle.tracked_action(db, sandbox, identity, action, args, Some(started));
+            // A join waits only as long as the connect's own budget has
+            // left.
+            let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
             gate.guard_joining(
                 db,
                 sandbox.id,
                 operation_for(action, stored),
                 Box::pin(tracked),
+                within,
                 move || joined_wake_body(sandbox.id, action),
             )
         };

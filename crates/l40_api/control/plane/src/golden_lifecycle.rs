@@ -122,7 +122,11 @@ impl Config {
 /// The operation `action` opens on a sandbox stored as `lifecycle`, if it's a
 /// lifecycle operation. A wake (explicit, implicit, or a start) resolves to
 /// the start, resume or restore its lifecycle allows (a restoring row's to
-/// the restore), and to none on a sandbox that's already started.
+/// the restore). On a sandbox that's already started it resolves to a start
+/// too: that wake isn't a no-op (a started-sandbox recovery redispatches its
+/// wake, and a Kubernetes start recreates a missing pod), so it mustn't run
+/// while another operation or a hold owns the sandbox. A connect that finds
+/// the guest running in place touches it without a wake and opens nothing.
 pub fn operation_for(
     action: SandboxAction,
     lifecycle: Option<SandboxLifecycle>,
@@ -139,6 +143,7 @@ pub fn operation_for(
         SandboxAction::Start | SandboxAction::Wake | SandboxAction::ImplicitWake(_) => {
             match lifecycle {
                 Some(SandboxLifecycle::Restoring) => Some(OperationKind::Restore),
+                Some(SandboxLifecycle::Started) => Some(OperationKind::Start),
                 other => other.and_then(OperationKind::for_wake),
             }
         }
@@ -205,8 +210,14 @@ impl Gate {
     where
         F: Future<Output = Result<T, ControllerError>>,
     {
-        self.run(db, sandbox_id, kind, operation, None::<fn() -> T>)
-            .await
+        self.run(
+            db,
+            sandbox_id,
+            kind,
+            operation,
+            None::<(fn() -> T, Duration)>,
+        )
+        .await
     }
 
     /// [`Self::guard`] for a wake that may join the same wake open (see
@@ -215,19 +226,25 @@ impl Gate {
     /// `joined()` and doesn't run `operation`: the sandbox is already where
     /// the operation would take it, and replaying it would redo its node
     /// calls (a second restore, a second route reservation) for nothing.
+    ///
+    /// The join waits at most `within`, the caller's remaining blocking
+    /// budget, or the lease's deadline if that's sooner. Once the budget is
+    /// what ran out, the joiner answers `503` with the deadline elapsed, as
+    /// the caller's own wait would.
     pub async fn guard_joining<T, F, J>(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
         kind: Option<OperationKind>,
         operation: F,
+        within: Duration,
         joined: J,
     ) -> Result<T, ControllerError>
     where
         F: Future<Output = Result<T, ControllerError>>,
         J: FnOnce() -> T,
     {
-        self.run(db, sandbox_id, kind, operation, Some(joined))
+        self.run(db, sandbox_id, kind, operation, Some((joined, within)))
             .await
     }
 
@@ -237,7 +254,7 @@ impl Gate {
         sandbox_id: SandboxId,
         kind: Option<OperationKind>,
         operation: F,
-        mut joined: Option<J>,
+        joining: Option<(J, Duration)>,
     ) -> Result<T, ControllerError>
     where
         F: Future<Output = Result<T, ControllerError>>,
@@ -265,7 +282,12 @@ impl Gate {
             };
         }
         let key = pplx_space_fencing_token::claimant();
-        let join_until = tokio::time::Instant::now() + self.config.op_deadline;
+        let (mut joined, within) = match joining {
+            Some((joined, within)) => (Some(joined), within),
+            None => (None, self.config.op_deadline),
+        };
+        let budget_bound = within < self.config.op_deadline;
+        let join_until = tokio::time::Instant::now() + within.min(self.config.op_deadline);
         let mut contended = 0;
         let refusal = loop {
             let acquired = lease::acquire(
@@ -336,6 +358,15 @@ impl Gate {
                         }
                         Ok(Joined::Retry) if tokio::time::Instant::now() < join_until => continue,
                         Ok(Joined::Gone) => return operation.await,
+                        Ok(Joined::Retry | Joined::TimedOut) if budget_bound => {
+                            tracing::info!(
+                                %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                                "golden lifecycle: the caller's deadline elapsed while joining"
+                            );
+                            return Err(ControllerError::service_unavailable(
+                                "wake deadline elapsed while joining an open wake",
+                            ));
+                        }
                         Ok(Joined::Retry | Joined::TimedOut) => format!(
                             "sandbox {sandbox_id} has a {open} operation open at epoch {epoch}"
                         ),

@@ -202,6 +202,20 @@ impl K8sStore {
         if !Self::lock_sandbox_for_execution_mutation_in(&mut tx, sandbox_id).await? {
             return Ok(None);
         }
+        // The takeover is the restore's claim, so it lands only under the
+        // restore's lease epoch (or, outside an operation, while none is
+        // open): a superseded owner the reconciler fenced out can't reclaim
+        // the restore here. The lease row stays locked until the commit.
+        match pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id).await {
+            Ok(()) => {}
+            Err(error) if pplx_space_sandbox_store::lifecycle_lease::is_fence_refusal(&error) => {
+                tracing::info!(%sandbox_id, "restore takeover refused by the lifecycle lease");
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(error).db_context("failed to check the lifecycle lease for a takeover");
+            }
+        }
         if let Some(policy_check) = policy_check {
             pplx_space_sandbox_store::restore_lease::check_implicit_wake_policy_in(
                 &mut tx,

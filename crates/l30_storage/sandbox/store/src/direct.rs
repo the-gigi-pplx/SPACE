@@ -37,9 +37,10 @@
 //! drop's seal (`crate::memory_drop`), which only a Kubernetes row carries,
 //! under a token no claim here wrote, so no guard here matches it.
 //!
-//! The restore lease's claim, end and completion also pass the lifecycle
-//! lease ([`crate::lifecycle_lease::fence_epoch`]): under a stale epoch, or
-//! outside an operation while one is open, they match nothing.
+//! The restore lease's claim, end and completion, and the live adoption,
+//! also pass the lifecycle lease ([`crate::lifecycle_lease::fence_epoch`]):
+//! under a stale epoch, or outside an operation while one is open, they match
+//! nothing.
 
 use std::sync::LazyLock;
 
@@ -339,8 +340,11 @@ where
 /// `read_lifecycle` (compared case- and whitespace-insensitively), no live
 /// restore lease, and either no restore-lease token or `one_generation`. The
 /// row becomes `started` only when `started_now`; otherwise it keeps its
-/// lifecycle, and a row that stays `restoring` keeps its token. The caller
-/// must pass its open transaction.
+/// lifecycle, and a row that stays `restoring` keeps its token. It also
+/// lands only under the lifecycle lease: inside the wake's operation while
+/// the lease is still at its epoch, outside one while no operation is open
+/// and no hold is set, so a wake the reconciler took over can't publish the
+/// placement. The caller must pass its open transaction.
 pub async fn adopt_live_execution<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -352,7 +356,7 @@ pub async fn adopt_live_execution<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let adopted = sqlx::query(sql!(
+    let adopted = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
                 SET active_node_id = $2,
                     target_node_id = $2,
@@ -370,7 +374,9 @@ where
                       FROM sandbox_runtime_upgrade_dispatches d
                      WHERE d.sandbox_id = sandboxes.id
                        AND d.settled_at IS NULL
-                ) IS NULL"
+                ) IS NULL
+                AND ",
+        crate::lease_allows!("$1", "$7")
     ))
     .bind(sandbox_id)
     .bind(node_id)
@@ -378,6 +384,7 @@ where
     .bind(one_generation)
     .bind(started_now)
     .bind(SubstrateKind::Space)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(tx.into_sqlx())
     .await?;
     Ok(adopted.rows_affected() == 1)
