@@ -489,7 +489,7 @@ async fn a_witnessed_close_refuses_once_the_node_report_moved() -> TestResult {
     observe(pool, id, "started").await?;
     let epoch = opened(&acquire(pool, id, OperationKind::Suspend, "api", None, MINUTE).await?)
         .expect("opens");
-    let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
+    let (_, witness) = facts_witnessed(pool, id, None).await?.expect("row");
     sqlx::query(sql!(
         "UPDATE sandbox_observed_states SET status = 'suspended' WHERE sandbox_id = $1"
     ))
@@ -508,7 +508,7 @@ async fn a_witnessed_close_refuses_once_the_node_report_moved() -> TestResult {
         .await?,
         "the node report moved"
     );
-    let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
+    let (_, witness) = facts_witnessed(pool, id, None).await?.expect("row");
     let placed = NodeId::new();
     fix::insert_ready_worker_node(pool, placed).await?;
     sqlx::query(sql!(
@@ -530,7 +530,7 @@ async fn a_witnessed_close_refuses_once_the_node_report_moved() -> TestResult {
         .await?,
         "the placement moved"
     );
-    let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
+    let (_, witness) = facts_witnessed(pool, id, None).await?.expect("row");
     assert!(
         close_at_witnessed(
             &handle,
@@ -559,7 +559,7 @@ async fn a_witnessed_close_serializes_with_a_first_node_report() -> TestResult {
     let id = insert_sandbox(pool, "suspended").await?;
     let epoch = opened(&acquire(pool, id, OperationKind::Restore, "api", None, MINUTE).await?)
         .expect("opens");
-    let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
+    let (_, witness) = facts_witnessed(pool, id, None).await?.expect("row");
     let node = NodeId::new();
     fix::insert_ready_worker_node(pool, node).await?;
     let mut publication = pool.begin().await?;

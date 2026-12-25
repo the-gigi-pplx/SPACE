@@ -123,7 +123,11 @@ pub(crate) async fn repair_expired(
         %sandbox_id, op, superseded = superseded.get(), epoch = epoch.get(),
         previous_owner = %open.owner, "golden lifecycle: took over expired operation"
     );
-    let Some((facts, witness)) = lease::facts_witnessed(db, sandbox_id).await? else {
+    // Evidence older than the deadline it took over stays stale: the
+    // takeover moved the deadline itself.
+    let Some((facts, witness)) =
+        lease::facts_witnessed(db, sandbox_id, Some(open.deadline)).await?
+    else {
         // The row went away; its lease cascaded with it.
         return Ok(None);
     };

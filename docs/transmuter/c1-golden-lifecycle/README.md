@@ -434,6 +434,9 @@ floor migrations, now folded into one.
   worker's epoch floor commits only for calls that may have reached the
   runtime, not ones turned down on validation (`INVALID_ARGUMENT`,
   `FAILED_PRECONDITION`, `NOT_FOUND`).
+- After the sixteenth review: the staleness test can't be NULL for an idle
+  sandbox, and a repair judges the node report against the deadline it took
+  over, not the one its takeover set.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes
