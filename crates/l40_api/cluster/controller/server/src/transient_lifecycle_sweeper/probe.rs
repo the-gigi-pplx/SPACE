@@ -54,13 +54,13 @@ pub struct SweepCandidate {
     /// targets restore another sandbox's artifact and therefore cannot have a
     /// target-owned ready snapshot while restoring.
     pub fork_restore: bool,
-    /// `k8s_node_name` from the row's active `sandbox_k8s_executions` row.
+    /// `k8s_node_name` from the row's active execution.
     /// `None` when the row has no active execution or its pod never reached a
     /// node — there is no node to probe, which classifies as
     /// [`ProbeVerdict::MissingOnNode`].
     pub node_name: Option<String>,
     /// Whether the row's active execution is routable per the DB — an active
-    /// `sandbox_k8s_executions` row with `state = 'running'` and a non-NULL
+    /// execution with `state = 'running'` and a non-NULL
     /// `pod_ip` — or the row's substrate has no routability contract
     /// (`managed_by <> 'k8s'`). In the Kubernetes substrate, `started` is a
     /// promise that such an execution exists; the converge arm must not

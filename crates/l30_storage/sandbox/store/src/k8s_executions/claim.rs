@@ -191,21 +191,21 @@ pub async fn reset_to_creating(
     activation_attempt_id: Option<SandboxActivationAttemptId>,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET pod_uid = NULL,
-                 pod_ip = NULL,
-                 pod_materialized_at = COALESCE(
-                     pod_materialized_at,
-                     CASE WHEN NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
+        "UPDATE sandboxes
+             SET execution_pod_uid = NULL,
+                 execution_pod_ip = NULL,
+                 execution_pod_materialized_at = COALESCE(
+                     execution_pod_materialized_at,
+                     CASE WHEN NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
                  ),
-                 state = 'creating',
-                 updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
-             WHERE sandbox_id = $1
-               AND active
-               AND generation = $2
-               AND activation_attempt_id IS NOT DISTINCT FROM $3
-               AND pod_ip IS NULL
-               AND state IN ('creating', 'created')"
+                 execution_state = 'creating',
+                 execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+             WHERE id = $1
+               AND execution_active
+               AND execution_generation = $2
+               AND execution_activation_attempt_id IS NOT DISTINCT FROM $3
+               AND execution_pod_ip IS NULL
+               AND execution_state IN ('creating', 'created')"
     ))
     .bind(sandbox_id)
     .bind(generation)

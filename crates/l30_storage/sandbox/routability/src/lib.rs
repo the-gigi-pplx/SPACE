@@ -2,7 +2,7 @@
 //!
 //! In the Kubernetes substrate, `sandboxes.lifecycle = 'started'` is a promise
 //! that the control plane can route traffic to the sandbox: an **active**
-//! `sandbox_k8s_executions` row in `state = 'running'` with a non-NULL
+//! execution (the row's `execution_*` columns) in `state = 'running'` with a non-NULL
 //! `pod_ip`. Two decision points must agree on that predicate, and a wedge
 //! opens whenever they drift:
 //!
@@ -21,9 +21,9 @@
 //! It is its own crate, with no dependencies, so any crate that composes the
 //! fragment can depend on it.
 
-/// Returns a self-contained `EXISTS(...)` SQL fragment evaluating to TRUE iff
-/// the sandbox row aliased as `sandbox_alias` has an active
-/// `sandbox_k8s_executions` row the control plane can route to
+/// Returns a self-contained boolean SQL fragment, never NULL, evaluating to
+/// TRUE iff the sandbox row aliased as `sandbox_alias` has an active
+/// execution the control plane can route to
 /// (`state = 'running'` and `pod_ip IS NOT NULL`).
 ///
 /// This is the Kubernetes-substrate contract behind `lifecycle = 'started'`.
@@ -35,13 +35,11 @@
 /// The fragment is safe to compose with `NOT`, `AND`, `OR`, etc.
 pub fn routable_k8s_execution_exists(sandbox_alias: &str) -> String {
     format!(
-        "EXISTS (\n\
-             SELECT 1\n\
-               FROM sandbox_k8s_executions rex\n\
-              WHERE rex.sandbox_id = {sandbox_alias}.id\n\
-                AND rex.active\n\
-                AND rex.state = 'running'\n\
-                AND rex.pod_ip IS NOT NULL\n\
+        "COALESCE(\n\
+             {sandbox_alias}.execution_active\n\
+             AND {sandbox_alias}.execution_state = 'running'\n\
+             AND {sandbox_alias}.execution_pod_ip IS NOT NULL,\n\
+             FALSE\n\
          )"
     )
 }

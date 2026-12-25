@@ -186,7 +186,7 @@
 //! than cleaned; dormant rows are retired even when the node holds a
 //! salvageable local artifact (see
 //! [`ProbeVerdict::permits_failed_retire`]). Attempts rotate by
-//! `sandbox_k8s_executions.updated_at` so a persistently bad row cannot
+//! `sandboxes.execution_updated_at` so a persistently bad row cannot
 //! starve later failed sandboxes, and a sandbox whose retire keeps failing is
 //! retried at exponentially growing intervals, warned about until the
 //! interval reaches its cap, and reported once there (see
@@ -790,7 +790,7 @@ pub struct ReconcilerConfig {
     /// sweep and the failed-cleanup probe gate.
     pub probe_timeout: Duration,
     /// When true, retry cleanup for authoritative `failed` k8s sandboxes
-    /// that still have an active `sandbox_k8s_executions` row. This is
+    /// that still have an active execution. This is
     /// intentionally independent from `enabled`: operators can run only
     /// failed cleanup without enabling transient lifecycle age-out.
     pub failed_cleanup_enabled: bool,
@@ -1101,7 +1101,7 @@ pub trait SweepSink: Send + Sync + 'static {
     /// anything. Implementations must exempt evacuation-marked `restoring`
     /// rows (node-drain re-drives those; marked `suspending` rows are
     /// intentionally not exempt — see the production impl) and resolve each
-    /// candidate's node from its active `sandbox_k8s_executions` row, not
+    /// candidate's node from its active execution, not
     /// `sandboxes.active_node_id` (NULL for this population).
     fn list_aged_transient(
         &self,

@@ -541,9 +541,8 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start transaction for stale-pod create-error cleanup")?;
-        // Keep the `sandboxes -> sandbox_k8s_executions` lock order so this
-        // single transaction can retire and clear pod tracking without a
-        // lock-order inversion.
+        // Lock the `sandboxes` row, which carries the execution, before
+        // retiring and clearing pod tracking in this one transaction.
         if Self::lock_sandbox_for_pod_teardown_in(&mut tx, sandbox_id)
             .await?
             .is_none()

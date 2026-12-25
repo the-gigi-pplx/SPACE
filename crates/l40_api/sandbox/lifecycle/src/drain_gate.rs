@@ -48,7 +48,7 @@ pub async fn fetch_active_node_drain_state(
 ///    `finish_suspended_execution` while leaving `target_node_id` pinned,
 ///    so the COALESCE direction matches both the divergence and the
 ///    post-suspend case.
-/// 2. Fallback: the latest `sandbox_k8s_executions.k8s_node_name` →
+/// 2. Fallback: the newest recorded execution node →
 ///    `node_k8s` → `nodes` lookup. `preferred_restore_node_name` falls back
 ///    to this in **two** distinct cases: (a) both placement columns are
 ///    NULL (`forget_pod_tracking` cleared them but the execution row
@@ -67,7 +67,7 @@ pub async fn fetch_active_node_drain_state(
 /// produce a non-NULL value (so a draining `target_node_id` is reported as the
 /// source of the conflict). Returns `Ok(None)` when neither candidate resolves
 /// to a draining node — direct-substrate sandboxes always fall through here
-/// because they have no `sandbox_k8s_executions` rows and no drain phase in
+/// because they have no execution and no drain phase in
 /// practice. A drain phase this build doesn't know fails the read with a
 /// decode error.
 ///
@@ -189,9 +189,8 @@ async fn resolve_drain_state(
         return Ok(primary_only(primary_state));
     }
 
-    // Fallback: the latest `sandbox_k8s_executions.k8s_node_name`. The
-    // unique index on (sandbox_id, generation) makes the LIMIT 1
-    // deterministic per sandbox.
+    // Fallback: the newest recorded execution node: the current execution's,
+    // else the last node a claim replaced.
     let latest_k8s_name =
         pplx_space_sandbox_store::k8s_executions::latest_k8s_node_name(db, sandbox_id).await?;
     let Some(k8s_node_name) = latest_k8s_name else {

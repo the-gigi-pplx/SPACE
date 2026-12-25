@@ -124,7 +124,7 @@ pub async fn live_session_route(
            ON n.id = COALESCE(direct_route.current_node_id, s.active_node_id)
          LEFT JOIN node_k8s nk ON nk.node_id = n.id
          LEFT JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
-         LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+         LEFT JOIN LATERAL (SELECT s.execution_pod_uid AS pod_uid, s.execution_generation AS generation, s.execution_route_activation_id AS route_activation_id, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
          WHERE d.session_id = $1
            AND ($2::TEXT IS NULL OR d.protocol_session_id = $2)
            AND (d.expires_at IS NULL OR d.expires_at > NOW())"
@@ -175,7 +175,7 @@ where
            ON n.id = COALESCE(direct_route.current_node_id, s.active_node_id)
          LEFT JOIN node_k8s nk ON nk.node_id = n.id
          LEFT JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
-         LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+         LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_pod_uid AS pod_uid, s.execution_generation AS generation, s.execution_route_activation_id AS route_activation_id WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
          WHERE d.session_id = $1
            AND s.id = d.sandbox_id
          RETURNING d.session_id,

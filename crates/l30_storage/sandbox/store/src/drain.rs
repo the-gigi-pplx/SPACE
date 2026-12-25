@@ -553,12 +553,9 @@ pub async fn revert_evacuation_suspend_claim(
                 evacuation_restore_target = NULL
           WHERE s.id = $1
             AND s.lifecycle = 'suspending'
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM sandbox_k8s_executions e
-                 WHERE e.sandbox_id = s.id
-                   AND e.active
-                   AND e.state = 'suspended'
+            AND NOT (s.execution_generation IS NOT NULL
+                   AND s.execution_active
+                   AND s.execution_state = 'suspended'
             )"
         ),
         "s",
@@ -1464,7 +1461,7 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
             AND NOT (sandboxes.lifecycle = 'suspending' AND sandboxes.evacuation_restore_target IS NOT NULL AND {recoverable})
             AND NOT {stopped_spared}
             AND NOT {bound_elsewhere}
-            AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = sandboxes.id AND e.active AND NOT (e.id = ANY($8)))
+            AND NOT (sandboxes.execution_generation IS NOT NULL AND sandboxes.execution_active AND NOT (sandboxes.id = ANY($8)))
             AND (
                 SELECT 1
                   FROM sandbox_runtime_upgrade_dispatches d
@@ -1572,8 +1569,8 @@ where
         return Ok(Vec::new());
     }
     let locked_exec_ids: Vec<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT id FROM sandbox_k8s_executions
-          WHERE sandbox_id = ANY($1) AND active
+        "SELECT id FROM sandboxes
+          WHERE id = ANY($1) AND execution_active
           ORDER BY id FOR UPDATE SKIP LOCKED"
     ))
     .bind(claimed)

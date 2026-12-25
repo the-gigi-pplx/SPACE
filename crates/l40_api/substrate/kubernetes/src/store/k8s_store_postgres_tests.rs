@@ -5447,7 +5447,7 @@ async fn persist_pod_metadata_reports_noop_when_retirement_commits_mid_write(
     // out from under it.
     wait_for_blocked_query(
         &fixture.pool,
-        "%FROM sandbox_k8s_executions%FOR UPDATE%",
+        "%HOST(execution_pod_ip)::TEXT%FOR UPDATE%",
         None,
     )
     .await?;

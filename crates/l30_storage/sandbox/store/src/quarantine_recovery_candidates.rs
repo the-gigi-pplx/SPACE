@@ -51,15 +51,14 @@ pub async fn list(
 ) -> Result<Vec<Candidate>, DbError> {
     Ok(sqlx::query_as(crate::lease_sql!(
         "SELECT s.id AS sandbox_id, q.quarantine_id, s.active_node_id AS node_id,
-                n.k8s_node_name AS node_name, e.id AS execution_id, e.generation,
-                e.pod_name, e.pod_namespace, e.pod_uid,
+                n.k8s_node_name AS node_name, s.id AS execution_id, s.execution_generation AS generation,
+                s.execution_pod_name AS pod_name, s.execution_pod_namespace AS pod_namespace, s.execution_pod_uid AS pod_uid,
                 sn.id AS snapshot_id, sn.local_artifact_id AS artifact_id
            FROM sandboxes s
            JOIN sandbox_quarantine_state q ON q.sandbox_id = s.id
            JOIN node_k8s n ON n.node_id = s.active_node_id
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
            JOIN snapshots sn ON sn.sandbox_id = s.id
-          WHERE s.managed_by = $4 AND s.lifecycle = 'quarantined'
+          WHERE s.execution_generation IS NOT NULL AND s.managed_by = $4 AND s.lifecycle = 'quarantined'
             AND s.current_local_artifact_id IS NULL
             AND s.current_local_artifact_kind IS NULL
             AND s.current_local_artifact_origin IS NULL
@@ -70,10 +69,12 @@ pub async fn list(
             AND q.reason_code = 'suspend_snapshot_publication_failed'
             AND q.entered_at < NOW() - INTERVAL '10 minutes'
             AND q.next_action_owner IS NULL AND q.claim_token IS NULL
-            AND e.active AND e.state NOT IN ('creating', 'recovering')
-            AND e.created_at < NOW() - INTERVAL '10 minutes'
-            AND e.activation_attempt_id IS NULL
-            AND (e.k8s_node_name IS NULL OR e.k8s_node_name = n.k8s_node_name)
+            AND s.execution_active
+            AND s.execution_state NOT IN ('creating', 'recovering')
+            AND s.execution_created_at < NOW() - INTERVAL '10 minutes'
+            AND s.execution_activation_attempt_id IS NULL
+            AND (s.execution_k8s_node_name IS NULL
+                 OR s.execution_k8s_node_name = n.k8s_node_name)
             -- The listed execution is the only one that left a trace: no
             -- claim folded a replaced, pod-materialized, or node-naming
             -- predecessor into the row.

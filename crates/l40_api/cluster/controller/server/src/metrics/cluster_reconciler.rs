@@ -616,7 +616,7 @@ pub enum WarmPoolOrphanGcOutcome {
     /// desired→actual reconcile / claimed-slot reapers own it, not the sweep.
     SlotRowLive,
     /// The pod is bound to a live sandbox execution (an `active`
-    /// `sandbox_k8s_executions` row for its reserved sandbox id) — an adopted
+    /// execution for its reserved sandbox id) — an adopted
     /// user sandbox, never an orphan.
     SandboxBound,
     /// The authoritative pre-delete recheck found the candidate is no longer

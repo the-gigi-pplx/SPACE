@@ -141,11 +141,8 @@ where
                     OR (s.active_node_id IS NULL AND s.placement = 'unplaced')
                 )
                 AND {durable}
-                AND NOT EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.active
+                AND NOT (s.execution_generation IS NOT NULL
+                       AND s.execution_active
                 )"
         ))
     });
@@ -198,11 +195,8 @@ where
               WHERE s.id = $1
                 AND s.lifecycle = 'restoring'
                 AND s.evacuation_restore_target IS NULL
-                AND NOT EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.active
+                AND NOT (s.execution_generation IS NOT NULL
+                       AND s.execution_active
                 )
                 AND {agreed_revert_snapshot}
                 AND {restore_loads_pinned}
@@ -317,17 +311,11 @@ where
                 AND s.lifecycle = 'started'
                 AND s.placement = 'unplaced'
                 AND s.active_node_id IS NULL
-                AND NOT EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.active
+                AND NOT (s.execution_generation IS NOT NULL
+                       AND s.execution_active
                  )
-                 AND NOT EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.pod_ip IS NOT NULL
+                 AND NOT (s.execution_generation IS NOT NULL
+                       AND s.execution_pod_ip IS NOT NULL
                  )
                 AND {eligible}
                 AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_current})",
@@ -365,23 +353,17 @@ where
                 AND s.lifecycle = 'started'
                 AND s.placement = 'unplaced'
                 AND s.active_node_id IS NULL
-                AND EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.generation = args.generation
-                       AND e.active
-                       AND e.state = 'recovery_failed'
-                       AND e.pod_uid IS NULL
-                       AND e.pod_ip IS NULL
-                       AND e.k8s_node_name IS NULL
+                AND (s.execution_generation IS NOT NULL
+                       AND s.execution_generation = args.generation
+                       AND s.execution_active
+                       AND s.execution_state = 'recovery_failed'
+                       AND s.execution_pod_uid IS NULL
+                       AND s.execution_pod_ip IS NULL
+                       AND s.execution_k8s_node_name IS NULL
                  )
-                 AND NOT EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions newer
-                     WHERE newer.sandbox_id = s.id
-                       AND newer.active
-                       AND newer.generation > args.generation
+                 AND NOT (s.execution_generation IS NOT NULL
+                       AND s.execution_active
+                       AND s.execution_generation > args.generation
                  )
                 AND {eligible}
                 AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_current})",
@@ -440,28 +422,25 @@ where
     Ok(sqlx::query_scalar(sql!(
         "SELECT EXISTS (
                         SELECT 1
-                          FROM sandbox_k8s_executions execution
-                          JOIN sandboxes sandbox ON sandbox.id = execution.sandbox_id
-                         WHERE execution.sandbox_id = $1
-                           AND execution.active
-                           AND NOT (
-                               sandbox.lifecycle = 'stopped'
-                               AND (
-                                   execution.created_at <= sandbox.lifecycle_changed_at
-                                   OR (
-                                       execution.runtime_upgrade_operation_id IS NOT NULL
-                                       AND COALESCE(execution.activation_attempt_target_state = 'stopped', FALSE)
+                          FROM sandboxes s
+                         WHERE s.id = $1
+                           AND s.execution_active
+                           AND (
+                               NOT (
+                                   s.lifecycle = 'stopped'
+                                   AND (
+                                       s.execution_created_at <= s.lifecycle_changed_at
+                                       OR (
+                                           s.execution_runtime_upgrade_operation_id IS NOT NULL
+                                           AND COALESCE(s.execution_activation_attempt_target_state = 'stopped', FALSE)
+                                       )
                                    )
                                )
+                               OR (
+                                   s.execution_activation_attempt_id IS NOT NULL
+                                   AND COALESCE(s.execution_activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE)
+                               )
                            )
-                    )
-                 OR EXISTS (
-                        SELECT 1
-                          FROM sandbox_k8s_executions execution
-                         WHERE execution.sandbox_id = $1
-                           AND execution.active
-                           AND execution.activation_attempt_id IS NOT NULL
-                           AND COALESCE(execution.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE)
                     )
                  OR NOT EXISTS (
                         SELECT 1

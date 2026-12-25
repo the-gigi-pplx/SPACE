@@ -47,8 +47,7 @@ pub async fn get(
            FROM sandboxes sandbox
            JOIN sandbox_quarantine_state quarantine
              ON quarantine.sandbox_id = sandbox.id
-           LEFT JOIN sandbox_k8s_executions execution
-             ON execution.sandbox_id = sandbox.id AND execution.active
+           LEFT JOIN LATERAL (SELECT sandbox.execution_generation AS generation, sandbox.id AS sandbox_id, sandbox.execution_active AS active WHERE sandbox.execution_generation IS NOT NULL AND sandbox.execution_active) execution ON TRUE
           WHERE sandbox.id = $1
             AND sandbox.lifecycle = 'quarantined'
             AND quarantine.source = $2

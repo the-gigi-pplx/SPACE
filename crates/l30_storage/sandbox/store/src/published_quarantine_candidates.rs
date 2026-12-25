@@ -63,12 +63,9 @@ pub async fn list(
                      pod_uid TEXT
                  ) ON input.sandbox_id = s.id
                  LEFT JOIN LATERAL (
-                     SELECT e.generation, NULLIF(BTRIM(e.pod_uid), '') AS pod_uid
-                       FROM sandbox_k8s_executions e
-                      WHERE s.managed_by = $3
-                        AND e.sandbox_id = s.id
-                      ORDER BY e.active DESC, e.generation DESC
-                      LIMIT 1
+                     SELECT s.execution_generation AS generation,
+                            NULLIF(BTRIM(s.execution_pod_uid), '') AS pod_uid
+                      WHERE s.execution_generation IS NOT NULL AND s.managed_by = $3
                  ) latest ON TRUE
                  WHERE s.active_node_id = $1
                    AND LOWER(TRIM(s.lifecycle)) NOT IN ('quarantined', 'deleted')

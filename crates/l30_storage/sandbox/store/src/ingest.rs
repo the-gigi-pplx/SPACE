@@ -16,7 +16,7 @@
 //! compare it exactly.
 //!
 //! Several of these writes are single statements whose CTEs also write other
-//! tables (`sandbox_k8s_executions`, `sandbox_port_exposures`,
+//! tables (`sandbox_port_exposures`,
 //! `sandbox_observed_states`, the quarantine and node-facet tables,
 //! `sandbox_snapshot_inventory`, `snapshot_storage_locations`): splitting one
 //! would change what it does. `sandbox_observed_states` and the node-facet
@@ -112,11 +112,9 @@ sql!(
                        AND EXISTS (
                            SELECT 1
                              FROM (
-                                 SELECT e.generation, NULLIF(BTRIM(e.pod_uid), '') AS pod_uid
-                                   FROM sandbox_k8s_executions e
-                                  WHERE e.sandbox_id = s.id
-                                  ORDER BY e.active DESC, e.generation DESC
-                                  LIMIT 1
+                                 SELECT s.execution_generation AS generation,
+                                        NULLIF(BTRIM(s.execution_pod_uid), '') AS pod_uid
+                                  WHERE s.execution_generation IS NOT NULL
                              ) latest
                             WHERE (input.execution_generation IS NOT NULL AND latest.generation <> input.execution_generation)
                                OR (

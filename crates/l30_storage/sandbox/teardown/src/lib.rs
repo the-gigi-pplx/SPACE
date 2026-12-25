@@ -36,7 +36,7 @@
 //! their sandboxes' facet rows, each in one statement. Some verbs in
 //! [`observed_states`], [`observed_status`], [`conditions`] and
 //! [`observed_gc`] read, without locking and in the same statement, tables
-//! other stores own: `sandboxes`, `sandbox_k8s_executions`, `nodes`,
+//! other stores own: `sandboxes` (with its execution columns), `nodes`,
 //! `node_k8s` and `node_template_inventory`. [`direct`]'s verbs read
 //! `sandboxes`, `nodes`, `node_k8s`, `node_template_inventory`, the template
 //! release tables and the Direct-only tables the same way.

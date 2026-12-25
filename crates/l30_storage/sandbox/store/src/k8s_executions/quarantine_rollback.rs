@@ -50,8 +50,8 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
             LOWER(TRIM(s.lifecycle)),
             input.failure_reason,
             COALESCE(
-                execution.runtime_upgrade_operation_id IS NOT NULL
-                    AND execution.activation_attempt_target_state = $4,
+                s.execution_runtime_upgrade_operation_id IS NOT NULL
+                    AND s.execution_activation_attempt_target_state = $4,
                 FALSE
             )
        FROM sandboxes s
@@ -73,12 +73,10 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
             pod_uid TEXT
        )
          ON input.sandbox_id = s.id
-       JOIN sandbox_k8s_executions execution
-         ON execution.sandbox_id = s.id
-        AND execution.active
-        AND execution.generation = input.transition_receipt_execution_generation
-        AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
-      WHERE s.id = ANY($5::uuid[])
+       WHERE s.execution_generation IS NOT NULL
+        AND s.execution_active
+        AND s.execution_generation = input.transition_receipt_execution_generation
+        AND s.execution_activation_attempt_id = input.transition_receipt_activation_attempt_id AND s.id = ANY($5::uuid[])
         AND s.active_node_id = $1
         AND input.transition_receipt_kind = $3
         AND input.published_lifecycle = input.transition_receipt_target_state
@@ -92,11 +90,11 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
              WHERE d.sandbox_id = s.id
                AND d.settled_at IS NULL
         ) IS NULL
-      FOR UPDATE OF s, execution"
+      FOR UPDATE OF s"
 );
 
-/// Lock, `FOR UPDATE OF s, execution`, each sandbox active on `node_id` and
-/// its active execution, for the receipts in `rows` of `receipt_kind` whose
+/// Lock, `FOR UPDATE OF s`, each sandbox active on `node_id` (with its
+/// active execution on the same row), for the receipts in `rows` of `receipt_kind` whose
 /// published lifecycle is their target (`created`, `stopped` or
 /// `suspended`), whose execution generation and activation attempt are both
 /// the active execution's, and whose sandbox's trimmed, lower-cased
@@ -128,7 +126,7 @@ where
         Option<String>,
         bool,
     );
-    // Acquire `FOR UPDATE OF s, execution` in a separate statement before checking
+    // Acquire `FOR UPDATE OF s` in a separate statement before checking
     // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
     let locked: Vec<SandboxId> = sqlx::query_scalar(sql!(
         "SELECT s.id
@@ -142,18 +140,16 @@ where
                 transition_receipt_activation_attempt_id UUID
            )
              ON input.sandbox_id = s.id
-           JOIN sandbox_k8s_executions execution
-             ON execution.sandbox_id = s.id
-            AND execution.active
-            AND execution.generation = input.transition_receipt_execution_generation
-            AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
-          WHERE s.active_node_id = $1
+           WHERE s.execution_generation IS NOT NULL
+            AND s.execution_active
+            AND s.execution_generation = input.transition_receipt_execution_generation
+            AND s.execution_activation_attempt_id = input.transition_receipt_activation_attempt_id AND s.active_node_id = $1
             AND input.transition_receipt_kind = $3
             AND input.published_lifecycle = input.transition_receipt_target_state
             AND input.transition_receipt_target_state IN ('created', 'stopped', 'suspended')
             AND LOWER(TRIM(s.lifecycle)) NOT IN ('quarantined', 'deleted', 'deleting')
           ORDER BY s.id
-            FOR UPDATE OF s, execution"
+            FOR UPDATE OF s"
     ))
     .bind(node_id)
     .bind(Json(&rows))
@@ -215,11 +211,10 @@ pub async fn retire_rolled_back_execution(
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1
            FROM sandboxes s
-           JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-          WHERE s.id = $1
-            AND e.generation = $2
-            AND e.activation_attempt_id = $3
-            AND e.active
+           WHERE s.execution_generation IS NOT NULL AND s.id = $1
+            AND s.execution_generation = $2
+            AND s.execution_activation_attempt_id = $3
+            AND s.execution_active
             FOR NO KEY UPDATE OF s"
     ))
     .bind(sandbox_id)
@@ -232,20 +227,20 @@ pub async fn retire_rolled_back_execution(
         return Ok(false);
     }
     let retired = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                SET active = FALSE,
-                    state = $3,
-                    pod_ip = NULL,
-                    terminated_at = COALESCE(terminated_at, NOW()),
-                    updated_at = NOW()
-              WHERE sandbox_id = $1
-                AND generation = $2
-                AND activation_attempt_id = $4
-                AND active
+        "UPDATE sandboxes
+                SET execution_active = FALSE,
+                    execution_state = $3,
+                    execution_pod_ip = NULL,
+                    execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                    execution_updated_at = NOW()
+              WHERE id = $1
+                AND execution_generation = $2
+                AND execution_activation_attempt_id = $4
+                AND execution_active
                 AND (
                     SELECT 1
                       FROM sandbox_runtime_upgrade_dispatches d
-                     WHERE d.sandbox_id = sandbox_k8s_executions.sandbox_id
+                     WHERE d.sandbox_id = sandboxes.id
                        AND d.settled_at IS NULL
                 ) IS NULL"
     ))

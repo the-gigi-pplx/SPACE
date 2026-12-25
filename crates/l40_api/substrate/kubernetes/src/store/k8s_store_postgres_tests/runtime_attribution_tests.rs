@@ -479,7 +479,7 @@ async fn a_write_that_waited_on_the_row_lock_reads_the_committed_record() -> Tes
                            FROM pg_stat_activity
                           WHERE datname = current_database()
                             AND wait_event_type = 'Lock'
-                            AND query LIKE '%sandbox_k8s_executions%FOR UPDATE%'
+                            AND query LIKE '%HOST(execution_pod_ip)::TEXT%FOR UPDATE%'
                      )"
                 ))
                 .fetch_one(&fixture.pool)

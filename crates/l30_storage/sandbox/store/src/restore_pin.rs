@@ -228,7 +228,7 @@ pub async fn restore_pin_state(
 ///
 /// Opens a `READ COMMITTED` transaction on `db` and locks the `sandboxes` row
 /// `FOR UPDATE` before running the guarded update in a separate statement, so
-/// the update re-reads `sandbox_k8s_executions`, `snapshots`, and `node_k8s`
+/// the update re-reads the execution columns, `snapshots`, and `node_k8s`
 /// after any concurrent mutation holding the sandbox lock commits, whatever the
 /// role's `default_transaction_isolation`.
 pub async fn pin_restore_source(

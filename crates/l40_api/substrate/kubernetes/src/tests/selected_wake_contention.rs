@@ -37,7 +37,7 @@ async fn refuse_first_pod_ip_refreshes(pool: &PgPool, refusals: u32) -> TestResu
          LANGUAGE plpgsql AS $$
          BEGIN
              IF current_query() LIKE
-                 '%COALESCE(route_activation_id, activation_attempt_id) = $5%' THEN
+                 '%COALESCE(execution_route_activation_id, execution_activation_attempt_id) = $5%' THEN
                  -- A sequence keeps its count when the refused update rolls back.
                  IF nextval('test_pod_ip_refreshes') <= {refusals} THEN
                      RAISE EXCEPTION USING ERRCODE = '55P03',

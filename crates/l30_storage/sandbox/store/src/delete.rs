@@ -122,7 +122,7 @@ pub async fn has_active_execution(
 ) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar(sql!(
         "SELECT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active
+             SELECT 1 FROM sandboxes WHERE id = $1 AND execution_active
          )"
     ))
     .bind(sandbox_id)

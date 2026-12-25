@@ -1,5 +1,6 @@
-//! `sandbox_k8s_executions` rows: claiming, locking, finishing, and reading the
-//! active execution of a sandbox, plus abandoning unmaterialized create claims.
+//! A sandbox's execution (its `execution_*` columns): claiming, locking,
+//! finishing, and reading the active execution of a sandbox, plus abandoning
+//! unmaterialized create claims.
 
 use super::*;
 use pplx_space_node_model::NodeDrain;

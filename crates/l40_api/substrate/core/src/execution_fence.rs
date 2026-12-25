@@ -29,7 +29,7 @@ use super::*;
 ///   same-name pod that was replaced.
 /// * **`resource_version`** catches the same pod having *moved* — bound,
 ///   status changed, recovered. Only a caller that read the live pod object
-///   has one; `sandbox_k8s_executions` has no column for it.
+///   has one; `sandboxes` has no column for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PodIdentityFence {
     pub pod_name: PodName,

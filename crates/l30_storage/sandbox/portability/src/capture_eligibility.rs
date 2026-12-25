@@ -328,13 +328,13 @@ fn restore_retry_source_capture_window_with_captured(
                    AND EXISTS (\
                        SELECT 1 \
                          FROM snapshots post_pin \
-                         JOIN sandbox_k8s_executions post_exec \
-                           ON post_exec.sandbox_id = {sandbox_alias}.id \
-                          AND post_exec.generation = post_pin.generation \
+                         JOIN sandboxes post_exec \
+                           ON post_exec.execution_generation IS NOT NULL AND post_exec.id = {sandbox_alias}.id \
+                          AND post_exec.execution_generation = post_pin.generation \
                         WHERE post_pin.sandbox_id = {sandbox_alias}.id \
                           AND {post_pin_matches} \
                           AND NOT ({post_pin_before_claim}) \
-                          AND post_exec.created_at >= {sandbox_alias}.lifecycle_changed_at\
+                          AND post_exec.execution_created_at >= {sandbox_alias}.lifecycle_changed_at\
                    )) \
                OR ({snapshot_alias}.local_artifact_id IS NOT NULL \
                    AND {snapshot_alias}.artifact_kind = 'full')))"
@@ -956,10 +956,10 @@ pub fn suspend_snapshot_is_current_capture(sandbox_alias: &str, snapshot_alias: 
                       WHERE capture_ssl.snapshot_id = {snapshot_alias}.id \
                         AND capture_ssl.orphaned_at IS NULL) \
           AND {captured} >= {sandbox_alias}.lifecycle_changed_at \
-          AND EXISTS (SELECT 1 FROM sandbox_k8s_executions capture_execution \
-                      WHERE capture_execution.sandbox_id = {sandbox_alias}.id \
-                        AND capture_execution.active \
-                        AND capture_execution.generation = {snapshot_alias}.generation) \
+          AND EXISTS (SELECT 1 FROM sandboxes capture_execution \
+                      WHERE capture_execution.execution_generation IS NOT NULL AND capture_execution.id = {sandbox_alias}.id \
+                        AND capture_execution.execution_active \
+                        AND capture_execution.execution_generation = {snapshot_alias}.generation) \
           AND {no_newer} \
           AND NOT EXISTS (\
               SELECT 1 FROM snapshots capture_tie \

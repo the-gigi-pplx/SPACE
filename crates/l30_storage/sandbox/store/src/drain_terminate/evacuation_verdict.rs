@@ -480,14 +480,12 @@ async fn read_facts(
         );
         sql!(format!(
             "SELECT s.lifecycle, s.active_node_id, s.target_node_id,
-                    COALESCE(EXISTS (
-                      SELECT 1 FROM sandbox_k8s_executions e
-                       WHERE e.sandbox_id = s.id
-                         AND e.active
-                         AND e.k8s_node_name IS NOT NULL
-                         AND e.k8s_node_name <>
-                             (SELECT k8s_node_name FROM node_k8s WHERE node_id = $3)
-                    ), FALSE) AS runs_on_named_other_node,
+                    COALESCE(
+                      s.execution_active
+                      AND s.execution_k8s_node_name IS NOT NULL
+                      AND s.execution_k8s_node_name <>
+                          (SELECT k8s_node_name FROM node_k8s WHERE node_id = $3),
+                      FALSE) AS runs_on_named_other_node,
                     (s.current_local_artifact_id IS NOT DISTINCT FROM r.artifact_id
                      OR {pin_agrees}) AS pin_agrees_with_history,
                     {blocked} AS claim_clock_blocked,
@@ -508,10 +506,7 @@ async fn read_facts(
                       WHERE node_id = COALESCE(s.target_node_id, s.active_node_id)
                     ) AS home_k8s_name,
                     (SELECT k8s_node_name FROM node_k8s WHERE node_id = $3) AS node_k8s_name,
-                    COALESCE(EXISTS (
-                      SELECT 1 FROM sandbox_k8s_executions e
-                       WHERE e.sandbox_id = s.id AND e.active
-                    ), FALSE) AS has_active_execution
+                    COALESCE(s.execution_active, FALSE) AS has_active_execution
                FROM UNNEST($1::UUID[], $2::UUID[]) WITH ORDINALITY
                     AS r(sandbox_id, artifact_id, n)
                LEFT JOIN sandboxes s ON s.id = r.sandbox_id

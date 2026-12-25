@@ -25,14 +25,14 @@
 //! or `creationTimestamp` for a pod that never ran a container — no timestamp ⇒
 //! un-ageable ⇒ skipped); its `pool-slot-id` has no `kubernetes_pool_slots`
 //! row; and its `(sandbox_id, pod_name)` has no **active**
-//! `sandbox_k8s_executions` row.
+//! execution.
 //!
 //! ## Safety
 //! On a *successful* pool claim the slot's `kubernetes_pool_slots` row is
 //! deleted **row-only** while the pod lives on as an adopted user sandbox that
 //! **keeps its `pool-role=warm` label**. So "warm + no slot row" alone would
 //! match a live user sandbox — the active-execution check is the load-bearing
-//! guard. It keys on the `active` flag of the `sandbox_k8s_executions` row:
+//! guard. It keys on the `active` flag of the execution:
 //! suspend, delete, and replace retire the execution (`active = FALSE`), so a
 //! suspended sandbox's leaked terminal pod is collectable rather than pinned
 //! live forever. Every wake-in-place
@@ -231,7 +231,7 @@ pub(crate) struct Candidate {
 pub(crate) struct Partition {
     /// No slot row and no live execution — the sweep owns these.
     pub orphans: Vec<Candidate>,
-    /// Backs a live sandbox execution (active `sandbox_k8s_executions` row) — an
+    /// Backs a live (active) sandbox execution — an
     /// adopted user sandbox. Checked first: the load-bearing guard.
     pub sandbox_bound: Vec<Candidate>,
     /// Slot still tracked by the pool — the pool's own paths own it.

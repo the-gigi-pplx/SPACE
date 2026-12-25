@@ -49,25 +49,24 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_as::<_, CompletionEvidenceRow>(sql!(
-        "SELECT execution.generation AS latest_execution_generation,
-                execution.route_activation_id,
+        "SELECT execution.execution_generation AS latest_execution_generation,
+                execution.execution_route_activation_id AS route_activation_id,
                 EXISTS (
                     SELECT 1
                       FROM node_k8s
                      WHERE node_k8s.node_id = $2
-                       AND node_k8s.k8s_node_name = execution.k8s_node_name
+                       AND node_k8s.k8s_node_name = execution.execution_k8s_node_name
                 ) AS publisher_owns_execution,
-                execution.state = 'forgotten' AS latest_execution_forgotten,
+                execution.execution_state = 'forgotten' AS latest_execution_forgotten,
                 EXISTS (
                     SELECT 1
                       FROM snapshots snapshot
                      WHERE snapshot.sandbox_id = $1
                        AND snapshot.state = 'creating'
                 ) AS creating_snapshot_exists
-           FROM sandbox_k8s_executions execution
-          WHERE execution.sandbox_id = $1
-          ORDER BY execution.generation DESC
-          LIMIT 1
+           FROM sandboxes execution
+          WHERE execution.id = $1
+            AND execution.execution_generation IS NOT NULL
           FOR UPDATE OF execution NOWAIT"
     ))
     .bind(sandbox_id)

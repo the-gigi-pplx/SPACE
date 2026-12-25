@@ -2331,8 +2331,8 @@ impl WarmPoolStore {
     }
 
     /// Return the subset of the candidate `(sandbox_id, pod_name)` pairs that
-    /// back a **live sandbox execution** — an `active` `sandbox_k8s_executions`
-    /// row for the exact pair. The warm-pool orphan GC uses this as its
+    /// back a **live sandbox execution** — an active execution
+    /// for the exact pair. The warm-pool orphan GC uses this as its
     /// load-bearing guard: a warm-pool pod keeps its `pool-role=warm` label
     /// after adoption and its slot row is deleted row-only, so "warm pod with no
     /// slot row" alone would match a live user sandbox — the active execution
@@ -2341,8 +2341,8 @@ impl WarmPoolStore {
     /// Keyed on the `active` flag, not mere execution existence: suspend, delete,
     /// and replace retire the execution (`active = FALSE`), so a suspended
     /// sandbox's leaked terminal pod is collectable rather than pinned live
-    /// forever. `pod_name` is uniquely indexed on `sandbox_k8s_executions`, so
-    /// the pair match identifies the exact live pod, and every wake-in-place
+    /// forever. A pod name carries its sandbox and generation, so the pair match
+    /// identifies the exact live pod, and every wake-in-place
     /// state (`stopped`/`paused`) keeps its pod both non-terminal *and*
     /// `active = TRUE` (so it is invisible to the terminal-only GC and protected
     /// here), while suspend/delete/replace make a fresh generation on wake.
@@ -2360,12 +2360,12 @@ impl WarmPoolStore {
             return Ok(HashSet::new());
         }
         let rows = sqlx::query_scalar::<_, String>(sql!(
-            "SELECT e.pod_name
-             FROM sandbox_k8s_executions e
+            "SELECT s.execution_pod_name
+             FROM sandboxes s
              JOIN UNNEST($1::uuid[], $2::text[]) AS candidate(sandbox_id, pod_name)
-               ON e.sandbox_id = candidate.sandbox_id
-              AND e.pod_name = candidate.pod_name
-             WHERE e.active"
+               ON s.id = candidate.sandbox_id
+              AND s.execution_pod_name = candidate.pod_name
+             WHERE s.execution_active"
         ))
         .bind(sandbox_ids)
         .bind(pod_names)
@@ -2377,8 +2377,8 @@ impl WarmPoolStore {
 
     /// Authoritative point-in-time recheck that a single orphan candidate is
     /// still unowned: `true` iff the pool tracks **no** `kubernetes_pool_slots`
-    /// row for `slot_id` **and** there is **no** active `sandbox_k8s_executions`
-    /// row for the exact `(sandbox_id, pod_name)` pair.
+    /// row for `slot_id` **and** there is **no** active execution
+    /// for the exact `(sandbox_id, pod_name)` pair.
     ///
     /// The warm-pool orphan GC's batch scan ([`Self::live_slot_ids`] /
     /// [`Self::live_execution_pod_names`]) is a cheap pre-filter, but it
@@ -2398,8 +2398,8 @@ impl WarmPoolStore {
         let unowned = sqlx::query_scalar::<_, bool>(sql!(
             "SELECT NOT EXISTS (SELECT 1 FROM kubernetes_pool_slots WHERE id = $1)
                 AND NOT EXISTS (
-                    SELECT 1 FROM sandbox_k8s_executions
-                    WHERE sandbox_id = $2 AND pod_name = $3 AND active
+                    SELECT 1 FROM sandboxes
+                    WHERE id = $2 AND execution_pod_name = $3 AND execution_active
                 )"
         ))
         .bind(slot_id)

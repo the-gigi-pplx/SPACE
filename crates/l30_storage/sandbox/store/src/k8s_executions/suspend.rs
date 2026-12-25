@@ -26,12 +26,12 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT active
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1
-                AND generation = $2
-                AND pod_uid = $3
-                AND state = $4
+        "SELECT execution_active AS active
+               FROM sandboxes
+              WHERE id = $1
+                AND execution_generation = $2
+                AND execution_pod_uid = $3
+                AND execution_state = $4
               FOR UPDATE"
     ))
     .bind(sandbox_id)
@@ -55,14 +55,14 @@ pub async fn mark_committed(
     running_state: &str,
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                SET state = $4,
-                    updated_at = NOW()
-              WHERE sandbox_id = $1
-                AND generation = $2
-                AND active
-                AND pod_uid = $3
-                AND state IN ($4, $5)"
+        "UPDATE sandboxes
+                SET execution_state = $4,
+                    execution_updated_at = NOW()
+              WHERE id = $1
+                AND execution_generation = $2
+                AND execution_active
+                AND execution_pod_uid = $3
+                AND execution_state IN ($4, $5)"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -87,23 +87,17 @@ pub async fn mark_forgotten_committed(
     suspended_state: &str,
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions e
-                    SET state = $4,
-                        updated_at = NOW()
-                   FROM sandboxes s
-                  WHERE e.sandbox_id = $1
-                    AND e.generation = $2
-                    AND e.pod_uid = $3
-                    AND NOT e.active
-                    AND e.state = 'forgotten'
-                    AND s.id = e.sandbox_id
-                    AND s.lifecycle = 'suspending'
-                    AND NOT EXISTS (
-                        SELECT 1
-                          FROM sandbox_k8s_executions successor
-                         WHERE successor.sandbox_id = e.sandbox_id
-                           AND successor.generation > e.generation
-                    )"
+        "UPDATE sandboxes
+                    SET execution_state = $4,
+                        execution_updated_at = NOW()
+                  WHERE id = $1
+                    -- The row holds only the newest execution, so matching
+                    -- the generation already rules out a successor.
+                    AND execution_generation = $2
+                    AND execution_pod_uid = $3
+                    AND NOT execution_active
+                    AND execution_state = 'forgotten'
+                    AND lifecycle = 'suspending'"
     ))
     .bind(sandbox_id)
     .bind(generation)

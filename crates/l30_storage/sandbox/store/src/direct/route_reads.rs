@@ -51,14 +51,10 @@ pub async fn authoritative_route_identity(
          LEFT JOIN nodes active_node
              ON active_node.id = COALESCE(direct_route.current_node_id, s.active_node_id)
          LEFT JOIN LATERAL (
-             SELECT e.generation,
-                    NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
-                    e.route_activation_id
-             FROM sandbox_k8s_executions e
-             WHERE e.sandbox_id = s.id
-               AND e.active
-             ORDER BY e.generation DESC
-             LIMIT 1
+             SELECT s.execution_generation AS generation,
+                    NULLIF(BTRIM(s.execution_pod_uid), '') AS pod_uid,
+                    s.execution_route_activation_id AS route_activation_id
+             WHERE s.execution_active
          ) active_execution ON TRUE
          WHERE s.id = $1"
     ))
@@ -127,10 +123,13 @@ pub async fn service_route_row(
            ON n.id = COALESCE(direct_route.current_node_id, s.active_node_id)
          LEFT JOIN node_k8s nk ON nk.node_id = n.id
          LEFT JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
-         LEFT JOIN sandbox_k8s_executions e
-           ON e.sandbox_id = s.id
-          AND e.active
-          AND e.terminated_at IS NULL
+         LEFT JOIN LATERAL (
+             SELECT s.execution_generation AS generation,
+                    s.execution_pod_uid AS pod_uid,
+                    s.execution_route_activation_id AS route_activation_id
+             WHERE s.execution_active
+               AND s.execution_terminated_at IS NULL
+         ) e ON TRUE
          LEFT JOIN sandbox_ecw_credential_epochs ecw_credential
            ON ecw_credential.sandbox_id = s.id
          WHERE s.id = $1"

@@ -115,13 +115,13 @@ pub fn restoring_row_accepts_operator_pin(sandbox_alias: &str) -> String {
                    AND {sandbox_alias}.op_deadline > NOW())\n\
           AND NOT EXISTS (\n\
               SELECT 1\n\
-                FROM sandbox_k8s_executions pin_exec\n\
-               WHERE pin_exec.sandbox_id = {sandbox_alias}.id\n\
-                 AND pin_exec.active\n\
-                 AND (pin_exec.pod_ip IS NOT NULL\n\
-                      OR pin_exec.activation_attempt_expires_at > NOW()\n\
-                      OR (pin_exec.activation_attempt_id IS NOT NULL\n\
-                          AND pin_exec.activation_attempt_expires_at IS NULL))\n\
+                FROM sandboxes pin_exec\n\
+               WHERE pin_exec.execution_generation IS NOT NULL AND pin_exec.id = {sandbox_alias}.id\n\
+                 AND pin_exec.execution_active\n\
+                 AND (pin_exec.execution_pod_ip IS NOT NULL\n\
+                      OR pin_exec.execution_activation_attempt_expires_at > NOW()\n\
+                      OR (pin_exec.execution_activation_attempt_id IS NOT NULL\n\
+                          AND pin_exec.execution_activation_attempt_expires_at IS NULL))\n\
           )\n\
           AND {pinnable_pre_claim})"
     )

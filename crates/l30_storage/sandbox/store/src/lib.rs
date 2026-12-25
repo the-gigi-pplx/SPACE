@@ -853,12 +853,10 @@ pub async fn activation_observation(
                        AND kind IN ('start_sandbox', 'resume_sandbox', 'restore_sandbox', 'wake_sandbox')
                        AND state IN ('queued', 'running')
                 ) AS activation_pending,
-                EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.active
-                       AND e.activation_attempt_expires_at > NOW()
+                COALESCE(
+                    s.execution_active
+                    AND s.execution_activation_attempt_expires_at > NOW(),
+                    FALSE
                 ) AS activation_attempt_active
            FROM sandboxes s
           WHERE s.id = $1
@@ -955,7 +953,7 @@ pub async fn auto_lifecycle_execution(
                 s.op_kind IS NOT NULL AS has_activation_lease,
                 s.auto_lifecycle_json AS policy
          FROM sandboxes s
-         LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+         LEFT JOIN LATERAL (SELECT s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
          LEFT JOIN sandbox_direct_route_identities r ON r.sandbox_id = s.id
          WHERE s.id = $1"
     ))

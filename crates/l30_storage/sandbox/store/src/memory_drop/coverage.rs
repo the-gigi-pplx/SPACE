@@ -240,11 +240,8 @@ static COVERAGE_QUERY: LazyLock<String> = LazyLock::new(|| {
                 LIMIT 1
            ) stopped_disk ON {stopped_or_stopped_replacement}
            CROSS JOIN LATERAL (
-               SELECT EXISTS (
-                   SELECT 1
-                     FROM sandbox_k8s_executions e
-                    WHERE e.sandbox_id = s.id
-                      AND (e.active OR e.pod_ip IS NOT NULL)
+               SELECT (s.execution_generation IS NOT NULL
+                      AND (s.execution_active OR s.execution_pod_ip IS NOT NULL)
                ) AS execution
            ) live
            -- Primary restore-source selector matching `sandbox_population` and

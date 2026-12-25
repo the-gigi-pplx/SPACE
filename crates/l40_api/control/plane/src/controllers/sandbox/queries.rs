@@ -667,7 +667,7 @@ pub(crate) fn pooled_prepare_error_is_reclaimable(error: &ControllerError) -> bo
     // different slot.
     //
     // What it does not fix: an abort caused by DDL holding `ACCESS EXCLUSIVE`
-    // on `sandboxes` or `sandbox_k8s_executions` is a property of the table,
+    // on `sandboxes` is a property of the table,
     // not the slot, so both loops re-hit it and the request spends its
     // attempts before falling back. That is a latency cost during a migration,
     // not a correctness one, and the alternative — treating contention as

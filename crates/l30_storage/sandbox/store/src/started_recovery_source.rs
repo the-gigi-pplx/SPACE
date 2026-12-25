@@ -56,11 +56,6 @@ pub async fn started_recovery_restore_candidate(
                          LIMIT 1
                     ) AS storage_uri
                FROM sandboxes s
-               JOIN sandbox_k8s_executions e
-                 ON e.sandbox_id = s.id
-                AND e.generation = $2
-                AND e.active
-                AND e.state = 'recovering'
                JOIN snapshots sn
                  ON sn.sandbox_id = s.id
                 AND sn.local_artifact_id = s.current_local_artifact_id
@@ -73,7 +68,11 @@ pub async fn started_recovery_restore_candidate(
                 AND n.state = 'ready'
                 AND n.drain_phase IS NULL
                LEFT JOIN node_k8s nk ON nk.node_id = n.id
-              WHERE s.id = $1
+              WHERE s.execution_generation IS NOT NULL
+               AND s.execution_generation = $2
+                AND s.execution_active
+                AND s.execution_state = 'recovering'
+               AND s.id = $1
                 AND s.lifecycle = 'started'
                 AND s.current_local_artifact_origin = 'suspend'
                 AND (s.last_command_at IS NULL OR sn.timestamp >= s.last_command_at)

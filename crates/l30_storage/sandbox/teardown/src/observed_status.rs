@@ -346,13 +346,13 @@ pub async fn record_local_suspend_handoffs(
              SELECT candidate.sandbox_id, candidate.payload
                FROM candidate
                JOIN sandboxes s ON s.id = candidate.sandbox_id
-               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-              WHERE s.active_node_id = $1
+              WHERE s.execution_generation IS NOT NULL
+               AND s.active_node_id = $1
                 AND s.managed_by = $5
                 AND s.lifecycle = 'started'
-                AND e.active AND e.state IN ('running', 'recovering')
-                AND e.generation = candidate.execution_generation
-                AND e.pod_uid = candidate.pod_uid
+                AND s.execution_active AND s.execution_state IN ('running', 'recovering')
+                AND s.execution_generation = candidate.execution_generation
+                AND s.execution_pod_uid = candidate.pod_uid
          )
          INSERT INTO node_facet_observed_status (
              node_id, facet, element, observed_payload, observed_at, updated_at

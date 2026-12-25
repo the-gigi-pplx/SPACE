@@ -51,14 +51,16 @@ pub async fn list(
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let markerless_snapshot_current = newest_suspend_snapshot_current("s");
         sql!(format!(
-            "SELECT s.id, e.generation, e.pod_name, e.pod_uid, e.state, s.active_node_id,
+            "SELECT s.id, s.execution_generation AS generation, s.execution_pod_name AS pod_name,
+                    s.execution_pod_uid AS pod_uid, s.execution_state AS state, s.active_node_id,
                     s.current_local_artifact_id
                FROM sandboxes s
-               JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
-              WHERE s.managed_by = $5
+              WHERE s.execution_generation IS NOT NULL
+               AND s.execution_active
+               AND s.managed_by = $5
                 AND s.lifecycle = 'suspended'
                 AND s.lifecycle_changed_at <= NOW() - make_interval(secs => $1::BIGINT)
-                AND e.created_at <= NOW() - make_interval(secs => $1::BIGINT)
+                AND s.execution_created_at <= NOW() - make_interval(secs => $1::BIGINT)
                 AND ({markerless_snapshot_current})
                 AND ($2::uuid IS NULL OR s.id > $2)
                 AND s.id <= $3

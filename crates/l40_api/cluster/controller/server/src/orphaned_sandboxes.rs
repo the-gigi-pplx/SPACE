@@ -1855,7 +1855,7 @@ fn pod_all_containers_terminated(pod: &SandboxPodView) -> bool {
 }
 
 /// Real `OrphanActionSink` that joins the candidate scan against
-/// `sandbox_k8s_executions` and classifies missing executions against durable
+/// the sandboxes' execution columns and classifies missing executions against durable
 /// artifact evidence.
 pub struct SubstrateActionSink {
     pool: Db,

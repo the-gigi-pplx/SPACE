@@ -152,12 +152,9 @@ fn restoring_episode_overdue(binds: EpisodeDeadlineBinds) -> String {
                      AND sandboxes.managed_by = {kubernetes}
                      AND sandboxes.lifecycle_changed_at <
                         NOW() - make_interval(secs => {deadline}::BIGINT)
-                     AND NOT EXISTS (
-                         SELECT 1
-                           FROM sandbox_k8s_executions ip
-                          WHERE ip.sandbox_id = sandboxes.id
-                            AND ip.active
-                            AND ip.pod_ip IS NOT NULL
+                     AND NOT (sandboxes.execution_generation IS NOT NULL
+                            AND sandboxes.execution_active
+                            AND sandboxes.execution_pod_ip IS NOT NULL
                      )
                      AND {revert_agreed}
                      AND {source_agreed})"
@@ -250,13 +247,13 @@ fn activation_owner_guard(age_param: &str) -> String {
         "
                 AND NOT EXISTS (
                     SELECT 1
-                      FROM sandbox_k8s_executions owner
-                     WHERE owner.sandbox_id = sandboxes.id
-                       AND owner.active
-                       AND (owner.activation_attempt_expires_at >=
+                      FROM sandboxes owner
+                     WHERE owner.execution_generation IS NOT NULL AND owner.id = sandboxes.id
+                       AND owner.execution_active
+                       AND (owner.execution_activation_attempt_expires_at >=
                                NOW() - make_interval(secs => {age_param}::BIGINT)
-                            OR (owner.activation_attempt_id IS NOT NULL
-                                AND owner.activation_attempt_expires_at IS NULL))
+                            OR (owner.execution_activation_attempt_id IS NOT NULL
+                                AND owner.execution_activation_attempt_expires_at IS NULL))
                 )"
     )
 }
@@ -463,7 +460,7 @@ fn ready_snapshot_predicate(lifecycle: SandboxLifecycle) -> String {
 /// (`ready_snapshot_predicate` — both branches keep the artifact-identity
 /// guard for rows that carry `current_local_artifact_id`, so only an
 /// exact-artifact backup counts), and the node from the row's **active
-/// execution** (`sandbox_k8s_executions`), not `sandboxes.active_node_id`,
+/// execution** (the `execution_*` columns), not `sandboxes.active_node_id`,
 /// which is NULL for this population.
 ///
 /// It also carries that execution's `(pod_name, pod_uid)`, which becomes the
@@ -518,8 +515,7 @@ pub fn list_aged_transient_query(lifecycle: SandboxLifecycle) -> String {
                 ) AS activation_abandoned,
                 {episode_overdue} AS episode_overdue
            FROM sandboxes
-           LEFT JOIN sandbox_k8s_executions e
-             ON e.sandbox_id = sandboxes.id AND e.active
+           LEFT JOIN LATERAL (SELECT sandboxes.execution_k8s_node_name AS k8s_node_name, sandboxes.execution_pod_name AS pod_name, sandboxes.execution_activation_attempt_id AS activation_attempt_id, sandboxes.execution_pod_uid AS pod_uid, sandboxes.execution_route_activation_id AS route_activation_id, sandboxes.execution_generation AS generation, sandboxes.execution_activation_attempt_expires_at AS activation_attempt_expires_at, sandboxes.id AS sandbox_id, sandboxes.execution_active AS active WHERE sandboxes.execution_generation IS NOT NULL AND sandboxes.execution_active) e ON TRUE
           WHERE sandboxes.managed_by = $1
             AND sandboxes.lifecycle = $2
             {guards}
@@ -620,8 +616,7 @@ pub(crate) const LIST_COMMAND_READY_PENDING_SQL: &str = sql!(
          e.route_activation_id,
          e.generation
      FROM sandboxes s
-     LEFT JOIN sandbox_k8s_executions e
-       ON e.sandbox_id = s.id AND e.active
+     LEFT JOIN LATERAL (SELECT s.execution_pod_name AS pod_name, s.execution_activation_attempt_id AS activation_attempt_id, s.execution_pod_uid AS pod_uid, s.execution_route_activation_id AS route_activation_id, s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
      WHERE s.managed_by = $1
        AND s.lifecycle = 'started'
        AND s.command_ready_pending = true
@@ -851,10 +846,10 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
         FailGuard::NoPendingReceipt => format!(
             "\n            AND NOT ({} AND EXISTS (\
              \n                SELECT 1\
-             \n                  FROM sandbox_k8s_executions held\
-             \n                 WHERE held.sandbox_id = sandboxes.id\
-             \n                   AND held.active\
-             \n                   AND held.activation_attempt_id IS NOT NULL\
+             \n                  FROM sandboxes held\
+             \n                 WHERE held.execution_generation IS NOT NULL AND held.id = sandboxes.id\
+             \n                   AND held.execution_active\
+             \n                   AND held.execution_activation_attempt_id IS NOT NULL\
              \n            ))",
             routable_k8s_execution_exists("sandboxes")
         ),
@@ -1296,9 +1291,8 @@ pub async fn undo_revert_to_suspended(
 ///
 /// * unplaced (`active_node_id`/`target_node_id` NULL) and **no execution row
 ///   carries a node name** — `restore_source_node_name`'s fallback scans all
-///   of `sandbox_k8s_executions` (not just the active row) for a non-NULL
-///   `k8s_node_name`, so the sweep only matches when that scan comes up
-///   empty too;
+///   to the current execution's node, else the last replaced execution's
+///   node, so the sweep only matches when both are NULL too;
 /// * no **active** execution — a restore attempt that already created its
 ///   claim/pod is in flight and owns the row, even before a node is assigned;
 /// * no snapshot in the restore-retry source window
@@ -1345,11 +1339,8 @@ fn unrestorable_restoring_guards() -> String {
             AND sandboxes.evacuation_restore_target IS NULL
             AND sandboxes.active_node_id IS NULL
             AND sandboxes.target_node_id IS NULL
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM sandbox_k8s_executions e
-                 WHERE e.sandbox_id = sandboxes.id
-                   AND e.active
+            AND NOT (sandboxes.execution_generation IS NOT NULL
+                   AND sandboxes.execution_active
             )
             AND COALESCE(sandboxes.execution_k8s_node_name, sandboxes.stopped_residue_k8s_node_names[cardinality(sandboxes.stopped_residue_k8s_node_names)]) IS NULL
             AND NOT {source_snapshot}
@@ -1598,15 +1589,12 @@ pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String
      AND s.managed_by = $2
      AND s.lifecycle = 'failed'
      AND s.placement = 'on_node'
-     AND EXISTS (
-         SELECT 1
-           FROM sandbox_k8s_executions e
-          WHERE e.sandbox_id = s.id
-            AND e.active
+     AND (s.execution_generation IS NOT NULL
+            AND s.execution_active
             AND NOT (
-                e.state IN ('creating', 'created')
-                AND (e.activation_attempt_id IS NOT NULL
-                     OR e.activation_attempt_expires_at IS NOT NULL)
+                s.execution_state IN ('creating', 'created')
+                AND (s.execution_activation_attempt_id IS NOT NULL
+                     OR s.execution_activation_attempt_expires_at IS NOT NULL)
             )
      )
      AND (

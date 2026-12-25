@@ -90,28 +90,22 @@ static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
                      WHERE o.sandbox_id = s.id
                        AND (o.status IS DISTINCT FROM 'failed' OR o.pid IS NOT NULL)
                 ) AS vm_observed,
-                EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND (
-                           e.pod_ip IS NOT NULL
-                           OR (e.active AND NULLIF(BTRIM(e.pod_uid), '') IS NOT NULL)
-                       )
+                COALESCE(
+                    s.execution_generation IS NOT NULL
+                    AND (
+                        s.execution_pod_ip IS NOT NULL
+                        OR (s.execution_active AND NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT NULL)
+                    ),
+                    FALSE
                 ) AS pod_bound,
-                EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.updated_at > NOW() - make_interval(secs => $4::BIGINT)
+                COALESCE(
+                    s.execution_generation IS NOT NULL
+                    AND s.execution_updated_at > NOW() - make_interval(secs => $4::BIGINT),
+                    FALSE
                 ) AS recent_progress,
                 COALESCE({eligible}, FALSE) AS restorable,
                 COALESCE({loses_no_newer_bytes} AND {unambiguous} AND (NOT ({clear_marker} OR s.current_local_artifact_id IS NULL) OR {k8s_agreed}), FALSE) AS revert_safe,
-                (
-                    SELECT MAX(e.generation)
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                ) AS max_generation
+                s.execution_generation AS max_generation
            FROM sandboxes s
           WHERE s.id = $1",
         eligible = eligibility.eligible,

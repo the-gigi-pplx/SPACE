@@ -24,9 +24,9 @@ where
 {
     sqlx::query(sql!(
         "SELECT 1
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1
-          ORDER BY generation
+           FROM sandboxes
+          WHERE execution_generation IS NOT NULL AND id = $1
+          ORDER BY execution_generation
             FOR UPDATE"
     ))
     .bind(sandbox_id)
@@ -46,14 +46,14 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions e
-            SET active = FALSE,\n\
-                state = 'suspended',\n\
-                pod_ip = NULL,\n\
-                terminated_at = COALESCE(e.terminated_at, NOW()),\n\
-                updated_at = NOW()
-          WHERE e.sandbox_id = $1
-            AND e.active"
+        "UPDATE sandboxes e
+            SET execution_active = FALSE,\n\
+                execution_state = 'suspended',\n\
+                execution_pod_ip = NULL,\n\
+                execution_terminated_at = COALESCE(e.execution_terminated_at, NOW()),\n\
+                execution_updated_at = NOW()
+          WHERE e.id = $1
+            AND e.execution_active"
     ))
     .bind(sandbox_id)
     .execute(tx.into_sqlx())

@@ -36,13 +36,13 @@ pub async fn finish_active(
     state: &str,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET active = FALSE,
-                 state = $1,
-                 pod_ip = NULL,
-                 terminated_at = COALESCE(terminated_at, NOW()),
-                 updated_at = NOW()
-             WHERE sandbox_id = $2 AND active"
+        "UPDATE sandboxes
+             SET execution_active = FALSE,
+                 execution_state = $1,
+                 execution_pod_ip = NULL,
+                 execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                 execution_updated_at = NOW()
+             WHERE id = $2 AND execution_active"
     ))
     .bind(state)
     .bind(sandbox_id)
@@ -68,18 +68,18 @@ pub async fn finish_fenced(
         route_activation_id,
     } = fence;
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET active = FALSE,
-                 state = $1,
-                 pod_ip = NULL,
-                 terminated_at = COALESCE(terminated_at, NOW()),
-                 updated_at = NOW()
-             WHERE sandbox_id = $2
-               AND active
-               AND generation IS NOT DISTINCT FROM $3
-               AND activation_attempt_id IS NOT DISTINCT FROM $4
-               AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $5::TEXT
-               AND route_activation_id IS NOT DISTINCT FROM $6"
+        "UPDATE sandboxes
+             SET execution_active = FALSE,
+                 execution_state = $1,
+                 execution_pod_ip = NULL,
+                 execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                 execution_updated_at = NOW()
+             WHERE id = $2
+               AND execution_active
+               AND execution_generation IS NOT DISTINCT FROM $3
+               AND execution_activation_attempt_id IS NOT DISTINCT FROM $4
+               AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $5::TEXT
+               AND execution_route_activation_id IS NOT DISTINCT FROM $6"
     ))
     .bind(state)
     .bind(sandbox_id)
@@ -102,13 +102,13 @@ pub async fn finish_generation(
     state: &str,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET active = FALSE,
-                 state = $1,
-                 pod_ip = NULL,
-                 terminated_at = COALESCE(terminated_at, NOW()),
-                 updated_at = NOW()
-             WHERE sandbox_id = $2 AND active AND generation = $3"
+        "UPDATE sandboxes
+             SET execution_active = FALSE,
+                 execution_state = $1,
+                 execution_pod_ip = NULL,
+                 execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                 execution_updated_at = NOW()
+             WHERE id = $2 AND execution_active AND execution_generation = $3"
     ))
     .bind(state)
     .bind(sandbox_id)
@@ -129,16 +129,16 @@ pub async fn finish_generation_attempt(
     state: &str,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET active = FALSE,
-                 state = $1,
-                 pod_ip = NULL,
-                 terminated_at = COALESCE(terminated_at, NOW()),
-                 updated_at = NOW()
-             WHERE sandbox_id = $2
-               AND active
-               AND generation = $3
-               AND activation_attempt_id = $4"
+        "UPDATE sandboxes
+             SET execution_active = FALSE,
+                 execution_state = $1,
+                 execution_pod_ip = NULL,
+                 execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                 execution_updated_at = NOW()
+             WHERE id = $2
+               AND execution_active
+               AND execution_generation = $3
+               AND execution_activation_attempt_id = $4"
     ))
     .bind(state)
     .bind(sandbox_id)
@@ -184,7 +184,7 @@ pub async fn finish_generation_attempt_and_pod_uid(
 }
 async fn finish_att(e: impl Executor<'_>, (id, g, a): AttKey, (u, t, s): AttVal<'_>) -> DbB {
     let q = sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, state = $1, pod_ip = NULL, terminated_at = COALESCE(terminated_at, NOW()), updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') WHERE sandbox_id = $2 AND active AND generation = $3 AND activation_attempt_id = $4 AND (($5::TEXT IS NOT NULL AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $5::TEXT) OR (NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND pod_ip IS NULL AND $6::TIMESTAMPTZ IS NOT NULL AND updated_at = $6))"
+        "UPDATE sandboxes SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') WHERE id = $2 AND execution_active AND execution_generation = $3 AND execution_activation_attempt_id = $4 AND (($5::TEXT IS NOT NULL AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $5::TEXT) OR (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND execution_pod_ip IS NULL AND $6::TIMESTAMPTZ IS NOT NULL AND execution_updated_at = $6))"
     );
     let q = sqlx::query(q).bind(s).bind(id).bind(g);
     let q = q.bind(a).bind(u).bind(t);
@@ -201,7 +201,7 @@ pub async fn finish_generation_pod_uid(
     state: &str,
 ) -> Result<bool, DbError> {
     let u = sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, state = $1, pod_ip = NULL, terminated_at = COALESCE(terminated_at, NOW()), updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') WHERE sandbox_id = $2 AND active AND generation = $3 AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4::TEXT AND pod_ip IS NOT DISTINCT FROM $5::INET AND (($6::TIMESTAMPTZ IS NULL AND ($4::TEXT IS NOT NULL OR (pod_ip IS NULL AND state IN ('suspended', 'recovery_failed')))) OR ($6::TIMESTAMPTZ IS NOT NULL AND updated_at = $6)) AND ($4::TEXT IS NOT NULL OR pod_ip IS NULL OR state NOT IN ('creating', 'recovering'))"
+        "UPDATE sandboxes SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') WHERE id = $2 AND execution_active AND execution_generation = $3 AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4::TEXT AND execution_pod_ip IS NOT DISTINCT FROM $5::INET AND (($6::TIMESTAMPTZ IS NULL AND ($4::TEXT IS NOT NULL OR (execution_pod_ip IS NULL AND execution_state IN ('suspended', 'recovery_failed')))) OR ($6::TIMESTAMPTZ IS NOT NULL AND execution_updated_at = $6)) AND ($4::TEXT IS NOT NULL OR execution_pod_ip IS NULL OR execution_state NOT IN ('creating', 'recovering'))"
     );
     let q = sqlx::query(u).bind(state).bind(id).bind(g);
     let q = q.bind(trim(exp_uid)).bind(trim(exp_ip)).bind(exp_ts);
@@ -223,7 +223,7 @@ pub async fn finish_missing_pod_generation_pod_uid(
 ) -> Result<bool, DbError> {
     let ttl = ttl.as_secs_f64().min(f64::from(i32::MAX));
     let u = sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, state = $1, pod_ip = NULL, terminated_at = COALESCE(terminated_at, NOW()), updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') WHERE sandbox_id = $2 AND active AND generation = $3 AND state NOT IN ('suspended', 'recovery_failed', 'recovering') AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4::TEXT AND ($4::TEXT IS NOT NULL OR pod_ip IS NOT DISTINCT FROM $7::INET) AND ($4::TEXT IS NOT NULL OR $7::INET IS NULL OR $5::TIMESTAMPTZ IS NOT NULL) AND ($5::TIMESTAMPTZ IS NULL OR updated_at = $5) AND ($4::TEXT IS NOT NULL OR state <> 'creating' OR updated_at <= GREATEST(NOW(), clock_timestamp()) - make_interval(secs => $6))"
+        "UPDATE sandboxes SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') WHERE id = $2 AND execution_active AND execution_generation = $3 AND execution_state NOT IN ('suspended', 'recovery_failed', 'recovering') AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4::TEXT AND ($4::TEXT IS NOT NULL OR execution_pod_ip IS NOT DISTINCT FROM $7::INET) AND ($4::TEXT IS NOT NULL OR $7::INET IS NULL OR $5::TIMESTAMPTZ IS NOT NULL) AND ($5::TIMESTAMPTZ IS NULL OR execution_updated_at = $5) AND ($4::TEXT IS NOT NULL OR execution_state <> 'creating' OR execution_updated_at <= GREATEST(NOW(), clock_timestamp()) - make_interval(secs => $6))"
     );
     let q = sqlx::query(u).bind(state).bind(id).bind(g);
     let q = q.bind(trim(exp_uid)).bind(exp_ts).bind(ttl);
@@ -247,19 +247,19 @@ pub async fn abandon_unmaterialized_create_claim(
     activation_attempt_id: Option<SandboxActivationAttemptId>,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET active = FALSE,
-                 state = 'replaced',
-                 terminated_at = COALESCE(terminated_at, NOW()),
-                 updated_at = NOW()
-             WHERE sandbox_id = $1
-               AND active
-               AND generation = $2
-               AND activation_attempt_id IS NOT DISTINCT FROM $3
-               AND state = 'creating'
-               AND pod_uid IS NULL
-               AND pod_ip IS NULL
-               AND runtime_upgrade_operation_id IS NULL"
+        "UPDATE sandboxes
+             SET execution_active = FALSE,
+                 execution_state = 'replaced',
+                 execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                 execution_updated_at = NOW()
+             WHERE id = $1
+               AND execution_active
+               AND execution_generation = $2
+               AND execution_activation_attempt_id IS NOT DISTINCT FROM $3
+               AND execution_state = 'creating'
+               AND execution_pod_uid IS NULL
+               AND execution_pod_ip IS NULL
+               AND execution_runtime_upgrade_operation_id IS NULL"
     ))
     .bind(sandbox_id)
     .bind(generation)

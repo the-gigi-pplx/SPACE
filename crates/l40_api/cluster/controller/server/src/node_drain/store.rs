@@ -4361,7 +4361,7 @@ impl NodeDrainSink for SubstrateSink {
             .map_or_else(|| "none".to_string(), |artifact| artifact.id.to_string());
 
         // 3. Commit the suspend in the lifecycle column. `suspend_execution`
-        //    on the K8s substrate touches `sandbox_k8s_executions` +
+        //    on the K8s substrate touches the execution columns +
         //    placement but NOT `sandboxes.lifecycle`; the HTTP path does
         //    that via `settle_best_effort`. Guarded so we
         //    don't stomp a concurrent change that somehow slipped past
@@ -5429,8 +5429,8 @@ impl NodeDrainSink for SubstrateSink {
             // That sequence predates this guard (the attach lands as `started`,
             // which the terminator's resident guard has always refused), and
             // closing it belongs to whichever writer can see a scheduled-but-
-            // unattached pod. Counting `sandbox_k8s_executions` here is the
-            // obvious move and the wrong one: historical execution rows can
+            // unattached pod. Counting recorded executions here is the
+            // obvious move and the wrong one: stale execution records can
             // outnumber real residents and hold drains open indefinitely.
             // Re-checking `drain_phase` in the attach path instead strands a
             // running pod with no sandbox row. Both need a separate design.

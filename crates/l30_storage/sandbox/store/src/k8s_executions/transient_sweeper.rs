@@ -21,14 +21,12 @@ pub async fn note_failed_cleanup_attempt(
     managed_by: SubstrateKind,
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions e
-         SET updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
-         FROM sandboxes s
-         WHERE e.sandbox_id = s.id
-           AND s.id = $1
+        "UPDATE sandboxes s
+         SET execution_updated_at = GREATEST(NOW(), clock_timestamp(), s.execution_updated_at + INTERVAL '1 microsecond')
+         WHERE s.id = $1
            AND s.managed_by = $2
            AND s.lifecycle = 'failed'
-           AND e.active"
+           AND s.execution_active"
     ))
     .bind(sandbox_id)
     .bind(managed_by)
@@ -56,19 +54,19 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE,
-                state = 'replaced',
-                pod_ip = NULL,
-                terminated_at = COALESCE(terminated_at, NOW()),
-                updated_at = NOW()
-          WHERE sandbox_id = $1
-            AND active
-            AND pod_name = $2
-            AND generation IS NOT DISTINCT FROM $3
-            AND activation_attempt_id IS NOT DISTINCT FROM $4
-            AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $5::TEXT
-            AND route_activation_id IS NOT DISTINCT FROM $6"
+        "UPDATE sandboxes
+            SET execution_active = FALSE,
+                execution_state = 'replaced',
+                execution_pod_ip = NULL,
+                execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                execution_updated_at = NOW()
+          WHERE id = $1
+            AND execution_active
+            AND execution_pod_name = $2
+            AND execution_generation IS NOT DISTINCT FROM $3
+            AND execution_activation_attempt_id IS NOT DISTINCT FROM $4
+            AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $5::TEXT
+            AND execution_route_activation_id IS NOT DISTINCT FROM $6"
     ))
     .bind(sandbox_id)
     .bind(pod_name)
@@ -94,9 +92,9 @@ where
 {
     sqlx::query(sql!(
         "SELECT id
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1
-                AND active
+               FROM sandboxes
+              WHERE id = $1
+                AND execution_active
                 FOR UPDATE NOWAIT"
     ))
     .bind(sandbox_id)

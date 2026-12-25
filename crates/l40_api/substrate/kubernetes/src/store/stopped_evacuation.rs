@@ -195,8 +195,8 @@ impl K8sStore {
     /// ([`Self::record_stopped_runtime_upgrade_in`],
     /// `assign_activation_attempt_guarded`,
     /// [`Self::reserve_expired_stopped_upgrade`]), in the same order
-    /// (`sandboxes` then `sandbox_k8s_executions`), so the two exclude each
-    /// other:
+    /// (the `sandboxes` row, which carries the execution), so the two exclude
+    /// each other:
     /// an upgrade claimed first is seen here and the evacuation waits for its
     /// lease, and once the marker is set every new claim or takeover of the
     /// upgrade refuses retryably. An upgrade whose lease has ended is taken

@@ -417,13 +417,10 @@ pub async fn claim_user_restore_checked_with_policy(
                             AND evacuation_restore_target IS NULL
                           )
                         )
-                        AND NOT EXISTS (
-                          SELECT 1
-                            FROM sandbox_k8s_executions e
-                           WHERE e.sandbox_id = sandboxes.id
-                             AND e.active
-                             AND e.state IN ('creating', 'created', 'recovering', 'running')
-                             AND e.updated_at >
+                        AND NOT (sandboxes.execution_generation IS NOT NULL
+                             AND sandboxes.execution_active
+                             AND sandboxes.execution_state IN ('creating', 'created', 'recovering', 'running')
+                             AND sandboxes.execution_updated_at >
                                  NOW() - make_interval(secs => $2)
                         )
                         AND NOT (
@@ -508,13 +505,10 @@ async fn claim_markerless_restoring_lease_sqlx(
           WHERE id = $1
             AND LOWER(TRIM(lifecycle)) = 'restoring'
             AND evacuation_restore_target IS NULL
-            AND NOT EXISTS (
-              SELECT 1
-                FROM sandbox_k8s_executions e
-               WHERE e.sandbox_id = sandboxes.id
-                 AND e.active
-                 AND e.state IN ('creating', 'created', 'recovering', 'running')
-                 AND e.updated_at > NOW() - make_interval(secs => $2)
+            AND NOT (sandboxes.execution_generation IS NOT NULL
+                 AND sandboxes.execution_active
+                 AND sandboxes.execution_state IN ('creating', 'created', 'recovering', 'running')
+                 AND sandboxes.execution_updated_at > NOW() - make_interval(secs => $2)
             )
             AND (
               SELECT 1
@@ -836,11 +830,8 @@ where
         sql!(format!(
             "SELECT claimed.generation,
                     claimed.pod_name,
-                    EXISTS (
-                        SELECT 1
-                          FROM sandbox_k8s_executions e
-                         WHERE e.sandbox_id = s.id
-                           AND e.active
+                    (s.execution_generation IS NOT NULL
+                           AND s.execution_active
                     ),
                     proofs.susp_proven,
                     CASE WHEN proofs.susp_proven THEN FALSE ELSE {forfeits_window} END,
@@ -849,15 +840,14 @@ where
                FROM sandboxes s
                CROSS JOIN LATERAL (SELECT {susp_proven} AS susp_proven, {susp_retaining} AS susp_retaining, {retry_proven} AS retry_proven) proofs
                LEFT JOIN LATERAL (
-                   SELECT e.generation, e.pod_name
-                     FROM sandbox_k8s_executions e
-                    WHERE e.sandbox_id = s.id
-                      AND e.active
-                      AND e.created_at >= s.lifecycle_changed_at
+                   SELECT s.execution_generation AS generation, s.execution_pod_name AS pod_name
+ WHERE s.execution_generation IS NOT NULL
+                      AND s.execution_active
+                      AND s.execution_created_at >= s.lifecycle_changed_at
                       AND CASE
                               WHEN $3::uuid IS NOT NULL
-                                  THEN e.activation_attempt_id = $3
-                                       AND e.generation = $4
+                                  THEN s.execution_activation_attempt_id = $3
+                                       AND s.execution_generation = $4
                               ELSE $2::bigint IS NOT NULL
                           END
                ) claimed ON TRUE
@@ -943,8 +933,7 @@ pub async fn restore_ownership_snapshot(
                         0.0
                     )::float8
                FROM sandboxes s
-               LEFT JOIN sandbox_k8s_executions e
-                 ON e.sandbox_id = s.id AND e.active
+               LEFT JOIN LATERAL (SELECT s.execution_state AS state, s.execution_updated_at AS updated_at, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
               WHERE s.id = $1"
     ))
     .bind(sandbox_id.as_uuid())
@@ -1040,8 +1029,7 @@ pub async fn observe_user_restores(
                     e.pod_name,
                     host(e.pod_ip)
                FROM sandboxes s
-               LEFT JOIN sandbox_k8s_executions e
-                 ON e.sandbox_id = s.id AND e.active
+               LEFT JOIN LATERAL (SELECT s.execution_state AS state, s.execution_updated_at AS updated_at, s.execution_generation AS generation, s.execution_pod_name AS pod_name, s.execution_pod_ip AS pod_ip, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
               WHERE s.id = ANY($1)"
     ))
     .bind(

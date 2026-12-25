@@ -305,28 +305,28 @@ pub async fn write_published_observed_states(
                               AND (input.is_terminal_status OR {0})
                               AND (s.managed_by <> $30
                                   OR (cur.id IS NULL AND input.is_terminal_status)
-                                  OR (cur.id IS NOT NULL AND cur.terminated_at IS NULL
-                                      AND NULLIF(BTRIM(cur.pod_uid), '') IS NOT NULL
-                                      AND input.execution_generation = cur.generation
-                                      AND input.pod_uid = cur.pod_uid))
+                                  OR (cur.id IS NOT NULL AND cur.execution_terminated_at IS NULL
+                                      AND NULLIF(BTRIM(cur.execution_pod_uid), '') IS NOT NULL
+                                      AND input.execution_generation = cur.execution_generation
+                                      AND input.pod_uid = cur.execution_pod_uid))
                          THEN jsonb_strip_nulls(jsonb_build_object(
                              'status', input.status,
-                             'execution_generation', CASE WHEN s.managed_by = $30 AND cur.id IS NOT NULL THEN cur.generation END,
-                             'pod_uid', CASE WHEN s.managed_by = $30 AND cur.id IS NOT NULL THEN NULLIF(BTRIM(cur.pod_uid), '') END
+                             'execution_generation', CASE WHEN s.managed_by = $30 AND cur.id IS NOT NULL THEN cur.execution_generation END,
+                             'pod_uid', CASE WHEN s.managed_by = $30 AND cur.id IS NOT NULL THEN NULLIF(BTRIM(cur.execution_pod_uid), '') END
                          ))
                     END AS guest_execution,
                     prior_nfos.observed_payload -> $33::TEXT AS prior_guest_execution,
                     prior_nfos.observed_at AS prior_confirmed_at,
                     GREATEST(
                         s.lifecycle_changed_at,
-                        CASE WHEN s.managed_by = $30 THEN cur.created_at END
+                        CASE WHEN s.managed_by = $30 THEN cur.execution_created_at END
                     ) AS confirm_floor
              FROM input
              LEFT JOIN sandboxes s ON s.id = input.sandbox_id
              LEFT JOIN sandbox_direct_route_identities direct_route
                ON direct_route.sandbox_id = s.id
-             LEFT JOIN sandbox_k8s_executions cur
-               ON s.managed_by = $30 AND cur.sandbox_id = s.id AND cur.active
+             LEFT JOIN sandboxes cur
+               ON cur.execution_generation IS NOT NULL AND s.managed_by = $30 AND cur.id = s.id AND cur.execution_active
              LEFT JOIN node_facet_observed_status prior_nfos
                ON prior_nfos.node_id = $1 AND prior_nfos.facet = $32 AND prior_nfos.element = input.sandbox_id::TEXT
              WHERE s.id IS NULL
@@ -335,8 +335,8 @@ pub async fn write_published_observed_states(
                         (cur.id IS NULL AND (input.execution_generation IS NOT NULL OR input.pod_uid IS NOT NULL)
                          AND NOT input.is_terminal_status)
                         OR (cur.id IS NOT NULL AND (
-                            (input.execution_generation IS NOT NULL AND cur.generation <> input.execution_generation)
-                            OR (input.pod_uid IS NOT NULL AND NULLIF(BTRIM(cur.pod_uid), '') IS NOT NULL AND cur.pod_uid <> input.pod_uid)
+                            (input.execution_generation IS NOT NULL AND cur.execution_generation <> input.execution_generation)
+                            OR (input.pod_uid IS NOT NULL AND NULLIF(BTRIM(cur.execution_pod_uid), '') IS NOT NULL AND cur.execution_pod_uid <> input.pod_uid)
                         ))
                     )))
          ),

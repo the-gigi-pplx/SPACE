@@ -41,9 +41,8 @@ where
         "WITH current_route AS (
              SELECT s.id AS sandbox_id, s.active_node_id
              FROM sandboxes s
-             LEFT JOIN sandbox_k8s_executions e
-               ON e.sandbox_id = s.id
-              AND e.active
+             LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_generation AS generation WHERE s.execution_generation IS NOT NULL
+              AND s.execution_active) e ON TRUE
              LEFT JOIN sandbox_direct_route_identities direct_route
                ON direct_route.sandbox_id = s.id
              WHERE s.id = $1

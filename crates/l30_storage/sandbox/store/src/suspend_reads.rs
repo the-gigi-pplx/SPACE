@@ -36,13 +36,12 @@ pub async fn claim_held(
         "SELECT EXISTS (
                  SELECT 1
                    FROM sandboxes s
-                   JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-                  WHERE s.id = $1
+                   WHERE s.execution_generation IS NOT NULL AND s.id = $1
                     AND s.lifecycle = 'suspending'
-                    AND e.generation = $2
-                    AND e.active
-                    AND e.pod_uid = $3
-                    AND e.state IN ('running', 'suspended')
+                    AND s.execution_generation = $2
+                    AND s.execution_active
+                    AND s.execution_pod_uid = $3
+                    AND s.execution_state IN ('running', 'suspended')
              )"
     ))
     .bind(sandbox_id)
@@ -78,23 +77,15 @@ pub async fn projection_matches(
         "SELECT EXISTS (
                      SELECT 1
                        FROM sandboxes s
-                       JOIN sandbox_k8s_executions e
-                         ON e.sandbox_id = s.id
-                        AND e.generation = $2
-                        AND e.pod_uid = $3
-                      WHERE s.id = $1
+                       WHERE s.execution_generation IS NOT NULL
+                        AND s.execution_generation = $2
+                        AND s.execution_pod_uid = $3 AND s.id = $1
                         AND s.lifecycle = 'suspended'
                         AND s.current_local_artifact_id = $4
                         AND s.current_local_artifact_kind = $5
                         AND s.current_local_artifact_origin = $6
-                        AND e.state = $7
-                        AND NOT e.active
-                        AND NOT EXISTS (
-                            SELECT 1
-                              FROM sandbox_k8s_executions successor
-                             WHERE successor.sandbox_id = s.id
-                               AND successor.generation > e.generation
-                        )
+                        AND s.execution_state = $7
+                        AND NOT s.execution_active
                  )"
     ))
     .bind(sandbox_id)
@@ -129,28 +120,20 @@ pub async fn committed_marker(
     pod_uid: &PodUid,
 ) -> Result<Option<CommittedSuspendMarker>, DbError> {
     Ok(sqlx::query_as::<_, CommittedSuspendMarker>(sql!(
-        "SELECT e.state AS execution_state,
+        "SELECT s.execution_state AS execution_state,
                     s.current_local_artifact_id AS artifact_id,
                     s.current_local_artifact_kind AS artifact_kind,
                     s.current_local_artifact_origin AS artifact_origin
                FROM sandboxes s
-               JOIN sandbox_k8s_executions e
-                 ON e.sandbox_id = s.id
-                AND e.generation = $2
-                AND e.pod_uid = $3
-              WHERE s.id = $1
+               WHERE s.execution_generation IS NOT NULL
+                AND s.execution_generation = $2
+                AND s.execution_pod_uid = $3 AND s.id = $1
                 AND (
-                    (s.lifecycle = 'suspending' AND e.active)
+                    (s.lifecycle = 'suspending' AND s.execution_active)
                     OR (
                         s.lifecycle = 'suspended'
-                        AND e.state = 'suspended'
-                        AND NOT e.active
-                        AND NOT EXISTS (
-                            SELECT 1
-                              FROM sandbox_k8s_executions successor
-                             WHERE successor.sandbox_id = s.id
-                               AND successor.generation > e.generation
-                        )
+                        AND s.execution_state = 'suspended'
+                        AND NOT s.execution_active
                     )
                 )"
     ))
@@ -182,14 +165,12 @@ pub async fn durable_suspend_artifact(
     Ok(sqlx::query_as::<_, DurableSuspendArtifact>(sql!(
         "SELECT sn.local_artifact_id, sn.artifact_kind
                FROM sandboxes s
-               JOIN sandbox_k8s_executions e
-                 ON e.sandbox_id = s.id
-                AND e.generation = $2
-                AND e.pod_uid = $3
-                AND e.active
                JOIN snapshots sn
                  ON sn.sandbox_id = s.id
-              WHERE s.id = $1
+              WHERE s.execution_generation IS NOT NULL
+                AND s.execution_generation = $2
+                AND s.execution_pod_uid = $3
+                AND s.execution_active AND s.id = $1
                 AND s.lifecycle = 'suspending'
                 AND sn.type = 'full'
                 AND sn.state = 'ready'
@@ -239,7 +220,6 @@ pub async fn local_backup_pending(
             "SELECT EXISTS (
                  SELECT 1
                    FROM sandboxes s
-                   JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
                    JOIN node_facet_observed_status observed
                      ON observed.node_id = s.active_node_id
                     AND observed.facet = $4
@@ -247,13 +227,14 @@ pub async fn local_backup_pending(
                    JOIN snapshots sn
                      ON sn.local_artifact_id::TEXT =
                         observed.observed_payload -> $5::TEXT ->> 'local_artifact_id'
-                  WHERE s.id = $1
-                    AND e.generation = $2
-                    AND e.pod_uid = $3
-                    AND e.active
-                    AND e.state = 'recovering'
-                    AND observed.observed_payload -> $5::TEXT ->> 'execution_generation' = e.generation::TEXT
-                    AND observed.observed_payload -> $5::TEXT ->> 'pod_uid' = e.pod_uid
+                  WHERE s.execution_generation IS NOT NULL
+                   AND s.id = $1
+                    AND s.execution_generation = $2
+                    AND s.execution_pod_uid = $3
+                    AND s.execution_active
+                    AND s.execution_state = 'recovering'
+                    AND observed.observed_payload -> $5::TEXT ->> 'execution_generation' = s.execution_generation::TEXT
+                    AND observed.observed_payload -> $5::TEXT ->> 'pod_uid' = s.execution_pod_uid
                     AND {may_become_source}
              )"
         )
@@ -300,20 +281,14 @@ where
               WHERE s.id = $1
                 AND LOWER(TRIM(s.lifecycle)) = 'suspending'
                 AND s.active_node_id IS NOT NULL
-                AND EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id
-                       AND e.generation = $2
-                       AND e.pod_uid = $3
-                       AND e.active
-                       AND e.state IN ('running', 'suspended')
+                AND (s.execution_generation IS NOT NULL
+                       AND s.execution_generation = $2
+                       AND s.execution_pod_uid = $3
+                       AND s.execution_active
+                       AND s.execution_state IN ('running', 'suspended')
                 )
-                AND NOT EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions successor
-                     WHERE successor.sandbox_id = s.id
-                       AND successor.generation > $2
+                AND NOT (s.execution_generation IS NOT NULL
+                       AND s.execution_generation > $2
                 )
                 AND {eligible}",
         ))

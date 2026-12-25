@@ -17,7 +17,7 @@
 //! the GC would reap pods whose capture the older fence still admits. When it
 //! makes it hold in fewer, deploy the cluster controller first.
 
-/// One `sandbox_k8s_executions` row as [`execution_generation_superseded`]
+/// One execution as [`execution_generation_superseded`]
 /// reads it, selected as `generation, active, state = 'replaced',
 /// pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(pod_uid), '') IS NOT NULL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

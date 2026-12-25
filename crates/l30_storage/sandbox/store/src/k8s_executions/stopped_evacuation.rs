@@ -64,16 +64,16 @@ static RESERVE_EXPIRED_UPGRADE: LazyLock<String> = LazyLock::new(|| {
                                AND n.drain_mode = $6 AND n.drain_engine IS NULL)
          ),
          reserved AS (
-             UPDATE sandbox_k8s_executions e
-                SET activation_attempt_id = $9,
-                    activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
-                    updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
+             UPDATE sandboxes e
+                SET execution_activation_attempt_id = $9,
+                    execution_activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
+                    execution_updated_at = GREATEST(NOW(), clock_timestamp(), e.execution_updated_at + INTERVAL '1 microsecond')
                FROM eligible
-              WHERE e.sandbox_id = eligible.id AND e.active AND e.generation = $7
-                AND e.activation_attempt_id = $8
-                AND e.activation_attempt_target_state = 'stopped'
-                AND e.activation_attempt_expires_at <= GREATEST(NOW(), clock_timestamp())
-                AND e.runtime_upgrade_operation_id IS NOT NULL
+              WHERE e.id = eligible.id AND e.execution_active AND e.execution_generation = $7
+                AND e.execution_activation_attempt_id = $8
+                AND e.execution_activation_attempt_target_state = 'stopped'
+                AND e.execution_activation_attempt_expires_at <= GREATEST(NOW(), clock_timestamp())
+                AND e.execution_runtime_upgrade_operation_id IS NOT NULL
              RETURNING 1
          )
          SELECT EXISTS (SELECT 1 FROM eligible), EXISTS (SELECT 1 FROM reserved)"
@@ -83,15 +83,14 @@ static RESERVE_EXPIRED_UPGRADE: LazyLock<String> = LazyLock::new(|| {
 static REFRESH_UPGRADE_RESERVATION: LazyLock<String> = LazyLock::new(|| {
     let durable = current_disk_artifact_backup_ready("s");
     sql!(format!(
-        "UPDATE sandbox_k8s_executions e
-            SET activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
-                updated_at = GREATEST(NOW(), clock_timestamp(), e.updated_at + INTERVAL '1 microsecond')
-           FROM sandboxes s
-          WHERE s.id = $1 AND e.sandbox_id = s.id AND e.active AND e.generation = $7
-            AND e.activation_attempt_id = $8
-            AND e.activation_attempt_target_state = 'stopped'
-            AND e.runtime_upgrade_operation_id = $9
-            AND e.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp())
+        "UPDATE sandboxes s
+            SET execution_activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
+                execution_updated_at = GREATEST(NOW(), clock_timestamp(), s.execution_updated_at + INTERVAL '1 microsecond')
+          WHERE s.id = $1 AND s.execution_active AND s.execution_generation = $7
+            AND s.execution_activation_attempt_id = $8
+            AND s.execution_activation_attempt_target_state = 'stopped'
+            AND s.execution_runtime_upgrade_operation_id = $9
+            AND s.execution_activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp())
             AND (($2::UUID IS NULL AND NOT (
                     s.lifecycle = 'stopped'
                     AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'

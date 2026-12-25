@@ -153,12 +153,9 @@ pub async fn rollback_restore_retirable(
         sql!(
             format!(
                 "SELECT s.evacuation_restore_target IS NULL
-                    AND EXISTS (
-                        SELECT 1
-                          FROM sandbox_k8s_executions e
-                         WHERE e.sandbox_id = s.id
-                           AND e.generation = $2
-                           AND e.created_at >= s.lifecycle_changed_at
+                    AND (s.execution_generation IS NOT NULL
+                           AND s.execution_generation = $2
+                           AND s.execution_created_at >= s.lifecycle_changed_at
                     )
                     AND ({susp_proven} OR ({retry_proven} AND {forfeits_window}))
                FROM sandboxes s

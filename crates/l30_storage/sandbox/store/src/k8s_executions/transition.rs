@@ -23,9 +23,9 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT state
-             FROM sandbox_k8s_executions
-             WHERE sandbox_id = $1 AND generation = $2 AND active
+        "SELECT execution_state AS state
+             FROM sandboxes
+             WHERE id = $1 AND execution_generation = $2 AND execution_active
              FOR UPDATE"
     ))
     .bind(sandbox_id)
@@ -46,11 +46,11 @@ pub async fn compare_and_set_active_state(
     expected_state: &str,
 ) -> Result<Option<time::OffsetDateTime>, DbError> {
     Ok(sqlx::query_scalar(sql!(
-        "UPDATE sandbox_k8s_executions
-                 SET state = $3,
-                     updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
-                 WHERE sandbox_id = $1 AND generation = $2 AND active AND state = $4
-                 RETURNING updated_at"
+        "UPDATE sandboxes
+                 SET execution_state = $3,
+                     execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+                 WHERE id = $1 AND execution_generation = $2 AND execution_active AND execution_state = $4
+                 RETURNING execution_updated_at AS updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)

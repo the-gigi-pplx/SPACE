@@ -36,11 +36,14 @@ pub async fn attributed_k8s_nodes(
 ) -> Result<Vec<AttributedK8sNode>, DbError> {
     Ok(sqlx::query_as::<_, AttributedK8sNode>(sql!(
         "WITH latest_execution AS (
-             SELECT k8s_node_name
-             FROM sandbox_k8s_executions
-             WHERE sandbox_id = $1 AND k8s_node_name IS NOT NULL
-             ORDER BY generation DESC
-             LIMIT 1
+             -- The newest execution that recorded a node: the current one,
+             -- else the last execution a claim replaced.
+             SELECT COALESCE(
+                        execution_k8s_node_name,
+                        stopped_residue_k8s_node_names[cardinality(stopped_residue_k8s_node_names)]
+                    ) AS k8s_node_name
+             FROM sandboxes
+             WHERE id = $1
          ), candidate_nodes AS (
              SELECT active_node_id AS node_id FROM sandboxes WHERE id = $1
              UNION

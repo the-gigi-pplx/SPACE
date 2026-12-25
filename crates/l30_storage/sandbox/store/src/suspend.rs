@@ -7,9 +7,10 @@
 //! ([`lock_committed_artifact`]); the suspend commit's id-only lock is
 //! [`crate::row_locks::lock_id`].
 //!
-//! The caller keeps everything around them: the execution row locks
-//! (`SELECT ... FOR UPDATE` on `sandbox_k8s_executions`), the transactions
-//! the locks last for, the execution-row writes beside each step, and the
+//! The caller keeps everything around them: the execution locks
+//! (`SELECT ... FOR UPDATE` on the `sandboxes` row that carries the
+//! execution), the transactions the locks last for, the execution writes
+//! beside each step, and the
 //! claimed warm-pool slot delete. Every write runs on the executor its
 //! caller passes, so it composes into the caller's transaction when there
 //! is one; the lock runs on the caller's open transaction.
@@ -82,14 +83,12 @@ pub async fn claim(
     let claimed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes s
                     SET lifecycle = 'suspending'
-                   FROM sandbox_k8s_executions e
                   WHERE s.id = $1
                     AND s.lifecycle = $4
-                    AND e.sandbox_id = s.id
-                    AND e.generation = $2
-                    AND e.active
-                    AND e.pod_uid = $3
-                    AND e.state = 'running'
+                    AND s.execution_generation = $2
+                    AND s.execution_active
+                    AND s.execution_pod_uid = $3
+                    AND s.execution_state = 'running'
                     AND ",
         crate::fence_row!("s", "$5")
     ))

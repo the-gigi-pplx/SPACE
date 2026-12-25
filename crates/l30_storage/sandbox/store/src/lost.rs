@@ -80,22 +80,21 @@ pub async fn started_lost_candidates(
         sql!(
             format!(
                 "SELECT s.id,
-                        e.generation,
+                        s.execution_generation AS generation,
                         s.active_node_id,
                         n.id IS NOT NULL AS node_row_exists,
                         nk.k8s_node_name,
                         nk.k8s_node_uid
                    FROM sandboxes s
-                   JOIN sandbox_k8s_executions e
-                     ON e.sandbox_id = s.id
-                    AND e.active
-                    AND e.state = 'recovery_failed'
-                    AND NULLIF(BTRIM(e.pod_uid), '') IS NULL
-                    AND e.pod_ip IS NULL
-                    AND e.k8s_node_name IS NULL
                    LEFT JOIN nodes n ON n.id = s.active_node_id
                    LEFT JOIN node_k8s nk ON nk.node_id = n.id
-                  WHERE s.managed_by = $1
+                  WHERE s.execution_generation IS NOT NULL
+                   AND s.execution_active
+                    AND s.execution_state = 'recovery_failed'
+                    AND NULLIF(BTRIM(s.execution_pod_uid), '') IS NULL
+                    AND s.execution_pod_ip IS NULL
+                    AND s.execution_k8s_node_name IS NULL
+                   AND s.managed_by = $1
                     AND s.lifecycle = 'started'
                     AND s.active_node_id IS NOT NULL
                     AND (n.id IS NULL OR (n.managed_by = $1 AND n.drain_phase IS NULL))
@@ -157,16 +156,13 @@ where
                     AND s.managed_by = $5
                     AND s.lifecycle = 'started'
                     AND s.active_node_id = $2
-                    AND EXISTS (
-                        SELECT 1
-                          FROM sandbox_k8s_executions e
-                         WHERE e.sandbox_id = s.id
-                           AND e.active
-                           AND e.state = 'recovery_failed'
-                           AND e.generation = $3
-                           AND NULLIF(BTRIM(e.pod_uid), '') IS NULL
-                           AND e.pod_ip IS NULL
-                           AND e.k8s_node_name IS NULL
+                    AND (s.execution_generation IS NOT NULL
+                           AND s.execution_active
+                           AND s.execution_state = 'recovery_failed'
+                           AND s.execution_generation = $3
+                           AND NULLIF(BTRIM(s.execution_pod_uid), '') IS NULL
+                           AND s.execution_pod_ip IS NULL
+                           AND s.execution_k8s_node_name IS NULL
                     )
                     AND {no_restore_source}"
                 ),
@@ -256,13 +252,13 @@ where
     .execute((&mut *tx).into_sqlx())
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'forgotten', pod_ip = NULL,
-                terminated_at = COALESCE(terminated_at, NOW()), updated_at = NOW()
-          WHERE sandbox_id = ANY($1) AND active
-            AND (k8s_node_name IS NULL OR EXISTS (
+        "UPDATE sandboxes
+            SET execution_active = FALSE, execution_state = 'forgotten', execution_pod_ip = NULL,
+                execution_terminated_at = COALESCE(execution_terminated_at, NOW()), execution_updated_at = NOW()
+          WHERE id = ANY($1) AND execution_active
+            AND (execution_k8s_node_name IS NULL OR EXISTS (
                 SELECT 1 FROM node_k8s nk
-                 WHERE nk.node_id = $2 AND nk.k8s_node_name = sandbox_k8s_executions.k8s_node_name
+                 WHERE nk.node_id = $2 AND nk.k8s_node_name = sandboxes.execution_k8s_node_name
             ))"
     ))
     .bind(ids)
@@ -273,8 +269,7 @@ where
     let slot_cleanup_ids: Vec<SandboxId> = sqlx::query_scalar(sql!(
         "SELECT s.id FROM sandboxes s
           WHERE s.id = ANY($1) AND s.lifecycle = 'failed' AND s.active_node_id IS NULL
-            AND NOT EXISTS (
-                SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = s.id AND e.active
+            AND NOT (s.execution_generation IS NOT NULL AND s.execution_active
             )"
     ))
     .bind(ids)
@@ -539,9 +534,7 @@ where
                 AND s.lifecycle = 'created' AND s.evacuation_restore_target IS NULL
                 AND NOT {inflight_start}
                 AND NOT {bound_elsewhere}
-                AND NOT EXISTS (
-                    SELECT 1 FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id AND e.active AND NOT (e.id = ANY($6))
+                AND NOT (s.execution_generation IS NOT NULL AND s.execution_active AND NOT (s.id = ANY($6))
                 )
                 AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $4 AND drain_engine IS NULL AND managed_by = $5)
                 AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $2)
@@ -550,10 +543,10 @@ where
     });
     static LOCK_EXECS_QUERY: LazyLock<String> = LazyLock::new(|| {
         sql!(
-            "SELECT id, sandbox_id, generation, activation_attempt_id, pod_uid, route_activation_id
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = ANY($1) AND active
-              ORDER BY sandbox_id, id FOR UPDATE SKIP LOCKED"
+            "SELECT id, id AS sandbox_id, execution_generation AS generation, execution_activation_attempt_id AS activation_attempt_id, execution_pod_uid AS pod_uid, execution_route_activation_id AS route_activation_id
+               FROM sandboxes
+              WHERE id = ANY($1) AND execution_active
+              ORDER BY id, id FOR UPDATE SKIP LOCKED"
                 .to_string()
         )
     });

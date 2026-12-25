@@ -29,8 +29,8 @@
 //!   finished or unready, whose execution was forgotten, or that an old
 //!   cleanup left `deleting`, deleting a leftover pod it observed before it
 //!   acts.
-//! - `suspended_execution_reaper`: retires active `sandbox_k8s_executions`
-//!   rows on `suspended` sandboxes and unplaces them, clearing
+//! - `suspended_execution_reaper`: retires active executions
+//!   on `suspended` sandboxes and unplaces them, clearing
 //!   `active_node_id` and the local-artifact marker, once the pod is
 //!   confirmed gone, first deleting a pod that finished `Succeeded`.
 //! - `failed_restorable_repair`: moves `failed` Kubernetes sandboxes with a

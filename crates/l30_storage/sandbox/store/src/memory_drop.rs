@@ -140,11 +140,8 @@ impl MemoryDropRefusal {
 /// Unplaced and without an active Kubernetes execution on `s`.
 pub(super) const UNPLACED: &str = "s.active_node_id IS NULL
             AND s.evacuation_restore_target IS NULL
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM sandbox_k8s_executions ske
-                 WHERE ske.sandbox_id = s.id
-                   AND ske.active
+            AND NOT (s.execution_generation IS NOT NULL
+                   AND s.execution_active
             )";
 
 /// Not volume-encrypted on `s`.
@@ -450,7 +447,7 @@ pub async fn refusal(
 /// runs is load-bearing: in PostgreSQL `READ COMMITTED`, `FOR UPDATE OF s`
 /// re-reads only the locked `sandboxes` tuple after a lock wait and still
 /// evaluates `EXISTS` / `NOT EXISTS` subqueries over unlocked tables
-/// (`sandbox_k8s_executions`, `node_k8s`, `snapshots`) against the pre-wait
+/// (the execution columns, `node_k8s`, `snapshots`) against the pre-wait
 /// statement snapshot. Separating the lock statement gives [`candidate`] and
 /// the `UPDATE` a post-lock statement snapshot, and this function rejects
 /// `REPEATABLE READ` / `SERIALIZABLE` transactions where later statements reuse

@@ -126,7 +126,7 @@ pub async fn load_network_policy_candidate(
     // provider access is the TOCTOU fence.
     let rows = sqlx::query_as::<_, NetworkPolicyCandidateRow>(sql!(
         "SELECT s.org_id AS organization_id, s.active_node_id AS node_id,
-                k.k8s_node_uid, e.generation AS execution_generation,
+                k.k8s_node_uid, s.execution_generation AS execution_generation,
                 p.policy_json, p.policy_scope, p.policy_owner, p.policy_generation,
                 requested.credential_reference_id AS requested_reference_id,
                 c.id AS reference_id, c.org_id AS reference_organization_id,
@@ -137,8 +137,6 @@ pub async fn load_network_policy_candidate(
                 END AS reference_config
          FROM sandboxes s
          JOIN node_k8s k ON k.node_id = s.active_node_id AND k.k8s_node_uid IS NOT NULL
-         JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
-             AND e.k8s_node_name = k.k8s_node_name
          LEFT JOIN templates t ON t.name = s.template_id
          CROSS JOIN LATERAL (
              SELECT CASE WHEN s.network_policy_override_json IS NOT NULL
@@ -171,7 +169,8 @@ pub async fn load_network_policy_candidate(
          ) requested ON TRUE
          LEFT JOIN credential_references c
              ON c.id::TEXT = requested.credential_reference_id
-         WHERE s.id = $1 AND p.policy_json IS NOT NULL
+         WHERE s.execution_generation IS NOT NULL AND s.execution_active
+             AND s.execution_k8s_node_name = k.k8s_node_name AND s.id = $1 AND p.policy_json IS NOT NULL
          ORDER BY requested.credential_reference_id"
     ))
     .bind(sandbox_id.as_uuid())

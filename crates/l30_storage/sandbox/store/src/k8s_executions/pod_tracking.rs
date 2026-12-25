@@ -62,20 +62,20 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                SET pod_uid = $4,
-                    pod_materialized_at = COALESCE(
-                        pod_materialized_at,
+        "UPDATE sandboxes
+                SET execution_pod_uid = $4,
+                    execution_pod_materialized_at = COALESCE(
+                        execution_pod_materialized_at,
                         CASE WHEN NULLIF(BTRIM($4::TEXT, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
                     ),
-                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
-              WHERE sandbox_id = $1
-                AND generation IS NOT DISTINCT FROM $2
-                AND active
-                AND activation_attempt_id IS NOT DISTINCT FROM $3
-                AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL
-                AND route_activation_id IS NOT DISTINCT FROM $5
-                AND ($6::TIMESTAMPTZ IS NULL OR updated_at = $6)"
+                    execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+              WHERE id = $1
+                AND execution_generation IS NOT DISTINCT FROM $2
+                AND execution_active
+                AND execution_activation_attempt_id IS NOT DISTINCT FROM $3
+                AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL
+                AND execution_route_activation_id IS NOT DISTINCT FROM $5
+                AND ($6::TIMESTAMPTZ IS NULL OR execution_updated_at = $6)"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -114,23 +114,23 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_scalar::<_, time::OffsetDateTime>(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET pod_uid = NULL,
-                 pod_ip = NULL,
-                 k8s_node_name = NULL,
-                 pod_materialized_at = COALESCE(
-                     pod_materialized_at,
-                     CASE WHEN NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
+        "UPDATE sandboxes
+             SET execution_pod_uid = NULL,
+                 execution_pod_ip = NULL,
+                 execution_k8s_node_name = NULL,
+                 execution_pod_materialized_at = COALESCE(
+                     execution_pod_materialized_at,
+                     CASE WHEN NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
                  ),
-                 updated_at = CASE WHEN NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR pod_ip IS NOT NULL OR k8s_node_name IS NOT NULL THEN GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond') ELSE updated_at END
-             WHERE sandbox_id = $1
-               AND generation = $2
-               AND active
-               AND state = $3
-               AND NULLIF(BTRIM(pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4
-               AND pod_ip IS NOT DISTINCT FROM $5::INET
-               AND k8s_node_name IS NOT DISTINCT FROM $6
-             RETURNING updated_at"
+                 execution_updated_at = CASE WHEN NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR execution_pod_ip IS NOT NULL OR execution_k8s_node_name IS NOT NULL THEN GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') ELSE execution_updated_at END
+             WHERE id = $1
+               AND execution_generation = $2
+               AND execution_active
+               AND execution_state = $3
+               AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4
+               AND execution_pod_ip IS NOT DISTINCT FROM $5::INET
+               AND execution_k8s_node_name IS NOT DISTINCT FROM $6
+             RETURNING execution_updated_at AS updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation.get())

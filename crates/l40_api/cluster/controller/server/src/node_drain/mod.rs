@@ -533,7 +533,7 @@ pub(crate) const DEFAULT_REUPLOAD_GIVEUP_SETTLE_SECS: u64 = 600;
 /// The shortest pod-less give-up window the environment may set; a smaller
 /// value clamps up to it. The window is how long a resident whose evacuation
 /// suspend found no pod (see [`EvacuateError::SandboxNoPodOnNode`]) must have
-/// shown no progress, on `sandbox_k8s_executions.updated_at`, before the
+/// shown no progress, on `sandboxes.execution_updated_at`, before the
 /// drain gives up on it; the
 /// `store::pod_less_giveup` module doc says why that clock and not
 /// `lifecycle_changed_at`. The no-pod proof needs the

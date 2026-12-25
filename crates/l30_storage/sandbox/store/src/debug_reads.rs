@@ -201,7 +201,7 @@ pub async fn record(
     .map(SandboxDebugRecord::from))
 }
 
-/// One `sandbox_k8s_executions` row as the debug view reads it. The pods
+/// The sandbox's current Kubernetes execution as the debug view reads it. The pods
 /// source shows every field except `activation_attempt_id` and
 /// `route_activation_id`.
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -234,33 +234,34 @@ pub struct ExecutionRow {
     pub activation_attempt_target_state: Option<String>,
 }
 
-/// Every execution of `sandbox_id`, newest first.
+/// The current execution of `sandbox_id`, if it has one: a sandbox keeps
+/// only its current execution, so this is at most one row.
 pub async fn executions(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Vec<ExecutionRow>, DbError> {
     Ok(sqlx::query_as::<_, ExecutionRow>(sql!(
         "SELECT id,
-                sandbox_id,
-                generation,
-                pod_name,
-                pod_namespace,
-                NULLIF(BTRIM(pod_uid), '') AS pod_uid,
-                host(pod_ip) AS pod_ip,
-                k8s_node_name,
-                state,
-                active,
-                created_at,
-                updated_at,
-                terminated_at,
-                activation_attempt_id,
-                route_activation_id,
-                pod_materialized_at,
-                activation_attempt_expires_at,
-                activation_attempt_target_state
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1
-          ORDER BY created_at DESC, generation DESC"
+                id AS sandbox_id,
+                execution_generation AS generation,
+                execution_pod_name AS pod_name,
+                execution_pod_namespace AS pod_namespace,
+                NULLIF(BTRIM(execution_pod_uid), '') AS pod_uid,
+                host(execution_pod_ip) AS pod_ip,
+                execution_k8s_node_name AS k8s_node_name,
+                execution_state AS state,
+                execution_active AS active,
+                execution_created_at AS created_at,
+                execution_updated_at AS updated_at,
+                execution_terminated_at AS terminated_at,
+                execution_activation_attempt_id AS activation_attempt_id,
+                execution_route_activation_id AS route_activation_id,
+                execution_pod_materialized_at AS pod_materialized_at,
+                execution_activation_attempt_expires_at AS activation_attempt_expires_at,
+                execution_activation_attempt_target_state AS activation_attempt_target_state
+           FROM sandboxes
+          WHERE execution_generation IS NOT NULL AND id = $1
+          ORDER BY execution_created_at DESC, execution_generation DESC"
     ))
     .bind(sandbox_id)
     .fetch_all(executor.into_sqlx())
@@ -378,43 +379,46 @@ pub async fn timeline(
                    FROM sandbox_observed_states sos
                   WHERE sos.sandbox_id = $1
                  UNION ALL
-                 SELECT ske.created_at AS at,
+                 SELECT ske.execution_created_at AS at,
                         'pod_created' AS kind,
                         jsonb_build_object(
                             'id', ske.id,
-                            'generation', ske.generation,
-                            'pod_name', ske.pod_name,
-                            'pod_namespace', ske.pod_namespace,
-                            'k8s_node_name', ske.k8s_node_name,
-                            'state', ske.state,
-                            'active', ske.active
+                            'generation', ske.execution_generation,
+                            'pod_name', ske.execution_pod_name,
+                            'pod_namespace', ske.execution_pod_namespace,
+                            'k8s_node_name', ske.execution_k8s_node_name,
+                            'state', ske.execution_state,
+                            'active', ske.execution_active
                         ) AS detail
-                   FROM sandbox_k8s_executions ske
-                  WHERE ske.sandbox_id = $1
+                   FROM sandboxes ske
+                  WHERE ske.id = $1
+                    AND ske.execution_generation IS NOT NULL
                  UNION ALL
-                 SELECT ske.updated_at AS at,
+                 SELECT ske.execution_updated_at AS at,
                         'pod_updated' AS kind,
                         jsonb_build_object(
                             'id', ske.id,
-                            'generation', ske.generation,
-                            'state', ske.state,
-                            'active', ske.active
+                            'generation', ske.execution_generation,
+                            'state', ske.execution_state,
+                            'active', ske.execution_active
                         ) AS detail
-                   FROM sandbox_k8s_executions ske
-                  WHERE ske.sandbox_id = $1
-                    AND ske.updated_at <> ske.created_at
+                   FROM sandboxes ske
+                  WHERE ske.id = $1
+                    AND ske.execution_generation IS NOT NULL
+                    AND ske.execution_updated_at <> ske.execution_created_at
                  UNION ALL
-                 SELECT ske.terminated_at AS at,
+                 SELECT ske.execution_terminated_at AS at,
                         'pod_terminated' AS kind,
                         jsonb_build_object(
                             'id', ske.id,
-                            'generation', ske.generation,
-                            'pod_name', ske.pod_name,
-                            'state', ske.state
+                            'generation', ske.execution_generation,
+                            'pod_name', ske.execution_pod_name,
+                            'state', ske.execution_state
                         ) AS detail
-                   FROM sandbox_k8s_executions ske
-                  WHERE ske.sandbox_id = $1
-                    AND ske.terminated_at IS NOT NULL
+                   FROM sandboxes ske
+                  WHERE ske.id = $1
+                    AND ske.execution_generation IS NOT NULL
+                    AND ske.execution_terminated_at IS NOT NULL
                  UNION ALL
                  SELECT snap.timestamp AS at,
                         ('snapshot_' || snap.state) AS kind,

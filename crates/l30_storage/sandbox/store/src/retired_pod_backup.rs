@@ -80,11 +80,10 @@ pub(super) fn evidence_query() -> &'static str {
             "SELECT EXISTS (
                  SELECT 1
                    FROM sandboxes s
-                   JOIN sandbox_k8s_executions e
-                     ON e.sandbox_id = s.id AND e.generation = $2
                    JOIN snapshots sn ON sn.id = $4 AND sn.sandbox_id = s.id
                   CROSS JOIN LATERAL (SELECT {captured} AS at OFFSET 0) captured
                   WHERE s.id = $1
+                    AND s.execution_generation = $2
                     AND s.managed_by = $6
                     AND s.lifecycle = 'suspended'
                     AND s.placement = 'unplaced'
@@ -97,20 +96,16 @@ pub(super) fn evidence_query() -> &'static str {
                            AND op.target_type = 'sandbox'
                            AND op.target_id IN (s.id::TEXT, 'sbx_' || s.id::TEXT)
                            AND op.state IN ('queued', 'running'))
-                    AND NOT e.active
-                    AND e.state = 'suspended'
-                    AND e.pod_uid = $3
-                    AND NOT EXISTS (
-                        SELECT 1 FROM sandbox_k8s_executions later
-                         WHERE later.sandbox_id = s.id
-                           AND (later.active OR later.generation > e.generation))
+                    AND NOT s.execution_active
+                    AND s.execution_state = 'suspended'
+                    AND s.execution_pod_uid = $3
                     AND sn.type = 'full'
                     AND sn.state = 'ready'
                     AND sn.local_artifact_id = $5
                     AND sn.artifact_kind = $7
                     AND sn.artifact_origin = $8
                     AND sn.size_bytes > 0
-                    AND (sn.generation IS NULL OR sn.generation = e.generation)
+                    AND (sn.generation IS NULL OR sn.generation = s.execution_generation)
                     AND (s.current_local_artifact_id IS NULL
                          OR (s.current_local_artifact_id = sn.local_artifact_id
                              AND s.current_local_artifact_kind = sn.artifact_kind))
@@ -124,7 +119,7 @@ pub(super) fn evidence_query() -> &'static str {
                            AND queued.sandbox_id = s.id
                            AND (queued.artifact_id, queued.artifact_kind)
                                IS DISTINCT FROM (sn.local_artifact_id, sn.artifact_kind))
-                    AND captured.at > e.created_at
+                    AND captured.at > s.execution_created_at
                     AND (s.last_command_at IS NULL OR captured.at >= s.last_command_at)
                     AND (s.last_access_at IS NULL OR captured.at >= s.last_access_at)
                     AND NOT EXISTS (
@@ -135,7 +130,7 @@ pub(super) fn evidence_query() -> &'static str {
                            AND (other.state = 'creating'
                                 OR CASE WHEN (other.local_artifact_id, other.artifact_kind)
                                              IS NOT DISTINCT FROM (sn.local_artifact_id, sn.artifact_kind)
-                                        THEN other.generation <> e.generation
+                                        THEN other.generation <> s.execution_generation
                                         ELSE other.timestamp >= captured.at END)))"
         ))
     });

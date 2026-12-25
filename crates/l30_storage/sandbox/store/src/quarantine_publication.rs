@@ -165,14 +165,11 @@ fn suspended_projection_query(prelock: bool) -> String {
                 CASE WHEN susp_ev.node_evidence
                      THEN input.pod_uid END AS published_pod_uid,
                 CASE WHEN susp_ev.node_evidence
-                     THEN EXISTS (
-                         SELECT 1
-                           FROM sandbox_k8s_executions execution
-                          WHERE execution.sandbox_id = s.id
-                            AND execution.active
-                            AND execution.state = 'running'
-                            AND execution.generation = input.execution_generation
-                            AND execution.pod_uid IS NULL
+                     THEN (s.execution_generation IS NOT NULL
+                            AND s.execution_active
+                            AND s.execution_state = 'running'
+                            AND s.execution_generation = input.execution_generation
+                            AND s.execution_pod_uid IS NULL
                      ) END AS published_pod_uid_was_missing"
     };
     let locked_and_dispatch_guard = if prelock {
@@ -247,12 +244,9 @@ fn suspended_projection_query(prelock: bool) -> String {
                     AND qs.source = $4
                     AND qs.reason_code = input.transition_receipt_reason_code
                     AND qs.entered_from_lifecycle = 'restoring'
-                    AND EXISTS (
-                        SELECT 1
-                          FROM sandbox_k8s_executions execution
-                         WHERE execution.sandbox_id = s.id
-                           AND execution.active
-                           AND execution.generation = input.transition_receipt_execution_generation
+                    AND (s.execution_generation IS NOT NULL
+                           AND s.execution_active
+                           AND s.execution_generation = input.transition_receipt_execution_generation
                     )
                     AND (
                         (

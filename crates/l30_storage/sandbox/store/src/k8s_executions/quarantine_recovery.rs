@@ -20,7 +20,7 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     sqlx::query(sql!(
-        "SELECT id FROM sandbox_k8s_executions WHERE sandbox_id = $1 FOR UPDATE"
+        "SELECT id FROM sandboxes WHERE execution_generation IS NOT NULL AND id = $1 FOR UPDATE"
     ))
     .bind(sandbox_id)
     .execute(tx.into_sqlx())
@@ -38,9 +38,9 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'suspended', pod_ip = NULL,
-             terminated_at = COALESCE(terminated_at, NOW()), updated_at = NOW()
-          WHERE id = $1"
+        "UPDATE sandboxes SET execution_active = FALSE, execution_state = 'suspended', execution_pod_ip = NULL,
+             execution_terminated_at = COALESCE(execution_terminated_at, NOW()), execution_updated_at = NOW()
+          WHERE execution_generation IS NOT NULL AND id = $1"
     ))
     .bind(execution_id)
     .execute(tx.into_sqlx())

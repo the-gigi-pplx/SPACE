@@ -28,7 +28,7 @@
 //! census-aware residency also `pplx-space-node-status-store`'s
 //! `node_status_snapshots` and `pplx-space-sandbox-teardown`'s
 //! `sandbox_observed_states`, [`orphaned_nodes`] reads `sandboxes`, and [`guarded_delete`] reads
-//! `sandboxes`, `sandbox_k8s_executions` and `pplx-space-node-status-store`'s
+//! `sandboxes` (with its execution columns) and `pplx-space-node-status-store`'s
 //! `node_status_snapshots`.
 //!
 //! The cluster controller's sweeps issue these guarded writes of a node row,

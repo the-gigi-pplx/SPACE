@@ -170,12 +170,12 @@ async fn pre_ip_readiness_respects_quiet_reflector_grace_and_single_unseen_get(
                     let opts = pool.connect_options();
                     let mut lock_c = sqlx::PgConnection::connect_with(&opts).await.unwrap();
                     let mut lock_tx = lock_c.begin().await.unwrap();
-                    let lock_q = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
+                    let lock_q = sql!("LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE");
                     sqlx::query(lock_q).execute(&mut *lock_tx).await.unwrap();
                     drop(held.take());
                     must!(gate.wait_queued(false), "waiter did not acquire permit");
                     let wait_q = sql!(
-                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
+                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandboxes'::regclass AND NOT granted)"
                     );
                     must!(
                         until sqlx::query_scalar::<_, bool>(wait_q).fetch_one(&pool).await.unwrap(),
@@ -569,12 +569,12 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
         use sqlx::Connection as _;
         let mut c = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
         let mut ltx = c.begin().await?;
-        let lock_q = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
+        let lock_q = sql!("LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE");
         sqlx::query(lock_q).execute(&mut *ltx).await?;
         let mut sfut =
             sub.reresolve_post_ip_proxy_candidate(id, &target, far, Instant::now(), &mut state);
         let wait_q = sql!(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandboxes'::regclass AND NOT granted)"
         );
         let blocked = async {
             while !sqlx::query_scalar::<_, bool>(wait_q)
@@ -661,11 +661,11 @@ async fn precheck_admission_and_post_ip_reresolve_guards_hold() -> Result<(), Bo
         assert_eq!(gate.available_permits(), 3);
         let mut c = sqlx::PgConnection::connect_with(&db.pool.connect_options()).await?;
         let mut ltx = c.begin().await?;
-        let lock_q = sql!("LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE");
+        let lock_q = sql!("LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE");
         sqlx::query(lock_q).execute(&mut *ltx).await?;
         apply!(Some("10.0.4.3"), "220", false);
         let wait_q = sql!(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandbox_k8s_executions'::regclass AND NOT granted)"
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'sandboxes'::regclass AND NOT granted)"
         );
         let blocked = async {
             while !sqlx::query_scalar::<_, bool>(wait_q)

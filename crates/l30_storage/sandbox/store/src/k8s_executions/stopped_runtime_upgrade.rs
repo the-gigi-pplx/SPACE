@@ -1,4 +1,4 @@
-//! A stay-stopped runtime upgrade's statements on `sandbox_k8s_executions`:
+//! A stay-stopped runtime upgrade's statements on the execution columns:
 //! the upgrade a stopped sandbox's activation records on the execution it
 //! claimed (`runtime_upgrade_operation_id`, its target environment and
 //! authorization id), the claim's lease, and the reads a later activation or
@@ -61,17 +61,17 @@ pub async fn read_stopped_claim(
         Option<String>,
     );
     let row: Option<ClaimRow> = sqlx::query_as(sql!(
-        "SELECT execution.generation, execution.activation_attempt_id, execution.pod_name,
-                    execution.k8s_node_name,
-                    COALESCE(execution.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE),
-                    execution.runtime_upgrade_operation_id,
-                    execution.runtime_upgrade_target_environment_ref,
-                    execution.runtime_upgrade_authorization_id
-               FROM sandbox_k8s_executions execution
-              WHERE execution.sandbox_id = $1
-                AND execution.active
-                AND execution.activation_attempt_id IS NOT NULL
-                AND execution.activation_attempt_target_state = $2"
+        "SELECT execution.execution_generation AS generation, execution.execution_activation_attempt_id AS activation_attempt_id, execution.execution_pod_name AS pod_name,
+                    execution.execution_k8s_node_name AS k8s_node_name,
+                    COALESCE(execution.execution_activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE),
+                    execution.execution_runtime_upgrade_operation_id AS runtime_upgrade_operation_id,
+                    execution.execution_runtime_upgrade_target_environment_ref AS runtime_upgrade_target_environment_ref,
+                    execution.execution_runtime_upgrade_authorization_id AS runtime_upgrade_authorization_id
+               FROM sandboxes execution
+              WHERE execution.id = $1
+                AND execution.execution_active
+                AND execution.execution_activation_attempt_id IS NOT NULL
+                AND execution.execution_activation_attempt_target_state = $2"
     ))
     .bind(sandbox_id)
     .bind(target_state)
@@ -133,20 +133,20 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     let recorded = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                SET runtime_upgrade_operation_id = $4,
-                    runtime_upgrade_target_environment_ref = $5,
-                    runtime_upgrade_authorization_id = $6,
-                    updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
-              WHERE sandbox_id = $1 AND generation = $2 AND active
-                AND activation_attempt_id = $3
+        "UPDATE sandboxes
+                SET execution_runtime_upgrade_operation_id = $4,
+                    execution_runtime_upgrade_target_environment_ref = $5,
+                    execution_runtime_upgrade_authorization_id = $6,
+                    execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+              WHERE id = $1 AND execution_generation = $2 AND execution_active
+                AND execution_activation_attempt_id = $3
                 -- Another operation's record may still owe its disk backup:
                 -- never overwrite it. Its own retry takes it over instead, and
                 -- must repeat the recorded target environment and authorization.
-                AND ((NOT $7 AND runtime_upgrade_operation_id IS NULL)
-                     OR (runtime_upgrade_operation_id = $4
-                         AND runtime_upgrade_target_environment_ref = $5
-                         AND runtime_upgrade_authorization_id = $6))"
+                AND ((NOT $7 AND execution_runtime_upgrade_operation_id IS NULL)
+                     OR (execution_runtime_upgrade_operation_id = $4
+                         AND execution_runtime_upgrade_target_environment_ref = $5
+                         AND execution_runtime_upgrade_authorization_id = $6))"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -178,14 +178,14 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                    SET runtime_upgrade_operation_id = NULL,
-                        runtime_upgrade_target_environment_ref = NULL,
-                        runtime_upgrade_authorization_id = NULL,
-                        updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
-                  WHERE sandbox_id = $1
-                    AND generation = $2
-                    AND active"
+        "UPDATE sandboxes
+                    SET execution_runtime_upgrade_operation_id = NULL,
+                        execution_runtime_upgrade_target_environment_ref = NULL,
+                        execution_runtime_upgrade_authorization_id = NULL,
+                        execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+                  WHERE id = $1
+                    AND execution_generation = $2
+                    AND execution_active"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -208,19 +208,19 @@ pub async fn expire_attempt_keeping_record(
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                    SET activation_attempt_expires_at = LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
-                        activation_attempt_id = CASE
-                            WHEN runtime_upgrade_operation_id IS NULL THEN NULL
-                            ELSE activation_attempt_id
+        "UPDATE sandboxes
+                    SET execution_activation_attempt_expires_at = LEAST(execution_activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
+                        execution_activation_attempt_id = CASE
+                            WHEN execution_runtime_upgrade_operation_id IS NULL THEN NULL
+                            ELSE execution_activation_attempt_id
                         END,
-                        activation_attempt_target_state = CASE
-                            WHEN runtime_upgrade_operation_id IS NULL THEN NULL
-                            ELSE activation_attempt_target_state
+                        execution_activation_attempt_target_state = CASE
+                            WHEN execution_runtime_upgrade_operation_id IS NULL THEN NULL
+                            ELSE execution_activation_attempt_target_state
                         END,
-                        updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
-                  WHERE sandbox_id = $1 AND generation = $2 AND active
-                    AND activation_attempt_id = $3"
+                        execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+                  WHERE id = $1 AND execution_generation = $2 AND execution_active
+                    AND execution_activation_attempt_id = $3"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -255,8 +255,8 @@ where
 {
     let locked = sqlx::query_scalar::<_, i32>(sql!(
         "SELECT 1
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2 AND active
+           FROM sandboxes
+          WHERE id = $1 AND execution_generation = $2 AND execution_active
           FOR UPDATE"
     ))
     .bind(sandbox_id)
@@ -269,19 +269,19 @@ where
     // Sample `clock_timestamp()` after `FOR UPDATE` so lock wait can't check
     // expiry against a stale clock or install an already-expired lease.
     let reserved_rows = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                SET activation_attempt_id = $4,
-                    activation_attempt_expires_at =
+        "UPDATE sandboxes
+                SET execution_activation_attempt_id = $4,
+                    execution_activation_attempt_expires_at =
                         GREATEST(NOW(), clock.sample_now) + make_interval(secs => $5),
-                    updated_at = GREATEST(NOW(), clock.sample_now, updated_at + INTERVAL '1 microsecond')
+                    execution_updated_at = GREATEST(NOW(), clock.sample_now, execution_updated_at + INTERVAL '1 microsecond')
                FROM (SELECT clock_timestamp() AS sample_now) AS clock
-              WHERE sandbox_id = $1
-                AND active
-                AND generation = $2
-                AND activation_attempt_id = $3
-                AND activation_attempt_target_state = $6
-                AND activation_attempt_expires_at <= GREATEST(NOW(), clock.sample_now)
-                AND runtime_upgrade_operation_id IS NOT NULL"
+              WHERE id = $1
+                AND execution_active
+                AND execution_generation = $2
+                AND execution_activation_attempt_id = $3
+                AND execution_activation_attempt_target_state = $6
+                AND execution_activation_attempt_expires_at <= GREATEST(NOW(), clock.sample_now)
+                AND execution_runtime_upgrade_operation_id IS NOT NULL"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -315,17 +315,17 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-             SET activation_attempt_expires_at = LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
-                 updated_at = GREATEST(NOW(), clock_timestamp(), updated_at + INTERVAL '1 microsecond')
-             WHERE sandbox_id = $1
-               AND active
-               AND generation = $2
-               AND activation_attempt_id IS NOT DISTINCT FROM $3
-               AND state = 'creating'
-               AND pod_uid IS NULL
-               AND pod_ip IS NULL
-               AND runtime_upgrade_operation_id IS NOT NULL"
+        "UPDATE sandboxes
+             SET execution_activation_attempt_expires_at = LEAST(execution_activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
+                 execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+             WHERE id = $1
+               AND execution_active
+               AND execution_generation = $2
+               AND execution_activation_attempt_id IS NOT DISTINCT FROM $3
+               AND execution_state = 'creating'
+               AND execution_pod_uid IS NULL
+               AND execution_pod_ip IS NULL
+               AND execution_runtime_upgrade_operation_id IS NOT NULL"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -380,11 +380,11 @@ where
         .filter(|uid| !uid.is_empty());
     type LockedRow = (Option<SandboxActivationAttemptId>, Option<String>, bool);
     let locked: Option<LockedRow> = sqlx::query_as(sql!(
-        "SELECT activation_attempt_id,
-                NULLIF(BTRIM(pod_uid), ''),
-                runtime_upgrade_operation_id IS NOT NULL
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2 AND active
+        "SELECT execution_activation_attempt_id AS activation_attempt_id,
+                NULLIF(BTRIM(execution_pod_uid), ''),
+                execution_runtime_upgrade_operation_id IS NOT NULL
+           FROM sandboxes
+          WHERE id = $1 AND execution_generation = $2 AND execution_active
           FOR UPDATE"
     ))
     .bind(sandbox_id)
@@ -405,23 +405,23 @@ where
     // Sample `clock_timestamp()` after `FOR UPDATE` so lock wait can't leave
     // an expired lease timestamp behind the current clock.
     let kept = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-                SET state = 'creating',
-                    pod_materialized_at = COALESCE(
-                        pod_materialized_at,
-                        CASE WHEN NULLIF(BTRIM(pod_uid), '') IS NOT NULL THEN clock.sample_now END
+        "UPDATE sandboxes
+                SET execution_state = 'creating',
+                    execution_pod_materialized_at = COALESCE(
+                        execution_pod_materialized_at,
+                        CASE WHEN NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL THEN clock.sample_now END
                     ),
-                    pod_uid = NULL,
-                    pod_ip = NULL,
-                    activation_attempt_expires_at = LEAST(activation_attempt_expires_at, GREATEST(NOW(), clock.sample_now)),
-                    updated_at = GREATEST(NOW(), clock.sample_now, updated_at + INTERVAL '1 microsecond')
+                    execution_pod_uid = NULL,
+                    execution_pod_ip = NULL,
+                    execution_activation_attempt_expires_at = LEAST(execution_activation_attempt_expires_at, GREATEST(NOW(), clock.sample_now)),
+                    execution_updated_at = GREATEST(NOW(), clock.sample_now, execution_updated_at + INTERVAL '1 microsecond')
                FROM (SELECT clock_timestamp() AS sample_now) AS clock
-              WHERE sandbox_id = $1
-                AND active
-                AND generation = $2
-                AND activation_attempt_id IS NOT DISTINCT FROM $3
-                AND NULLIF(BTRIM(pod_uid), '') IS NOT DISTINCT FROM $4
-                AND runtime_upgrade_operation_id IS NOT NULL"
+              WHERE id = $1
+                AND execution_active
+                AND execution_generation = $2
+                AND execution_activation_attempt_id IS NOT DISTINCT FROM $3
+                AND NULLIF(BTRIM(execution_pod_uid), '') IS NOT DISTINCT FROM $4
+                AND execution_runtime_upgrade_operation_id IS NOT NULL"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -475,27 +475,27 @@ pub async fn read_leftover_upgrade(
         SandboxActivationAttemptId,
     );
     let row: Option<LeftoverRow> = sqlx::query_as(sql!(
-        "SELECT e.pod_name,
-                        NULLIF(BTRIM(e.pod_uid), ''),
-                        e.runtime_upgrade_operation_id,
-                        COALESCE(e.activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE),
+        "SELECT e.execution_pod_name,
+                        NULLIF(BTRIM(e.execution_pod_uid), ''),
+                        e.execution_runtime_upgrade_operation_id,
+                        COALESCE(e.execution_activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE),
                         COALESCE(
-                            NULLIF(BTRIM(e.k8s_node_name), ''),
+                            NULLIF(BTRIM(e.execution_k8s_node_name), ''),
                             (SELECT nk.k8s_node_name
                                FROM sandboxes s
                                JOIN node_k8s nk ON nk.node_id = s.active_node_id
-                              WHERE s.id = e.sandbox_id
+                              WHERE s.id = e.id
                                 AND (s.target_node_id IS NULL
                                      OR s.target_node_id = s.active_node_id))
                         ),
-                        e.generation,
-                        e.activation_attempt_id
-                   FROM sandbox_k8s_executions e
-                  WHERE e.sandbox_id = $1
-                    AND e.active
-                    AND e.activation_attempt_id IS NOT NULL
-                    AND e.activation_attempt_target_state = $2
-                    AND e.runtime_upgrade_operation_id IS NOT NULL"
+                        e.execution_generation,
+                        e.execution_activation_attempt_id
+                   FROM sandboxes e
+                  WHERE e.execution_generation IS NOT NULL AND e.id = $1
+                    AND e.execution_active
+                    AND e.execution_activation_attempt_id IS NOT NULL
+                    AND e.execution_activation_attempt_target_state = $2
+                    AND e.execution_runtime_upgrade_operation_id IS NOT NULL"
     ))
     .bind(sandbox_id)
     .bind(target_state)

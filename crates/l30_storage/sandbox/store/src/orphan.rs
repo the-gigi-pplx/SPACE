@@ -359,7 +359,7 @@ where
 /// `creating`, that its active node doesn't report it, the lost shape
 /// ([`lost_shape_sql`]) and the idle period ([`lost_idle_sql`]), each
 /// activity clock on the database clock. Its first CTE locks the sandbox row
-/// and the matched execution (`FOR UPDATE OF s, e`); the snapshot,
+/// (`FOR UPDATE OF s`), which carries the matched execution; the snapshot,
 /// observation and backup-queue rows it reads aren't locked.
 ///
 /// The row leaves the placement columns as the quarantine write does. The
@@ -565,8 +565,7 @@ pub async fn list_candidates_after(
                    NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
                    s.lifecycle
             FROM sandboxes s
-            LEFT JOIN sandbox_k8s_executions e
-              ON e.sandbox_id = s.id AND e.active
+            LEFT JOIN LATERAL (SELECT s.execution_pod_name AS pod_name, s.execution_pod_namespace AS pod_namespace, s.execution_pod_uid AS pod_uid, s.id AS sandbox_id, s.execution_active AS active, s.execution_state AS state, s.execution_updated_at AS updated_at WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
             WHERE s.managed_by = $9
               AND s.lifecycle <> ALL($1)
               AND (
@@ -600,16 +599,8 @@ pub async fn list_candidates_after(
                   -- reachable here.
                   OR (
                       s.lifecycle = ANY($8)
-                      AND EXISTS (
-                          SELECT 1 FROM sandbox_k8s_executions f
-                          WHERE f.sandbox_id = s.id
-                            AND f.state = 'forgotten'
-                            AND f.generation = (
-                                SELECT MAX(generation)
-                                FROM sandbox_k8s_executions
-                                WHERE sandbox_id = s.id
-                            )
-                      )
+                      AND s.execution_generation IS NOT NULL
+                      AND s.execution_state = 'forgotten'
                   )
                   OR s.lifecycle = 'deleting'
               )
@@ -691,7 +682,7 @@ fn lost_shape_sql() -> String {
     )
 }
 
-/// TRUE when the row aliased `s` and its matched execution `e` have been idle
+/// TRUE when the row aliased `s` and its execution have been idle
 /// for `$8` seconds on the database clock: the last command, access and use,
 /// the last lifecycle change and the execution's last update are all at
 /// least that old. A clock that was never set counts as idle.
@@ -701,70 +692,58 @@ fn lost_idle_sql() -> &'static str {
         AND (s.last_access_at IS NULL OR s.last_access_at <= NOW() - ($8 * INTERVAL '1 second'))
         AND (s.last_used_at IS NULL OR s.last_used_at <= NOW() - ($8 * INTERVAL '1 second'))
         AND s.lifecycle_changed_at <= NOW() - ($8 * INTERVAL '1 second')
-        AND e.updated_at <= NOW() - ($8 * INTERVAL '1 second')
+        AND s.execution_updated_at <= NOW() - ($8 * INTERVAL '1 second')
     )"
 }
 
 /// The guard's lifecycle and execution predicate, on the row aliased `s` and,
-/// for [`OrphanGuard::PodName`], the execution aliased `e` (see
-/// [`classify_guard_from_sql`]). Bind order as on [`OrphanGuard`].
+/// for [`OrphanGuard::PodName`], its active execution's pod name and UID.
+/// Bind order as on [`OrphanGuard`].
 fn classify_guard_sql(guard: &OrphanGuard<'_>) -> &'static str {
     match guard {
         OrphanGuard::PodName { .. } => {
-            "(
+            "s.execution_active
+             AND s.execution_pod_name = $3
+             AND NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT DISTINCT FROM $4
+             AND (
                 (
                     s.lifecycle = ANY($5)
                     AND (
-                        e.state NOT IN ('creating', 'recovering')
-                        OR e.updated_at <= NOW() - ($7 * INTERVAL '1 second')
+                        s.execution_state NOT IN ('creating', 'recovering')
+                        OR s.execution_updated_at <= NOW() - ($7 * INTERVAL '1 second')
                     )
                 )
               OR (
                   s.lifecycle = ANY($6)
-                  AND e.updated_at <= NOW() - ($7 * INTERVAL '1 second')
+                  AND s.execution_updated_at <= NOW() - ($7 * INTERVAL '1 second')
               )
             )"
         }
         OrphanGuard::Forgotten { .. } => {
             "s.lifecycle = ANY($3)
-             AND EXISTS (
-                 SELECT 1
-                   FROM sandbox_k8s_executions f
-                  WHERE f.sandbox_id = s.id
-                    AND f.state = 'forgotten'
-                    AND f.generation = (
-                        SELECT MAX(generation)
-                          FROM sandbox_k8s_executions
-                         WHERE sandbox_id = s.id
-                    )
-             )"
+             AND s.execution_generation IS NOT NULL
+             AND s.execution_state = 'forgotten'"
         }
         OrphanGuard::LegacyDeleting => "s.lifecycle = 'deleting'",
     }
 }
 
-/// The `FROM` items the guard reads: `sandboxes s`, joined for
-/// [`OrphanGuard::PodName`] to the active execution `e` with the observed pod
-/// name and UID.
+/// The `FROM` items the guard reads: `sandboxes s`, whose execution columns
+/// carry [`OrphanGuard::PodName`]'s observed pod name and UID.
 fn classify_guard_from_sql(guard: &OrphanGuard<'_>) -> &'static str {
     match guard {
-        OrphanGuard::PodName { .. } => {
-            "sandboxes s
-             JOIN sandbox_k8s_executions e
-              ON e.sandbox_id = s.id
-              AND e.active
-              AND e.pod_name = $3
-              AND NULLIF(BTRIM(e.pod_uid), '') IS NOT DISTINCT FROM $4"
-        }
-        OrphanGuard::Forgotten { .. } | OrphanGuard::LegacyDeleting => "sandboxes s",
+        OrphanGuard::PodName { .. }
+        | OrphanGuard::Forgotten { .. }
+        | OrphanGuard::LegacyDeleting => "sandboxes s",
     }
 }
 
 /// The `FOR UPDATE OF` targets that lock what the guard read.
 fn classify_guard_lock_sql(guard: &OrphanGuard<'_>) -> &'static str {
     match guard {
-        OrphanGuard::PodName { .. } => "s, e",
-        OrphanGuard::Forgotten { .. } | OrphanGuard::LegacyDeleting => "s",
+        OrphanGuard::PodName { .. }
+        | OrphanGuard::Forgotten { .. }
+        | OrphanGuard::LegacyDeleting => "s",
     }
 }
 

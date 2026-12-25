@@ -141,10 +141,10 @@ fn capture_backups(sandbox_alias: &str, ranks: Ranks, snapshot_filter: Option<&s
                         CASE WHEN f.local_artifact_id IS NOT NULL
                              THEN MIN(f.generation) OVER capture_artifact
                         END AS artifact_generation{retry_generation},
-                        (SELECT capture_execution.created_at
-                           FROM sandbox_k8s_executions capture_execution
-                          WHERE capture_execution.sandbox_id = {sandbox_alias}.id
-                            AND capture_execution.generation = f.generation) AS execution_created_at
+                        (SELECT capture_execution.execution_created_at
+                           FROM sandboxes capture_execution
+                          WHERE capture_execution.execution_generation IS NOT NULL AND capture_execution.id = {sandbox_alias}.id
+                            AND capture_execution.execution_generation = f.generation) AS execution_created_at
                    FROM snapshots f
                   WHERE f.sandbox_id = {sandbox_alias}.id
                     AND f.type = 'full'{extra_where}"
@@ -622,14 +622,14 @@ pub(crate) fn capture_rank_where_with_ready(
                AND rank_later.type = 'full' AND rank_later.generation IS NOT NULL \
                AND {later_condition} \
                AND CASE WHEN EXISTS (\
-                        SELECT 1 FROM sandbox_k8s_executions rank_execution \
-                        WHERE rank_execution.sandbox_id = {snapshot_alias}.sandbox_id \
-                          AND rank_execution.generation = rank_later.generation) \
+                        SELECT 1 FROM sandboxes rank_execution \
+                        WHERE rank_execution.id = {snapshot_alias}.sandbox_id \
+                          AND rank_execution.execution_generation = rank_later.generation) \
                     THEN NOT EXISTS (\
-                        SELECT 1 FROM sandbox_k8s_executions rank_execution \
-                        WHERE rank_execution.sandbox_id = {snapshot_alias}.sandbox_id \
-                          AND rank_execution.generation = rank_later.generation \
-                          AND rank_execution.created_at <= {this}) \
+                        SELECT 1 FROM sandboxes rank_execution \
+                        WHERE rank_execution.id = {snapshot_alias}.sandbox_id \
+                          AND rank_execution.execution_generation = rank_later.generation \
+                          AND rank_execution.execution_created_at <= {this}) \
                     ELSE {later} > {this} AND NOT EXISTS (\
                         SELECT 1 FROM snapshots rank_before \
                         WHERE rank_before.sandbox_id = {snapshot_alias}.sandbox_id \

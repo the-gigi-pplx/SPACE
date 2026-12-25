@@ -72,9 +72,7 @@ fn failed_repair_row_state_guards(managed_by_param: &str, min_age_param: &str) -
          AND s.lifecycle = 'failed'
          AND s.lifecycle_changed_at <= NOW() - make_interval(secs => {min_age_param}::BIGINT)
          AND {no_live_op}
-         AND NOT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions e
-              WHERE e.sandbox_id = s.id AND (e.active OR e.pod_ip IS NOT NULL)
+         AND NOT (s.execution_generation IS NOT NULL AND (s.execution_active OR s.execution_pod_ip IS NOT NULL)
          )
          AND NOT EXISTS (
              SELECT 1 FROM sandbox_observed_states o
@@ -123,9 +121,7 @@ pub async fn failed_restorable_candidates(
                 AND s.lifecycle = 'failed'
                 AND s.lifecycle_changed_at <= NOW() - make_interval(secs => $1::BIGINT)
                 AND {no_live_op}
-                AND NOT EXISTS (
-                    SELECT 1 FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id AND (e.active OR e.pod_ip IS NOT NULL)
+                AND NOT (s.execution_generation IS NOT NULL AND (s.execution_active OR s.execution_pod_ip IS NOT NULL)
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM sandbox_observed_states o

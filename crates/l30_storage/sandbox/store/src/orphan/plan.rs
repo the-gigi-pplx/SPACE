@@ -60,8 +60,8 @@ fn lost_columns() -> String {
     )
 }
 
-/// [`OrphanGuard::PodName`]'s plan, locking the row and its matched
-/// execution.
+/// [`OrphanGuard::PodName`]'s plan, locking the row, which carries its
+/// matched execution.
 static LOCK_POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
@@ -88,27 +88,25 @@ static LOCK_POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- `failed` itself.
                     {node_observes} AS node_reports_copy{lost_columns}
                FROM sandboxes s
-               JOIN sandbox_k8s_executions e
-                 ON e.sandbox_id = s.id
-                AND e.active
-                AND e.pod_name = $3
-                AND NULLIF(BTRIM(e.pod_uid), '') IS NOT DISTINCT FROM $4
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
+                AND s.execution_active
+                AND s.execution_pod_name = $3
+                AND NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT DISTINCT FROM $4
                 AND (
                     (
                         s.lifecycle = ANY($5)
                         AND (
-                            e.state NOT IN ('creating', 'recovering')
-                            OR e.updated_at <= NOW() - ($7 * INTERVAL '1 second')
+                            s.execution_state NOT IN ('creating', 'recovering')
+                            OR s.execution_updated_at <= NOW() - ($7 * INTERVAL '1 second')
                         )
                     )
                     OR (
                         s.lifecycle = ANY($6)
-                        AND e.updated_at <= NOW() - ($7 * INTERVAL '1 second')
+                        AND s.execution_updated_at <= NOW() - ($7 * INTERVAL '1 second')
                     )
                 )
-              FOR UPDATE OF s, e"
+              FOR UPDATE OF s"
         )
         .as_str()
     )
@@ -143,17 +141,8 @@ static LOCK_FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.lifecycle = ANY($3)
-                AND EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions f
-                     WHERE f.sandbox_id = s.id
-                       AND f.state = 'forgotten'
-                       AND f.generation = (
-                           SELECT MAX(generation)
-                             FROM sandbox_k8s_executions
-                            WHERE sandbox_id = s.id
-                       )
-                )
+                AND s.execution_generation IS NOT NULL
+                AND s.execution_state = 'forgotten'
               FOR UPDATE OF s"
         )
         .as_str()
@@ -222,24 +211,22 @@ static POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- `failed` itself.
                     {node_observes} AS node_reports_copy{lost_columns}
                FROM sandboxes s
-               JOIN sandbox_k8s_executions e
-                 ON e.sandbox_id = s.id
-                AND e.active
-                AND e.pod_name = $3
-                AND NULLIF(BTRIM(e.pod_uid), '') IS NOT DISTINCT FROM $4
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
+                AND s.execution_active
+                AND s.execution_pod_name = $3
+                AND NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT DISTINCT FROM $4
                 AND (
                     (
                         s.lifecycle = ANY($5)
                         AND (
-                            e.state NOT IN ('creating', 'recovering')
-                            OR e.updated_at <= NOW() - ($7 * INTERVAL '1 second')
+                            s.execution_state NOT IN ('creating', 'recovering')
+                            OR s.execution_updated_at <= NOW() - ($7 * INTERVAL '1 second')
                         )
                     )
                     OR (
                         s.lifecycle = ANY($6)
-                        AND e.updated_at <= NOW() - ($7 * INTERVAL '1 second')
+                        AND s.execution_updated_at <= NOW() - ($7 * INTERVAL '1 second')
                     )
                 )"
         )
@@ -276,17 +263,8 @@ static FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.lifecycle = ANY($3)
-                AND EXISTS (
-                    SELECT 1
-                      FROM sandbox_k8s_executions f
-                     WHERE f.sandbox_id = s.id
-                       AND f.state = 'forgotten'
-                       AND f.generation = (
-                           SELECT MAX(generation)
-                             FROM sandbox_k8s_executions
-                            WHERE sandbox_id = s.id
-                       )
-                )"
+                AND s.execution_generation IS NOT NULL
+                AND s.execution_state = 'forgotten'"
         )
         .as_str()
     )
@@ -327,10 +305,10 @@ static LEGACY_DELETING_PLAN: LazyLock<String> = LazyLock::new(|| {
 });
 
 /// Lock the rows the guard reads and read the row's plan; `None` when the
-/// row is in one of `stop_lifecycles` or no longer matches the guard. For [`OrphanGuard::PodName`] it locks the sandbox
-/// row and the matched active execution (`FOR UPDATE OF s, e`), for the other
-/// guards the sandbox row only (`FOR UPDATE OF s`). The lock lasts until the
-/// caller's transaction ends, where the resolution write that follows
+/// row is in one of `stop_lifecycles` or no longer matches the guard. Every
+/// guard locks the sandbox row only (`FOR UPDATE OF s`); for
+/// [`OrphanGuard::PodName`] that row carries the matched active execution.
+/// The lock lasts until the caller's transaction ends, where the resolution write that follows
 /// re-checks the same guard. Run [`super::lock_orphan_observation`]
 /// first, in its own statement. Bind order as on [`OrphanGuard`].
 ///

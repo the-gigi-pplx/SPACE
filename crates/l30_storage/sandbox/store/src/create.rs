@@ -664,9 +664,7 @@ where
         crate::epoch_owns!("s", "$2"),
         ")
            )
-           AND NOT EXISTS (
-               SELECT 1 FROM sandbox_k8s_executions e
-               WHERE e.sandbox_id = s.id AND e.active
+           AND NOT (s.execution_generation IS NOT NULL AND s.execution_active
            )"
     ))
     .bind(sandbox_id.as_uuid())
@@ -698,9 +696,7 @@ macro_rules! rollback_ownership_where {
                  OR s.lifecycle = 'failed'
                  OR (NOT $5::bool AND (s.lifecycle = 'started' OR ($4::bigint IS NULL AND s.lifecycle = 'creating')))))
          )
-         AND ($9::bigint IS NULL OR NOT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions e
-              WHERE e.sandbox_id = s.id AND e.generation > $9
+         AND ($9::bigint IS NULL OR NOT (s.execution_generation IS NOT NULL AND s.execution_generation > $9
          ))"
         )
     };
@@ -793,12 +789,8 @@ where
                 AND (COALESCE(pg_xact_status($3::xid8) = 'committed', TRUE)
                      OR $3::xid8 = pg_current_xact_id_if_assigned())
                 AND s.lifecycle_changed_at = $4
-                AND ($7::bigint IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id AND e.generation > $7))
-                AND (NOT $8::bool OR NOT EXISTS (
-                    SELECT 1 FROM sandbox_k8s_executions e
-                     WHERE e.sandbox_id = s.id AND e.active))
+                AND ($7::bigint IS NULL OR NOT (s.execution_generation IS NOT NULL AND s.execution_generation > $7))
+                AND (NOT $8::bool OR NOT (s.execution_generation IS NOT NULL AND s.execution_active))
          ),
          updated AS (
              UPDATE sandboxes s
@@ -853,8 +845,7 @@ where
     let query = concat!(
         sql!("DELETE FROM sandboxes s WHERE "),
         rollback_ownership_where!(),
-        " AND NOT EXISTS (
-              SELECT 1 FROM sandbox_k8s_executions e WHERE e.sandbox_id = s.id AND e.active
+        " AND NOT (s.execution_generation IS NOT NULL AND s.execution_active
           )"
     );
     let deleted = bind_rollback_ownership(query, sandbox_id, fence, claim)
@@ -863,8 +854,8 @@ where
     Ok(deleted.rows_affected() > 0)
 }
 
-/// Whether `sandbox_k8s_executions` records any execution strictly newer than
-/// `generation` (including retired successor generations).
+/// Whether the sandbox's recorded execution is strictly newer than
+/// `generation`, retired or not.
 ///
 /// The caller must pass its open transaction.
 pub async fn has_k8s_execution_after<C>(
@@ -877,8 +868,8 @@ where
 {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation > $2
+             SELECT 1 FROM sandboxes
+              WHERE id = $1 AND execution_generation > $2
          )"
     ))
     .bind(sandbox_id.as_uuid())

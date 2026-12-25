@@ -31,8 +31,8 @@
 //!
 //! # Why census absence is the evidence and execution rows are not
 //!
-//! `sandbox_k8s_executions` looks like a second liveness source and is not:
-//! its rows drift with the sandbox rows they describe. Execution rows can
+//! The execution columns look like a second liveness source and are not:
+//! they drift with the sandbox they describe. An execution can
 //! retain a running state and pod IP after the pod disappears. A node's own
 //! complete census provides independent evidence of the sandboxes it holds.
 //!
@@ -779,7 +779,7 @@ pub fn node_unreferenced(node_param: &str, name_param: &str) -> String {
              SELECT 1 FROM sandboxes s WHERE {target}
          )
          AND NOT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions e WHERE {execution}
+             SELECT 1 FROM sandboxes e WHERE {execution}
          )"
     )
 }
@@ -789,11 +789,11 @@ pub fn node_unreferenced(node_param: &str, name_param: &str) -> String {
 pub fn active_execution_bound_elsewhere(sandbox_alias: &str, node_id_param: &str) -> String {
     format!(
         "EXISTS (
-            SELECT 1 FROM sandbox_k8s_executions e
-             WHERE e.sandbox_id = {sandbox_alias}.id AND e.active AND e.k8s_node_name IS NOT NULL
+            SELECT 1 FROM sandboxes e
+             WHERE e.execution_generation IS NOT NULL AND e.id = {sandbox_alias}.id AND e.execution_active AND e.execution_k8s_node_name IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1 FROM node_k8s nk
-                    WHERE nk.node_id = {node_id_param} AND nk.k8s_node_name = e.k8s_node_name
+                    WHERE nk.node_id = {node_id_param} AND nk.k8s_node_name = e.execution_k8s_node_name
                )
         )"
     )
@@ -807,11 +807,11 @@ pub fn active_inflight_start_execution_exists(sandbox_alias: &str) -> String {
     let created = SandboxLifecycle::Created.as_str();
     format!(
         "EXISTS (
-            SELECT 1 FROM sandbox_k8s_executions e
-             WHERE e.sandbox_id = {sandbox_alias}.id AND e.active
-               AND e.activation_attempt_id IS NOT NULL
-               AND e.activation_attempt_target_state IS DISTINCT FROM '{created}'
-               AND e.activation_attempt_expires_at > NOW()
+            SELECT 1 FROM sandboxes e
+             WHERE e.execution_generation IS NOT NULL AND e.id = {sandbox_alias}.id AND e.execution_active
+               AND e.execution_activation_attempt_id IS NOT NULL
+               AND e.execution_activation_attempt_target_state IS DISTINCT FROM '{created}'
+               AND e.execution_activation_attempt_expires_at > NOW()
         )"
     )
 }
@@ -830,9 +830,10 @@ fn placement_node_reference(alias: &str, column: &str, node: &str) -> String {
     format!("{alias}.{column} = {node} AND {alias}.lifecycle NOT IN ('failed', 'deleted')")
 }
 
-/// Execution side of the terminate fence; a NULL name matches nothing.
+/// Execution side of the terminate fence, on the `sandboxes` row aliased
+/// `alias`; a NULL name matches nothing.
 pub fn k8s_execution_reference(alias: &str, name: &str) -> String {
-    format!("{alias}.active AND {alias}.k8s_node_name = {name}")
+    format!("{alias}.execution_active AND {alias}.execution_k8s_node_name = {name}")
 }
 
 #[cfg(test)]

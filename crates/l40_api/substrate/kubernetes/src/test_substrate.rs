@@ -16,7 +16,7 @@ use pplx_space_substrate::runtime_upgrade::{RuntimePolicyCache, RuntimeUpgradeAt
 use pplx_space_substrate::{AbandonedRestoreRetirement, ActivationClientAttribution};
 
 /// The namespace a substrate built here keeps its sandbox pods and their
-/// `sandbox_k8s_executions` rows in.
+/// executions in.
 pub const TEST_SANDBOX_NAMESPACE: &str = "space";
 
 /// [`assemble_substrate`]'s reflector-event wait. Its reflectors are seeded

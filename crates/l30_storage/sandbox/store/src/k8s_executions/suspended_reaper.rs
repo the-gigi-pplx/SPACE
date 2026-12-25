@@ -23,17 +23,17 @@ pub async fn retire_stale_execution(
     pod_uid: Option<&str>,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE,
-                state = 'suspended',
-                pod_ip = NULL,
-                terminated_at = COALESCE(terminated_at, NOW()),
-                updated_at = NOW()
-          WHERE sandbox_id = $1
-            AND active
-            AND generation = $2
-            AND pod_name = $3
-            AND pod_uid IS NOT DISTINCT FROM $4"
+        "UPDATE sandboxes
+            SET execution_active = FALSE,
+                execution_state = 'suspended',
+                execution_pod_ip = NULL,
+                execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                execution_updated_at = NOW()
+          WHERE id = $1
+            AND execution_active
+            AND execution_generation = $2
+            AND execution_pod_name = $3
+            AND execution_pod_uid IS NOT DISTINCT FROM $4"
     ))
     .bind(sandbox_id)
     .bind(generation)

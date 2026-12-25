@@ -111,9 +111,9 @@ pub(crate) static NODE_REFERENCES: LazyLock<String> = LazyLock::new(|| {
            ORDER BY id
            LIMIT $3)
          UNION ALL
-         (SELECT 'execution', sandbox_id FROM sandbox_k8s_executions e
+         (SELECT 'execution', id FROM sandboxes e
            WHERE {execution}
-           ORDER BY sandbox_id
+           ORDER BY id
            LIMIT $3)"
     ))
 });
@@ -180,23 +180,18 @@ pub async fn retire_terminated_node_executions(
 
 /// `$1` = node id. The same write-off as the pin repair's
 /// ([`pin_repair`]), for every active execution on the node's name whose
-/// sandbox is `suspended`: `idx_k8s_executions_node_active_sandbox` reads
-/// the name's active executions as one range, and each one's sandbox by its
-/// primary key.
+/// sandbox is `suspended`: `idx_sandboxes_execution_node_active` reads
+/// the name's active executions as one range.
 const RETIRE_TERMINATED_NODE_EXECUTIONS: &str = sql!(
-    "UPDATE sandbox_k8s_executions
-            SET active = FALSE,
-                state = 'forgotten',
-                pod_ip = NULL,
-                terminated_at = COALESCE(terminated_at, NOW()),
-                updated_at = NOW()
-          WHERE active
-            AND k8s_node_name = (SELECT k8s_node_name FROM node_k8s WHERE node_id = $1)
-            AND EXISTS (
-                SELECT 1 FROM sandboxes s
-                 WHERE s.id = sandbox_k8s_executions.sandbox_id
-                   AND s.lifecycle = 'suspended'
-            )"
+    "UPDATE sandboxes
+            SET execution_active = FALSE,
+                execution_state = 'forgotten',
+                execution_pod_ip = NULL,
+                execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                execution_updated_at = NOW()
+          WHERE execution_active
+            AND execution_k8s_node_name = (SELECT k8s_node_name FROM node_k8s WHERE node_id = $1)
+            AND lifecycle = 'suspended'"
 );
 
 /// Evidence for one sandbox in the union of references that keep a v2
@@ -329,22 +324,22 @@ where
                    (SELECT id FROM sandboxes s WHERE {target} AND id >= $5
                     ORDER BY id LIMIT $4)
                    UNION
-                   (SELECT DISTINCT sandbox_id FROM sandbox_k8s_executions e
-                     WHERE {execution} AND sandbox_id >= $5
-                     ORDER BY sandbox_id LIMIT $4)
+                   (SELECT id FROM sandboxes e
+                     WHERE {execution} AND id >= $5
+                     ORDER BY id LIMIT $4)
                    ORDER BY id LIMIT $4
                ) refs
                LEFT JOIN sandboxes s ON s.id = refs.id
                CROSS JOIN LATERAL (
                    SELECT COUNT(*) AS total,
                           COUNT(*) FILTER (WHERE {execution}) AS here,
-                          COUNT(*) FILTER (WHERE e.k8s_node_name <> $2) AS elsewhere,
-                          COUNT(*) FILTER (WHERE e.k8s_node_name IS NULL) AS unnamed,
-                          MAX(e.generation) FILTER (WHERE {execution} AND e.state = 'running') AS running_generation,
+                          COUNT(*) FILTER (WHERE e.execution_k8s_node_name <> $2) AS elsewhere,
+                          COUNT(*) FILTER (WHERE e.execution_k8s_node_name IS NULL) AS unnamed,
+                          MAX(e.execution_generation) FILTER (WHERE {execution} AND e.execution_state = 'running') AS running_generation,
                           COALESCE(BOOL_OR({restore_owner}), FALSE) AS restoring,
                           COALESCE(BOOL_OR({activation_owner}), FALSE) AS activating
-                     FROM sandbox_k8s_executions e
-                    WHERE e.sandbox_id = refs.id AND e.active
+                     FROM sandboxes e
+                    WHERE e.id = refs.id AND e.execution_active
                ) executions
               ORDER BY refs.id"
         ))
@@ -405,9 +400,8 @@ where
 fn source_execution_query(sandbox: &str, name: &str) -> String {
     let execution = k8s_execution_reference("e", name);
     format!(
-        "SELECT e.id FROM sandbox_k8s_executions e
-          WHERE e.sandbox_id = {sandbox} AND {execution}
-          ORDER BY e.generation DESC LIMIT 1"
+        "SELECT e.id FROM sandboxes e
+          WHERE e.id = {sandbox} AND {execution}"
     )
 }
 
@@ -416,13 +410,13 @@ fn source_execution_query(sandbox: &str, name: &str) -> String {
 /// ([`restore_in_flight`], [`activation_in_flight`]).
 fn restore_owner(ttl_param: &str) -> String {
     format!(
-        "e.state IN ('creating', 'created', 'recovering', 'running')
-         AND e.updated_at > NOW() - make_interval(secs => {ttl_param})"
+        "e.execution_state IN ('creating', 'created', 'recovering', 'running')
+         AND e.execution_updated_at > NOW() - make_interval(secs => {ttl_param})"
     )
 }
 
 fn activation_owner() -> &'static str {
-    "e.activation_attempt_expires_at > NOW()"
+    "e.execution_activation_attempt_expires_at > NOW()"
 }
 
 /// Boolean SQL fragment over the row aliased `s`: a restore of it may be in
@@ -434,9 +428,9 @@ fn restore_in_flight(ttl_param: &str) -> String {
     format!(
         "EXISTS (
              SELECT 1
-               FROM sandbox_k8s_executions e
-              WHERE e.sandbox_id = s.id
-                AND e.active
+               FROM sandboxes e
+              WHERE e.id = s.id
+                AND e.execution_active
                 AND {owner}
          )"
     )
@@ -450,9 +444,9 @@ fn activation_in_flight() -> String {
     format!(
         "EXISTS (
              SELECT 1
-               FROM sandbox_k8s_executions e
-              WHERE e.sandbox_id = s.id
-                AND e.active
+               FROM sandboxes e
+              WHERE e.id = s.id
+                AND e.execution_active
                 AND {owner}
          )"
     )

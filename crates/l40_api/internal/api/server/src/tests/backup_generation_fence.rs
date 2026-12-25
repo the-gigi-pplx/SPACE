@@ -311,7 +311,7 @@ async fn teardown_backup_racing_a_retire_sees_the_retired_execution() -> TestRes
             let waiting: i64 = sqlx::query_scalar(sql!(
                 "SELECT COUNT(*) FROM pg_stat_activity
                   WHERE wait_event_type = 'Lock'
-                    AND query LIKE '%FROM sandbox_k8s_executions%'"
+                    AND query LIKE '%superseded_below_generation%FOR SHARE%'"
             ))
             .fetch_one(pool)
             .await?;

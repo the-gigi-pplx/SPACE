@@ -69,18 +69,18 @@ const PUBLIC_SANDBOX_SELECT: &str = "SELECT s.id,
                         s.managed_by = $6
                         AND EXISTS (
                             SELECT 1
-                            FROM sandbox_k8s_executions execution
-                            WHERE execution.sandbox_id = s.id
-                              AND execution.active
+                            FROM sandboxes execution
+                            WHERE execution.id = s.id
+                              AND execution.execution_active
                               AND failure_observation.observed_payload
                                   -> $2::TEXT
                                   @> jsonb_build_object(
-                                      $3::TEXT, execution.generation,
-                                      $4::TEXT, execution.pod_uid,
-                                      $5::TEXT, execution.route_activation_id::TEXT
+                                      $3::TEXT, execution.execution_generation,
+                                      $4::TEXT, execution.execution_pod_uid,
+                                      $5::TEXT, execution.execution_route_activation_id::TEXT
                                   )
-                              AND execution.pod_uid IS NOT NULL
-                              AND execution.route_activation_id IS NOT NULL
+                              AND execution.execution_pod_uid IS NOT NULL
+                              AND execution.execution_route_activation_id IS NOT NULL
                         )
                     )
                     OR (
