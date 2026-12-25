@@ -1603,8 +1603,9 @@ async fn native_reads_never_show_the_owners_email() -> TestDbResult<()> {
     .await
 }
 
-/// A `deleted` tombstone is gone to the public API: `GET /v1/sandboxes/{id}`
-/// answers 404 and `GET /v1/sandboxes` leaves it out.
+/// A `deleted` tombstone, and a `deleting` sandbox whose delete was
+/// accepted, are gone to the public API: `GET /v1/sandboxes/{id}` answers
+/// 404 and `GET /v1/sandboxes` leaves them out.
 #[tokio::test]
 async fn reads_answer_a_deleted_tombstone_as_not_found() -> TestDbResult<()> {
     Box::pin(async {
@@ -1617,21 +1618,32 @@ async fn reads_answer_a_deleted_tombstone_as_not_found() -> TestDbResult<()> {
             .with_state(state);
 
         let node_id = register_direct_node(&db.pool).await?;
-        let id = SandboxSeed::new("space")
+        let tombstone = SandboxSeed::new("space")
             .insert_started(&db.pool, node_id, true)
             .await?;
-        tombstone_census_absent(&db.pool, node_id, id).await?;
-        let public_id = PublicSandboxId::from(id).to_string();
+        tombstone_census_absent(&db.pool, node_id, tombstone).await?;
+        let deleting = SandboxSeed::new("space")
+            .insert_started(&db.pool, node_id, true)
+            .await?;
+        sqlx::query(pplx_space_sql_locator::sql!(
+            "UPDATE sandboxes SET lifecycle = 'deleting' WHERE id = $1"
+        ))
+        .bind(deleting)
+        .execute(&db.pool)
+        .await?;
 
-        let request = axum::http::Request::get(format!("/v1/sandboxes/{public_id}"))
-            .header("authorization", format!("Bearer {KEY}"))
-            .body(axum::body::Body::empty())?;
-        let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
-        let status = response.status();
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
-        let body: serde_json::Value = serde_json::from_slice(&body)?;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        assert!(body.get("request_id").is_some(), "{body}");
+        for id in [tombstone, deleting] {
+            let public_id = PublicSandboxId::from(id).to_string();
+            let request = axum::http::Request::get(format!("/v1/sandboxes/{public_id}"))
+                .header("authorization", format!("Bearer {KEY}"))
+                .body(axum::body::Body::empty())?;
+            let response = tower::ServiceExt::oneshot(app.clone(), request).await?;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+            let body: serde_json::Value = serde_json::from_slice(&body)?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{public_id}: {body}");
+            assert!(body.get("request_id").is_some(), "{body}");
+        }
 
         let request = axum::http::Request::get("/v1/sandboxes")
             .header("authorization", format!("Bearer {KEY}"))
@@ -1644,12 +1656,15 @@ async fn reads_answer_a_deleted_tombstone_as_not_found() -> TestDbResult<()> {
         let listed = body["data"]
             .as_array()
             .unwrap_or_else(|| panic!("list body has no data: {body}"));
-        assert!(
-            !listed
-                .iter()
-                .any(|sandbox| sandbox["id"] == public_id.as_str()),
-            "tombstone {public_id} must not be listed: {body}"
-        );
+        for id in [tombstone, deleting] {
+            let public_id = PublicSandboxId::from(id).to_string();
+            assert!(
+                !listed
+                    .iter()
+                    .any(|sandbox| sandbox["id"] == public_id.as_str()),
+                "{public_id} must not be listed: {body}"
+            );
+        }
         Ok(())
     })
     .await

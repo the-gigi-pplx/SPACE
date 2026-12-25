@@ -41,7 +41,7 @@ use pplx_space_public_operation_store::operations::{
 use pplx_space_sandbox_store as sandbox_store;
 use pplx_space_sandbox_store::StoredSandboxLifecycle::Live;
 use pplx_space_sandbox_store::delete::{
-    has_active_execution, lock_delete_precondition, mark_deleting, restore_lifecycle_from_deleting,
+    has_active_execution, lock_delete_precondition, mark_deleting,
 };
 use pplx_space_sandbox_store::fork_source_lifecycle::{
     active_fork_source_operation_exists, lock_fork_source_lifecycle,
@@ -259,7 +259,9 @@ async fn begin_delete_against_active_fork(
             return Ok(None);
         };
         match (row.managed_by, row.lifecycle) {
-            // An active unconditional delete can still restore its mark.
+            // A committed mark is durable intent: a guarded delete completes
+            // it, unless an unconditional delete is still active, which
+            // completes its own.
             (SubstrateKind::Kubernetes, Live(SandboxLifecycle::Deleting))
                 if earliest_active_on_sandbox(
                     &mut guard,
@@ -324,6 +326,25 @@ async fn begin_delete_against_active_fork(
     {
         return Err(memory_drop_in_progress());
     }
+    // The suspend-upload check runs here, under the row lock and after the
+    // fork check, before the mark that opens the delete: a failing check
+    // rolls the transaction back, so no delete opens and nothing is marked,
+    // and the caller answers `409`. A suspend can't start an upload once the
+    // mark commits, since its operation can't open while the delete's is.
+    if let Some(idle_for) =
+        pplx_space_snapshot_store::upload::in_flight_idle_for(&mut guard, sandbox_id)
+            .await
+            .map_err(|error| db_contention_error("failed to check snapshot state", &error))?
+    {
+        tracing::info!(
+            %sandbox_id,
+            "rejecting sandbox DELETE before its mark: suspend-snapshot upload in flight"
+        );
+        return Err(in_flight_suspend_upload_conflict(
+            crate::controllers::SnapshotUploadCheck::Preflight,
+            idle_for,
+        ));
+    }
     mark_deleting(&mut guard, sandbox_id)
         .await
         .map_err(|error| db_contention_error("failed to persist sandbox delete intent", &error))?;
@@ -332,85 +353,6 @@ async fn begin_delete_against_active_fork(
         .await
         .map_err(|error| db_contention_error("failed to release sandbox delete guard", &error))?;
     Ok(previous_lifecycle)
-}
-
-async fn restore_lifecycle_after_failed_delete(
-    db: &Db,
-    sandbox_id: SandboxId,
-    lifecycle: pplx_space_sandbox_model::SandboxLifecycle,
-) -> Result<(), ControllerError> {
-    let restored = restore_lifecycle_from_deleting(db, sandbox_id, lifecycle)
-        .await
-        // This compensating UPDATE takes a row lock on `sandboxes`, so it can lose
-        // a race with any concurrent writer of that row. Its caller uses `?`, so a
-        // failure here replaces the original delete error *and* leaves the row in
-        // `lifecycle = 'deleting'` — which denies fork admission against the
-        // sandbox and makes the "retry the DELETE" advice unachievable. Classified
-        // so the caller is at least told to retry; the residual is that a failed
-        // restore still leaves the row pinned until that retry lands.
-        .map_err(|error| {
-            db_contention_error("failed to restore sandbox after deferred deletion", &error)
-        })?;
-    if restored {
-        Ok(())
-    } else {
-        Err(ControllerError::internal(
-            "sandbox lifecycle changed while deletion was deferred",
-        ))
-    }
-}
-
-async fn restore_lifecycle_after_failed_finalize_delete(
-    db: &Db,
-    sandbox_id: SandboxId,
-    previous_lifecycle: Option<pplx_space_sandbox_model::SandboxLifecycle>,
-) -> Result<(), ControllerError> {
-    let Some(previous_lifecycle) = previous_lifecycle else {
-        return Ok(());
-    };
-    let restored = restore_lifecycle_from_deleting(db, sandbox_id, previous_lifecycle)
-        .await
-        // This compensating UPDATE takes a row lock on `sandboxes`, so it can lose
-        // a race with any concurrent writer of that row. Its caller uses `?`, so a
-        // failure here replaces the original delete error *and* leaves the row in
-        // `lifecycle = 'deleting'` — which denies fork admission against the
-        // sandbox and makes the "retry the DELETE" advice unachievable. Classified
-        // so the caller is at least told to retry; the residual is that a failed
-        // restore still leaves the row pinned until that retry lands.
-        .map_err(|error| {
-            db_contention_error(
-                "failed to restore sandbox after deletion finalization",
-                &error,
-            )
-        })?;
-    if restored {
-        return Ok(());
-    }
-
-    let existing_lifecycle = sandbox_store::get(db, sandbox_id)
-        .await
-        .map_err(|error| {
-            // Reached only when the compensating UPDATE above matched no rows,
-            // so it decides that path's outcome and can block on the same row
-            // the UPDATE just contended for. `SandboxStoreError` wraps one
-            // transparent `DbError`, and classifying that keeps the
-            // classification across the store boundary — without this the
-            // statement one line above returns 503 and this one returns 500
-            // for the same race.
-            let error = sandbox_store_db_error(error);
-            db_contention_error(
-                "failed to inspect sandbox after deletion finalization",
-                &error,
-            )
-        })?
-        .map(|record| record.lifecycle);
-    if existing_lifecycle.is_none() {
-        Ok(())
-    } else {
-        Err(ControllerError::internal(
-            "sandbox lifecycle changed while deletion finalization failed",
-        ))
-    }
 }
 
 /// Retry wrapper around the user-facing finalize path. The serialization
@@ -1072,94 +1014,64 @@ impl super::lifecycle_controller::LifecycleController {
                 .trigger(SandboxEventTrigger::User),
         );
 
-        // Pre-flight in-flight-upload gate. Run BEFORE `self.delete()`
-        // so a 409 doesn't tear down the runtime as a side effect.
-        // The authoritative locked check still happens inside
-        // `finalize_sandbox_db_delete_user_initiated_resilient`; this
-        // pre-check just catches the common case (suspend in flight
-        // when DELETE arrives) without paying the cost of the
-        // substrate delete. A `BeginArtifactBackup` arriving in the
-        // narrow window between this pre-check and the locked
-        // finalize is caught by the finalize's own check — the
-        // execution-already-deleted edge case for that window is
-        // self-healing (retry the DELETE once the upload finalizes).
-        let phase_started = std::time::Instant::now();
-        tracing::info!(sandbox_id = %id, phase = "snapshot_precheck", result = "started", "sandbox delete phase started");
-        let snapshot_precheck = pplx_space_snapshot_store::upload::in_flight_idle_for(db, id).await;
-        tracing::info!(
-            sandbox_id = %id,
-            phase = "snapshot_precheck",
-            result = if snapshot_precheck.is_ok() { "completed" } else { "failed" },
-            elapsed_ms = phase_started.elapsed().as_millis(),
-            "sandbox delete phase completed"
-        );
-        if let Some(idle_for) = snapshot_precheck.map_err(|err| {
-            SandboxEvent::new(
-                event_sandbox_id,
-                SandboxEventType::DeleteFailed,
-                SandboxEventSource::Api,
-            )
-            .emit_with(
-                SandboxEventDetails::default()
-                    .action("delete")
-                    .reason("snapshot_precheck_failed")
-                    .error(err.to_string())
-                    .trigger(SandboxEventTrigger::User),
-            );
-            // Classified: the pre-check is a plain `SELECT` on
-            // `snapshots`, so under the role-level `lock_timeout` it aborts
-            // with `55P03` whenever something holds a conflicting table
-            // lock — in practice DDL, which takes `ACCESS EXCLUSIVE`. It
-            // runs before `self.delete()` touches anything, so nothing
-            // has been written when it fails.
-            //
-            // Durable lifecycle executors classify this controller error and
-            // requeue transient failures. The E2B DELETE observer returns 204
-            // only after the operation reaches authoritative finality.
-            //
-            // The `error!` is gated, not dropped, and it is this
-            // path's only sink for a real failure: the durable executor
-            // persists the error without rendering `ControllerError`.
-            // `db_contention_error` already logs the contention case at
-            // `warn`, so only the other case needs this.
-            let mapped = db_contention_error("failed to check snapshot state", &err);
-            if !mapped.is_lock_contention() {
-                tracing::error!(
-                    sandbox_id = %id,
-                    error = %err,
-                    "in-flight precheck failed before sandbox DELETE"
-                );
-            }
-            mapped
-        })? {
-            tracing::info!(
-                sandbox_id = %id,
-                "rejecting sandbox DELETE pre-flight: \
-                 suspend-snapshot upload in flight"
-            );
-            if idle_guard.is_none() {
-                Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
-            }
-            return Err(in_flight_suspend_upload_conflict(
-                crate::controllers::SnapshotUploadCheck::Preflight,
-                idle_for,
-            ));
-        }
         // Publish delete intent while holding the same lifecycle lock as fork
         // admission. New forks are denied from this commit through runtime
-        // teardown, closing the precheck/remote-delete race.
+        // teardown, closing the precheck/remote-delete race. The fork and
+        // suspend-upload checks run in the same transaction, before the mark
+        // that opens the delete, so neither refuses a delete after it opened.
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "persist_delete_intent", result = "started", "sandbox delete phase started");
         let guarded = idle_guard.is_some();
         let delete_intent = begin_delete_against_active_fork(db, id, idle_guard).await;
         tracing::info!(sandbox_id = %id, phase = "persist_delete_intent", result = if delete_intent.is_ok() { "completed" } else { "failed" }, elapsed_ms = phase_started.elapsed().as_millis(), "sandbox delete phase completed");
-        let previous_lifecycle = delete_intent?;
+        let previous_lifecycle = match delete_intent {
+            Ok(previous_lifecycle) => previous_lifecycle,
+            Err(error) => {
+                if error.snapshot_upload_in_flight_details().is_some() {
+                    if !guarded {
+                        Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
+                    }
+                } else if error.status() != StatusCode::CONFLICT
+                    && error.status() != StatusCode::PRECONDITION_FAILED
+                {
+                    SandboxEvent::new(
+                        event_sandbox_id,
+                        SandboxEventType::DeleteFailed,
+                        SandboxEventSource::Api,
+                    )
+                    .emit_with(
+                        SandboxEventDetails::default()
+                            .action("delete")
+                            .reason("persist_delete_intent_failed")
+                            .error(error.to_string())
+                            .trigger(SandboxEventTrigger::User),
+                    );
+                }
+                return Err(error);
+            }
+        };
         if guarded && previous_lifecycle.is_none() {
             return Ok(());
         }
-        // A guarded mark is durable intent. Only legacy unconditional deletes
-        // restore their prior lifecycle after a post-mark failure.
-        let previous_lifecycle = previous_lifecycle.filter(|_| !guarded);
+        self.complete_marked_delete(db, id, sandbox, guarded)
+            .await?;
+        tracing::info!(sandbox_id = %id, phase = "delete_control_plane", result = "completed", elapsed_ms = delete_started.elapsed().as_millis(), "sandbox delete reached authoritative finality");
+        Ok(())
+    }
+
+    /// Tears down a sandbox whose `deleting` mark has committed, then deletes
+    /// its row. A failure leaves the row `deleting` and the delete's
+    /// operation open: nothing reverts the mark, and the golden reconciler
+    /// retries the teardown once the operation's deadline passes
+    /// ([`Self::retry_marked_delete`]).
+    async fn complete_marked_delete(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        sandbox: Option<&Sandbox>,
+        guarded: bool,
+    ) -> Result<(), ControllerError> {
+        let event_sandbox_id = id;
         let phase_started = std::time::Instant::now();
         tracing::info!(sandbox_id = %id, phase = "substrate_teardown", result = "started", "sandbox delete phase started");
         let delete_result = self.delete(db, id, sandbox).await;
@@ -1177,9 +1089,6 @@ impl super::lifecycle_controller::LifecycleController {
                     .error(err.to_string())
                     .trigger(SandboxEventTrigger::User),
             );
-            if let Some(previous_lifecycle) = previous_lifecycle {
-                restore_lifecycle_after_failed_delete(db, id, previous_lifecycle).await?;
-            }
             return Err(err);
         }
         let phase_started = std::time::Instant::now();
@@ -1187,19 +1096,18 @@ impl super::lifecycle_controller::LifecycleController {
         let finalization = finalize_sandbox_db_delete_user_initiated_resilient(db, id).await;
         tracing::info!(sandbox_id = %id, phase = "database_finalization", result = if finalization.is_ok() { "completed" } else { "failed" }, elapsed_ms = phase_started.elapsed().as_millis(), "sandbox delete phase completed");
         if let Err(err) = finalization {
-            restore_lifecycle_after_failed_finalize_delete(db, id, previous_lifecycle).await?;
             return Err(match err {
-                // Mid-upload suspend caught at the locked check
-                // (a `BeginArtifactBackup` arrived between our
-                // pre-flight and the finalize). The runtime is gone,
-                // but the user can retry DELETE after the upload finalizes.
+                // A `BeginArtifactBackup` that predates the mark finished
+                // after the check before it. The runtime is gone and the row
+                // stays `deleting`; the reconciler's retry finalizes it once
+                // the upload does.
                 FinalizeSandboxDbDeleteError::InFlightSuspendUpload { idle_for } => {
                     if !guarded {
                         Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
                     }
                     tracing::info!(
                         sandbox_id = %id,
-                        "rejecting sandbox DELETE at locked check: \
+                        "sandbox DELETE finalization waits: \
                          suspend-snapshot upload landed mid-delete"
                     );
                     in_flight_suspend_upload_conflict(
@@ -1248,8 +1156,32 @@ impl super::lifecycle_controller::LifecycleController {
                 .reason("api_delete")
                 .trigger(SandboxEventTrigger::User),
         );
-        tracing::info!(sandbox_id = %id, phase = "delete_control_plane", result = "completed", elapsed_ms = delete_started.elapsed().as_millis(), "sandbox delete reached authoritative finality");
         Ok(())
+    }
+
+    /// The golden reconciler's retry of a delete whose teardown or
+    /// finalization failed after its mark: it runs fenced at the
+    /// reconciler's epoch, and only on a row still `deleting`. `Ok` when the
+    /// row is gone (this retry or another actor deleted it).
+    pub(crate) async fn retry_marked_delete(
+        &self,
+        db: &Db,
+        id: SandboxId,
+    ) -> Result<(), ControllerError> {
+        let sandbox = pplx_space_substrate::fetch_sandbox(db, id)
+            .await
+            .map_err(|err| db_contention_error("failed to fetch sandbox", &err))?;
+        let Some(sandbox) = sandbox else {
+            return Ok(());
+        };
+        if sandbox.lifecycle.trim() != SandboxLifecycle::Deleting.as_str() {
+            return Err(ControllerError::conflict(format!(
+                "sandbox {id} is {}, not deleting",
+                sandbox.lifecycle
+            )));
+        }
+        self.complete_marked_delete(db, id, Some(&sandbox), false)
+            .await
     }
 
     /// Run a lifecycle action. `spent` is how much of its blocking budget the

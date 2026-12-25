@@ -42,13 +42,14 @@ use pplx_space_sandbox_lifecycle::action::SandboxAction;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::lifecycle_lease::{self as lease, Acquired};
 
-use crate::controllers::ControllerError;
+use crate::controllers::{ControllerError, ControllerRetryAfterCause};
 
 pub mod reconciler;
 
 pub const OP_DEADLINE_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_OP_DEADLINE_SECS";
 pub const RECONCILE_INTERVAL_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS";
 pub const LAG_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_LAG_SECS";
+pub const DELETE_RETRY_WINDOW_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_DELETE_RETRY_WINDOW_SECS";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -68,6 +69,10 @@ pub struct Config {
     pub bounds: Bounds,
     /// How many sandboxes one census and one expired scan read.
     pub scan_limit: i64,
+    /// How long after a delete opened the reconciler keeps retrying its
+    /// teardown; past it, a delete that still fails is quarantined, and
+    /// stays not-found to users.
+    pub delete_retry_window: Duration,
 }
 
 impl Default for Config {
@@ -77,6 +82,7 @@ impl Default for Config {
             reconcile_interval: Duration::from_secs(10),
             bounds: Bounds::default(),
             scan_limit: 1000,
+            delete_retry_window: Duration::from_secs(1200),
         }
     }
 }
@@ -124,6 +130,11 @@ impl Config {
                 ..default.bounds
             },
             scan_limit: default.scan_limit,
+            delete_retry_window: seconds(
+                &lookup,
+                DELETE_RETRY_WINDOW_ENV,
+                default.delete_retry_window,
+            )?,
         })
     }
 
@@ -442,6 +453,8 @@ impl Gate {
         // read one; a check after a refusal reads the row again.
         let mut seen =
             seen.map(|(columns, lifecycle)| lease::peeked_from(sandbox_id, columns, lifecycle));
+        // Whether the refusal is a hold's, which no wait clears.
+        let mut held = false;
         let refusal = loop {
             // A pause or a resume is one node call and one result write, as
             // on main: the write opens and closes in one statement, so it
@@ -525,6 +538,19 @@ impl Gate {
                 Ok(lease::Peeked::Refused(acquired)) => Ok(acquired),
                 Err(error) => Err(error),
             };
+            // Once a delete is accepted, every operation on the sandbox, a
+            // second delete included, finds it gone.
+            if let Ok(Acquired::Busy {
+                kind: OperationKind::Delete,
+                ..
+            }) = &acquired
+            {
+                tracing::info!(
+                    %sandbox_id, op = kind.as_str(),
+                    "golden lifecycle: refused by an accepted delete; not found"
+                );
+                return Err(deleted(sandbox_id));
+            }
             break match acquired {
                 // An open that ran is answered in the arm above.
                 Ok(Acquired::Opened { .. }) | Ok(Acquired::NotFound) => {
@@ -598,6 +624,7 @@ impl Gate {
                     format!("sandbox {sandbox_id} has a {open} operation open at epoch {epoch}")
                 }
                 Ok(Acquired::Held { reason }) => {
+                    held = true;
                     format!("sandbox {sandbox_id} is held for an operator: {reason}")
                 }
                 // A wake racing others retries a few times: the winner may
@@ -641,7 +668,7 @@ impl Gate {
             %sandbox_id, op = kind.as_str(), refusal = %refusal,
             "golden lifecycle: lease refused"
         );
-        Err(ControllerError::conflict(refusal))
+        Err(refused(db, sandbox_id, kind, held, refusal).await)
     }
 
     /// Answers an operation whose one result write ([`lease::settle`]) was
@@ -664,6 +691,11 @@ impl Gate {
                 kind: OperationKind::Suspend,
                 ..
             })) if is_wake(kind) => Err(suspend_in_flight(sandbox_id)),
+            // As every operation an accepted delete refuses answers.
+            Ok(lease::Peeked::Refused(Acquired::Busy {
+                kind: OperationKind::Delete,
+                ..
+            })) => Err(deleted(sandbox_id)),
             Ok(lease::Peeked::Refused(Acquired::Busy {
                 kind: open, epoch, ..
             })) => {
@@ -675,11 +707,14 @@ impl Gate {
                     "sandbox {sandbox_id} has a {open} operation open at epoch {epoch}"
                 )))
             }
-            Ok(lease::Peeked::Refused(Acquired::Held { reason })) => {
-                Err(ControllerError::conflict(format!(
-                    "sandbox {sandbox_id} is held for an operator: {reason}"
-                )))
-            }
+            Ok(lease::Peeked::Refused(Acquired::Held { reason })) => Err(refused(
+                db,
+                sandbox_id,
+                kind,
+                true,
+                format!("sandbox {sandbox_id} is held for an operator: {reason}"),
+            )
+            .await),
             Ok(lease::Peeked::Refused(Acquired::NotFound)) => Ok(result),
             // Nothing open and no hold: the row's lifecycle refused the
             // result (a terminal row, or one another operation finished
@@ -744,6 +779,32 @@ impl Gate {
                     };
                 }
             }
+        }
+        // A delete that failed after its mark committed (the mark opens it)
+        // leaves the row `deleting`: nothing reverts it, and its operation
+        // stays open, so the reconciler retries the teardown at its
+        // deadline. A reread that fails can't tell whether the mark landed,
+        // so it leaves the operation open too: closing it could strand a
+        // `deleting` row no operation covers, while an open one the mark
+        // missed rolls back at its deadline.
+        if kind == OperationKind::Delete
+            && result.is_err()
+            && match lease::refusal_facts(db, sandbox_id).await {
+                Ok(facts) => facts.is_some_and(|facts| is_deleting(&facts.lifecycle)),
+                Err(error) => {
+                    tracing::warn!(
+                        %sandbox_id, epoch = epoch.get(), %error,
+                        "golden lifecycle: failed delete's row unreadable; left open"
+                    );
+                    true
+                }
+            }
+        {
+            tracing::warn!(
+                %sandbox_id, epoch = epoch.get(),
+                "golden lifecycle: delete failed after its mark; left open for the reconciler"
+            );
+            return result;
         }
         let outcome = if result.is_ok() {
             Outcome::Completed
@@ -990,6 +1051,69 @@ async fn join(
     }
 }
 
+/// The answer for an operation on a sandbox whose delete was accepted.
+fn deleted(sandbox_id: SandboxId) -> ControllerError {
+    ControllerError::not_found(format!("sandbox {sandbox_id} not found"))
+}
+
+/// Whether a stored lifecycle is a delete's mark.
+fn is_deleting(lifecycle: &str) -> bool {
+    lifecycle
+        .trim()
+        .eq_ignore_ascii_case(SandboxLifecycle::Deleting.as_str())
+}
+
+/// The shortest `Retry-After` a refused delete answers with.
+const MIN_DELETE_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// Answers a request the lease refused with `refusal`. On a row whose delete
+/// was accepted (`deleting`, a tombstone, or gone), every operation answers
+/// not-found. Otherwise it's `409`; a delete's carries a `Retry-After` until
+/// the open operation's deadline (at least a second), except a hold's
+/// (`held`), which only an operator clears. Reads the row only on this path.
+async fn refused(
+    db: &Db,
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+    held: bool,
+    refusal: String,
+) -> ControllerError {
+    let facts = match lease::refusal_facts(db, sandbox_id).await {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return deleted(sandbox_id),
+        Err(error) => {
+            tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: refused row unreadable");
+            return ControllerError::conflict(refusal);
+        }
+    };
+    if is_deleting(&facts.lifecycle)
+        || pplx_space_sandbox_model::is_tombstone(&facts.lifecycle.trim().to_ascii_lowercase())
+    {
+        return deleted(sandbox_id);
+    }
+    let conflict = ControllerError::conflict(refusal);
+    if kind != OperationKind::Delete || held {
+        return conflict;
+    }
+    conflict
+        .with_retry_after_header(delete_retry_after(facts.op_deadline, facts.now))
+        .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
+}
+
+/// A refused delete's `Retry-After`: the time left until the open
+/// operation's deadline, in whole seconds rounded up, and at least
+/// [`MIN_DELETE_RETRY_AFTER`].
+pub(crate) fn delete_retry_after(
+    deadline: Option<time::OffsetDateTime>,
+    now: time::OffsetDateTime,
+) -> Duration {
+    let left = deadline
+        .and_then(|deadline| Duration::try_from(deadline - now).ok())
+        .unwrap_or_default();
+    Duration::from_secs(left.as_secs() + u64::from(left.subsec_nanos() > 0))
+        .max(MIN_DELETE_RETRY_AFTER)
+}
+
 /// What a wake the lease refuses for an open suspend answers: the `503` a
 /// wake that found the suspend finalizing always has, so it retries shortly.
 fn suspend_in_flight(sandbox_id: SandboxId) -> ControllerError {
@@ -1001,3 +1125,6 @@ mod tests;
 
 #[cfg(test)]
 mod first_write_tests;
+
+#[cfg(test)]
+mod delete_tests;

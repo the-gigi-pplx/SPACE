@@ -459,7 +459,7 @@ async fn census_and_expired_scan_feed_the_classifier() -> TestResult {
     // A transitional row isn't evidence that the snapshot committed.
     assert_eq!(repair_of(stuck), Repair::Quarantine { epoch });
 
-    let late = expired(pool, 100).await?;
+    let late = expired(pool, 100, None).await?;
     let ids: Vec<_> = late.facts.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids.len(), 2, "{ids:?}");
     assert!(ids.contains(&finalized) && ids.contains(&stuck), "{ids:?}");
@@ -467,7 +467,7 @@ async fn census_and_expired_scan_feed_the_classifier() -> TestResult {
     // newer release's leases can't starve the repairs behind it; the census
     // still reports them.
     assert!(late.unreadable.is_empty(), "{:?}", late.unreadable);
-    let first = expired(pool, 1).await?;
+    let first = expired(pool, 1, None).await?;
     assert_eq!(first.facts.len(), 1, "the page holds a readable row");
 
     let fresh = facts_of(pool, stuck).await?.expect("row");

@@ -169,6 +169,12 @@ pub enum ControllerRetryAfterCause {
     /// that lands after the user restarts the sandbox elsewhere would stop
     /// the new execution.
     NodeDrainUntilUndrained,
+    /// The golden lifecycle refused a delete while another operation is
+    /// open. The header is the time left to that operation's deadline, the
+    /// longest the refusal can last; the operation usually closes well
+    /// before it, so the async dispatcher polls sooner, as workflow
+    /// progress, without spending its transient-error retry budget.
+    LifecycleOperationOpen,
 }
 
 impl ControllerError {

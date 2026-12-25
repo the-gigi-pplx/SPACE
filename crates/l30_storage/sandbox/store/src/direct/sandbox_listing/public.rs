@@ -6,8 +6,9 @@
 //! one its node reports for the execution that runs it: Kubernetes' active
 //! execution, or Direct's route. Both bind the facet, the failure payload's
 //! keys and the two substrates as $1-$7. Control-plane retention keeps
-//! deleted tombstones, but deleted public resources are not found, so
-//! neither returns one, and a list page's lookahead never counts one.
+//! deleted tombstones, but deleted public resources are not found, and nor
+//! is a `deleting` sandbox, whose delete was accepted, so neither read
+//! returns one, and a list page's lookahead never counts one.
 
 use std::sync::LazyLock;
 
@@ -135,19 +136,20 @@ fn bind_failure_terms<'q>(
         .bind(SubstrateKind::Space)
 }
 
-/// The sandbox $8 of org $9, unless it is a `deleted` tombstone.
+/// The sandbox $8 of org $9, unless it is a `deleted` tombstone or
+/// `deleting`.
 static BY_ID_SQL: LazyLock<String> = LazyLock::new(|| {
     sql!(format!(
         "{PUBLIC_SANDBOX_SELECT}, FALSE AS has_next
              FROM sandboxes s
              {PUBLIC_SANDBOX_JOINS}
              WHERE s.id = $8 AND s.org_id = $9
-               AND s.lifecycle NOT IN ('deleted')"
+               AND s.lifecycle NOT IN ('deleted', 'deleting')"
     ))
 });
 
 /// The sandbox `sandbox_id` of `org_id`; `None` when there is none or it is
-/// a `deleted` tombstone.
+/// a `deleted` tombstone or `deleting`.
 pub async fn by_id(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -175,7 +177,7 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
              FROM (SELECT s.id, s.created_at
                    FROM sandboxes s
                    WHERE s.org_id = $8
-                     AND s.lifecycle NOT IN ('deleted')
+                     AND s.lifecycle NOT IN ('deleted', 'deleting')
                      AND (($12::UUID IS NOT NULL AND s.user_id = $12)
                        OR ($12::UUID IS NULL AND EXISTS (
                            SELECT 1 FROM users owner WHERE owner.id = s.user_id
@@ -219,7 +221,7 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
 /// One public list page of `org_id`'s sandboxes, newest first by
 /// `(created_at, id)`: those `subject_id` owns, or without one those local
 /// users own, after `walk`'s cursor and within its byte budget. `deleted`
-/// tombstones are left out.
+/// tombstones and `deleting` rows are left out.
 pub async fn page(
     executor: impl Executor<'_>,
     org_id: OrgId,

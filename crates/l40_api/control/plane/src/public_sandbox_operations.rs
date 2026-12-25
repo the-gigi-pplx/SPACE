@@ -49,6 +49,9 @@ use crate::public_operation_driver::PublicOperationExecutionResult;
 use crate::public_operations::{ApiProduct, ClaimedPublicOperation, PublicOperationRequeueReason};
 
 const CREATE_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// The longest a durable delete refused by an open lifecycle operation
+/// waits before it checks again.
+const LIFECYCLE_OPERATION_OPEN_POLL: Duration = Duration::from_secs(2);
 /// The floor of the spacing between checks by a native delete held off by a
 /// snapshot upload. The spacing grows with how long the delete has waited.
 const SNAPSHOT_UPLOAD_RETRY_AFTER: Duration = Duration::from_secs(3);
@@ -820,6 +823,25 @@ impl SandboxLifecycleOperationExecutor {
                 )
                 .await
             {
+                // The lifecycle gate answers a delete not-found once a delete
+                // was accepted (this one's earlier attempt included): the row
+                // is `deleting` and the reconciler finishes it, so this
+                // delete is done, as it is when the row is already gone.
+                if error.status() == StatusCode::NOT_FOUND
+                    && operation.api_product != ApiProduct::Admin
+                {
+                    return Ok(lifecycle_success_result(
+                        payload.sandbox_id,
+                        payload.action,
+                        SandboxLifecycleState::Deleted,
+                        serde_json::json!({
+                            "ok": true,
+                            "action": payload.action.as_str(),
+                            "sandbox_id": payload.sandbox_id.to_string(),
+                        }),
+                        "sandbox delete already accepted",
+                    ));
+                }
                 let Some(upload) = error.snapshot_upload_in_flight_details() else {
                     return Err(error.into());
                 };
@@ -843,6 +865,12 @@ impl SandboxLifecycleOperationExecutor {
         let Some(sandbox) = sandbox.as_ref() else {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         };
+        // An accepted delete is not found to every other action, before any
+        // shortcut below (an already-completed answer, pause's refusal or a
+        // rollback's runtime call) can answer for it.
+        if sandbox.lifecycle.trim() == SandboxLifecycle::Deleting.as_str() {
+            return Err(SandboxLifecycleExecutionError::SandboxNotFound);
+        }
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
         if let Some(state) = completed_lifecycle_target_state(payload.action, current_state.clone())
         {
@@ -1624,6 +1652,18 @@ fn controller_error_result(
         // Waiting for the pool to collect a slot holding this create's ID is
         // bounded by the pool's own sweep, so it is progress, not a failure.
         return PublicOperationExecutionResult::workflow_progress(error.to_string(), retry_after);
+    }
+    if let Some(retry_after) = error.retry_after_header()
+        && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
+    {
+        // A delete refused by an open operation waits for it to close, which
+        // usually comes long before the deadline the header counts down to,
+        // so it polls rather than sleep the whole of it. The open operation's
+        // deadline and the reconciler's takeover bound the wait.
+        return PublicOperationExecutionResult::workflow_progress(
+            error.to_string(),
+            retry_after.min(LIFECYCLE_OPERATION_OPEN_POLL),
+        );
     }
     // A wait for the drain to make the sandbox durable routinely outlasts the
     // attempt budget, so it is deferred: it spends no attempt and is bounded

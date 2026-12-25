@@ -101,10 +101,11 @@ pub(in crate::routes::e2b) fn teardown_lifecycle_connect_error(
         Ok(SandboxLifecycle::Failed | SandboxLifecycle::Quarantined) => {
             Some(E2bApiError::failed_to_place_sandbox())
         }
-        Ok(SandboxLifecycle::Stopped) => Some(E2bApiError::not_found("Sandbox")),
-        Ok(SandboxLifecycle::Stopping | SandboxLifecycle::Deleting) => {
-            Some(E2bApiError::sandbox_not_ready())
+        // A `deleting` row's delete was accepted: not found, as a tombstone.
+        Ok(SandboxLifecycle::Stopped | SandboxLifecycle::Deleting) => {
+            Some(E2bApiError::not_found("Sandbox"))
         }
+        Ok(SandboxLifecycle::Stopping) => Some(E2bApiError::sandbox_not_ready()),
         Ok(_) => None,
         Err(_) if pplx_space_sandbox_model::is_tombstone(&lifecycle) => {
             Some(E2bApiError::not_found("Sandbox"))

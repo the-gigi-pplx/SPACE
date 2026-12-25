@@ -540,7 +540,6 @@ mod not_running {
             ("suspending", &[], "suspending", Some("wake")),
             ("stopped", &[], "stopped", Some("start")),
             ("stopped", &["command"], "stopped", Some("start")),
-            ("deleting", &["command"], "deleting", None),
             ("failed", &["access"], "failed", None),
             // Reports `creating`, but its creation has not started: at rest.
             ("created", &[], "creating", Some("wake")),
@@ -550,6 +549,13 @@ mod not_running {
                 let answer = command(&fixture, sandbox_id, route).await?;
                 assert_not_running(sandbox_id, state, action, &answer);
             }
+        }
+        // A sandbox whose delete was accepted is not found.
+        let deleting = sandbox(&fixture, "deleting", &["command"]).await?;
+        for route in PROCESS_ROUTES {
+            let (status, _, body) = command(&fixture, deleting, route).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(body["code"], "not_found", "{body}");
         }
         // Every persisted session row, whatever its org, sandbox or expiry:
         // `list_live_sessions` filters by all three.

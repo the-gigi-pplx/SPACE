@@ -1756,6 +1756,29 @@ fn pool_slot_release_wait_is_workflow_progress() {
     assert_eq!(result.retry_after, Some(std::time::Duration::from_secs(15)));
 }
 
+/// A delete refused by an open lifecycle operation polls for it to close,
+/// spending no attempt, rather than sleep to the deadline its header counts
+/// down to; one whose deadline is nearer than the poll waits only for that.
+#[test]
+fn a_delete_behind_an_open_operation_polls_as_workflow_progress() {
+    let op = claimed_delete_operation(SandboxId::new(), OrgId::new(), None, ApiProduct::Native);
+    for (header, expected) in [(120, 2), (1, 1)] {
+        let err = ControllerError::conflict("another operation is open")
+            .with_retry_after_header(std::time::Duration::from_secs(header))
+            .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen);
+        let result = controller_error_result(&op, err);
+        assert_eq!(result.state, OperationState::Queued);
+        assert_eq!(
+            result.requeue_reason,
+            PublicOperationRequeueReason::WorkflowProgress
+        );
+        assert_eq!(
+            result.retry_after,
+            Some(std::time::Duration::from_secs(expected))
+        );
+    }
+}
+
 #[tokio::test]
 async fn admitted_create_re_execution_after_success_does_not_create_again() -> TestResult {
     let db = pg_test_db().await?;
@@ -1828,6 +1851,68 @@ fn claimed_delete_operation(
         traceparent: None,
         age_at_first_claim_secs: None,
     }
+}
+
+/// Every action but a delete finds an accepted delete (`deleting`) not
+/// found, before its own shortcuts: pause's not-running conflict, stop's
+/// already-completed answer and rollback's runtime call. The row stays as
+/// the delete left it.
+#[tokio::test]
+async fn every_action_on_an_accepted_delete_is_not_found() -> TestResult {
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let executor = SandboxLifecycleOperationExecutor::new(
+        db.pool.clone(),
+        direct_sandbox_controller(&db.pool),
+    );
+    let sandbox_id = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            org_id,
+            user_id,
+            lifecycle: SandboxLifecycle::Deleting,
+            placement: SeedSandboxPlacement::Unplaced,
+        },
+    )
+    .await?;
+    let public_sandbox_id = PublicSandboxId::from(sandbox_id);
+    for action in [
+        SandboxLifecycleAction::Pause,
+        SandboxLifecycleAction::Stop,
+        SandboxLifecycleAction::Start,
+        SandboxLifecycleAction::Resume,
+        SandboxLifecycleAction::Rollback,
+    ] {
+        let operation = ClaimedPublicOperation {
+            kind: action.operation_kind(),
+            payload: serde_json::to_value(SandboxLifecycleOperationPayload {
+                sandbox_id: public_sandbox_id,
+                action,
+                rollback: None,
+                wake_activity: None,
+                delete_if_idle: None,
+            })?,
+            ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
+        };
+
+        let result = executor.execute(&operation).await;
+
+        assert_eq!(result.state, OperationState::Failed, "{action:?}");
+        assert_eq!(
+            result.terminal_error_code,
+            Some(PublicErrorCode::NotFound),
+            "{action:?}"
+        );
+        assert_eq!(
+            fetch_sandbox(&db.pool, sandbox_id)
+                .await?
+                .map(|sandbox| sandbox.lifecycle),
+            Some("deleting".to_owned()),
+            "{action:?}"
+        );
+    }
+    Ok(())
 }
 
 /// A pause of a sandbox without a resident runtime fails at once as a
@@ -2230,10 +2315,11 @@ async fn a_delete_that_cannot_wait_fails_with_its_conflict() -> TestResult {
     Ok(())
 }
 
-/// An upload that begins after the pre-flight check is caught by the locked
-/// check at finalize, after the runtime was torn down. The delete restores the
-/// sandbox's lifecycle, waits like a pre-flight refusal, and finishes once the
-/// upload finalizes.
+/// An upload that begins after the delete's mark is caught by the locked
+/// check at finalize, after the runtime was torn down. The mark is durable:
+/// the row stays `deleting` and the delete waits like a pre-flight refusal.
+/// Once the upload finalizes, the delete's next attempt finds it accepted and
+/// succeeds, and the reconciler's retry removes the row.
 #[tokio::test]
 async fn an_upload_caught_at_the_locked_check_requeues_the_delete() -> TestResult {
     let db = pg_test_db().await?;
@@ -2277,10 +2363,7 @@ async fn an_upload_caught_at_the_locked_check_requeues_the_delete() -> TestResul
     let sandbox = fetch_sandbox(&db.pool, sandbox_id)
         .await?
         .expect("the locked check leaves the sandbox row");
-    assert_eq!(
-        sandbox.lifecycle, "suspended",
-        "the prior lifecycle is restored"
-    );
+    assert_eq!(sandbox.lifecycle, "deleting", "nothing reverts the mark");
 
     let snapshot_id = pplx_space_snapshot_store::listing::stored_for_sandbox(&db.pool, sandbox_id)
         .await?
@@ -2291,6 +2374,19 @@ async fn an_upload_caught_at_the_locked_check_requeues_the_delete() -> TestResul
     finalize_snapshot(&db.pool, snapshot_id).await?;
     let finished = executor.execute(&operation).await;
     assert_eq!(finished.state, OperationState::Succeeded);
+    // As the reconciler runs it: fenced at the open delete's epoch.
+    let pg = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    let epoch = pplx_space_sandbox_store::lifecycle_lease::read(&pg, sandbox_id)
+        .await?
+        .ok_or("the row stands")?
+        .epoch;
+    let controller = direct_sandbox_controller(&db.pool);
+    pplx_space_sandbox_store::lifecycle_lease::fenced(
+        sandbox_id,
+        epoch,
+        controller.retry_marked_delete(&pg, sandbox_id),
+    )
+    .await?;
     assert!(fetch_sandbox(&db.pool, sandbox_id).await?.is_none());
     Ok(())
 }

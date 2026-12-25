@@ -361,6 +361,15 @@ fn every_expired_operation_has_exactly_one_epoch_carrying_repair() {
                 assert_eq!(e, epoch);
                 assert_eq!(Some(to), GoldenState::from_lifecycle(open.origin));
             }
+            Repair::RetryDelete { epoch: e } => {
+                assert_eq!(e, epoch);
+                assert_eq!(kind, OperationKind::Delete, "only a delete retries");
+                assert_eq!(
+                    facts.stored,
+                    StoredFact::Live(SandboxLifecycle::Deleting),
+                    "only a marked delete retries: {facts:?}"
+                );
+            }
             Repair::Quarantine { epoch: e } => assert_eq!(e, epoch),
             Repair::OperatorHold => panic!("expired operations are owned: {facts:?}"),
         }
@@ -403,11 +412,15 @@ fn unknown_facts_never_produce_a_convergent_action() {
             return;
         }
         if let Cell::Problem(problem) = cell {
+            // A marked delete's retry reads only the row, which is known.
+            let retried_delete = matches!(problem.repair, Repair::RetryDelete { .. })
+                && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting);
             assert!(
-                matches!(
-                    problem.repair,
-                    Repair::Quarantine { .. } | Repair::OperatorHold
-                ),
+                retried_delete
+                    || matches!(
+                        problem.repair,
+                        Repair::Quarantine { .. } | Repair::OperatorHold
+                    ),
                 "{facts:?} {cell:?}"
             );
         }
@@ -425,11 +438,16 @@ fn a_stale_report_never_repairs_an_expired_operation() {
             return;
         }
         if let Cell::Problem(problem) = cell {
+            // A marked delete's retry reads no report: it tears down
+            // whatever runs and deletes the row.
+            let retried_delete = matches!(problem.repair, Repair::RetryDelete { .. })
+                && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting);
             assert!(
-                matches!(
-                    problem.repair,
-                    Repair::Quarantine { .. } | Repair::OperatorHold
-                ),
+                retried_delete
+                    || matches!(
+                        problem.repair,
+                        Repair::Quarantine { .. } | Repair::OperatorHold
+                    ),
                 "{facts:?} {cell:?}"
             );
         }
@@ -570,12 +588,18 @@ fn expired_operations_finalize_only_from_rest_and_quarantine_transitional_rows()
             to: GoldenState::Stopped
         }
     );
+    // A marked delete never reverts: its teardown is retried.
     assert_eq!(
         expired(OperationKind::Delete, L::Stopped, L::Deleting, Absent),
-        Repair::Quarantine { epoch: e }
+        Repair::RetryDelete { epoch: e }
     );
     assert_eq!(
         expired(OperationKind::Delete, L::Started, L::Deleting, Absent),
+        Repair::RetryDelete { epoch: e }
+    );
+    // Only a delete's mark is retried this way.
+    assert_eq!(
+        expired(OperationKind::Stop, L::Started, L::Deleting, Absent),
         Repair::Quarantine { epoch: e }
     );
 }

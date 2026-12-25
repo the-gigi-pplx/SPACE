@@ -101,6 +101,12 @@ impl SandboxStateInput {
             .is_some_and(|stored| is_tombstone(&stored.trim().to_ascii_lowercase()))
     }
 
+    /// Whether the stored lifecycle is a delete's `deleting` mark.
+    pub fn is_deleting(&self) -> bool {
+        self.stored_lifecycle()
+            .is_some_and(|stored| stored.trim().eq_ignore_ascii_case("deleting"))
+    }
+
     /// The lifecycle both ECW renders read, trimmed and lowercased, so the
     /// list, get and connect paths agree on every terminal and at-rest row.
     pub fn normalized_lifecycle(&self) -> String {
@@ -116,7 +122,9 @@ impl SandboxStateInput {
     /// or as stopped or deleted and so not found. `None` for every sandbox
     /// ECW and the native timeout still serve.
     pub fn terminal_state(&self) -> Option<TerminalSandboxState> {
-        if self.is_tombstone() {
+        // A `deleting` row's delete was accepted: it's not found, as a
+        // tombstone is, whatever its node still reports.
+        if self.is_tombstone() || self.is_deleting() {
             return Some(TerminalSandboxState::Stopped);
         }
         match self.normalized_lifecycle().as_str() {

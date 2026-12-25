@@ -437,9 +437,9 @@ pub async fn by_id(executor: impl Executor<'_>, id: SandboxId) -> Result<Option<
 
 /// The local org's sandboxes ($1) after the cursor ($2, $3), matching the
 /// metadata filter $5, walked to at most $4 rows within the byte budget $6
-/// with $7 bytes a row, as an ECW page. ECW reads a `deleted` tombstone as
-/// not found, so tombstones are left out before the page and its lookahead,
-/// as the native list leaves them out. The page counts `env` against the
+/// with $7 bytes a row, as an ECW page. ECW reads a `deleted` tombstone, and
+/// a `deleting` row whose delete was accepted, as not found, so both are left
+/// out before the page and its lookahead, as the native list leaves them out. The page counts `env` against the
 /// budget.
 static LOCAL_ORG_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
     sql!(format!(
@@ -451,7 +451,7 @@ static LOCAL_ORG_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                    JOIN users owner_user ON owner_user.id = s.user_id
                    WHERE owner_user.owner_source = 'local'
                      AND s.org_id = $1
-                     AND s.lifecycle NOT IN ('deleted')
+                     AND s.lifecycle NOT IN ('deleted', 'deleting')
                      AND (s.created_at, s.id) < (COALESCE($2::TIMESTAMPTZ, 'infinity'),
                          COALESCE($3::UUID, '00000000-0000-0000-0000-000000000000'))
                      AND ($5::jsonb IS NULL OR s.metadata @> $5::jsonb)
@@ -491,7 +491,7 @@ static LOCAL_ORG_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// One ECW page of the sandboxes of `org_id` that local users own, newest
 /// first, matching `metadata_filter` (a JSON containment filter) when there
-/// is one. `deleted` tombstones are left out.
+/// is one. `deleted` tombstones and `deleting` rows are left out.
 pub async fn local_org_page(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -517,7 +517,8 @@ pub async fn local_org_page(
 /// $7, walked to at most $6 rows within the byte budget $9 with $10 bytes a
 /// row, as an ECW page. Each candidate arm keeps its own index-backed
 /// `ORDER BY` / `LIMIT`; the outer sort merges the two candidate lists. Both
-/// arms leave out the delete tombstones, as [`LOCAL_ORG_PAGE_SQL`] does.
+/// arms leave out the delete tombstones and `deleting` rows, as
+/// [`LOCAL_ORG_PAGE_SQL`] does.
 static FEDERATED_SUBJECT_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
     sql!(format!(
         "WITH RECURSIVE page_candidates AS MATERIALIZED (
@@ -534,7 +535,7 @@ static FEDERATED_SUBJECT_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                           AND owner_org.upstream_issuer = $1
                           AND owner_org.upstream_org_id = $2
                           AND owner_user.upstream_subject_id = $3
-                          AND s.lifecycle NOT IN ('deleted')
+                          AND s.lifecycle NOT IN ('deleted', 'deleting')
                           AND (s.created_at, s.id) < (COALESCE($4::TIMESTAMPTZ, 'infinity'),
                               COALESCE($5::UUID, '00000000-0000-0000-0000-000000000000'))
                           AND ($7::jsonb IS NULL OR s.metadata @> $7::jsonb)
@@ -546,7 +547,7 @@ static FEDERATED_SUBJECT_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                         JOIN users owner_user ON owner_user.id = s.user_id
                         WHERE owner_user.owner_source = 'local'
                           AND s.org_id = $8
-                          AND s.lifecycle NOT IN ('deleted')
+                          AND s.lifecycle NOT IN ('deleted', 'deleting')
                           AND (s.created_at, s.id) < (COALESCE($4::TIMESTAMPTZ, 'infinity'),
                               COALESCE($5::UUID, '00000000-0000-0000-0000-000000000000'))
                           AND ($7::jsonb IS NULL OR s.metadata @> $7::jsonb)
@@ -598,7 +599,7 @@ pub struct FederatedSubject<'a> {
 
 /// One ECW page of the sandboxes `subject` owns and the local-owned sandboxes
 /// of `legacy_org_id`, newest first, matching `metadata_filter` when there is
-/// one. `deleted` tombstones are left out.
+/// one. `deleted` tombstones and `deleting` rows are left out.
 pub async fn federated_subject_page(
     executor: impl Executor<'_>,
     subject: FederatedSubject<'_>,

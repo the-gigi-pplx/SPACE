@@ -94,6 +94,17 @@ impl SandboxController {
             .await
     }
 
+    /// Forwards to `LifecycleController::retry_marked_delete`, outside the
+    /// gate: the golden reconciler calls it fenced at the epoch its takeover
+    /// won.
+    pub(crate) async fn retry_marked_delete(
+        &self,
+        db: &Db,
+        id: SandboxId,
+    ) -> Result<(), ControllerError> {
+        self.lifecycle.retry_marked_delete(db, id).await
+    }
+
     /// Forwards to `LifecycleController::action_after`.
     #[allow(
         clippy::too_many_arguments,

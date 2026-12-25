@@ -1105,8 +1105,15 @@ pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Sc
 /// The facts of up to `limit` sandboxes whose open operation is past its
 /// deadline, oldest deadline first. Only operations this release can read
 /// (kind and origin it knows) are scanned, so a page of a newer release's
-/// leases can't starve the repairs behind it.
-pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Scan, LeaseError> {
+/// leases can't starve the repairs behind it. With `delete_managed_by` set,
+/// a delete is scanned only on rows that substrate manages: a reconciler
+/// retries only its own substrate's teardowns, and another's can't starve
+/// its page either.
+pub async fn expired(
+    executor: impl Executor<'_> + Copy,
+    limit: i64,
+    delete_managed_by: Option<&str>,
+) -> Result<Scan, LeaseError> {
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
                 COALESCE(o.sandbox_id IS NOT NULL
@@ -1121,12 +1128,14 @@ pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<S
           WHERE s.op_deadline < now()
             AND s.op_kind = ANY($2)
             AND s.op_origin = ANY($3)
+            AND ($4::TEXT IS NULL OR s.op_kind <> 'delete' OR s.managed_by = $4)
           ORDER BY s.op_deadline, s.id
           LIMIT $1"
     ))
     .bind(limit)
     .bind(known_operations())
     .bind(known_lifecycles())
+    .bind(delete_managed_by)
     .fetch_all(executor.into_sqlx())
     .await?;
     scan(executor, rows).await
@@ -2721,6 +2730,8 @@ macro_rules! closing_write {
 }
 
 pub mod first_write;
+mod refusal;
+pub use refusal::{RefusalFacts, refusal_facts};
 
 #[cfg(test)]
 mod row_fence_tests;

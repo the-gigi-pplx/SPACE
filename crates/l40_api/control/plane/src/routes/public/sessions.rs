@@ -279,6 +279,10 @@ fn admit(
 ) -> Result<(), PublicApiError> {
     match admission {
         CommandAdmission::Admit | CommandAdmission::AdmitAndWake => Ok(()),
+        // A `deleting` sandbox's delete was accepted: it's not found.
+        CommandAdmission::Refuse if lifecycle == SandboxLifecycle::Deleting => {
+            Err(PublicApiError::not_found("sandbox not found"))
+        }
         CommandAdmission::Refuse => Err(PublicApiError::sandbox_not_running(
             sandbox_id,
             &public_lifecycle_state(lifecycle),

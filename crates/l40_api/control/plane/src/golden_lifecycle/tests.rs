@@ -114,7 +114,7 @@ fn a_wake_opens_an_operation_from_every_lifecycle() {
     }
 }
 
-async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
+pub(super) async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
     let id = SandboxId::new();
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
@@ -131,7 +131,7 @@ async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId>
     Ok(id)
 }
 
-async fn observe(pool: &PgPool, id: SandboxId, status: &str) -> TestResult<()> {
+pub(super) async fn observe(pool: &PgPool, id: SandboxId, status: &str) -> TestResult<()> {
     let node = pplx_space_accounts::NodeId::new();
     pplx_space_db_test_fixtures::insert_ready_worker_node(pool, node).await?;
     // The report is the placed node's and newer than any deadline a test
@@ -155,7 +155,7 @@ async fn observe(pool: &PgPool, id: SandboxId, status: &str) -> TestResult<()> {
     Ok(())
 }
 
-async fn lease_row(
+pub(super) async fn lease_row(
     pool: &PgPool,
     id: SandboxId,
 ) -> TestResult<(i64, Option<String>, Option<String>)> {
@@ -167,7 +167,17 @@ async fn lease_row(
     .await?)
 }
 
-fn gate(op_deadline: Duration) -> Gate {
+/// A delete retry for tests that expect none.
+pub(super) fn no_delete_retry() -> super::reconciler::DeleteRetry {
+    super::reconciler::DeleteRetry::new(
+        None,
+        std::sync::Arc::new(|id| {
+            Box::pin(async move { Err(format!("no delete retry expected for {id}")) })
+        }),
+    )
+}
+
+pub(super) fn gate(op_deadline: Duration) -> Gate {
     Gate::new(Config {
         op_deadline,
         ..Config::default()
@@ -175,14 +185,14 @@ fn gate(op_deadline: Duration) -> Gate {
 }
 
 /// An operation's first write, which opens its deferred lease.
-async fn opens(db: &Db, id: SandboxId) -> Result<(), ControllerError> {
+pub(super) async fn opens(db: &Db, id: SandboxId) -> Result<(), ControllerError> {
     lease::open_pending_now(db, id)
         .await
         .map_err(|error| ControllerError::internal(error.to_string()))
 }
 
 /// An operation that opens and stays in flight until `release` fires.
-async fn held_open(
+pub(super) async fn held_open(
     db: Db,
     id: SandboxId,
     ran: Arc<AtomicBool>,
@@ -1509,7 +1519,7 @@ async fn the_reconciler_fences_a_late_api_completion() -> TestResult {
         op_deadline: Duration::from_secs(60),
         ..gate.config().clone()
     };
-    let report = tick(&db, &config, "reconciler").await?;
+    let report = tick(&db, &config, "reconciler", &no_delete_retry()).await?;
     // The node still runs it and the row says started: nothing
     // irreversible happened, so the suspend rolls back.
     assert_eq!(report.repairs.get("roll_back"), Some(&1), "{report:?}");
@@ -1593,7 +1603,7 @@ async fn a_report_from_a_previous_placement_doesnt_repair() -> TestResult {
         op_deadline: Duration::from_secs(60),
         ..gate.config().clone()
     };
-    let report = tick(&db, &config, "reconciler").await?;
+    let report = tick(&db, &config, "reconciler", &no_delete_retry()).await?;
     assert_eq!(
         report.repairs.get("awaiting_report"),
         Some(&1),
@@ -1612,7 +1622,7 @@ async fn a_report_from_a_previous_placement_doesnt_repair() -> TestResult {
     .bind(placed)
     .execute(pool)
     .await?;
-    let report = tick(&db, &config, "reconciler").await?;
+    let report = tick(&db, &config, "reconciler", &no_delete_retry()).await?;
     assert_eq!(report.repairs.get("roll_back"), Some(&1), "{report:?}");
     assert_eq!(
         lease_row(pool, id).await?,
@@ -1650,7 +1660,7 @@ async fn the_reconciler_converges_or_quarantines_by_the_facts() -> TestResult {
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let config = Config::default();
-    let report = tick(&db, &config, "reconciler").await?;
+    let report = tick(&db, &config, "reconciler", &no_delete_retry()).await?;
     assert_eq!(report.repairs.get("converge"), Some(&1), "{report:?}");
     assert_eq!(report.repairs.get("quarantine"), Some(&1), "{report:?}");
 
@@ -1701,7 +1711,7 @@ async fn a_repair_decides_from_facts_read_after_its_takeover() -> TestResult {
         Acquired::Opened { .. }
     ));
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let scan = lease::expired(&db, 10).await?;
+    let scan = lease::expired(&db, 10, None).await?;
     let (_, facts) = scan
         .facts
         .into_iter()
@@ -1724,9 +1734,19 @@ async fn a_repair_decides_from_facts_read_after_its_takeover() -> TestResult {
     .execute(pool)
     .await?;
 
-    let applied =
-        super::reconciler::repair_expired(&db, Duration::from_secs(60), "reconciler", id, open)
-            .await?;
+    let applied = super::reconciler::repair_expired(
+        &db,
+        super::reconciler::Repairs {
+            deadline: Duration::from_secs(60),
+            delete_retry_window: Config::default().delete_retry_window,
+            retry_delete: &no_delete_retry(),
+        },
+        "reconciler",
+        time::OffsetDateTime::now_utc(),
+        id,
+        open,
+    )
+    .await?;
     assert_eq!(
         applied,
         Some("quarantine"),
@@ -1756,7 +1776,7 @@ async fn stamp_start(db: &Db, id: SandboxId) -> Result<bool, ControllerError> {
         .map_err(|error| ControllerError::internal(error.to_string()))
 }
 
-async fn lifecycle_of(pool: &PgPool, id: SandboxId) -> TestResult<String> {
+pub(super) async fn lifecycle_of(pool: &PgPool, id: SandboxId) -> TestResult<String> {
     Ok(
         sqlx::query_scalar(sql!("SELECT lifecycle FROM sandboxes WHERE id = $1"))
             .bind(id)
@@ -1796,7 +1816,7 @@ async fn the_gate_refuses_a_late_actors_in_operation_write() -> TestResult {
         op_deadline: Duration::from_secs(60),
         ..gate.config().clone()
     };
-    let report = tick(&db, &config, "reconciler").await?;
+    let report = tick(&db, &config, "reconciler", &no_delete_retry()).await?;
     assert_eq!(report.repairs.get("roll_back"), Some(&1), "{report:?}");
 
     let _ = release.send(());

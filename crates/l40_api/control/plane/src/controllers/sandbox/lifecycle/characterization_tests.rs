@@ -1988,43 +1988,39 @@ async fn redrive_completes_only_a_restoring_row() -> TestResult {
 }
 
 // ---------------------------------------------------------------------------
-// Delete-intent compensations.
+// Delete intent.
 // ---------------------------------------------------------------------------
 
-/// Persisting the delete intent and the two compensations that undo it.
+/// Persisting the delete intent over every stored lifecycle.
 ///
 /// The intent write moves every live row to `deleting` and refuses a
 /// tombstone, or any value that is not exactly a live one, with a 500: its
-/// lifecycle read cannot parse them. Restoring the
-/// pre-delete lifecycle, after a failed delete or a failed finalize, is a CAS
-/// on `deleting`: if anything moved the row meanwhile it refuses with a 500
-/// and leaves the row alone. Columns are the intent write and the
-/// failed-delete and failed-finalize compensations; `A`: the writer moves the
-/// row; `.`: it refuses. The finalize compensation's missing-row success is
-/// pinned by `finalize_failure_accepts_an_already_deleted_row`.
+/// lifecycle read cannot parse them. Nothing ever moves a row back out of
+/// `deleting`: a failed delete leaves it for the reconciler to finish. `A`:
+/// the write moves the row; `.`: it refuses.
 #[tokio::test(flavor = "current_thread")]
-async fn delete_intent_and_its_compensations_over_every_stored_lifecycle() -> TestResult {
+async fn delete_intent_over_every_stored_lifecycle() -> TestResult {
     const EXPECTED: &[&str] = &[
-        //              intent  delete  finalize
-        "created           A       .       .",
-        "creating          A       .       .",
-        "starting          A       .       .",
-        "started           A       .       .",
-        "restoring         A       .       .",
-        "pausing           A       .       .",
-        "paused            A       .       .",
-        "resuming          A       .       .",
-        "suspending        A       .       .",
-        "suspended         A       .       .",
-        "stopping          A       .       .",
-        "stopped           A       .       .",
-        "deleting          A       A       A",
-        "checkpointing     A       .       .",
-        "quarantined       A       .       .",
-        "failed            A       .       .",
-        "deleted           .       .       .",
-        "bogus             .       .       .",
-        "_Suspended_       .       .       .",
+        //              intent
+        "created           A",
+        "creating          A",
+        "starting          A",
+        "started           A",
+        "restoring         A",
+        "pausing           A",
+        "paused            A",
+        "resuming          A",
+        "suspending        A",
+        "suspended         A",
+        "stopping          A",
+        "stopped           A",
+        "deleting          A",
+        "checkpointing     A",
+        "quarantined       A",
+        "failed            A",
+        "deleted           .",
+        "bogus             .",
+        "_Suspended_       .",
     ];
     let db = pg_test_db_with_max_connections(2).await?;
     let pool = &db.pool;
@@ -2032,57 +2028,25 @@ async fn delete_intent_and_its_compensations_over_every_stored_lifecycle() -> Te
     #[derive(Debug, Clone, Copy)]
     enum Writer {
         Intent,
-        FailedDelete,
-        FailedFinalize,
     }
 
-    let writers = [Writer::Intent, Writer::FailedDelete, Writer::FailedFinalize];
-    for (current, cells) in stored_lifecycle_matrix(writers, EXPECTED) {
-        // A restoration target that differs from the current lifecycle, so a
-        // write that slipped past the CAS would be visible.
-        let target = if current == SandboxLifecycle::Paused.as_str() {
-            SandboxLifecycle::Started
-        } else {
-            SandboxLifecycle::Paused
-        };
+    for (current, cells) in stored_lifecycle_matrix([Writer::Intent], EXPECTED) {
         for (writer, applies) in cells {
             let applies = applies.applies();
             let sandbox_id = SandboxId::new();
             seed_sandbox(pool, sandbox_id, "space", current, Placed::Nowhere).await?;
 
-            let (result, moved_to) = match writer {
-                Writer::Intent => (
-                    begin_delete_against_active_fork(&Db::from(pool.clone()), sandbox_id, None)
-                        .await
-                        .map(|_| ()),
-                    SandboxLifecycle::Deleting,
-                ),
-                Writer::FailedDelete => (
-                    restore_lifecycle_after_failed_delete(
-                        &Db::from(pool.clone()),
-                        sandbox_id,
-                        target,
-                    )
-                    .await,
-                    target,
-                ),
-                Writer::FailedFinalize => (
-                    restore_lifecycle_after_failed_finalize_delete(
-                        &Db::from(pool.clone()),
-                        sandbox_id,
-                        Some(target),
-                    )
-                    .await,
-                    target,
-                ),
-            };
+            let result =
+                begin_delete_against_active_fork(&Db::from(pool.clone()), sandbox_id, None)
+                    .await
+                    .map(|_| ());
 
             let case = format!("{writer:?} from {current:?}");
             if applies {
                 assert!(result.is_ok(), "{case}: {result:?}");
                 assert_eq!(
                     row(pool, sandbox_id).await?,
-                    Some(Row::new(moved_to.as_str(), "unplaced")),
+                    Some(Row::new(SandboxLifecycle::Deleting.as_str(), "unplaced")),
                     "{case}"
                 );
             } else {

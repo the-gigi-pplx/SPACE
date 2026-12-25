@@ -4023,14 +4023,15 @@ fn connect_touch_recovery_does_not_wake_teardown_state() {
     }
 }
 
-/// Connect re-reads the row before a retried touch: a delete tombstone is
-/// gone there too, while a teardown still in flight is not ready yet.
+/// Connect re-reads the row before a retried touch: a delete tombstone, or
+/// a row whose delete was accepted, is gone there too, while a stop still in
+/// flight is not ready yet.
 #[test]
 fn connect_teardown_check_answers_tombstones_not_found() {
     for (lifecycle, expected) in [
         ("deleted", StatusCode::NOT_FOUND),
         ("stopping", StatusCode::CONFLICT),
-        ("deleting", StatusCode::CONFLICT),
+        ("deleting", StatusCode::NOT_FOUND),
     ] {
         let mut sandbox = test_sandbox();
         sandbox.lifecycle = lifecycle.to_string();
@@ -4696,7 +4697,7 @@ async fn connect_route_extends_deadline_without_replacing_policy(
     "deleting",
     "on_node",
     ConnectRouteActiveNode::ReadyWorker,
-    StatusCode::CONFLICT,
+    StatusCode::NOT_FOUND,
 ))]
 #[case::deleted_teardown_row(ConnectRouteDbShape::error(
     "deleted teardown row",
@@ -7284,10 +7285,10 @@ async fn connect_renews_the_persisted_federated_grant() -> TestResult {
 /// answers its status and gets no grant, even when its stored grant has
 /// expired and the offer is older, which on a renewing refresh is the store's
 /// retryable stale-renewal 503. The terminal check refuses `stopped`, `failed`,
-/// `quarantined` and the tombstones on both routes, and connect's teardown
-/// check refuses `stopping` and `deleting`. Refresh has no teardown check, so
-/// it still renews `stopping` and `deleting`; every other row (`paused` and
-/// `suspended` read as Paused) renews on both routes.
+/// `quarantined` and the tombstones on both routes, and an accepted delete
+/// (`deleting`) is not found on both. Connect's teardown check refuses
+/// `stopping`; refresh has none, so it still renews `stopping`. Every other
+/// row (`paused` and `suspended` read as Paused) renews on both routes.
 #[tokio::test(flavor = "current_thread")]
 async fn grant_renewal_follows_the_lifecycle_checks() -> TestResult {
     let db = pg_test_db().await?;
@@ -7380,8 +7381,10 @@ fn grant_offer_outcome(stored: StoredSandboxLifecycle, route: &str) -> GrantOffe
             GrantOfferOutcome::Refused(StatusCode::INTERNAL_SERVER_ERROR)
         }
         SandboxLifecycle::Stopped => GrantOfferOutcome::Refused(StatusCode::NOT_FOUND),
+        // An accepted delete is not found to connect and refresh alike.
+        SandboxLifecycle::Deleting => GrantOfferOutcome::Refused(StatusCode::NOT_FOUND),
         // Connect's teardown check refuses these; refresh has none.
-        SandboxLifecycle::Stopping | SandboxLifecycle::Deleting => {
+        SandboxLifecycle::Stopping => {
             if refresh {
                 renewed
             } else {

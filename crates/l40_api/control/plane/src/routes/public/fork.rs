@@ -154,7 +154,11 @@ pub(super) async fn fork_sandbox(
     // `AuthorizedSandbox`; if the idempotency record expired before the locked
     // read above, refuse with 404 rather than falling back to an org-only read.
     let source = require_authorized_sandbox(authorized, org_id, source_public_id)?;
-    if is_tombstone(&source.lifecycle) {
+    // A `deleting` source's delete was accepted: it's not found, as a
+    // tombstone is.
+    if is_tombstone(&source.lifecycle)
+        || source.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Deleting.as_str()
+    {
         return Err(PublicApiError::not_found("sandbox not found"));
     }
 

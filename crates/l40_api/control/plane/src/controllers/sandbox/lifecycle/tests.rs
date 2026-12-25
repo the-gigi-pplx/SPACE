@@ -703,8 +703,12 @@ async fn guarded_delete_refuses_an_ineligible_suspension() -> TestResult {
     Ok(())
 }
 
+/// A guarded delete whose finalize fails after its mark leaves the row
+/// `deleting`: its retries find the delete accepted and succeed, the
+/// reconciler's retry of the teardown removes the row, and a retry after
+/// that succeeds on the missing row.
 #[tokio::test]
-async fn guarded_delete_continues_a_committed_mark_and_succeeds_when_missing() -> TestResult {
+async fn guarded_delete_leaves_a_committed_mark_for_the_reconciler() -> TestResult {
     let fixture = pg_test_db_with_max_connections(3).await?;
     let pool = &fixture.pool;
     let (id, operation) = observe_guarded_delete(pool, "k8s", false).await?;
@@ -725,62 +729,24 @@ async fn guarded_delete_continues_a_committed_mark_and_succeeds_when_missing() -
     for _ in 0..2 {
         let result = executor.execute(&operation).await;
         assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
-        assert!(sandbox_store::get(pool, id).await?.is_none());
+        assert_eq!(lifecycle_of(pool, id).await?, "deleting", "nothing reverts");
     }
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn deferred_delete_restores_the_previous_lifecycle() -> TestResult {
-    let db = pg_test_db_with_max_connections(3).await?;
-    let sandbox_id = SandboxId::new();
-    insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
-
-    let previous =
-        begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
-    restore_lifecycle_after_failed_delete(
-        &Db::from(db.pool.clone()),
-        sandbox_id,
-        previous.expect("persisted sandbox has a previous lifecycle"),
+    // As the reconciler runs it: fenced at the open delete's epoch.
+    let db = Db::from(pool.clone());
+    let epoch = pplx_space_sandbox_store::lifecycle_lease::read(&db, id)
+        .await?
+        .ok_or("the row stands")?
+        .epoch;
+    let controller = SandboxController::new(crate::test_support::direct_substrate(pool));
+    pplx_space_sandbox_store::lifecycle_lease::fenced(
+        id,
+        epoch,
+        controller.retry_marked_delete(&db, id),
     )
     .await?;
-
-    let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
-    assert_eq!(lifecycle, "paused");
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn finalize_failure_restores_the_previous_lifecycle() -> TestResult {
-    let db = pg_test_db_with_max_connections(3).await?;
-    let sandbox_id = SandboxId::new();
-    insert_pooled_sandbox(&db.pool, sandbox_id, "space", None, None, None).await?;
-
-    let previous =
-        begin_delete_against_active_fork(&Db::from(db.pool.clone()), sandbox_id, None).await?;
-    restore_lifecycle_after_failed_finalize_delete(
-        &Db::from(db.pool.clone()),
-        sandbox_id,
-        previous,
-    )
-    .await?;
-
-    let lifecycle = lifecycle_of(&db.pool, sandbox_id).await?;
-    assert_eq!(lifecycle, "paused");
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn finalize_failure_accepts_an_already_deleted_row() -> TestResult {
-    let db = pg_test_db_with_max_connections(3).await?;
-
-    restore_lifecycle_after_failed_finalize_delete(
-        &Db::from(db.pool.clone()),
-        SandboxId::new(),
-        Some(SandboxLifecycle::Paused),
-    )
-    .await?;
-
+    assert!(sandbox_store::get(pool, id).await?.is_none());
+    let result = executor.execute(&operation).await;
+    assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
     Ok(())
 }
 
@@ -1202,13 +1168,13 @@ async fn fail_finalize_with_contention(pool: &PgPool) -> TestResult {
 
 /// The delete pre-flight's `55P03` is retryable, not an unrecoverable delete.
 ///
-/// `pplx_space_snapshot_store::upload::in_flight_idle_for` is the first
-/// database statement `delete_control_plane` runs, and it is a plain `SELECT`
+/// `pplx_space_snapshot_store::upload::in_flight_idle_for` runs in the
+/// delete intent's transaction, before the mark, and it is a plain `SELECT`
 /// on `snapshots` — so under the role-level `lock_timeout` it aborts with
 /// `55P03` whenever DDL holds `ACCESS EXCLUSIVE` on that table. It answered a
 /// flat 500, telling the caller the delete had failed for good before
-/// anything at all had been written; nothing had, so the identical retry
-/// succeeds.
+/// anything at all had been written; the transaction rolls back, so nothing
+/// has, and the identical retry succeeds.
 ///
 /// Drives `delete_control_plane` rather than asserting `db_contention_error`'s
 /// answer, for the reason recorded on

@@ -62,7 +62,11 @@ pub(super) async fn set_timeout(
             .map(Json)
             .map_err(|_| PublicApiError::internal());
     }
-    if pplx_space_sandbox_model::is_tombstone(&sandbox.lifecycle) {
+    // A `deleting` row, whose delete was accepted, answers as a tombstone:
+    // the public read below leaves both out.
+    if pplx_space_sandbox_model::is_tombstone(&sandbox.lifecycle)
+        || sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Deleting.as_str()
+    {
         return Err(sandbox_terminal());
     }
     let public = read_public_sandbox(&state.pool, org_id, sandbox_id).await?;

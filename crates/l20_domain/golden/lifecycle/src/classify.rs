@@ -11,6 +11,7 @@
 //!
 //! Every problem cell maps to exactly one repair: a convergent action under a
 //! taken-over epoch ([`Repair::Converge`], [`Repair::RollBack`],
+//! [`Repair::RetryDelete`],
 //! [`Repair::Quarantine`]) or an operator hold ([`Repair::OperatorHold`]).
 //! Unknown facts never produce an action, only a hold.
 
@@ -165,6 +166,10 @@ pub enum Repair {
     /// Take the expired operation over from `epoch`, then close it as never
     /// applied while the row still holds `to`.
     RollBack { epoch: Epoch, to: GoldenState },
+    /// Take the expired delete over from `epoch` and run its teardown and
+    /// finalization again: its mark is durable, so the row only moves on to
+    /// absent. A delete still failing past its retry window is quarantined.
+    RetryDelete { epoch: Epoch },
     /// Take the expired operation over from `epoch`, then close it and set a
     /// hold for an operator.
     Quarantine { epoch: Epoch },
@@ -178,6 +183,7 @@ impl Repair {
         match self {
             Self::Converge { .. } => "converge",
             Self::RollBack { .. } => "roll_back",
+            Self::RetryDelete { .. } => "retry_delete",
             Self::Quarantine { .. } => "quarantine",
             Self::OperatorHold => "operator_hold",
         }
@@ -237,7 +243,8 @@ fn rests_at(state: GoldenState, facts: &Facts) -> bool {
 
 /// The repair for an operation past its deadline, decided by its graph.
 ///
-/// Neither repair writes the sandbox row; both only finalize the lease.
+/// A converge or a roll back doesn't write the sandbox row; both only
+/// finalize the lease.
 ///
 /// - The row and the node rest at the target (the owner finished but never
 ///   closed): converge. A delete's target has no row, and only the delete's
@@ -245,7 +252,10 @@ fn rests_at(state: GoldenState, facts: &Facts) -> bool {
 /// - They still rest at the origin (nothing happened, or the owner's own
 ///   compensation already ran) and the graph's opening step compensates: roll
 ///   back.
-/// - Otherwise, including every transitional row: quarantine.
+/// - A delete whose row is `deleting`: its mark is durable and its teardown
+///   steps retry, so retry the teardown and finalization (the reconciler
+///   quarantines one still failing past its retry window).
+/// - Otherwise, including every other transitional row: quarantine.
 pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
     let spec = open.kind.spec();
     let epoch = open.epoch;
@@ -260,6 +270,11 @@ pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
         && rests_at(origin, facts)
     {
         return Repair::RollBack { epoch, to: origin };
+    }
+    if open.kind == OperationKind::Delete
+        && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting)
+    {
+        return Repair::RetryDelete { epoch };
     }
     Repair::Quarantine { epoch }
 }

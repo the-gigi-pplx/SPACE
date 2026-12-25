@@ -41,9 +41,10 @@ winner) and was built in three slices:
 | Sandbox aggregate (G1) | One typed `sandboxes` row holds the lease and the current execution, with no JSONB | In place (slices A, B and C), with statement-count folds in progress |
 | Unified placement (G6) | One substrate-neutral placement on the row for Kubernetes and Direct: generic columns, Kubernetes-only pod columns under a `CHECK` on the substrate, and Direct's route identity and provenance tables folded in, so the generation is the operation epoch for both | Planned. The first step is a column-by-column mapping |
 
-The next planned change, before G6, is the delete contract: once a delete is accepted,
-every later operation answers not-found, and a failed teardown is retried
-rather than reverted.
+The delete contract (slice D) is in place: once a delete is accepted, every
+later operation answers not-found, and a failed teardown is retried rather
+than reverted. See [Delete contract vs main](#delete-contract-vs-main). G6
+is next.
 
 ## The rule on one row
 
@@ -426,24 +427,71 @@ gate's first check answers from that row, at no extra statement). In C1 it
 reads nothing first, so the node call runs and only its result write is
 refused, which can leave the VM paused while the row says `started`.
 
-The delete contract (next slice, approved, not in this head) changes these
-against main:
+## Delete contract vs main
 
-- A delete that meets another operation open, or a hold, keeps answering
-  `409`, with a `Retry-After` from the open operation's deadline.
-- Once a delete is accepted, every later or racing operation on the sandbox
-  answers not-found, never `409`. User reads and lists stop showing
-  `deleting` sandboxes. At this head, an operation that meets the open
-  delete, or the quarantine hold of a `deleting` row, answers `409`.
-- A failed delete never goes back to the previous lifecycle. At this head,
-  as on main, an unconditional delete whose teardown or finalization fails
-  restores the previous lifecycle and returns the error. Under the new
-  contract the row stays `deleting`, teardown is retried through the
-  guarded-delete completion path, and past the deadline the reconciler's
-  quarantine holds it, still not-found to users.
-- The checks that today fail after the mark (a suspend upload in flight, a
-  fork in progress) run after the delete opens and before the mark. A
-  failing check closes the operation and answers `409`.
+Each change against main's delete:
+
+- Main runs a delete whatever else is in flight; C1's gate refuses it with
+  `409` while another operation is open. Here a delete refused by an open
+  operation answers `409` with a `Retry-After` until that operation's
+  deadline (whole seconds, rounded up, at least one). A hold's `409` has no
+  `Retry-After`: only an operator clears it.
+- The durable public delete operation requeues that refusal, so an HTTP
+  `DELETE` that meets an open operation waits for it rather than answering
+  `409`. It checks again every two seconds at most (sooner when the
+  deadline is nearer), spending no attempt, rather than sleeping to the
+  deadline: the operation usually closes well before it.
+- Once a delete is accepted (its `deleting` mark commits, which opens its
+  operation), every later or racing operation on the sandbox answers
+  not-found, a second delete included. On main a racing operation can still
+  run against a `deleting` row.
+- The durable delete operation counts that not-found as done, as it counts
+  a missing row on main, so the retry of a delete whose teardown failed
+  succeeds while the reconciler finishes the teardown.
+- User reads and lists leave `deleting` rows out, as they leave out
+  `deleted` tombstones: the public by-id read and list, the ECW list, and
+  ECW's state (a `deleting` row reads as not found). Main shows them.
+- E2B connect to a `deleting` sandbox answers not-found (main: not ready),
+  a session command answers not-found (main: not running), and a native
+  fork from a `deleting` source answers not-found, as from a tombstone.
+  Setting a `deleting` sandbox's timeout still answers `412`, as on main.
+  The data-plane grant refresh on a `deleting` sandbox answers not-found
+  and stores no grant; on main it has no teardown check and renews it.
+- A failed delete never goes back to the previous lifecycle. Main restores
+  it when teardown or finalization fails and returns the error. Here the row
+  stays `deleting` and the operation stays open; at its deadline the
+  reconciler takes it over and runs the teardown and finalization again,
+  fenced at its epoch, until the row is gone. A delete still failing past
+  its retry window (`SPACE_GOLDEN_LIFECYCLE_DELETE_RETRY_WINDOW_SECS`,
+  default 1200) is quarantined: held for an operator, still `deleting`, and
+  not-found to users. If the reread after a failed delete can't tell whether
+  the mark landed, the operation stays open too; one the mark missed rolls
+  back at its deadline.
+- Each reconciler retries only the deletes of its own substrate (the row's
+  `managed_by`), since the teardown runs through that substrate; its scan
+  leaves another substrate's deletes out, so they can't fill its page.
+  Delete retries run after the pass's other repairs: up to four per pass,
+  at once, each under a two-minute timeout, the rest left for the next
+  pass. Each judges its retry window against the database clock at the
+  retry, not at the scan. A shutdown ends a pass mid-way.
+- A native action other than delete (start, stop, pause, resume, rollback)
+  on a `deleting` sandbox fails not-found before any of its own shortcuts
+  (pause's not-running conflict, an already-completed answer, rollback's
+  runtime call).
+- Rollout: the reconciler that retries deletes ships with the gate. Main has
+  no reconciler, so a main replica never takes a delete over, but during a
+  rolling deploy it still serves reads that show `deleting` rows and runs
+  its own delete, with its revert, against them.
+- Main checks for a suspend upload in flight before the teardown, in a
+  separate read. Here the check runs in the transaction that marks the row,
+  under its lock and after the fork check, before the mark. A failing check
+  rolls that transaction back, so no operation opens and nothing is marked,
+  and the delete answers `409` (the durable operation waits on the upload
+  as on main). The fused check and mark is equivalent to "open, check,
+  close": nothing outside the transaction sees the open.
+- An upload that begins after the mark is still caught by finalize's locked
+  check, as on main, but it no longer reverts the mark: the delete waits on
+  the upload, and the sandbox stays not-found.
 
 ## Behavior changes
 
@@ -651,10 +699,9 @@ The teardown phase of `concurrent_restore_converges_to_one_execution`
 deletes while a capped restore's operation is open. Delete refuses that with
 `409 ... has a restore operation open at epoch N`, which is C1's delete
 contract (the same message comes from C1's `golden_lifecycle.rs`), and the
-smoke's `kill` maps it to `EcwSandboxBusy`, an infra error. The approved
-delete contract (slice D: `409` with `Retry-After` while an operation is
-open, and every operation not-found once the delete is accepted) is the
-change that addresses it.
+smoke's `kill` maps it to `EcwSandboxBusy`, an infra error. The delete
+contract (slice D: `409` with `Retry-After` while an operation is open, and
+every operation not-found once the delete is accepted) addresses it.
 
 Row census after the run: no row has an execution generation above its
 epoch, none has an operation open or a hold, and `sandboxes` took 1,016

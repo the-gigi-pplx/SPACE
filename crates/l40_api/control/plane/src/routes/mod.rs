@@ -340,10 +340,28 @@ impl AppState {
             )
             .with_tls_interception_exemptions(tls_interception_exemptions);
         let golden_lifecycle = sandbox_controller.golden_lifecycle();
+        let retry_delete = {
+            let controller = sandbox_controller.clone();
+            let db = pool.clone();
+            let managed_by = sandbox_controller.managed_by();
+            let run: crate::golden_lifecycle::reconciler::DeleteRun =
+                std::sync::Arc::new(move |sandbox_id| {
+                    let controller = controller.clone();
+                    let db = db.clone();
+                    Box::pin(async move {
+                        controller
+                            .retry_marked_delete(&db, sandbox_id)
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                });
+            crate::golden_lifecycle::reconciler::DeleteRetry::new(Some(managed_by), run)
+        };
         task_tracker.spawn(crate::golden_lifecycle::reconciler::run(
             pool.clone(),
             golden_lifecycle.config().clone(),
             format!("{}/reconciler", golden_lifecycle.owner()),
+            retry_delete,
             shutdown_token.child_token(),
         ));
         let template_controller =
