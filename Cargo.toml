@@ -10,6 +10,7 @@ members = [
     "crates/l50_app/credmgr/svc",
     "crates/l50_app/data/plane/svc",
     "crates/tools/net/gateway/bench",
+    "crates/tools/lifecycle/perf",
     "crates/l50_app/net/gateway/svc",
     "crates/l50_app/node/api/svc",
     "crates/l50_app/node/ctl/cli",

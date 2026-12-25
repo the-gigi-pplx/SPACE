@@ -1,0 +1,48 @@
+[package]
+name = "pplx-space-lifecycle-perf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A load harness for the lifecycle store paths, not product code: it stays out
+# of the workspace's pedantic lint set.
+
+[[bin]]
+name = "lifecycle-perf"
+path = "src/main.rs"
+
+[features]
+default = []
+# Set by scripts/prepare-trees.sh in the exported prototype trees.
+c1 = []
+c2 = []
+# The C2 head commits' enforced restore completion signature.
+c2-head = ["c2"]
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sqlx = { workspace = true, features = ["macros", "migrate", "postgres", "runtime-tokio", "uuid", "time", "json"] }
+thiserror = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
+pplx-space-accounts = { workspace = true }
+pplx-space-auto-lifecycle = { workspace = true }
+pplx-space-cluster-pool = { workspace = true }
+pplx-space-execution-spec = { workspace = true }
+pplx-space-k8s-ids = { workspace = true }
+pplx-space-postgres-pool = { workspace = true }
+pplx-space-rpc-contracts = { workspace = true }
+pplx-space-sandbox-model = { workspace = true }
+pplx-space-sandbox-store = { workspace = true }
+pplx-space-snapshot-model = { workspace = true }
+pplx-space-substrate = { workspace = true }
+# prototype deps (added by scripts/prepare-trees.sh)

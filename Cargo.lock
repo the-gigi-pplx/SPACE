@@ -7471,6 +7471,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "pplx-space-lifecycle-perf"
+version = "0.8.3"
+dependencies = [
+ "anyhow",
+ "clap",
+ "pplx-space-accounts",
+ "pplx-space-auto-lifecycle",
+ "pplx-space-cluster-pool",
+ "pplx-space-execution-spec",
+ "pplx-space-k8s-ids",
+ "pplx-space-postgres-pool",
+ "pplx-space-rpc-contracts",
+ "pplx-space-sandbox-model",
+ "pplx-space-sandbox-store",
+ "pplx-space-snapshot-model",
+ "pplx-space-substrate",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.20",
+ "time",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "pplx-space-linux-ids"
 version = "0.8.3"
 dependencies = [
