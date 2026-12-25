@@ -58,20 +58,26 @@ pub async fn retire_pool_reserved_generation(
 /// transaction: the lock keeps a second claim from minting until this one
 /// commits or rolls back, and the insert records the generation before the
 /// lock ends. The caller must pass its open transaction for that reason.
-/// [`super::unclaimed_generation`] reads the same allocation as a lock-free
-/// hint; change them together.
+/// [`super::unclaimed_generation`] reads its lower bound as a lock-free
+/// hint; change them together. The highest generation is its own
+/// single-table aggregate so it stays an index lookup.
 pub async fn mint_generation<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<i64, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_scalar::<_, i64>(sql!(
         "SELECT CASE
-                    WHEN MAX(e.generation) IS NULL THEN 1
-                    ELSE GREATEST(MAX(e.generation) + 1, MAX(s.lifecycle_epoch))
+                    WHEN last.generation IS NULL THEN 1
+                    ELSE GREATEST(
+                        last.generation + 1,
+                        COALESCE((SELECT lifecycle_epoch FROM sandboxes WHERE id = $1), 1)
+                    )
                 END
-             FROM sandboxes s
-             LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-             WHERE s.id = $1"
+             FROM (
+                 SELECT MAX(generation) AS generation
+                   FROM sandbox_k8s_executions
+                  WHERE sandbox_id = $1
+             ) last"
     ))
     .bind(sandbox_id)
     .fetch_one(conn.into_sqlx())

@@ -471,25 +471,28 @@ pub async fn predates_current_stop(
 }
 
 /// The generation a new execution claim for `sandbox_id` would take now,
-/// as [`claim::mint_generation`] allocates it (`1` for none, else the
-/// lifecycle epoch or one past the highest recorded generation, whichever
-/// is larger), or `None` when an active execution exists and a claim would
-/// reuse it. Taken without a lock, it is a
-/// hint: a concurrent claim or epoch bump can change it first. Change the
-/// two together.
+/// one past the highest it has recorded (`1` for none), or `None` when an
+/// active execution exists and a claim would reuse it. Taken without a lock,
+/// it is a hint: a concurrent claim can take that generation first.
+///
+/// A lower bound of the claim's allocation, [`claim::mint_generation`],
+/// which takes the lifecycle epoch instead when that is larger. It stays
+/// the lower bound on purpose: a release that mints `MAX + 1` can claim
+/// this generation concurrently, and a caller that deletes pods strictly
+/// below it must not delete that pod. Every pod's generation has a row, so
+/// no pod sits between this and the minted value, and the deletion selects
+/// the same pods with either.
 pub async fn unclaimed_generation(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<i64>, DbError> {
     Ok(sqlx::query_scalar::<_, Option<i64>>(sql!(
         "SELECT CASE
-                        WHEN BOOL_OR(e.active) THEN NULL
-                        WHEN MAX(e.generation) IS NULL THEN 1
-                        ELSE GREATEST(MAX(e.generation) + 1, MAX(s.lifecycle_epoch))
+                        WHEN BOOL_OR(active) THEN NULL
+                        ELSE COALESCE(MAX(generation), 0) + 1
                     END
-             FROM sandboxes s
-             LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id
-             WHERE s.id = $1"
+             FROM sandbox_k8s_executions
+             WHERE sandbox_id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(executor.into_sqlx())
