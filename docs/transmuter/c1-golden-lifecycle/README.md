@@ -69,7 +69,11 @@ Its `epoch` starts at 0.
   or background write), or `sandbox_lifecycle_fence_assert(sandbox, epoch)`
   in the `WHERE` of a write that already read and checked its rows. The
   function returns `TRUE` or raises `LF001`, so it costs no statement of its
-  own.
+  own. A Kubernetes generation mint, which has no row count to refuse
+  through, asserts the fence in a statement of its own, and only when its
+  transaction didn't just open the operation: an open that lands there
+  already holds the lease row at the scope's epoch until that transaction
+  ends (`open_pending_fenced`).
 - The lease row's only index is its primary key, which no verb changes, and
   the table has `fillfactor = 70`, so every lease update can be HOT.
 
@@ -608,19 +612,19 @@ and the caller sees a failure it could have waited out.
 
 ## Results
 
-Line counts at `47f5918569` against `a229e69e8f` (added, deleted, net):
+Line counts at the final head against `a229e69e8f` (added, deleted, net):
 
 | Kind | Files | Added | Deleted | Net |
 |---|---:|---:|---:|---:|
-| Production | 101 | 8367 | 3418 | +4949 |
-| Tests | 147 | 7566 | 4881 | +2685 |
+| Production | 101 | 8507 | 3453 | +5054 |
+| Tests | 147 | 7679 | 4881 | +2798 |
 | Test harness | 5 | 337 | 0 | +337 |
 | Migrations | 6 | 298 | 0 | +298 |
 | Build files | 22 | 201 | 14 | +187 |
-| Docs | 4 | 767 | 1 | +766 |
-| Total | 285 | 17536 | 8314 | +9222 |
+| Docs | 4 | 776 | 1 | +775 |
+| Total | 285 | 17798 | 8349 | +9449 |
 
-Production grows by about 4900 lines net: the lease module, the gate and
+Production grows by about 5050 lines net: the lease module, the gate and
 the reconciler, against about 3400 lines of guards deleted. About 1400 of
 those came with opening at the first write, which threads the pending
 open through each operation's first transaction. The new
@@ -628,8 +632,8 @@ crate (`golden-lifecycle`: states, classifier, graph) is in those numbers.
 
 Gates at the final head, on a Linux/KVM Kind bench:
 
-- `cargo nextest` across the 18 packages the change touches, at
-  `47f5918569`: 8633 passed, 3 skipped, 0 failed.
+- `cargo nextest` across the 18 packages the change touches, at the
+  final head: 8634 passed, 3 skipped, 0 failed.
 - Clippy with `-D warnings`: clean. The architecture check: clean.
   `cargo fmt --check`: clean apart from one file this branch doesn't touch.
 - Migration version checks and squawk (PostgreSQL 17) on the three up
@@ -658,8 +662,9 @@ Gates at the final head, on a Linux/KVM Kind bench:
     sandbox all get 200, and so do 20 more after its pod vanishes, with
     one new generation (executions 1, 4, 7, one running). At `feea041575`
     the pod-vanished phase got one `409` from a wake that lost its open to
-    a racing opener; `47f5918569` answers that caller from the winner (see
-    Limitations). The API pods restart during the scenarios, so whether
+    a racing opener; `47f5918569` answers that caller from the winner, and
+    the final head only from the same wake, open or closed (see
+    Limitations). Kind wasn't rerun at the final head. The API pods restart during the scenarios, so whether
     that path ran in the passing run isn't in the logs.
   - `interrupted_cross_node_restore`: killing the sandbox manager mid-download
     of a cross-node restore leaves a retry that lands on the destination
@@ -771,11 +776,16 @@ just changed, which are inside the lag bound (`converging`).
   lifecycle refusal into a 409.
 - A joinable wake (a restore or a resident wake) whose own first write
   loses the open to a racing opener can't rerun: its operation has
-  already been consumed. Before it answers 409 it joins the winner's epoch
-  the way a waiting caller would, and answers with the winner's success
-  when that open finishes started inside the caller's join budget. Only a
-  winner that fails or outlasts the budget leaves the 409, which a retry
-  clears.
+  already been consumed. Before it answers 409 it checks the winner by the
+  rule a waiting caller joins by: the same wake kind with the same join
+  key. If the winner is still open it joins that epoch and answers with
+  the winner's success when it finishes started inside the caller's join
+  budget. A winner that already closed is checked by the join key the
+  lease keeps, bound to the epoch it opened (`op_key_epoch`, which no
+  other bump sets), though not by kind: the key names the action, so a
+  closed wake with the same key that started the sandbox, with no bump
+  since, answers. A different operation, a winner that fails, or one that
+  outlasts the budget leaves the 409, which a retry clears.
 - The worker floor is an admission check with an in-memory floor, not a
   fence at the node's mutation point. A floor lives 15 minutes past its
   sandbox's last fenced call, and a sandbox-manager restart forgets it; the

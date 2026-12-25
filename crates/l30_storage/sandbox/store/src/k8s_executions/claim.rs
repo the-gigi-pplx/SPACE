@@ -70,12 +70,9 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     // A deferred start or restore opens here, under the caller's row lock,
-    // in the claim's own commit.
-    crate::lifecycle_lease::open_pending(&mut *conn, sandbox_id).await?;
+    // in the claim's own commit; one that opened earlier checks its fence.
+    crate::lifecycle_lease::open_pending_fenced(&mut *conn, sandbox_id).await?;
     let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
-    if epoch.is_some() {
-        crate::lifecycle_lease::assert_fence(&mut *conn, sandbox_id).await?;
-    }
     Ok(sqlx::query_scalar::<_, i64>(sql!(
         "SELECT CASE
                     WHEN MAX(generation) IS NULL THEN 1

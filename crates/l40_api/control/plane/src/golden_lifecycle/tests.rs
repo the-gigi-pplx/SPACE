@@ -1155,6 +1155,119 @@ async fn a_wake_doesnt_join_one_that_opened_with_another_key() -> TestResult {
     Ok(())
 }
 
+/// A wake that already ran and lost its open to a racing opener is
+/// answered by that opener only by the rule a waiting caller joins by: the
+/// same wake, opened with the same key, and landing. Once it has closed,
+/// the key it opened with still answers, and only while it's the last
+/// operation and started the sandbox; a different key, a bump since, or a
+/// winner that failed, answers nothing.
+#[tokio::test]
+async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "suspended").await?;
+    let gate = gate(Duration::from_secs(60));
+    let until = || tokio::time::Instant::now() + Duration::from_secs(30);
+    let (release, first) = open_wake_as(
+        &gate,
+        &test_db.pool,
+        id,
+        OperationKind::Restore,
+        "restore",
+        true,
+    )
+    .await;
+    for (kind, key) in [
+        (OperationKind::Restore, "start"),
+        (OperationKind::Start, "restore"),
+    ] {
+        assert!(
+            !within(
+                "a different wake",
+                super::answered_by_winner(&db, id, kind, Some(key), until()),
+            )
+            .await,
+            "{kind:?} with key {key} isn't answered by the open restore"
+        );
+    }
+    let answered = tokio::spawn({
+        let db = db.clone();
+        async move {
+            super::answered_by_winner(&db, id, OperationKind::Restore, Some("restore"), until())
+                .await
+        }
+    });
+    until_joining(id).await;
+    let _ = release.send(());
+    within("the first wake", first).await??;
+    assert!(
+        within("the same wake", answered).await?,
+        "the same restore is answered once it lands"
+    );
+    assert!(
+        within(
+            "a closed winner",
+            super::answered_by_winner(&db, id, OperationKind::Restore, Some("restore"), until()),
+        )
+        .await,
+        "the same restore answers once it has closed"
+    );
+    assert!(
+        !within(
+            "a closed winner with another key",
+            super::answered_by_winner(&db, id, OperationKind::Restore, Some("start"), until()),
+        )
+        .await,
+        "a closed winner with another key answers nothing"
+    );
+
+    // A bump that opens nothing, from a writer that leaves the key in
+    // place (an older release's background write): the closed winner no
+    // longer answers.
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1 WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .execute(&test_db.pool)
+    .await?;
+    assert!(
+        !within(
+            "a bumped winner",
+            super::answered_by_winner(&db, id, OperationKind::Restore, Some("restore"), until()),
+        )
+        .await,
+        "a bump since the winner closed answers nothing"
+    );
+
+    // A winner that fails answers nothing once it has closed.
+    set_lifecycle(&test_db.pool, id, "suspended").await?;
+    let (release, failing) = open_wake_as(
+        &gate,
+        &test_db.pool,
+        id,
+        OperationKind::Restore,
+        "restore",
+        false,
+    )
+    .await;
+    let _ = release.send(());
+    assert!(
+        within("the failing wake", failing).await?.is_err(),
+        "the wake fails"
+    );
+    assert!(
+        !within(
+            "a failed winner",
+            super::answered_by_winner(&db, id, OperationKind::Restore, Some("restore"), until()),
+        )
+        .await,
+        "a winner that failed answers nothing"
+    );
+    Ok(())
+}
+
 /// An operation the reconciler takes over before it completes doesn't
 /// report success: its writes matched nothing (a refused stamp doesn't fail
 /// its call), so the gate answers `409` and leaves the lease to the repair.

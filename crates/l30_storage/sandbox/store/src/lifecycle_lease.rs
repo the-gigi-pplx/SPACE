@@ -1197,6 +1197,28 @@ pub async fn last_outcome(
     .transpose()
 }
 
+/// The epoch and join key of the operation that closed last, while nothing
+/// is open or held and no bump has moved the epoch since it opened: what a
+/// wake that lost its open to it checks before that operation answers it.
+/// Every open records its epoch with its keys (`op_key_epoch`) and no other
+/// bump does, so a key read here is the one the closed operation opened
+/// with at that epoch, whichever release wrote the bump.
+pub async fn closed_join(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<(Epoch, Option<String>)>, LeaseError> {
+    let row: Option<(i64, Option<String>)> = sqlx::query_as(sql!(
+        "SELECT epoch, op_join
+           FROM sandbox_lifecycle_leases
+          WHERE sandbox_id = $1 AND op_kind IS NULL AND hold_reason IS NULL
+            AND op_key_epoch = epoch"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(row.map(|(epoch, join)| (Epoch::new(epoch), join)))
+}
+
 /// One sandbox's current facts, for a repair to re-read after its takeover
 /// instead of trusting a scan that may be many repairs old. `None`: no row.
 pub async fn facts_of(
@@ -1545,7 +1567,26 @@ pub async fn open_pending<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), 
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    open_with(conn, sandbox_id, None, false).await
+    open_with(conn, sandbox_id, None, false).await.map(|_| ())
+}
+
+/// [`open_pending`], then the fence check of a write with no row count to
+/// refuse through ([`assert_fence`]), for a first write that needs both. An
+/// open that lands here, in the caller's transaction, already holds the
+/// lease row at the scope's epoch until that transaction ends, so the check
+/// only runs when nothing opened here: an operation that opened in an
+/// earlier write, or a scope that's fenced without opening.
+pub async fn open_pending_fenced<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    if open_with(&mut *conn, sandbox_id, None, false).await? {
+        return Ok(());
+    }
+    if fence_epoch(sandbox_id).is_some() {
+        assert_fence(&mut *conn, sandbox_id).await?;
+    }
+    Ok(())
 }
 
 /// [`open_pending`] for a first write that doesn't run under the sandbox's
@@ -1557,7 +1598,7 @@ pub async fn open_pending_locked<C>(conn: &mut C, sandbox_id: SandboxId) -> Resu
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    open_with(conn, sandbox_id, None, true).await
+    open_with(conn, sandbox_id, None, true).await.map(|_| ())
 }
 
 /// [`open_pending`] for a first write that only lands from `lifecycles`
@@ -1575,20 +1616,24 @@ pub async fn open_pending_from<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    open_with(conn, sandbox_id, Some(lifecycles), true).await
+    open_with(conn, sandbox_id, Some(lifecycles), true)
+        .await
+        .map(|_| ())
 }
 
+/// Opens the scope's pending operation in `conn`'s transaction, if one is
+/// pending. Returns whether this call opened it there.
 async fn open_with<C>(
     conn: &mut C,
     sandbox_id: SandboxId,
     lifecycles: Option<&[&str]>,
     lock_row: bool,
-) -> Result<(), DbError>
+) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     let Some(deferral) = deferral(sandbox_id) else {
-        return Ok(());
+        return Ok(false);
     };
     // Bound first: the guard mustn't outlive the statement. From here the
     // state is `Opening` until this open resolves; `restore` puts back what
@@ -1605,7 +1650,7 @@ where
         DeferredState::Pending(_) if ended => {
             restore.state = Some(DeferredState::Refused(None));
             drop(restore);
-            return refuse(&mut *conn, sandbox_id).await;
+            return refuse(&mut *conn, sandbox_id).await.map(|()| false);
         }
         DeferredState::Pending(open) => open,
         DeferredState::Opened {
@@ -1622,7 +1667,7 @@ where
                     opened_in,
                     open,
                 });
-                return Ok(());
+                return Ok(false);
             };
             restore.state = Some(DeferredState::Opened {
                 epoch,
@@ -1632,24 +1677,24 @@ where
             if !open_landed(&mut *conn, &xact).await? {
                 if ended {
                     drop(restore);
-                    return refuse(&mut *conn, sandbox_id).await;
+                    return refuse(&mut *conn, sandbox_id).await.map(|()| false);
                 }
                 let Some(DeferredState::Opened { open, .. }) = restore.state.take() else {
                     unreachable!("the open being verified is held until it resolves");
                 };
                 open
             } else {
-                return Ok(());
+                return Ok(false);
             }
         }
         DeferredState::Refused(refusal) => {
             restore.state = Some(DeferredState::Refused(refusal));
             drop(restore);
-            return refuse(&mut *conn, sandbox_id).await;
+            return refuse(&mut *conn, sandbox_id).await.map(|()| false);
         }
         other => {
             restore.state = Some(other);
-            return Ok(());
+            return Ok(false);
         }
     };
     // Dropped or failed from here, nothing opened: the open is pending again.
@@ -1676,7 +1721,7 @@ where
         // reads it, which would open without the sandbox row locked first.
         if !locked && lifecycles.is_some() {
             fence_unheld(sandbox_id);
-            return Ok(());
+            return Ok(false);
         }
     }
     let mut tries = 0;
@@ -1728,7 +1773,7 @@ where
             }
             restore.state = Some(DeferredState::Refused(None));
             drop(restore);
-            refuse(&mut *conn, sandbox_id).await
+            refuse(&mut *conn, sandbox_id).await.map(|()| false)
         }
         Ok(Acquired::Opened { epoch, .. }) => {
             let token = u64::try_from(epoch.get())
@@ -1745,7 +1790,7 @@ where
                 opened_in,
                 open,
             });
-            Ok(())
+            Ok(true)
         }
         Ok(Acquired::NotFound) if lifecycles.is_some() => {
             // Not in a lifecycle the write lands from, or gone. The write
@@ -1754,16 +1799,16 @@ where
             // holds: the write matches nothing rather than landing outside
             // an operation. A later opening write opens and lifts it.
             fence_unheld(sandbox_id);
-            Ok(())
+            Ok(false)
         }
         Ok(Acquired::NotFound) => {
             restore.state = Some(DeferredState::NotFound);
-            Ok(())
+            Ok(false)
         }
         refusal => {
             restore.state = Some(DeferredState::Refused(Some(refusal)));
             drop(restore);
-            refuse(&mut *conn, sandbox_id).await
+            refuse(&mut *conn, sandbox_id).await.map(|()| false)
         }
     }
 }

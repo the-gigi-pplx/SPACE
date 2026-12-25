@@ -410,12 +410,19 @@ impl Gate {
             let acquired = match peeked {
                 Ok(lease::Peeked::Free) => {
                     let Some(operation) = operation.take() else {
-                        // A joinable wake that already ran and was refused
-                        // by an operation that has closed since: its success
-                        // answers it, as a join would have.
+                        // A wake that already ran and was refused by an
+                        // operation that has closed since: that operation
+                        // answers it if it was the same wake, by the key it
+                        // opened with, and it started the sandbox.
                         if is_wake(kind)
                             && joined.is_some()
-                            && answered_by_winner(db, sandbox_id, join_until).await
+                            && answered_by_closed_winner(
+                                db,
+                                sandbox_id,
+                                join_key.as_deref(),
+                                join_until,
+                            )
+                            .await
                             && let Some(answer) = joined.take()
                         {
                             return Ok(answer());
@@ -557,7 +564,8 @@ impl Gate {
                         && joined.is_some()
                         && tokio::time::Instant::now() < join_until =>
                 {
-                    if answered_by_winner(db, sandbox_id, join_until).await
+                    if answered_by_winner(db, sandbox_id, kind, join_key.as_deref(), join_until)
+                        .await
                         && let Some(answer) = joined.take()
                     {
                         return Ok(answer());
@@ -785,21 +793,76 @@ pub(crate) static JOINING: std::sync::Mutex<Vec<SandboxId>> = std::sync::Mutex::
 /// joiners cost about eighty one-row reads a second while it runs. The last
 /// sleep is cut to the time left, less a reserve for one more read, and every
 /// read is bounded by `until`.
-/// Whether the operation that holds or last held the lease (one that won
-/// the open over a wake that already ran) started the sandbox: [`join`] at
-/// the lease's current epoch. The read comes after the refusal, so it sees
-/// at least the winner's epoch.
-async fn answered_by_winner(db: &Db, sandbox_id: SandboxId, until: tokio::time::Instant) -> bool {
-    let Ok(Some(view)) = lease::read(db, sandbox_id).await else {
+/// [`answered_by_winner`] for a winner that already closed: the lease
+/// keeps the key it opened with, bound to its epoch, though not its kind,
+/// so a closed operation answers a wake that opened with the same key (the
+/// same action, blocking or not) if [`join`] at its epoch sees it start the
+/// sandbox. A later operation or bump at another epoch answers nothing.
+async fn answered_by_closed_winner(
+    db: &Db,
+    sandbox_id: SandboxId,
+    key: Option<&str>,
+    until: tokio::time::Instant,
+) -> bool {
+    let Some(key) = key else {
         return false;
     };
+    let Ok(Ok(Some((epoch, Some(closed_key))))) =
+        tokio::time::timeout_at(until, lease::closed_join(db, sandbox_id)).await
+    else {
+        return false;
+    };
+    if closed_key != key {
+        return false;
+    }
     let started = matches!(
-        join(db, sandbox_id, view.epoch, until).await,
+        join(db, sandbox_id, epoch, until).await,
         Ok(Joined::Started)
     );
     if started {
         tracing::info!(
-            %sandbox_id, epoch = view.epoch.get(),
+            %sandbox_id, epoch = epoch.get(),
+            "golden lifecycle: a refused wake answered by the same wake, which closed first"
+        );
+    }
+    started
+}
+
+/// Whether the operation that won the open over a wake that already ran
+/// did that wake's work: it's still open, it's the same wake with the same
+/// join key (the rule a waiting caller joins by, [`joins`]), and [`join`]
+/// at its epoch sees it start the sandbox. A winner that already closed
+/// answers as [`answered_by_closed_winner`] says; a different operation
+/// leaves the refusal standing.
+async fn answered_by_winner(
+    db: &Db,
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+    key: Option<&str>,
+    until: tokio::time::Instant,
+) -> bool {
+    let (open, epoch, open_key) =
+        match tokio::time::timeout_at(until, lease::peek(db, sandbox_id)).await {
+            Ok(Ok(lease::Peeked::Refused(Acquired::Busy {
+                kind: open,
+                epoch,
+                join: open_key,
+            }))) => (open, epoch, open_key),
+            Ok(Ok(lease::Peeked::Free)) => {
+                return answered_by_closed_winner(db, sandbox_id, key, until).await;
+            }
+            _ => return false,
+        };
+    if !joins(kind, open, key, open_key.as_deref()) {
+        return false;
+    }
+    let started = matches!(
+        join(db, sandbox_id, epoch, until).await,
+        Ok(Joined::Started)
+    );
+    if started {
+        tracing::info!(
+            %sandbox_id, epoch = epoch.get(),
             "golden lifecycle: a refused wake answered by the operation that won the open"
         );
     }
