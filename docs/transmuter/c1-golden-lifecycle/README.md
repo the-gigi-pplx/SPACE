@@ -102,7 +102,11 @@ longer than its own budget: the request's ready timeout, or a connect's 135
 seconds less what it has spent. Its last poll sleeps only what's left, less
 a short reserve for one more read, and it answers `503` when the budget
 runs out first. The caller's deadline bounds every acquisition a wake
-makes in the gate, a failed join's reacquisition included. The gate never
+makes in the gate, a failed join's reacquisition included. An acquisition
+is one autocommit statement that dropping its future wouldn't cancel, so
+past the deadline the gate answers at once and hands the statement to a
+task that closes whatever it opens as failed. A wake that runs after a
+failed join is built with only what's left of the caller's ready timeout. The gate never
 cuts a running operation off, though: the wake keeps its substrate's own
 timeouts and cancellation handling, as the substrate contract requires (a
 Direct restore converges or rolls back under its own budget). A suspend or
@@ -134,7 +138,7 @@ rather than reporting a success the reconciler may be undoing.
 | KinD scenarios | `space_smoke/golden_lifecycle.py`, `space_smoke/scenarios/local_golden_lifecycle_*.py` | Manual-tier typed scenarios that set the deadline and reconcile interval, read the lease table and replay lifecycle races. |
 
 Tuning, all whole seconds: `SPACE_GOLDEN_LIFECYCLE_OP_DEADLINE_SECS`
-(default 300), `SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS` (10) and
+(default 300; a suspend gets twice it), `SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS` (10) and
 `SPACE_GOLDEN_LIFECYCLE_LAG_SECS` (60). Set them on both the API and the
 cluster controller, whose public-operation executor runs the gated
 operations.
@@ -397,6 +401,11 @@ floor migrations, now folded into one.
   ready timeout bounds every acquisition it makes in the gate (the tenth
   review took back an earlier bound on the running operation, which broke
   the substrates' own timeout handling).
+- After the eleventh review: a suspend's lease deadline is twice the
+  operation deadline (10 minutes by default), since its durability wait
+  alone may take five; a timed-out acquisition is closed rather than left
+  open; and a wake after a failed join only gets the rest of the caller's
+  ready timeout.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes

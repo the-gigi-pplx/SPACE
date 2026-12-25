@@ -53,7 +53,8 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// How long an operation may stay open before the reconciler may take it
-    /// over. Also the deadline a takeover gives the reconciler.
+    /// over (a suspend twice that, see [`Self::deadline_for`]). Also the
+    /// deadline a takeover gives the reconciler.
     pub op_deadline: Duration,
     pub reconcile_interval: Duration,
     /// The classifier's bounds on legal deviations.
@@ -88,6 +89,16 @@ fn seconds(
 }
 
 impl Config {
+    /// How long an operation of `kind` may stay open. A suspend gets twice
+    /// [`Self::op_deadline`]: its durability wait alone may take the whole
+    /// default, and the handoff and final write come after it.
+    pub fn deadline_for(&self, kind: OperationKind) -> Duration {
+        match kind {
+            OperationKind::Suspend => self.op_deadline.saturating_mul(2),
+            _ => self.op_deadline,
+        }
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -228,7 +239,7 @@ impl Gate {
             db,
             sandbox_id,
             kind,
-            operation,
+            |_| operation,
             None::<(String, fn() -> T, Duration)>,
         )
         .await
@@ -251,21 +262,26 @@ impl Gate {
     /// budget, or the lease's deadline if that's sooner. Once the budget is
     /// what ran out, the joiner answers `503` with the deadline elapsed, as
     /// the caller's own wait would.
+    ///
+    /// `operation` builds the wake from what's left of `within` when it
+    /// starts, so a wake that runs after a failed join only gets the rest of
+    /// the caller's budget, under its substrate's own timeout handling.
     #[allow(
         clippy::too_many_arguments,
         reason = "the join's key, budget and answer are separate inputs of one call"
     )]
-    pub async fn guard_joining<T, F, J>(
+    pub async fn guard_joining<T, O, F, J>(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
         kind: Option<OperationKind>,
         join_key: impl Into<String>,
-        operation: F,
+        operation: O,
         within: Duration,
         joined: J,
     ) -> Result<T, ControllerError>
     where
+        O: FnOnce(Duration) -> F,
         F: Future<Output = Result<T, ControllerError>>,
         J: FnOnce() -> T,
     {
@@ -279,24 +295,86 @@ impl Gate {
         .await
     }
 
-    async fn run<T, F, J>(
+    /// Acquires `kind`'s lease, or gives up at `until` (`None`). An
+    /// acquisition is one autocommit statement, which dropping its future
+    /// doesn't cancel: a statement blocked on the lease row can still open
+    /// the operation after the caller gave up. So the gate never drops it;
+    /// past `until` it hands the statement to a task that closes whatever
+    /// it opens as failed, and answers at once.
+    async fn acquire_within(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        kind: OperationKind,
+        key: Option<String>,
+        join_key: Option<String>,
+        until: tokio::time::Instant,
+    ) -> Option<Result<Acquired, lease::LeaseError>> {
+        let db = db.clone();
+        let owner = self.owner.clone();
+        let deadline = self.config.deadline_for(kind);
+        let mut acquiring = Box::pin(async move {
+            let acquired = lease::acquire_joinable(
+                &db,
+                sandbox_id,
+                kind,
+                &owner,
+                key.as_deref(),
+                deadline,
+                join_key.as_deref().filter(|_| is_wake(kind)),
+            )
+            .await;
+            (db, acquired)
+        });
+        tokio::select! {
+            (_, acquired) = &mut acquiring => Some(acquired),
+            () = tokio::time::sleep_until(until) => {
+                tokio::spawn(async move {
+                    let (db, acquired) = acquiring.await;
+                    if let Ok(Acquired::Opened { epoch, .. }) = acquired {
+                        tracing::info!(
+                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                            "golden lifecycle: closing an operation its caller gave up on"
+                        );
+                        if let Err(error) = lease::close(&db, sandbox_id, epoch, Outcome::Failed).await {
+                            tracing::warn!(
+                                %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
+                                "golden lifecycle: lease close failed"
+                            );
+                        }
+                    }
+                });
+                None
+            }
+        }
+    }
+
+    async fn run<T, O, F, J>(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
         kind: Option<OperationKind>,
-        operation: F,
+        operation: O,
         joining: Option<(String, J, Duration)>,
     ) -> Result<T, ControllerError>
     where
+        O: FnOnce(Duration) -> F,
         F: Future<Output = Result<T, ControllerError>>,
         J: FnOnce() -> T,
     {
+        // What's left of the caller's budget when the operation starts.
+        let started = tokio::time::Instant::now();
+        let budget = joining.as_ref().map(|(_, _, within)| *within);
+        let left = move || match budget {
+            Some(within) => within.saturating_sub(started.elapsed()),
+            None => Duration::MAX,
+        };
         let Some(kind) = kind else {
-            return operation.await;
+            return operation(left()).await;
         };
         if !opens_lease(kind) {
             return match admit_unfenced(db, sandbox_id).await {
-                Ok(None) => operation.await,
+                Ok(None) => operation(left()).await,
                 Ok(Some(refusal)) => {
                     tracing::info!(
                         %sandbox_id, op = kind.as_str(), refusal = %refusal,
@@ -333,22 +411,32 @@ impl Gate {
         let elapsed =
             || ControllerError::service_unavailable("the caller's lifecycle deadline elapsed");
         let refusal = loop {
-            let acquiring = lease::acquire_joinable(
-                db,
-                sandbox_id,
-                kind,
-                &self.owner,
-                key.as_deref(),
-                self.config.op_deadline,
-                join_key.as_deref().filter(|_| is_wake(kind)),
-            );
             let acquired = if caller_bounded {
-                match tokio::time::timeout_at(caller_until, acquiring).await {
-                    Ok(acquired) => acquired,
-                    Err(_) => return Err(elapsed()),
+                match self
+                    .acquire_within(
+                        db,
+                        sandbox_id,
+                        kind,
+                        key.clone(),
+                        join_key.clone(),
+                        caller_until,
+                    )
+                    .await
+                {
+                    Some(acquired) => acquired,
+                    None => return Err(elapsed()),
                 }
             } else {
-                acquiring.await
+                lease::acquire_joinable(
+                    db,
+                    sandbox_id,
+                    kind,
+                    &self.owner,
+                    key.as_deref(),
+                    self.config.deadline_for(kind),
+                    join_key.as_deref().filter(|_| is_wake(kind)),
+                )
+                .await
             };
             break match acquired {
                 Ok(Acquired::Opened {
@@ -361,7 +449,7 @@ impl Gate {
                         "golden lifecycle: lease opened"
                     );
                     let (result, closed) =
-                        lease::fenced_closing(sandbox_id, epoch, operation).await;
+                        lease::fenced_closing(sandbox_id, epoch, operation(left())).await;
                     if closed && result.is_ok() {
                         return result;
                     }
@@ -419,7 +507,7 @@ impl Gate {
                     return result;
                 }
                 // The operation reports its own not-found.
-                Ok(Acquired::NotFound) => return operation.await,
+                Ok(Acquired::NotFound) => return operation(left()).await,
                 Ok(Acquired::Busy {
                     kind: open,
                     epoch,
@@ -440,7 +528,7 @@ impl Gate {
                         }
                         // The caller's deadline bounds the reacquisition.
                         Ok(Joined::Retry) if tokio::time::Instant::now() < join_until => continue,
-                        Ok(Joined::Gone) => return operation.await,
+                        Ok(Joined::Gone) => return operation(left()).await,
                         Ok(Joined::Retry | Joined::TimedOut) if budget_bound => {
                             tracing::info!(
                                 %sandbox_id, op = kind.as_str(), epoch = epoch.get(),

@@ -397,7 +397,7 @@ async fn open_wake_as(
             id,
             Some(kind),
             key,
-            operation,
+            move |_| operation,
             Duration::from_secs(60),
             || (),
         )
@@ -446,7 +446,7 @@ fn joiner_as(
             id,
             Some(kind),
             key,
-            async move {
+            move |_| async move {
                 flag.store(true, Ordering::SeqCst);
                 Ok(())
             },
@@ -720,7 +720,7 @@ async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestRes
             id,
             Some(OperationKind::Start),
             WAKE,
-            async { Ok(()) },
+            |_| async { Ok(()) },
             Duration::from_secs(60),
             || (),
         )
@@ -742,7 +742,7 @@ async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestRes
             id,
             Some(OperationKind::Start),
             WAKE,
-            async { Ok(()) },
+            |_| async { Ok(()) },
             budget,
             || (),
         )

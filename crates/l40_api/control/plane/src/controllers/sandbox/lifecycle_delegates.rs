@@ -101,21 +101,24 @@ impl SandboxController {
             true,
         )?;
         let join_key = join_key(action, options.blocking);
-        let run = self.lifecycle.action(
-            db,
-            id,
-            sandbox,
-            metric_identity,
-            action,
-            activation,
-            activating_client,
-        );
+        let lifecycle = &self.lifecycle;
+        let run = move |activation| {
+            Box::pin(lifecycle.action(
+                db,
+                id,
+                sandbox,
+                metric_identity,
+                action,
+                activation,
+                activating_client,
+            ))
+        };
         // Only a wake joins and waits within the caller's ready timeout; a
         // suspend or a stop keeps its substrate's own budget.
         if !kind.is_some_and(crate::golden_lifecycle::is_wake) {
             return self
                 .golden_lifecycle
-                .guard(db, id, kind, Box::pin(run))
+                .guard(db, id, kind, run(activation))
                 .await;
         }
         self.golden_lifecycle
@@ -124,7 +127,9 @@ impl SandboxController {
                 id,
                 kind,
                 join_key,
-                Box::pin(run),
+                // A wake that starts after a failed join only waits what's
+                // left of the caller's ready timeout.
+                move |left| run(within_left(activation, options.ready_timeout, left)),
                 options.ready_timeout,
                 move || joined_wake_body(id, action),
             )
@@ -155,12 +160,13 @@ impl SandboxController {
             // A join waits only as long as the connect's own budget has
             // left.
             let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
+            // The connect's tracked action already spends from `started`.
             gate.guard_joining(
                 db,
                 sandbox.id,
                 operation_for(action, stored),
                 join_key(action, true),
-                Box::pin(tracked),
+                move |_| Box::pin(tracked),
                 within,
                 move || joined_wake_body(sandbox.id, action),
             )
@@ -373,6 +379,24 @@ fn join_key(action: SandboxAction, blocking: bool) -> String {
     } else {
         format!("{what}/nonblocking")
     }
+}
+
+/// `activation` with its ready timeout cut to `left` of the caller's
+/// budget, once the gate spent some of it. Whole seconds, rounded up, and
+/// at least one: the request's own unit and floor.
+fn within_left(
+    activation: Option<SandboxActivationRequest>,
+    ready_timeout: std::time::Duration,
+    left: std::time::Duration,
+) -> Option<SandboxActivationRequest> {
+    if left >= ready_timeout {
+        return activation;
+    }
+    let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    Some(SandboxActivationRequest {
+        blocking: activation.and_then(|activation| activation.blocking),
+        ready_timeout_secs: Some(u32::try_from(secs.max(1)).unwrap_or(u32::MAX)),
+    })
 }
 
 fn joined_wake_body(id: SandboxId, action: SandboxAction) -> serde_json::Value {
