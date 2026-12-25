@@ -96,11 +96,11 @@ impl SandboxController {
         // itself does first: a malformed request is refused even when it
         // would join another wake, and a join waits only the caller's own
         // ready timeout.
-        let within = pplx_space_sandbox_lifecycle::reconnect::resolve_activation_options(
+        let options = pplx_space_sandbox_lifecycle::reconnect::resolve_activation_options(
             activation.as_ref(),
             true,
-        )?
-        .ready_timeout;
+        )?;
+        let join_key = join_key(action, options.blocking);
         let run = self.lifecycle.action(
             db,
             id,
@@ -115,9 +115,9 @@ impl SandboxController {
                 db,
                 id,
                 kind,
-                action.as_str(),
+                join_key,
                 Box::pin(run),
-                within,
+                options.ready_timeout,
                 move || joined_wake_body(id, action),
             )
             .await
@@ -151,7 +151,7 @@ impl SandboxController {
                 db,
                 sandbox.id,
                 operation_for(action, stored),
-                action.as_str(),
+                join_key(action, true),
                 Box::pin(tracked),
                 within,
                 move || joined_wake_body(sandbox.id, action),
@@ -349,6 +349,17 @@ impl SandboxController {
 /// The answer of a wake that joined the same wake open and found it landed
 /// ([`crate::golden_lifecycle::Gate::guard_joining`]): the body the action answers with
 /// once it succeeds.
+/// What a wake does, for the gate's join: its action, and whether it waits
+/// for the guest's readiness. A blocking wake doesn't join one that returns
+/// before the guest is ready, nor the other way around.
+fn join_key(action: SandboxAction, blocking: bool) -> String {
+    if blocking {
+        action.as_str().to_owned()
+    } else {
+        format!("{}/nonblocking", action.as_str())
+    }
+}
+
 fn joined_wake_body(id: SandboxId, action: SandboxAction) -> serde_json::Value {
     serde_json::json!({"ok": true, "action": action.as_str(), "sandbox_id": id.to_string()})
 }

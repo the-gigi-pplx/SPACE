@@ -127,6 +127,12 @@ impl Config {
 /// wake, and a Kubernetes start recreates a missing pod), so it mustn't run
 /// while another operation or a hold owns the sandbox. A connect that finds
 /// the guest running in place touches it without a wake and opens nothing.
+///
+/// Every other lifecycle a wake can meet (a transitional row, or one the
+/// caller didn't load or can't read) opens a start too, so the wake never
+/// runs past an open operation or a hold; the action itself still decides
+/// whether that lifecycle can start, and the acquire refuses a lifecycle
+/// this release can't read.
 pub fn operation_for(
     action: SandboxAction,
     lifecycle: Option<SandboxLifecycle>,
@@ -143,8 +149,10 @@ pub fn operation_for(
         SandboxAction::Start | SandboxAction::Wake | SandboxAction::ImplicitWake(_) => {
             match lifecycle {
                 Some(SandboxLifecycle::Restoring) => Some(OperationKind::Restore),
-                Some(SandboxLifecycle::Started) => Some(OperationKind::Start),
-                other => other.and_then(OperationKind::for_wake),
+                Some(lifecycle) => {
+                    Some(OperationKind::for_wake(lifecycle).unwrap_or(OperationKind::Start))
+                }
+                None => Some(OperationKind::Start),
             }
         }
         SandboxAction::Checkpoint
@@ -215,7 +223,7 @@ impl Gate {
             sandbox_id,
             kind,
             operation,
-            None::<(&str, fn() -> T, Duration)>,
+            None::<(String, fn() -> T, Duration)>,
         )
         .await
     }
@@ -246,7 +254,7 @@ impl Gate {
         db: &Db,
         sandbox_id: SandboxId,
         kind: Option<OperationKind>,
-        join_key: &str,
+        join_key: impl Into<String>,
         operation: F,
         within: Duration,
         joined: J,
@@ -260,7 +268,7 @@ impl Gate {
             sandbox_id,
             kind,
             operation,
-            Some((join_key, joined, within)),
+            Some((join_key.into(), joined, within)),
         )
         .await
     }
@@ -271,7 +279,7 @@ impl Gate {
         sandbox_id: SandboxId,
         kind: Option<OperationKind>,
         operation: F,
-        joining: Option<(&str, J, Duration)>,
+        joining: Option<(String, J, Duration)>,
     ) -> Result<T, ControllerError>
     where
         F: Future<Output = Result<T, ControllerError>>,
@@ -314,7 +322,7 @@ impl Gate {
                 &self.owner,
                 key.as_deref(),
                 self.config.op_deadline,
-                join_key.filter(|_| is_wake(kind)),
+                join_key.as_deref().filter(|_| is_wake(kind)),
             )
             .await;
             break match acquired {
@@ -346,6 +354,21 @@ impl Gate {
                         // row and its lease with it.
                         Ok(false)
                             if closed || (kind == OperationKind::Delete && result.is_ok()) => {}
+                        // The reconciler took the operation over: its writes,
+                        // the stamps' included, matched nothing (a refused
+                        // stamp doesn't fail its call), and the repair
+                        // decides where the row ends up. The call doesn't
+                        // report a success it can't vouch for.
+                        Ok(false) if result.is_ok() => {
+                            tracing::warn!(
+                                %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                                "golden lifecycle: taken over before it completed"
+                            );
+                            return Err(ControllerError::conflict(format!(
+                                "sandbox {sandbox_id}: the {kind} operation at epoch {epoch} \
+                                 was taken over before it completed"
+                            )));
+                        }
                         Ok(false) => tracing::warn!(
                             %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
                             outcome = outcome.as_str(),
@@ -364,7 +387,9 @@ impl Gate {
                     kind: open,
                     epoch,
                     join: open_key,
-                }) if joined.is_some() && joins(kind, open, join_key, open_key.as_deref()) => {
+                }) if joined.is_some()
+                    && joins(kind, open, join_key.as_deref(), open_key.as_deref()) =>
+                {
                     match join(db, sandbox_id, epoch, join_until).await {
                         Ok(Joined::Started) => {
                             tracing::info!(
@@ -548,9 +573,11 @@ async fn join(
             StoredFact::Live(SandboxLifecycle::Started)
                 if view.open.is_none() && view.hold.is_none() =>
             {
+                // Only the joined operation's own success answers: if
+                // another one ran since, the joiner goes back to the lease.
                 match lease::last_outcome(db, sandbox_id).await? {
                     Some((at, Some(Outcome::Completed | Outcome::Converged)))
-                        if at == view.epoch =>
+                        if at == epoch && view.epoch == epoch =>
                     {
                         Joined::Started
                     }

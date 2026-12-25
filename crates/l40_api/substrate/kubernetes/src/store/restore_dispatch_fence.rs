@@ -102,8 +102,9 @@ impl K8sStore {
     /// `restoring` under `restore_lease_token`, or that its restore already
     /// activated in place on the execution of `generation` it was sent for,
     /// and clear its fence. Returns [`RestoreDispatch::TakenOver`] when
-    /// another restore took the row over or it left `restoring` some other
-    /// way: the Wake must not be sent.
+    /// another restore took the row over, it left `restoring` some other
+    /// way, or (inside a lifecycle operation) the lease moved past the
+    /// operation's epoch: the Wake must not be sent.
     ///
     /// Holds the sandbox row lock the takeover also takes, so the two
     /// serialize: a takeover that commits first changes the token this checks,
@@ -119,14 +120,34 @@ impl K8sStore {
             .begin()
             .await
             .db_context("failed to start restore dispatch transaction")?;
-        let dispatch = match restore_dispatch_fence::lock_dispatch_ownership(
+        let ownership = restore_dispatch_fence::lock_dispatch_ownership(
             &mut tx,
             sandbox_id,
             restore_lease_token,
         )
         .await
-        .db_context("failed to lock sandbox for restore dispatch")?
-        {
+        .db_context("failed to lock sandbox for restore dispatch")?;
+        // A takeover moves the lifecycle epoch without rotating the restore
+        // token, so inside an operation the dispatch also needs the lease
+        // still at its epoch: a superseded owner doesn't send the wake. The
+        // lease row stays locked until the commit.
+        if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
+            match pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id).await
+            {
+                Ok(()) => {}
+                Err(error)
+                    if pplx_space_sandbox_store::lifecycle_lease::is_fence_refusal(&error) =>
+                {
+                    tracing::info!(%sandbox_id, "restore dispatch refused by the lifecycle lease");
+                    return Ok(RestoreDispatch::TakenOver);
+                }
+                Err(error) => {
+                    return Err(error)
+                        .db_context("failed to check the lifecycle lease for a restore dispatch");
+                }
+            }
+        }
+        let dispatch = match ownership {
             None => return Ok(RestoreDispatch::TakenOver),
             Some(true) => RestoreDispatch::Owned,
             Some(false) => match generation {

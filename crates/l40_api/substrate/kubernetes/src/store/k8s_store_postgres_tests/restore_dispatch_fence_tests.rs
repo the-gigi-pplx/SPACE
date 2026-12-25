@@ -972,3 +972,67 @@ pub(super) async fn a_superseded_actor_cannot_take_over_an_unsent_restore(
     assert_ne!(user_redrive_restore_token(takeover), owner_token);
     Ok(())
 }
+
+/// A takeover of the restore's lifecycle operation moves the epoch without
+/// rotating the restore token, so the owner it superseded still holds the
+/// token. Its dispatch check refuses anyway, so it never sends the Wake the
+/// worker hasn't seen the newer epoch to reject; the current epoch's check
+/// still dispatches.
+pub(super) async fn a_superseded_owner_doesnt_dispatch_its_wake(
+    fixture: &PostgresStore,
+) -> TestResult {
+    use pplx_space_sandbox_store::lifecycle_lease;
+    use pplx_space_sandbox_store::test_support::lifecycle_operation::open_restore;
+
+    // Arrange.
+    let store = fenced(fixture);
+    let pool = &fixture.pool;
+    let sandbox_id = SandboxId::new();
+    let owner_token = owner_claims_restore_and_execution(&store, pool, sandbox_id).await?;
+    let stale = open_restore(pool, sandbox_id, std::time::Duration::ZERO)
+        .await?
+        .ok_or("the restore didn't open")?;
+    let current = lifecycle_lease::take_over(
+        pool,
+        sandbox_id,
+        stale,
+        "test-reconciler",
+        std::time::Duration::from_secs(60),
+    )
+    .await?
+    .ok_or("the takeover didn't land")?;
+
+    // Act.
+    let refused = lifecycle_lease::fenced(
+        sandbox_id,
+        stale,
+        confirm_dispatch(&store, pool, sandbox_id, owner_token),
+    )
+    .await?;
+
+    // Assert.
+    assert_eq!(
+        refused,
+        RestoreDispatch::TakenOver,
+        "the superseded owner may not send its Wake"
+    );
+    let generation = active_generation(pool, sandbox_id).await?;
+    assert!(
+        pplx_space_sandbox_store::restore_dispatch_fence::holds_fence(
+            pool,
+            sandbox_id,
+            generation,
+            owner_token,
+        )
+        .await?,
+        "the refused dispatch left the fence"
+    );
+    let dispatched = lifecycle_lease::fenced(
+        sandbox_id,
+        current,
+        confirm_dispatch(&store, pool, sandbox_id, owner_token),
+    )
+    .await?;
+    assert_eq!(dispatched, RestoreDispatch::Owned);
+    Ok(())
+}

@@ -92,6 +92,32 @@ fn every_lifecycle_action_maps_to_one_operation() {
     }
 }
 
+/// A wake never runs ungated: whatever lifecycle it meets, a transitional
+/// one, or one it didn't load, it opens an operation, so an open operation
+/// or a hold refuses it.
+#[test]
+fn a_wake_opens_an_operation_from_every_lifecycle() {
+    use SandboxAction as A;
+    for action in [
+        A::Wake,
+        A::Start,
+        A::ImplicitWake(pplx_space_substrate::ExecutionActivityKind::Access),
+    ] {
+        for lifecycle in L::all() {
+            assert!(
+                operation_for(action, Some(*lifecycle)).is_some(),
+                "{action:?} on {lifecycle:?}"
+            );
+        }
+        assert_eq!(operation_for(action, None), Some(OperationKind::Start));
+        assert_eq!(
+            operation_for(action, Some(L::Suspending)),
+            Some(OperationKind::Start),
+            "{action:?}"
+        );
+    }
+}
+
 async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
     let id = SandboxId::new();
     sqlx::query(sql!(
@@ -563,6 +589,40 @@ async fn a_wake_doesnt_join_one_that_opened_with_another_key() -> TestResult {
 
     let _ = release.send(());
     within("the first wake", first).await??;
+    Ok(())
+}
+
+/// An operation the reconciler takes over before it completes doesn't
+/// report success: its writes matched nothing (a refused stamp doesn't fail
+/// its call), so the gate answers `409` and leaves the lease to the repair.
+#[tokio::test]
+async fn an_operation_taken_over_before_it_completes_is_a_conflict() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = Db::from(test_db.pool.clone());
+    let id = insert_sandbox(&test_db.pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    let pool = test_db.pool.clone();
+    let refused = gate
+        .guard(&db, id, Some(OperationKind::Stop), async move {
+            sqlx::query(sql!(
+                "UPDATE sandbox_lifecycle_leases
+                    SET epoch = epoch + 1, op_owner = 'reconciler'
+                  WHERE sandbox_id = $1"
+            ))
+            .bind(id)
+            .execute(&pool)
+            .await
+            .map_err(|error| ControllerError::internal(error.to_string()))?;
+            Ok(())
+        })
+        .await
+        .expect_err("a taken-over stop doesn't report success");
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    let (epoch, outcome, _) = lease_row(&test_db.pool, id).await?;
+    assert_eq!(epoch, 2);
+    assert_eq!(outcome, None, "the repair still owns the open operation");
     Ok(())
 }
 
