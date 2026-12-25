@@ -123,7 +123,7 @@ pub(crate) async fn repair_expired(
         %sandbox_id, op, superseded = superseded.get(), epoch = epoch.get(),
         previous_owner = %open.owner, "golden lifecycle: took over expired operation"
     );
-    let Some(facts) = lease::facts_of(db, sandbox_id).await? else {
+    let Some((facts, witness)) = lease::facts_witnessed(db, sandbox_id).await? else {
         // The row went away; its lease cascaded with it.
         return Ok(None);
     };
@@ -137,7 +137,7 @@ pub(crate) async fn repair_expired(
             };
             let finalized = match (&facts.stored, to.lifecycle()) {
                 (StoredFact::Live(stored), Some(to)) if *stored == to => {
-                    lease::close_at(db, sandbox_id, epoch, outcome, to).await?
+                    lease::close_at_witnessed(db, sandbox_id, epoch, outcome, to, &witness).await?
                 }
                 _ => false,
             };
@@ -148,9 +148,10 @@ pub(crate) async fn repair_expired(
                 );
                 repair.label()
             } else {
-                // The row moved after the repair read it: hold it for an
-                // operator rather than guess.
-                quarantine(db, sandbox_id, epoch, op, "row moved during repair").await?
+                // The row, its placement or its node report moved after the
+                // repair read them: hold it for an operator rather than
+                // guess.
+                quarantine(db, sandbox_id, epoch, op, "facts moved during repair").await?
             }
         }
         Repair::Quarantine { .. } | Repair::OperatorHold => {

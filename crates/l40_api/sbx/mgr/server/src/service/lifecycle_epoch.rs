@@ -20,29 +20,64 @@
 //! - A call with no token (a pause or a resume, a background caller, an
 //!   older control plane) is admitted and leaves the floor alone.
 //!   So is one whose token names another sandbox or doesn't parse.
-//! - A delete keeps the sandbox's floor as a tombstone for
-//!   [`TOMBSTONE_TTL`], so a delayed call from an older epoch is still
-//!   refused right after it; tombstones past that are dropped at the next
-//!   delete.
+//! - The handler authorizes the peer after admission, so a call it refuses
+//!   as unauthenticated or unauthorized gives back the floor it raised
+//!   ([`EpochFloors::settle`]); a stale call that arrives in that short
+//!   window is refused.
+//! - A floor lives [`FLOOR_TTL`] past its sandbox's last fenced call, which
+//!   outlasts a lifecycle operation's default deadline, whatever ended the
+//!   sandbox's stay here (a delete, an eviction, a move to another worker).
+//!   Idle floors are dropped in an amortized sweep, so the map stays bounded
+//!   by the sandboxes fenced recently.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use pplx_space_fencing_token::{GRPC_METADATA_KEY, Token};
-use tonic::Status;
 use tonic::metadata::MetadataMap;
+use tonic::{Code, Status};
 use uuid::Uuid;
 
-/// How long a deleted sandbox's floor outlives its delete: longer than a
-/// lifecycle operation's default deadline, so a stale call from an operation
-/// the delete superseded arrives while the floor still refuses it.
-pub(crate) const TOMBSTONE_TTL: Duration = Duration::from_secs(15 * 60);
+/// How long a floor outlives its sandbox's last fenced call.
+pub(crate) const FLOOR_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// The fewest floors a sweep waits for.
+const SWEEP_AT_LEAST: usize = 1024;
+
+#[derive(Debug)]
+struct Floor {
+    epoch: u64,
+    last_call: Instant,
+}
+
+#[derive(Debug)]
+struct Floors {
+    by_sandbox: HashMap<Uuid, Floor>,
+    /// The size at which the next insert sweeps idle floors: twice the size
+    /// the last sweep left, so sweeping is amortized constant per insert.
+    sweep_at: usize,
+}
+
+impl Default for Floors {
+    fn default() -> Self {
+        Self {
+            by_sandbox: HashMap::new(),
+            sweep_at: SWEEP_AT_LEAST,
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct EpochFloors {
-    /// The floor, and when the sandbox was deleted here, if it was.
-    floors: Mutex<HashMap<Uuid, (u64, Option<Instant>)>>,
+    floors: Mutex<Floors>,
+}
+
+/// What [`EpochFloors::admit`] changed, for [`EpochFloors::settle`] to give
+/// back if the handler refuses the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Admission {
+    raised: Option<(Uuid, u64, Option<u64>)>,
 }
 
 impl EpochFloors {
@@ -54,52 +89,98 @@ impl EpochFloors {
         method: &str,
         sandbox_id: &str,
         metadata: &MetadataMap,
-    ) -> Result<(), Status> {
+    ) -> Result<Admission, Status> {
+        self.admit_at(method, sandbox_id, metadata, Instant::now())
+    }
+
+    fn admit_at(
+        &self,
+        method: &str,
+        sandbox_id: &str,
+        metadata: &MetadataMap,
+        now: Instant,
+    ) -> Result<Admission, Status> {
         let Some(token) = token_for(sandbox_id, metadata) else {
-            return Ok(());
+            return Ok(Admission { raised: None });
         };
-        let mut floors = self
-            .floors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (floor, _) = floors.entry(token.key).or_insert((token.value, None));
-        if token.value < *floor {
-            tracing::warn!(
-                sandbox_id,
-                method,
-                epoch = token.value,
-                floor = *floor,
-                "golden lifecycle: refused a call from a superseded operation"
-            );
-            return Err(Status::failed_precondition(format!(
-                "sandbox {sandbox_id}: lifecycle epoch {} is superseded by {floor}",
-                token.value
-            )));
-        }
-        *floor = token.value;
-        Ok(())
+        let mut floors = self.lock();
+        let floors = &mut *floors;
+        let previous = match floors.by_sandbox.get_mut(&token.key) {
+            Some(floor) if now.saturating_duration_since(floor.last_call) < FLOOR_TTL => {
+                if token.value < floor.epoch {
+                    tracing::warn!(
+                        sandbox_id,
+                        method,
+                        epoch = token.value,
+                        floor = floor.epoch,
+                        "golden lifecycle: refused a call from a superseded operation"
+                    );
+                    return Err(Status::failed_precondition(format!(
+                        "sandbox {sandbox_id}: lifecycle epoch {} is superseded by {}",
+                        token.value, floor.epoch
+                    )));
+                }
+                let previous = floor.epoch;
+                floor.epoch = token.value;
+                floor.last_call = now;
+                Some(previous)
+            }
+            _ => {
+                if floors.by_sandbox.len() >= floors.sweep_at {
+                    floors.by_sandbox.retain(|_, floor| {
+                        now.saturating_duration_since(floor.last_call) < FLOOR_TTL
+                    });
+                    floors.sweep_at = (floors.by_sandbox.len() * 2).max(SWEEP_AT_LEAST);
+                }
+                floors.by_sandbox.insert(
+                    token.key,
+                    Floor {
+                        epoch: token.value,
+                        last_call: now,
+                    },
+                );
+                None
+            }
+        };
+        Ok(Admission {
+            raised: Some((token.key, token.value, previous)),
+        })
     }
 
-    /// Marks the sandbox deleted here: its floor stays, whatever a call
-    /// admitted meanwhile raised it to, as a tombstone until
-    /// [`TOMBSTONE_TTL`]. Drops the tombstones that are past it.
-    pub(crate) fn forget(&self, sandbox_id: &str) {
-        self.forget_at(sandbox_id, Instant::now());
+    /// Gives back the floor `admission` raised when the handler refused the
+    /// caller itself (`UNAUTHENTICATED` or `PERMISSION_DENIED`), unless a
+    /// later call raised it further. It only ever lowers the floor to one an
+    /// admitted call reached before.
+    pub(crate) fn settle<R>(&self, admission: Admission, result: &Result<R, Status>) {
+        let Err(status) = result else { return };
+        if !matches!(
+            status.code(),
+            Code::Unauthenticated | Code::PermissionDenied
+        ) {
+            return;
+        }
+        let Some((key, epoch, previous)) = admission.raised else {
+            return;
+        };
+        let mut floors = self.lock();
+        let Some(floor) = floors.by_sandbox.get_mut(&key) else {
+            return;
+        };
+        if floor.epoch != epoch {
+            return;
+        }
+        match previous {
+            Some(previous) => floor.epoch = previous,
+            None => {
+                floors.by_sandbox.remove(&key);
+            }
+        }
     }
 
-    fn forget_at(&self, sandbox_id: &str, now: Instant) {
-        let mut floors = self
-            .floors
+    fn lock(&self) -> std::sync::MutexGuard<'_, Floors> {
+        self.floors
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        floors.retain(|_, (_, deleted)| {
-            deleted.is_none_or(|at| now.saturating_duration_since(at) < TOMBSTONE_TTL)
-        });
-        if let Ok(key) = Uuid::parse_str(sandbox_id.trim())
-            && let Some((_, deleted)) = floors.get_mut(&key)
-        {
-            deleted.get_or_insert(now);
-        }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

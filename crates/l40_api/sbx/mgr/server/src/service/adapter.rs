@@ -70,16 +70,26 @@ impl SandboxManager for SandboxManagerService {
         request: Request<StartRequest>,
     ) -> Result<Response<StartResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        self.lifecycle_epochs
-            .admit("Start", &request.get_ref().sandbox_id, request.metadata())?;
-        SandboxManagerService::start(self, request).await
+        let admitted = self.lifecycle_epochs.admit(
+            "Start",
+            &request.get_ref().sandbox_id,
+            request.metadata(),
+        )?;
+        let result = SandboxManagerService::start(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn stop(&self, request: Request<StopRequest>) -> Result<Response<StopResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        self.lifecycle_epochs
-            .admit("Stop", &request.get_ref().sandbox_id, request.metadata())?;
-        SandboxManagerService::stop(self, request).await
+        let admitted = self.lifecycle_epochs.admit(
+            "Stop",
+            &request.get_ref().sandbox_id,
+            request.metadata(),
+        )?;
+        let result = SandboxManagerService::stop(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn delete(
@@ -88,11 +98,12 @@ impl SandboxManager for SandboxManagerService {
     ) -> Result<Response<DeleteResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
         let sandbox_id = request.get_ref().sandbox_id.clone();
-        self.lifecycle_epochs
+        let admitted = self
+            .lifecycle_epochs
             .admit("Delete", &sandbox_id, request.metadata())?;
-        let response = SandboxManagerService::delete(self, request).await?;
-        self.lifecycle_epochs.forget(&sandbox_id);
-        Ok(response)
+        let result = SandboxManagerService::delete(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn list_auto_lifecycle_delete_receipts(
@@ -160,9 +171,14 @@ impl SandboxManager for SandboxManagerService {
         request: Request<PauseRequest>,
     ) -> Result<Response<PauseResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        self.lifecycle_epochs
-            .admit("Pause", &request.get_ref().sandbox_id, request.metadata())?;
-        SandboxManagerService::pause(self, request).await
+        let admitted = self.lifecycle_epochs.admit(
+            "Pause",
+            &request.get_ref().sandbox_id,
+            request.metadata(),
+        )?;
+        let result = SandboxManagerService::pause(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn resume(
@@ -170,16 +186,26 @@ impl SandboxManager for SandboxManagerService {
         request: Request<ResumeRequest>,
     ) -> Result<Response<ResumeResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        self.lifecycle_epochs
-            .admit("Resume", &request.get_ref().sandbox_id, request.metadata())?;
-        SandboxManagerService::resume(self, request).await
+        let admitted = self.lifecycle_epochs.admit(
+            "Resume",
+            &request.get_ref().sandbox_id,
+            request.metadata(),
+        )?;
+        let result = SandboxManagerService::resume(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn wake(&self, request: Request<WakeRequest>) -> Result<Response<WakeResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        self.lifecycle_epochs
-            .admit("Wake", &request.get_ref().sandbox_id, request.metadata())?;
-        SandboxManagerService::wake(self, request).await
+        let admitted = self.lifecycle_epochs.admit(
+            "Wake",
+            &request.get_ref().sandbox_id,
+            request.metadata(),
+        )?;
+        let result = SandboxManagerService::wake(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn set_auto_lifecycle_policy(
@@ -229,24 +255,28 @@ impl SandboxManager for SandboxManagerService {
         request: Request<SuspendRequest>,
     ) -> Result<Response<SuspendResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        self.lifecycle_epochs.admit(
+        let admitted = self.lifecycle_epochs.admit(
             "Suspend",
             &request.get_ref().sandbox_id,
             request.metadata(),
         )?;
-        SandboxManagerService::suspend(self, request).await
+        let result = SandboxManagerService::suspend(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn prepare_teardown_suspend(
         &self,
         request: Request<PrepareTeardownSuspendRequest>,
     ) -> Result<Response<PrepareTeardownSuspendResponse>, Status> {
-        self.lifecycle_epochs.admit(
+        let admitted = self.lifecycle_epochs.admit(
             "PrepareTeardownSuspend",
             &request.get_ref().sandbox_id,
             request.metadata(),
         )?;
-        SandboxManagerService::prepare_teardown_suspend(self, request).await
+        let result = SandboxManagerService::prepare_teardown_suspend(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn enqueue_artifact_backup(
@@ -290,9 +320,14 @@ impl SandboxManager for SandboxManagerService {
 
     async fn kill(&self, request: Request<KillRequest>) -> Result<Response<KillResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        self.lifecycle_epochs
-            .admit("Kill", &request.get_ref().sandbox_id, request.metadata())?;
-        SandboxManagerService::kill(self, request).await
+        let admitted = self.lifecycle_epochs.admit(
+            "Kill",
+            &request.get_ref().sandbox_id,
+            request.metadata(),
+        )?;
+        let result = SandboxManagerService::kill(self, request).await;
+        self.lifecycle_epochs.settle(admitted, &result);
+        result
     }
 
     async fn state(

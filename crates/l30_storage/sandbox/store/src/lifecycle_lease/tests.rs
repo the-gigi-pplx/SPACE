@@ -18,9 +18,9 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::{
-    Acquired, LeaseError, acquire, assert_fence, census, clear_hold, close, close_at, expired,
-    facts_of, fence_epoch, fenced, is_fence_refusal, quarantine, read, take_over,
-    write_lifecycle_fenced,
+    Acquired, LeaseError, acquire, assert_fence, census, clear_hold, close, close_at,
+    close_at_witnessed, expired, facts_of, facts_witnessed, fence_epoch, fenced, is_fence_refusal,
+    quarantine, read, take_over, write_lifecycle_fenced,
 };
 use crate::k8s_executions::{claim, unclaimed_generation};
 use crate::{action_stamp, delete, row_locks};
@@ -472,6 +472,49 @@ async fn close_at_finalizes_only_while_the_row_holds_the_state() -> TestResult {
         "stale epoch"
     );
     assert!(close_at(pool, id, epoch, Outcome::RolledBack, L::Started).await?);
+    assert_eq!(read(pool, id).await?.expect("lease").open, None);
+    Ok(())
+}
+
+/// A repair's close also needs the node evidence it decided on: a report or
+/// a move that lands after the read refuses it.
+#[tokio::test]
+async fn a_witnessed_close_refuses_once_the_node_report_moved() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "started").await?;
+    observe(pool, id, "started").await?;
+    let epoch = opened(&acquire(pool, id, OperationKind::Suspend, "api", None, MINUTE).await?)
+        .expect("opens");
+    let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
+    sqlx::query(sql!(
+        "UPDATE sandbox_observed_states SET status = 'suspended' WHERE sandbox_id = $1"
+    ))
+    .bind(id)
+    .execute(pool)
+    .await?;
+    assert!(
+        !close_at_witnessed(pool, id, epoch, Outcome::RolledBack, L::Started, &witness).await?,
+        "the node report moved"
+    );
+    let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
+    let placed = NodeId::new();
+    fix::insert_ready_worker_node(pool, placed).await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(id)
+    .bind(placed)
+    .execute(pool)
+    .await?;
+    assert!(
+        !close_at_witnessed(pool, id, epoch, Outcome::RolledBack, L::Started, &witness).await?,
+        "the placement moved"
+    );
+    let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
+    assert!(close_at_witnessed(pool, id, epoch, Outcome::RolledBack, L::Started, &witness).await?);
     assert_eq!(read(pool, id).await?.expect("lease").open, None);
     Ok(())
 }

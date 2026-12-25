@@ -446,6 +446,59 @@ pub async fn close_at(
     Ok(closed.rows_affected() == 1)
 }
 
+/// [`close_at`], and only while the placement and the node report still are
+/// what `witness` read, so a report or a move that lands between a repair's
+/// read and its close sends the repair back to an operator instead of
+/// finalizing on evidence that's gone. The observed row is locked
+/// `FOR SHARE` with the sandbox row, so node ingest can't change it under
+/// the close.
+pub async fn close_at_witnessed(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    outcome: Outcome,
+    lifecycle: SandboxLifecycle,
+    witness: &Witness,
+) -> Result<bool, LeaseError> {
+    let closed = sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases l
+            SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = $3, last_outcome_at = now()
+          WHERE l.sandbox_id = $1
+            AND l.epoch = $2
+            AND l.op_kind IS NOT NULL
+            AND EXISTS (
+                SELECT 1
+                  FROM sandboxes s
+                 WHERE s.id = l.sandbox_id
+                   AND s.lifecycle = $4
+                   AND s.active_node_id IS NOT DISTINCT FROM $5
+                   FOR SHARE
+            )
+            AND CASE WHEN $6::UUID IS NULL THEN NOT EXISTS (
+                     SELECT 1 FROM sandbox_observed_states o WHERE o.sandbox_id = $1
+                 ) ELSE EXISTS (
+                     SELECT 1
+                       FROM sandbox_observed_states o
+                      WHERE o.sandbox_id = $1
+                        AND o.node_id = $6
+                        AND o.status IS NOT DISTINCT FROM $7
+                        FOR SHARE
+                 ) END"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
+    .bind(outcome.as_str())
+    .bind(lifecycle)
+    .bind(witness.active_node_id)
+    .bind(witness.observed_node_id)
+    .bind(witness.observed_status.as_deref())
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(closed.rows_affected() == 1)
+}
+
 /// Moves `sandboxes.lifecycle` from `from` to `to`, only while `epoch` holds
 /// the open operation. The lease row is read `FOR SHARE`, so a concurrent
 /// takeover waits for this write to commit, and a takeover that committed
@@ -505,6 +558,8 @@ struct FactsRow {
     observed_status: Option<String>,
     /// The report came from a node other than the current placement.
     observed_stale: bool,
+    observed_node_id: Option<uuid::Uuid>,
+    active_node_id: Option<uuid::Uuid>,
     epoch: Option<i64>,
     op_kind: Option<String>,
     op_owner: Option<String>,
@@ -515,6 +570,14 @@ struct FactsRow {
 }
 
 impl FactsRow {
+    fn witness(&self) -> Witness {
+        Witness {
+            active_node_id: self.active_node_id,
+            observed_node_id: self.observed_node_id,
+            observed_status: self.observed_status.clone(),
+        }
+    }
+
     fn into_facts(self) -> Result<(SandboxId, Facts), LeaseError> {
         let stored = if self.lifecycle == "deleted" {
             StoredFact::Tombstone
@@ -591,6 +654,7 @@ pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Sc
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
                 COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
+                o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
            FROM sandboxes s
@@ -613,6 +677,7 @@ pub async fn expired(executor: impl Executor<'_> + Copy, limit: i64) -> Result<S
     let rows: Vec<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
                 COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
+                o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
            FROM sandbox_lifecycle_leases l
@@ -667,9 +732,29 @@ pub async fn facts_of(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<Facts>, LeaseError> {
+    Ok(facts_witnessed(executor, sandbox_id)
+        .await?
+        .map(|(facts, _)| facts))
+}
+
+/// The node evidence a repair decided on, for [`close_at_witnessed`] to
+/// recheck: the placement and the node report as they were read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Witness {
+    active_node_id: Option<uuid::Uuid>,
+    observed_node_id: Option<uuid::Uuid>,
+    observed_status: Option<String>,
+}
+
+/// [`facts_of`], with the [`Witness`] its node evidence came from.
+pub async fn facts_witnessed(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<(Facts, Witness)>, LeaseError> {
     let row: Option<FactsRow> = sqlx::query_as(sql!(
         "SELECT s.id, s.lifecycle, s.lifecycle_changed_at, o.status AS observed_status,
                 COALESCE(o.node_id <> s.active_node_id, FALSE) AS observed_stale,
+                o.node_id AS observed_node_id, s.active_node_id,
                 l.epoch, l.op_kind, l.op_owner, l.op_origin, l.op_opened_at, l.op_deadline,
                 l.hold_reason
            FROM sandboxes s
@@ -680,8 +765,11 @@ pub async fn facts_of(
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
     .await?;
-    row.map(|row| row.into_facts().map(|(_, facts)| facts))
-        .transpose()
+    row.map(|row| {
+        let witness = row.witness();
+        row.into_facts().map(|(_, facts)| (facts, witness))
+    })
+    .transpose()
 }
 
 /// Every lifecycle this release knows. `acquire` only opens from one of these,

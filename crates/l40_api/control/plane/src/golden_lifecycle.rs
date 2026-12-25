@@ -318,10 +318,13 @@ impl Gate {
             None => (None, None, self.config.op_deadline),
         };
         let budget_bound = within < self.config.op_deadline;
-        let join_until = tokio::time::Instant::now() + within.min(self.config.op_deadline);
+        let now = tokio::time::Instant::now();
+        let join_until = now + within.min(self.config.op_deadline);
+        // The caller's own deadline, whatever the lease's deadline is.
+        let caller_until = now + within;
         let mut contended = 0;
         // Set once a joined wake failed to land: from then on the caller's
-        // own budget bounds the reacquisition and the wake it runs, so a
+        // own deadline bounds the reacquisition and the wake it runs, so a
         // failed join doesn't start a second full-length wake.
         let mut rejoined = false;
         let elapsed = || {
@@ -339,8 +342,8 @@ impl Gate {
                 self.config.op_deadline,
                 join_key.as_deref().filter(|_| is_wake(kind)),
             );
-            let acquired = if rejoined && budget_bound {
-                match tokio::time::timeout_at(join_until, acquiring).await {
+            let acquired = if rejoined {
+                match tokio::time::timeout_at(caller_until, acquiring).await {
                     Ok(acquired) => acquired,
                     Err(_) => return Err(elapsed()),
                 }
@@ -358,15 +361,24 @@ impl Gate {
                         "golden lifecycle: lease opened"
                     );
                     let bounded = async {
-                        if rejoined && budget_bound {
-                            tokio::time::timeout_at(join_until, operation)
-                                .await
-                                .unwrap_or_else(|_| Err(elapsed()))
+                        if rejoined {
+                            tokio::time::timeout_at(caller_until, operation).await
                         } else {
-                            operation.await
+                            Ok(operation.await)
                         }
                     };
                     let (result, closed) = lease::fenced_closing(sandbox_id, epoch, bounded).await;
+                    // The caller's deadline cut the wake off: that's a
+                    // cancellation, so the operation stays open for the
+                    // wake's redrive, or the reconciler at its deadline, as
+                    // when a request is cancelled.
+                    let Ok(result) = result else {
+                        tracing::info!(
+                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                            "golden lifecycle: the caller's deadline elapsed after a failed join"
+                        );
+                        return Err(elapsed());
+                    };
                     if closed && result.is_ok() {
                         return result;
                     }

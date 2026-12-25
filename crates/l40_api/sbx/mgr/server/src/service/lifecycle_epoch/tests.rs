@@ -22,7 +22,7 @@ fn at(sandbox: &str, epoch: u64) -> MetadataMap {
 #[test]
 fn a_call_from_a_superseded_epoch_is_refused() {
     let floors = EpochFloors::default();
-    floors
+    let _ = floors
         .admit("Suspend", SANDBOX, &at(SANDBOX, 1))
         .expect("first");
     floors
@@ -60,21 +60,68 @@ fn an_unfenced_call_is_admitted_and_leaves_the_floor_alone() {
 }
 
 #[test]
-fn a_deleted_sandboxs_floor_outlives_the_delete_until_its_tombstone_expires() {
+fn a_floor_lives_past_its_last_call_until_it_idles_out() {
     let floors = EpochFloors::default();
-    floors
-        .admit("Delete", SANDBOX, &at(SANDBOX, 9))
+    let start = Instant::now();
+    let _ = floors
+        .admit_at("Delete", SANDBOX, &at(SANDBOX, 9), start)
         .expect("fenced");
-    let deleted = Instant::now();
-    floors.forget_at(SANDBOX, deleted);
     floors
-        .admit("Wake", SANDBOX, &at(SANDBOX, 8))
+        .admit_at("Wake", SANDBOX, &at(SANDBOX, 8), start + FLOOR_TTL / 2)
         .expect_err("a delayed call from an older epoch is still refused");
+    let _ = floors
+        .admit_at("Wake", SANDBOX, &at(SANDBOX, 1), start + FLOOR_TTL)
+        .expect("an idle floor is gone");
+}
+
+#[test]
+fn a_refused_caller_gives_back_the_floor_it_raised() {
+    let floors = EpochFloors::default();
+    let first = floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 3))
+        .expect("fenced");
+    floors.settle(first, &Ok::<(), Status>(()));
+    let forged = floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 99))
+        .expect("admitted before the handler authorizes");
+    floors.settle(
+        forged,
+        &Err::<(), _>(Status::permission_denied("not the control plane")),
+    );
+    let _ = floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 4))
+        .expect("the refused caller's floor was given back");
     floors
-        .admit("Wake", OTHER, &at(OTHER, 3))
-        .expect("another sandbox");
-    floors.forget_at(OTHER, deleted + TOMBSTONE_TTL);
+        .admit("Wake", SANDBOX, &at(SANDBOX, 3))
+        .expect_err("the admitted floor stands");
+    let failed = floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 5))
+        .expect("fenced");
+    floors.settle(
+        failed,
+        &Err::<(), _>(Status::internal("the node call failed")),
+    );
     floors
-        .admit("Wake", SANDBOX, &at(SANDBOX, 1))
-        .expect("an expired tombstone is dropped at the next delete");
+        .admit("Wake", SANDBOX, &at(SANDBOX, 4))
+        .expect_err("an authorized call that failed keeps its floor");
+}
+
+#[test]
+fn idle_floors_are_swept_as_new_ones_arrive() {
+    let floors = EpochFloors::default();
+    let start = Instant::now();
+    for n in 0..SWEEP_AT_LEAST {
+        let id = Uuid::from_u128(n as u128 + 1).to_string();
+        let _ = floors
+            .admit_at("Wake", &id, &at(&id, 1), start)
+            .expect("fenced");
+    }
+    let _ = floors
+        .admit_at("Wake", SANDBOX, &at(SANDBOX, 1), start + FLOOR_TTL)
+        .expect("fenced");
+    assert_eq!(
+        floors.lock().by_sandbox.len(),
+        1,
+        "the idle floors were swept"
+    );
 }
