@@ -65,3 +65,27 @@ impl<E: std::error::Error + Send + Sync + 'static> From<E> for ControllerError {
 pub fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
 }
+
+/// Fix prototype: the pool the copied C1 gate opens and closes leases on.
+/// Unset (the default), it's the operation's own pool. With
+/// `PERF_C1_LEASE_ASYNC_COMMIT=1` it's a pool whose sessions commit with
+/// `synchronous_commit = off`: WAL is still written in order, so any later
+/// durable commit (the operation's own lifecycle writes) flushes the lease
+/// write before it, and a crash loses at most a lease the operation never
+/// durably acted on.
+pub static LEASE_DB: std::sync::OnceLock<pplx_space_postgres_pool::Db> =
+    std::sync::OnceLock::new();
+
+#[allow(dead_code)]
+pub fn lease_db(db: &pplx_space_postgres_pool::Db) -> &pplx_space_postgres_pool::Db {
+    LEASE_DB.get().unwrap_or(db)
+}
+
+/// Fix prototype: a duration from `NAME` in milliseconds, or `default`.
+#[allow(dead_code)]
+pub fn env_ms(name: &str, default: std::time::Duration) -> std::time::Duration {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map_or(default, std::time::Duration::from_millis)
+}

@@ -54,3 +54,27 @@ Everything runs on a Linux build host, never on a laptop:
    gives a verdict against main with a 5% kill line on throughput and on each
    operation's p99.
 6. `scripts/pg.sh down` removes the container and its volume.
+
+## Fix prototypes
+
+`matrix.sh` variants take `+fix` suffixes, measured beside the unmodified
+prototypes:
+
+- `+async` (C1): the lease open and close commit with
+  `synchronous_commit = off`.
+- `+poll` (C1): a wake that joined an open one polls it every 10ms to 50ms
+  instead of 50ms to 250ms.
+- `+peek` (C1): the lease acquire reads the lease without a lock first and
+  reports an open or held lease without its upsert, which locks the row even
+  when the update is refused.
+- `+plf` (C1): `sandbox_lifecycle_fence_holds` in PL/pgSQL, returning before
+  any query for a NULL epoch (`scripts/fixes/c1_plpgsql_fence.sql`).
+- `+idx` (C1): an index on `sandboxes (lifecycle_changed_at DESC, id)` for
+  the census order.
+- `+inc` (C2): a feed-driven follower tick that mirrors only the sandboxes
+  the change feed names and walks a bounded slice of the full scan per tick
+  (`scripts/fixes/c2_incremental_follower.rs`).
+- `+lean` (C2): an enforced step marks its transaction and reads the row
+  and its document in one statement, and re-reads the row and
+  compare-and-sets the document in one, writing the catch-up and the command
+  as one write (`scripts/fixes/c2_lean_enforce.rs`).

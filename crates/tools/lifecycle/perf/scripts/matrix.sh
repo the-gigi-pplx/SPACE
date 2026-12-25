@@ -2,6 +2,7 @@
 # Benchmark driver, run on the build box beside pg.sh's Postgres.
 #
 #   matrix.sh templates SCALE              seed t_{main,c1,c1p,c2,c2p}_SCALE
+#   matrix.sh templates-fix SCALE          the fix templates (t_c1px, t_c1f, t_c1pf, t_c1pxf)
 #   matrix.sh cell VARIANT SCALE WORKERS MIX REP [SECONDS] [WARMUP] [--bloat]
 #   matrix.sh grid SCALE REPS "WORKERS..." "MIXES..." "VARIANTS..." [SECONDS]
 #   matrix.sh profile VARIANT SCALE REP
@@ -12,7 +13,13 @@
 # measure another build of the prototypes beside these.
 #
 # VARIANT is main, c1-off, c1-shadow, c1-enforce, c2-off, c2-shadow or
-# c2-enforce.
+# c2-enforce, optionally with fix prototypes appended: +async (C1 lease
+# open and close commit asynchronously), +poll (C1: a joined wake polls at
+# 10ms to 50ms, not 50ms to 250ms), +idx (C1: an index for the census
+# order), +plf (C1: the fence check in PL/pgSQL), +peek (C1: acquire reads
+# the lease before its locking upsert), +inc (C2: the feed-driven
+# follower tick), +lean (C2: an enforced step in fewer round trips),
+# e.g. c1-enforce+async+idx.
 # MIX is disjoint or hot. Each cell runs on a fresh copy of the variant's
 # template, so every cell starts from the same rows.
 set -euo pipefail
@@ -31,11 +38,19 @@ mkdir -p "$OUT"
 url() { echo "postgres://$1:perf@127.0.0.1:$PORT/$2"; }
 sql() { "$PG" psql -qtA -c "$1"; }
 
-base() { echo "$1"; }
+base() { echo "${1%%+*}"; }
+fixes() { case $1 in *+*) echo "+${1#*+}+" ;; *) echo "" ;; esac; }
 binary() { local b; b=$(base "$1"); echo "$BIN/${b%%-*}"; }
 
 # The prototype flags for VARIANT, as env assignments.
 flags() {
+  local f
+  f=$(fixes "$1")
+  case $f in *+async+*) echo -n "PERF_C1_LEASE_ASYNC_COMMIT=1 " ;; esac
+  case $f in *+inc+*) echo -n "PERF_C2_FOLLOWER=incremental " ;; esac
+  case $f in *+peek+*) echo -n "PERF_C1_LEASE_PEEK=1 " ;; esac
+  case $f in *+lean+*) echo -n "PERF_C2_LEAN=1 " ;; esac
+  case $f in *+poll+*) echo -n "PERF_C1_JOIN_POLL_FIRST_MS=10 PERF_C1_JOIN_POLL_MAX_MS=50 " ;; esac
   case $(base "$1") in
   main) echo "" ;;
   c1-off) echo "SPACE_GOLDEN_LIFECYCLE=off" ;;
@@ -49,7 +64,8 @@ flags() {
 }
 
 template() {
-  local t
+  local t f
+  f=$(fixes "$1")
   case $(base "$1") in
   main) t=t_main ;;
   c1-off) t=t_c1 ;;
@@ -57,6 +73,9 @@ template() {
   c2-off) t=t_c2 ;;
   c2-*) t=t_c2p ;;
   esac
+  # Fixes that change the schema have their own templates (templates-fix).
+  case $f in *+idx+*) t=${t}x ;; esac
+  case $f in *+plf+*) t=${t}f ;; esac
   echo "${t}${TSUF}_$2"
 }
 
@@ -98,6 +117,25 @@ templates)
     sql "CREATE DATABASE $db TEMPLATE t_${v}${TSUF}_$scale STRATEGY FILE_COPY"
     harness "$v-shadow" "$db" prime 2>&1 | tail -3
     "$PG" psql -d "$db" -qc "VACUUM (ANALYZE)"
+  done
+  ;;
+templates-fix)
+  # Templates for the schema-changing fixes: t_c1px (t_c1p plus +idx's
+  # index), and t_c1f, t_c1pf, t_c1pxf (+plf's PL/pgSQL fence).
+  scale=$1
+  copy() {  # copy NEW FROM
+    sql "DROP DATABASE IF EXISTS $1 WITH (FORCE)"
+    sql "CREATE DATABASE $1 TEMPLATE $2 STRATEGY FILE_COPY"
+  }
+  copy "t_c1px_$scale" "t_c1p_$scale"
+  "$PG" psql -d "t_c1px_$scale" -qc "CREATE INDEX sandboxes_lifecycle_changed_at_id_idx ON sandboxes (lifecycle_changed_at DESC, id)"
+  for pair in "t_c1f t_c1" "t_c1pf t_c1p" "t_c1pxf t_c1px"; do
+    read -r new from <<<"$pair"
+    copy "${new}_$scale" "${from}_$scale"
+    "$PG" psql -d "${new}_$scale" -q <"$HERE/fixes/c1_plpgsql_fence.sql"
+  done
+  for db in t_c1px t_c1f t_c1pf t_c1pxf; do
+    "$PG" psql -d "${db}_$scale" -qc "VACUUM (ANALYZE)"
   done
   ;;
 cell)
@@ -149,7 +187,7 @@ scan)
   sql "DROP DATABASE $db WITH (FORCE)"
   ;;
 *)
-  sed -n '2,17p' "$0"
+  sed -n '2,24p' "$0"
   exit 2
   ;;
 esac

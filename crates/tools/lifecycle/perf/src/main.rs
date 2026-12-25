@@ -131,6 +131,10 @@ impl Pools {
         let fg_raw = pool(&cli.url, fg_max).await?;
         let bg_raw = pool(cli.bg_url.as_deref().unwrap_or(&cli.url), 8).await?;
         let admin = pool(cli.admin_url.as_deref().unwrap_or(&cli.url), 4).await?;
+        if std::env::var("PERF_C1_LEASE_ASYNC_COMMIT").as_deref() == Ok("1") {
+            let lease = pool_with(&cli.url, fg_max, &[("synchronous_commit", "off")]).await?;
+            let _ = controllers::LEASE_DB.set(Db::from(lease));
+        }
         Ok(Self {
             fg: Db::from(fg_raw.clone()),
             fg_raw,

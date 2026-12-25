@@ -185,12 +185,26 @@ async fn c1_reconciler(db: Db, stats: Arc<Mutex<BgStats>>, stop: CancellationTok
 
 #[cfg(feature = "c2")]
 mod c2 {
-    pub(crate) use crate::sandbox_aggregate_shadow::{TickReport, tick};
+    pub(crate) use crate::sandbox_aggregate_shadow::{Cursors, TickReport, tick, tick_incremental};
     pub use pplx_space_sandbox_aggregate_store::PgDocumentStore;
     pub use pplx_space_sandbox_aggregate_store::feed::heartbeat_feed_consumer;
     pub const PAGE_SIZE: u32 = 500;
     pub const TICK: std::time::Duration = std::time::Duration::from_secs(5);
     pub const HEARTBEAT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// Fix prototype: `PERF_C2_FOLLOWER=incremental` runs the feed-driven
+    /// tick instead of the branch's full scan.
+    pub fn incremental() -> bool {
+        std::env::var("PERF_C2_FOLLOWER").as_deref() == Ok("incremental")
+    }
+
+    /// Scan pages the incremental tick walks per tick.
+    pub fn sweep_pages() -> u32 {
+        std::env::var("PERF_C2_SWEEP_PAGES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+    }
 }
 
 #[cfg(feature = "c2")]
@@ -225,6 +239,9 @@ pub async fn c2_tick_once(db: &Db) -> anyhow::Result<String> {
 #[cfg(feature = "c2")]
 async fn c2_follower(db: Db, stats: Arc<Mutex<BgStats>>, stop: CancellationToken) {
     let store = c2::PgDocumentStore::new(db);
+    let incremental = c2::incremental();
+    let sweep_pages = c2::sweep_pages();
+    let mut cursors = c2::Cursors::default();
     let mut last_beat: Option<Instant> = None;
     let mut interval = tokio::time::interval(c2::TICK);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -238,8 +255,19 @@ async fn c2_follower(db: Db, stats: Arc<Mutex<BgStats>>, stop: CancellationToken
             last_beat = Some(Instant::now());
         }
         let started = Instant::now();
-        let report =
-            c2::tick(&store, c2::PAGE_SIZE, &stop, time::OffsetDateTime::now_utc).await;
+        let report = if incremental {
+            c2::tick_incremental(
+                &store,
+                c2::PAGE_SIZE,
+                sweep_pages,
+                &mut cursors,
+                &stop,
+                time::OffsetDateTime::now_utc,
+            )
+            .await
+        } else {
+            c2::tick(&store, c2::PAGE_SIZE, &stop, time::OffsetDateTime::now_utc).await
+        };
         let ms = started.elapsed().as_secs_f64() * 1e3;
         let mut s = stats.lock().expect("stats");
         match report {
@@ -309,6 +337,25 @@ pub async fn scan(pools: &Pools, args: &ScanArgs) -> anyhow::Result<()> {
         }
         out.insert("follower_tick_ms".into(), summary(&ticks));
         out.insert("follower_last".into(), json!(last));
+        // The fix prototype's tick over the same rows, the feed empty: what
+        // it costs per tick whatever the fleet's size.
+        let mut cursors = c2::Cursors::default();
+        let mut inc = Vec::new();
+        for _ in 0..args.reps * 4 {
+            let t = Instant::now();
+            c2::tick_incremental(
+                &store,
+                c2::PAGE_SIZE,
+                c2::sweep_pages(),
+                &mut cursors,
+                &cancel,
+                time::OffsetDateTime::now_utc,
+            )
+            .await?;
+            inc.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        out.insert("follower_incremental_tick_ms".into(), summary(&inc));
+        out.insert("follower_incremental_sweep_pages".into(), json!(c2::sweep_pages()));
     }
     let _ = args.reps;
     crate::write_json(&args.out, &Value::Object(out))?;
