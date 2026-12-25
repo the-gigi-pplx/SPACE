@@ -416,10 +416,22 @@ impl Gate {
                             outcome = outcome.as_str(),
                             "golden lifecycle: stale epoch, completion rejected"
                         ),
-                        Err(error) => tracing::warn!(
-                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
-                            "golden lifecycle: lease close failed"
-                        ),
+                        Err(error) => {
+                            tracing::warn!(
+                                %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
+                                "golden lifecycle: lease close failed"
+                            );
+                            // Nothing established that the epoch still owned
+                            // the row or that the operation closed, so a
+                            // success isn't vouched for: the caller retries,
+                            // and the reconciler closes what's left open.
+                            if result.is_ok() {
+                                return Err(ControllerError::service_unavailable(format!(
+                                    "sandbox {sandbox_id}: the {kind} operation at epoch {epoch} \
+                                     ran but its lease didn't close; retry"
+                                )));
+                            }
+                        }
                     }
                     return result;
                 }

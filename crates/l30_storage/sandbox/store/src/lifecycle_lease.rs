@@ -33,7 +33,7 @@ use std::time::Duration;
 use pplx_space_golden_lifecycle::classify::{Facts, ObservedFact, StoredFact};
 use pplx_space_golden_lifecycle::graph::OperationKind;
 use pplx_space_golden_lifecycle::lease::{Epoch, LeaseView, OpenOperation, Outcome};
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle, is_tombstone};
 use pplx_space_sql_locator::sql;
 use sqlx::FromRow;
@@ -449,17 +449,26 @@ pub async fn close_at(
 /// [`close_at`], and only while the placement and the node report still are
 /// what `witness` read, so a report or a move that lands between a repair's
 /// read and its close sends the repair back to an operator instead of
-/// finalizing on evidence that's gone. The observed row is locked
-/// `FOR SHARE` with the sandbox row, so node ingest can't change it under
-/// the close.
+/// finalizing on evidence that's gone.
+///
+/// The close first takes the per-sandbox observation lock node-state
+/// publication holds shared while it writes
+/// ([`crate::orphan::lock_orphan_observation`]), in its own statement, so
+/// its `READ COMMITTED` check reads the observation after any publication in
+/// flight, a first report included, and none lands until the close commits.
 pub async fn close_at_witnessed(
-    executor: impl Executor<'_>,
+    db: &Db,
     sandbox_id: SandboxId,
     epoch: Epoch,
     outcome: Outcome,
     lifecycle: SandboxLifecycle,
     witness: &Witness,
 ) -> Result<bool, LeaseError> {
+    let mut tx = db.begin().await?;
+    sqlx::query(sql!("SET TRANSACTION ISOLATION LEVEL READ COMMITTED"))
+        .execute((&mut tx).into_sqlx())
+        .await?;
+    crate::orphan::lock_orphan_observation(&mut tx, sandbox_id).await?;
     let closed = sqlx::query(sql!(
         "UPDATE sandbox_lifecycle_leases l
             SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
@@ -484,7 +493,6 @@ pub async fn close_at_witnessed(
                       WHERE o.sandbox_id = $1
                         AND o.node_id = $6
                         AND o.status IS NOT DISTINCT FROM $7
-                        FOR SHARE
                  ) END"
     ))
     .bind(sandbox_id)
@@ -494,8 +502,9 @@ pub async fn close_at_witnessed(
     .bind(witness.active_node_id)
     .bind(witness.observed_node_id)
     .bind(witness.observed_status.as_deref())
-    .execute(executor.into_sqlx())
+    .execute((&mut tx).into_sqlx())
     .await?;
+    tx.commit().await?;
     Ok(closed.rows_affected() == 1)
 }
 
@@ -609,6 +618,11 @@ impl FactsRow {
                 lifecycle_changed_at: self.lifecycle_changed_at,
                 observed: if self.observed_stale {
                     ObservedFact::Stale
+                } else if self.observed_node_id.is_some() && self.observed_status.is_none() {
+                    // A degraded report: a node holds the sandbox but can't
+                    // say in what state. That's not an absence, which
+                    // agrees with a suspended, stopped or created row.
+                    ObservedFact::Unknown("reported without a status".to_owned())
                 } else {
                     ObservedFact::parse(self.observed_status.as_deref())
                 },

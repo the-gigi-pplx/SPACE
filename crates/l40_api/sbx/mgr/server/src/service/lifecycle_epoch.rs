@@ -20,11 +20,14 @@
 //! - A call with no token (a pause or a resume, a background caller, an
 //!   older control plane) is admitted and leaves the floor alone.
 //!   So is one whose token names another sandbox or doesn't parse.
-//! - The handler authorizes the peer after admission, so a call it refuses
-//!   as unauthenticated or unauthorized gives back the floor it raised
-//!   ([`EpochFloors::settle`]); a stale call that arrives in that short
-//!   window is refused.
-//! - A floor lives [`FLOOR_TTL`] past its sandbox's last fenced call, which
+//! - The handler authorizes the peer after admission, so an admitted call
+//!   only holds the floor while it runs, and commits its epoch when it ends
+//!   unless the handler refused it as unauthenticated or unauthorized
+//!   ([`EpochFloors::settle`]). A refused caller never moves the floor
+//!   authorized calls set, whatever overlapped it; a stale call that arrives
+//!   while a refused one is still running is refused.
+//! - A floor lives [`FLOOR_TTL`] past its sandbox's last fenced call's
+//!   admission (and while any is running), which
 //!   outlasts a lifecycle operation's default deadline, whatever ended the
 //!   sandbox's stay here (a delete, an eviction, a move to another worker).
 //!   Idle floors are dropped in an amortized sweep, so the map stays bounded
@@ -45,10 +48,30 @@ pub(crate) const FLOOR_TTL: Duration = Duration::from_secs(15 * 60);
 /// The fewest floors a sweep waits for.
 const SWEEP_AT_LEAST: usize = 1024;
 
+/// A sandbox's floor: the highest epoch an authorized call reached, and the
+/// epochs of calls still running, which the handler may yet refuse.
 #[derive(Debug)]
 struct Floor {
-    epoch: u64,
+    committed: Option<u64>,
+    pending: Vec<u64>,
     last_call: Instant,
+}
+
+impl Floor {
+    /// The epoch a new call must reach: in-flight calls count, so a stale
+    /// call can't slip in while a newer one runs.
+    fn epoch(&self) -> u64 {
+        self.pending
+            .iter()
+            .copied()
+            .chain(self.committed)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn live(&self, now: Instant) -> bool {
+        !self.pending.is_empty() || now.saturating_duration_since(self.last_call) < FLOOR_TTL
+    }
 }
 
 #[derive(Debug)]
@@ -73,23 +96,47 @@ pub(crate) struct EpochFloors {
     floors: Mutex<Floors>,
 }
 
-/// What [`EpochFloors::admit`] changed, for [`EpochFloors::settle`] to give
-/// back if the handler refuses the caller.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Admission {
-    raised: Option<(Uuid, u64, Option<u64>)>,
+/// A call [`EpochFloors::admit`] let through, pending until it ends. It
+/// commits its epoch to the floor when it ends, unless
+/// [`EpochFloors::settle`] saw the handler refuse the caller itself; a call
+/// cancelled mid-run commits too, since it may have reached the runtime.
+#[derive(Debug)]
+pub(crate) struct Admission<'a> {
+    floors: &'a EpochFloors,
+    pending: Option<(Uuid, u64)>,
+    commit: bool,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let Some((key, epoch)) = self.pending.take() else {
+            return;
+        };
+        let mut floors = self.floors.lock();
+        let Some(floor) = floors.by_sandbox.get_mut(&key) else {
+            return;
+        };
+        if let Some(at) = floor.pending.iter().position(|pending| *pending == epoch) {
+            floor.pending.swap_remove(at);
+        }
+        if self.commit {
+            floor.committed = floor.committed.max(Some(epoch));
+        } else if floor.committed.is_none() && floor.pending.is_empty() {
+            floors.by_sandbox.remove(&key);
+        }
+    }
 }
 
 impl EpochFloors {
     /// Admits `method` on `sandbox_id` under the token `metadata` carries, or
-    /// refuses a token below the sandbox's floor. An admitted token raises
-    /// the floor to it.
+    /// refuses a token below the sandbox's floor. An admitted token holds the
+    /// floor at least at its epoch while it runs.
     pub(crate) fn admit(
         &self,
         method: &str,
         sandbox_id: &str,
         metadata: &MetadataMap,
-    ) -> Result<Admission, Status> {
+    ) -> Result<Admission<'_>, Status> {
         self.admit_at(method, sandbox_id, metadata, Instant::now())
     }
 
@@ -99,82 +146,65 @@ impl EpochFloors {
         sandbox_id: &str,
         metadata: &MetadataMap,
         now: Instant,
-    ) -> Result<Admission, Status> {
+    ) -> Result<Admission<'_>, Status> {
         let Some(token) = token_for(sandbox_id, metadata) else {
-            return Ok(Admission { raised: None });
+            return Ok(Admission {
+                floors: self,
+                pending: None,
+                commit: true,
+            });
         };
         let mut floors = self.lock();
         let floors = &mut *floors;
-        let previous = match floors.by_sandbox.get_mut(&token.key) {
-            Some(floor) if now.saturating_duration_since(floor.last_call) < FLOOR_TTL => {
-                if token.value < floor.epoch {
+        match floors.by_sandbox.get_mut(&token.key) {
+            Some(floor) if floor.live(now) => {
+                let at_least = floor.epoch();
+                if token.value < at_least {
                     tracing::warn!(
                         sandbox_id,
                         method,
                         epoch = token.value,
-                        floor = floor.epoch,
+                        floor = at_least,
                         "golden lifecycle: refused a call from a superseded operation"
                     );
                     return Err(Status::failed_precondition(format!(
-                        "sandbox {sandbox_id}: lifecycle epoch {} is superseded by {}",
-                        token.value, floor.epoch
+                        "sandbox {sandbox_id}: lifecycle epoch {} is superseded by {at_least}",
+                        token.value
                     )));
                 }
-                let previous = floor.epoch;
-                floor.epoch = token.value;
+                floor.pending.push(token.value);
                 floor.last_call = now;
-                Some(previous)
             }
             _ => {
                 if floors.by_sandbox.len() >= floors.sweep_at {
-                    floors.by_sandbox.retain(|_, floor| {
-                        now.saturating_duration_since(floor.last_call) < FLOOR_TTL
-                    });
+                    floors.by_sandbox.retain(|_, floor| floor.live(now));
                     floors.sweep_at = (floors.by_sandbox.len() * 2).max(SWEEP_AT_LEAST);
                 }
                 floors.by_sandbox.insert(
                     token.key,
                     Floor {
-                        epoch: token.value,
+                        committed: None,
+                        pending: vec![token.value],
                         last_call: now,
                     },
                 );
-                None
             }
-        };
+        }
         Ok(Admission {
-            raised: Some((token.key, token.value, previous)),
+            floors: self,
+            pending: Some((token.key, token.value)),
+            commit: true,
         })
     }
 
-    /// Gives back the floor `admission` raised when the handler refused the
-    /// caller itself (`UNAUTHENTICATED` or `PERMISSION_DENIED`), unless a
-    /// later call raised it further. It only ever lowers the floor to one an
-    /// admitted call reached before.
-    pub(crate) fn settle<R>(&self, admission: Admission, result: &Result<R, Status>) {
-        let Err(status) = result else { return };
-        if !matches!(
-            status.code(),
-            Code::Unauthenticated | Code::PermissionDenied
-        ) {
-            return;
-        }
-        let Some((key, epoch, previous)) = admission.raised else {
-            return;
-        };
-        let mut floors = self.lock();
-        let Some(floor) = floors.by_sandbox.get_mut(&key) else {
-            return;
-        };
-        if floor.epoch != epoch {
-            return;
-        }
-        match previous {
-            Some(previous) => floor.epoch = previous,
-            None => {
-                floors.by_sandbox.remove(&key);
-            }
-        }
+    /// Ends `admission` with the handler's `result`: a call the handler
+    /// refused itself (`UNAUTHENTICATED` or `PERMISSION_DENIED`) leaves the
+    /// floor where authorized calls put it, whatever ran alongside it.
+    pub(crate) fn settle<R>(&self, mut admission: Admission<'_>, result: &Result<R, Status>) {
+        admission.commit = !matches!(
+            result,
+            Err(status) if matches!(status.code(), Code::Unauthenticated | Code::PermissionDenied)
+        );
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Floors> {

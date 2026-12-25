@@ -125,3 +125,49 @@ fn idle_floors_are_swept_as_new_ones_arrive() {
         "the idle floors were swept"
     );
 }
+
+#[test]
+fn an_overlapping_refused_caller_never_lowers_an_authorized_floor() {
+    let floors = EpochFloors::default();
+    floors.settle(
+        floors
+            .admit("Wake", SANDBOX, &at(SANDBOX, 3))
+            .expect("fenced"),
+        &Ok::<(), Status>(()),
+    );
+    let refused = floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 5))
+        .expect("admitted before the handler authorizes");
+    floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 4))
+        .expect_err("a running call holds the floor");
+    floors.settle(
+        floors
+            .admit("Wake", SANDBOX, &at(SANDBOX, 5))
+            .expect("the same epoch"),
+        &Ok::<(), Status>(()),
+    );
+    floors.settle(
+        refused,
+        &Err::<(), _>(Status::permission_denied("not the control plane")),
+    );
+    floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 4))
+        .expect_err("the authorized 5 stands");
+
+    let first = floors
+        .admit("Wake", OTHER, &at(OTHER, 7))
+        .expect("admitted");
+    let second = floors
+        .admit("Wake", OTHER, &at(OTHER, 8))
+        .expect("admitted");
+    for refused in [second, first] {
+        floors.settle(
+            refused,
+            &Err::<(), _>(Status::unauthenticated("no peer credentials")),
+        );
+    }
+    let _ = floors
+        .admit("Wake", OTHER, &at(OTHER, 1))
+        .expect("two refused callers leave no floor behind");
+}

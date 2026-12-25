@@ -210,7 +210,10 @@ async fn end_restore_lease(
 /// Operation step: extends a held Direct restore lease to `lease_seconds`
 /// from the database clock. Returns whether the row still held the lease.
 ///
-/// Guarded by `token` alone; a row that holds a token is `restoring` (see the
+/// Guarded by `token` and the caller's lifecycle fence, as the completion
+/// is: a takeover leaves the token in place, so the fence is what keeps a
+/// superseded restore from renewing, and from treating the renewal as leave
+/// to clean up its source. A row that holds a token is `restoring` (see the
 /// module docs).
 pub async fn renew_restore_lease(
     executor: impl Executor<'_>,
@@ -218,15 +221,18 @@ pub async fn renew_restore_lease(
     token: Uuid,
     lease_seconds: i64,
 ) -> Result<bool, DbError> {
-    let renewed = sqlx::query(sql!(
+    let renewed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
                 SET restore_lease_expires_at = NOW() + ($3::bigint * INTERVAL '1 second')
               WHERE id = $1
-                AND restore_lease_token = $2"
+                AND restore_lease_token = $2
+                AND ",
+        crate::lease_allows!("$1", "$4")
     ))
     .bind(sandbox_id)
     .bind(token)
     .bind(lease_seconds)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(executor.into_sqlx())
     .await?;
     Ok(renewed.rows_affected() == 1)

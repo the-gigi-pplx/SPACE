@@ -7,11 +7,11 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{self as fix, SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_golden_lifecycle::classify::{
-    Bounds, Cell, Converging, ProblemKind, Repair, StoredFact, classify,
+    Bounds, Cell, Converging, ObservedFact, ProblemKind, Repair, StoredFact, classify,
 };
 use pplx_space_golden_lifecycle::graph::{GoldenState, OperationKind};
 use pplx_space_golden_lifecycle::lease::{Epoch, LeaseModel, LeaseRefusal, LeaseView, Outcome};
-use pplx_space_postgres_pool::DbError;
+use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -484,6 +484,7 @@ async fn a_witnessed_close_refuses_once_the_node_report_moved() -> TestResult {
         return Ok(());
     };
     let pool = &db.pool;
+    let handle = Db::from(pool.clone());
     let id = insert_sandbox(pool, "started").await?;
     observe(pool, id, "started").await?;
     let epoch = opened(&acquire(pool, id, OperationKind::Suspend, "api", None, MINUTE).await?)
@@ -496,7 +497,15 @@ async fn a_witnessed_close_refuses_once_the_node_report_moved() -> TestResult {
     .execute(pool)
     .await?;
     assert!(
-        !close_at_witnessed(pool, id, epoch, Outcome::RolledBack, L::Started, &witness).await?,
+        !close_at_witnessed(
+            &handle,
+            id,
+            epoch,
+            Outcome::RolledBack,
+            L::Started,
+            &witness
+        )
+        .await?,
         "the node report moved"
     );
     let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
@@ -510,12 +519,115 @@ async fn a_witnessed_close_refuses_once_the_node_report_moved() -> TestResult {
     .execute(pool)
     .await?;
     assert!(
-        !close_at_witnessed(pool, id, epoch, Outcome::RolledBack, L::Started, &witness).await?,
+        !close_at_witnessed(
+            &handle,
+            id,
+            epoch,
+            Outcome::RolledBack,
+            L::Started,
+            &witness
+        )
+        .await?,
         "the placement moved"
     );
     let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
-    assert!(close_at_witnessed(pool, id, epoch, Outcome::RolledBack, L::Started, &witness).await?);
+    assert!(
+        close_at_witnessed(
+            &handle,
+            id,
+            epoch,
+            Outcome::RolledBack,
+            L::Started,
+            &witness
+        )
+        .await?
+    );
     assert_eq!(read(pool, id).await?.expect("lease").open, None);
+    Ok(())
+}
+
+/// A node report that lands while a repair closes waits for it, a first one
+/// included: the close holds the publication lock, so it can't finalize on
+/// an absence a report is already overturning.
+#[tokio::test]
+async fn a_witnessed_close_serializes_with_a_first_node_report() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let handle = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "suspended").await?;
+    let epoch = opened(&acquire(pool, id, OperationKind::Restore, "api", None, MINUTE).await?)
+        .expect("opens");
+    let (_, witness) = facts_witnessed(pool, id).await?.expect("row");
+    let node = NodeId::new();
+    fix::insert_ready_worker_node(pool, node).await?;
+    let mut publication = pool.begin().await?;
+    crate::orphan::lock_published_sandbox_observations(&mut *publication, &[id]).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
+         VALUES ($1, $2, 'started')"
+    ))
+    .bind(id)
+    .bind(node)
+    .execute(&mut *publication)
+    .await?;
+    let close = tokio::spawn({
+        let handle = handle.clone();
+        let witness = witness.clone();
+        async move {
+            close_at_witnessed(
+                &handle,
+                id,
+                epoch,
+                Outcome::RolledBack,
+                L::Suspended,
+                &witness,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!close.is_finished(), "the close waits for the publication");
+    publication.commit().await?;
+    assert!(
+        !close.await??,
+        "the close reads the report that landed and refuses"
+    );
+    assert!(read(pool, id).await?.expect("lease").open.is_some());
+    Ok(())
+}
+
+/// A node can publish a sandbox it holds without a status. That's evidence
+/// of an unknown state, never the absence a suspended row agrees with.
+#[tokio::test]
+async fn a_report_without_a_status_isnt_an_absence() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "suspended").await?;
+    assert_eq!(
+        facts_of(pool, id).await?.expect("row").observed,
+        ObservedFact::Absent
+    );
+    let node = NodeId::new();
+    fix::insert_ready_worker_node(pool, node).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
+         VALUES ($1, $2, NULL)"
+    ))
+    .bind(id)
+    .bind(node)
+    .execute(pool)
+    .await?;
+    assert!(
+        matches!(
+            facts_of(pool, id).await?.expect("row").observed,
+            ObservedFact::Unknown(_)
+        ),
+        "a degraded report"
+    );
     Ok(())
 }
 

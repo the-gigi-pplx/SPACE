@@ -5527,3 +5527,53 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
 
 mod environment_gate;
 mod runtime_evidence;
+
+/// A takeover leaves the restore token on the row, so the renewal a restore
+/// takes as leave to clean up its source checks the lifecycle fence too: a
+/// superseded restore can't renew.
+#[tokio::test]
+async fn a_superseded_restore_cant_renew_its_lease() -> TestResult {
+    let Some(fixture) = postgres_fixture().await? else {
+        return Ok(());
+    };
+    let sandbox_id = SandboxId::new();
+    let token = Uuid::now_v7();
+    insert_sandbox(&fixture.pool, sandbox_id, None).await?;
+    claim_restore_lease(&fixture.pool, sandbox_id, 60 * 60, token).await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases
+            SET epoch = epoch + 1, op_kind = 'restore', op_owner = 'reconciler',
+                op_origin = 'suspended', op_opened_at = now(),
+                op_deadline = now() + interval '60 seconds'
+          WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&fixture.pool)
+    .await?;
+    assert!(
+        !pplx_space_sandbox_store::direct::renew_restore_lease(
+            &fixture.pool,
+            sandbox_id,
+            token,
+            60
+        )
+        .await?,
+        "a taken-over restore lease doesn't renew"
+    );
+    let refused = fixture
+        .substrate
+        .renew_direct_restore_lease(
+            sandbox_id,
+            DirectRestoreLease {
+                token,
+                restore_retry: false,
+            },
+        )
+        .await
+        .expect_err("the adapter refuses the cleanup");
+    assert!(
+        matches!(refused, SubstrateError::RestoreInFlight { .. }),
+        "{refused:?}"
+    );
+    Ok(())
+}

@@ -211,11 +211,18 @@ current placement (`active_node_id`). A report the previous node left after
 a cross-node move is stale: it never agrees with a state, and an expired
 operation whose only report is stale waits up to the lag bound for the
 current placement to report (`awaiting_report` in the tick), then
-quarantines if it still hasn't.
+quarantines if it still hasn't. A report without a status (a degraded
+publication) is unknown, not absent, so it never agrees with a suspended,
+stopped or created row.
 
 Converge and roll back are one `close_at_witnessed`, which only lands while
 the row still rests where the repair read it and its placement and node
-report are still the ones the repair decided on (both locked `FOR SHARE`). The reconciler never writes
+report are still the ones the repair decided on. It takes the per-sandbox
+observation lock node-state publication holds while it writes, so a report
+in flight, a first one included, lands before the check or after the close.
+If an operation ran but its own fallback close hit a database error, the
+call answers `503` instead of a success nothing vouched for, and the
+reconciler closes what's left open. The reconciler never writes
 `sandboxes.lifecycle` and never drives the node. An engine retry of the
 same public operation reuses its epoch while its last attempt closed
 `failed` and nothing else opened since (`op_key`, `op_key_epoch`). A wake
@@ -359,9 +366,10 @@ floor migrations, now folded into one.
 - New after the sixth review: `an_unfenced_route_reservation_waits_for_a_free_lease`
   (Direct), `a_report_from_a_previous_placement_doesnt_repair` (the
   reconciler), `a_stale_report_never_repairs_an_expired_operation` (the
-  classifier sweep, which now covers stale reports), and
-  `a_deleted_sandboxs_floor_outlives_the_delete_until_its_tombstone_expires`
-  (the worker floor, replacing `forgetting_a_sandbox_drops_its_floor`).
+  classifier sweep, which now covers stale reports), and a delete
+  tombstone test for the worker floor, which replaced
+  `forgetting_a_sandbox_drops_its_floor` and was itself replaced after the
+  seventh review.
   `the_reconciler_fences_a_late_api_completion` now expects the late API
   call to answer `409`.
 - New after the seventh review: `a_witnessed_close_refuses_once_the_node_report_moved`
@@ -369,6 +377,13 @@ floor migrations, now folded into one.
   `a_refused_caller_gives_back_the_floor_it_raised` and
   `idle_floors_are_swept_as_new_ones_arrive` (the worker floor, replacing
   the delete tombstone test).
+- New after the eighth review: `a_superseded_restore_cant_renew_its_lease`
+  (Direct; the restore lease renewal now checks the fence, so a superseded
+  restore can't take a renewal as leave to clean up its source),
+  `a_witnessed_close_serializes_with_a_first_node_report` and
+  `a_report_without_a_status_isnt_an_absence` (the store), and
+  `an_overlapping_refused_caller_never_lowers_an_authorized_floor` (the
+  worker floor).
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes
@@ -440,8 +455,12 @@ SCORECARD_PLACEHOLDER
   fence at the node's mutation point. A floor lives 15 minutes past its
   sandbox's last fenced call, however the sandbox left the worker, so a
   delayed older call is still refused right after a delete, and idle floors
-  are swept. The handler authorizes the peer after admission, so a refused
-  caller gives back the floor it raised. A sandbox-manager restart forgets it,
+  are swept. The handler authorizes the peer after admission, so an
+  admitted call only holds the floor while it runs and commits its epoch
+  when it ends, unless the handler refused the caller; overlapping calls
+  can't leave a refused epoch in place or lower an authorized one. A stale
+  call that arrives while a refused one runs is refused. A sandbox-manager
+  restart forgets it,
   and a call already admitted runs to completion. The database fence still
   refuses that call's writes.
 - An operation whose request is cancelled mid-flight leaves its lease open
