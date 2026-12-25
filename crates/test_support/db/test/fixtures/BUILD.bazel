@@ -34,7 +34,6 @@ space_rust_library(
         "//crates/l20_domain/snapshot/model:lib": "pplx_space_snapshot_model",
     },
     compile_data = [
-        "schema-variants/execution_record_views.sql",
         "//db:inputs",
     ],
     crate_features = ["default"],
@@ -75,7 +74,6 @@ space_rust_test(
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
     compile_data = [
-        "schema-variants/execution_record_views.sql",
         "//db:inputs",
     ],
     crate_features = ["default"],
@@ -118,7 +116,6 @@ space_rust_binary(
         "//crates/l20_domain/snapshot/model:lib": "pplx_space_snapshot_model",
     },
     compile_data = [
-        "schema-variants/execution_record_views.sql",
         "//db:inputs",
     ],
     crate_features = ["default"],
@@ -146,7 +143,6 @@ space_rust_test(
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
     compile_data = [
-        "schema-variants/execution_record_views.sql",
         "//db:inputs",
     ],
     crate_features = ["default"],
@@ -179,7 +175,6 @@ space_rust_test(
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
     compile_data = [
-        "schema-variants/execution_record_views.sql",
         "//db:inputs",
         ":space-nextest-postgres-setup",
     ],
@@ -222,7 +217,6 @@ space_rust_test(
         "//crates/test_support/test/env:lib": "pplx_space_test_env",
     },
     compile_data = [
-        "schema-variants/execution_record_views.sql",
         "//db:inputs",
         ":space-nextest-postgres-setup",
     ],

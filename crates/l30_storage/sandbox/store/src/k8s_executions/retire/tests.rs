@@ -360,8 +360,8 @@ async fn a_replacement_claim_goes_live_only_after_the_retire_before_it() -> Test
     let pool = &db.pool;
     let sandbox = insert_with_execution(pool, &Seed::active(1, "running")).await?;
 
-    // A retire that loses leaves the old execution live, and the
-    // `(sandbox_id) WHERE active` unique index refuses the claim after it.
+    // A retire that loses leaves the old execution live, and the claim
+    // after it refuses to replace a live execution.
     let mut tx = pool.begin().await?;
     assert!(!finish_generation(&mut *tx, sandbox, 7, "replaced").await?);
     let generation = claim::mint_generation(&mut *tx, sandbox).await?;
@@ -380,12 +380,10 @@ async fn a_replacement_claim_goes_live_only_after_the_retire_before_it() -> Test
             .await?;
     assert_eq!(claimed.map(|record| record.generation), Some(2));
     tx.commit().await?;
+    // The claim replaces generation 1 on the sandbox row.
     assert_eq!(
         rows(pool, sandbox).await?,
-        vec![
-            (1, "replaced".to_string(), false, None, true),
-            (2, "creating".to_string(), true, None, false),
-        ]
+        vec![(2, "creating".to_string(), true, None, false)]
     );
     Ok(())
 }

@@ -57,7 +57,7 @@ async fn insert_execution(
     Ok(())
 }
 
-/// Every execution row of the sandbox, oldest generation first: generation,
+/// The sandbox's current execution, if it has one: generation,
 /// state, active, pod UID, pod IP, Kubernetes node and whether
 /// `pod_materialized_at` is stamped.
 type Row = (
@@ -133,19 +133,13 @@ async fn pod_metadata_is_recorded_only_on_the_active_generation() -> TestResult 
     }
 
     assert!(record_pod_metadata(pool, sandbox, 2, Some(" uid-a "), None).await?);
-    let trimmed = vec![
-        before[0].clone(),
-        row(2, "created", true, (Some("uid-a"), None), None, true),
-    ];
+    let trimmed = vec![row(2, "created", true, (Some("uid-a"), None), None, true)];
     assert_eq!(rows(pool, sandbox).await?, trimmed);
     assert!(!record_pod_metadata(pool, sandbox, 2, Some(" uid-a "), None).await?);
     assert_eq!(rows(pool, sandbox).await?, trimmed);
 
     assert!(record_pod_metadata(pool, sandbox, 2, Some("uid-2"), None).await?);
-    let created = vec![
-        before[0].clone(),
-        row(2, "created", true, (Some("uid-2"), None), None, true),
-    ];
+    let created = vec![row(2, "created", true, (Some("uid-2"), None), None, true)];
     assert_eq!(rows(pool, sandbox).await?, created);
     // An execution already current is not written again.
     assert!(!record_pod_metadata(pool, sandbox, 2, Some("uid-2"), None).await?);
@@ -153,7 +147,7 @@ async fn pod_metadata_is_recorded_only_on_the_active_generation() -> TestResult 
 
     assert!(record_pod_metadata(pool, sandbox, 2, Some("uid-2"), Some("10.0.0.5")).await?);
     assert_eq!(
-        rows(pool, sandbox).await?[1],
+        rows(pool, sandbox).await?[0],
         row(
             2,
             "running",
@@ -181,10 +175,7 @@ async fn node_name_is_recorded_only_while_an_active_execution_exists() -> TestRe
 
     insert_execution(pool, sandbox, 2, "running", true, Some("node-a")).await?;
     assert!(record_node_name(pool, sandbox, "node-b").await?);
-    let moved = vec![
-        retired[0].clone(),
-        row(2, "running", true, (None, None), Some("node-b"), false),
-    ];
+    let moved = vec![row(2, "running", true, (None, None), Some("node-b"), false)];
     assert_eq!(rows(pool, sandbox).await?, moved);
     // Unchanged, it still reports the active execution, and writes nothing:
     // a write would move the `running` row's `updated_at` to a later

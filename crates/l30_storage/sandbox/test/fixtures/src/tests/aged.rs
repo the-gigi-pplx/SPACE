@@ -34,13 +34,21 @@ fn assert_about(actual: time::OffsetDateTime, expected: time::OffsetDateTime) {
     );
 }
 
-/// A Kubernetes sandbox with an active execution at generation 2 and a
-/// retired one at generation 1.
+/// A Kubernetes sandbox whose current execution is the active generation 2
+/// that replaced generation 1.
 async fn with_two_executions(pool: &PgPool) -> TestResult<SandboxId> {
     with_executions(pool, &[(1, false), (2, true)]).await
 }
 
-/// A Kubernetes sandbox with an execution at each `(generation, active)`.
+/// The current execution of `sandbox_id`; the sandbox row holds no other.
+async fn current(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<debug_reads::ExecutionRow> {
+    let rows = executions(pool, sandbox_id).await?;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    Ok(rows.into_iter().next().ok_or("no execution")?)
+}
+
+/// A Kubernetes sandbox that ran an execution at each `(generation, active)`
+/// in turn; the last one is current.
 async fn with_executions(pool: &PgPool, generations: &[(i64, bool)]) -> TestResult<SandboxId> {
     let sandbox_id = seed_sandbox(
         pool,
@@ -68,27 +76,29 @@ async fn with_executions(pool: &PgPool, generations: &[(i64, bool)]) -> TestResu
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn execution_idle_past_ownership_ttl_backdates_only_that_generation() -> TestResult {
+async fn execution_idle_past_ownership_ttl_backdates_only_the_named_generation() -> TestResult {
     let db = pg_test_db().await?;
     let sandbox_id = with_two_executions(&db.pool).await?;
-    let before = executions(&db.pool, sandbox_id).await?;
+    let before = current(&db.pool, sandbox_id).await?;
 
     aged::execution_idle_past_ownership_ttl(&db.pool, sandbox_id, 2).await?;
-    assert_eq!(
-        aged::execution_idle_past_ownership_ttl(&db.pool, sandbox_id, 3)
-            .await
-            .err()
-            .map(|error| error.kind()),
-        Some(DbErrorKind::NotFound)
-    );
+    // Generation 1 was replaced, and generation 3 was never run.
+    for generation in [1, 3] {
+        assert_eq!(
+            aged::execution_idle_past_ownership_ttl(&db.pool, sandbox_id, generation)
+                .await
+                .err()
+                .map(|error| error.kind()),
+            Some(DbErrorKind::NotFound)
+        );
+    }
 
-    let after = executions(&db.pool, sandbox_id).await?;
-    assert_eq!(after[0].updated_at, before[0].updated_at);
+    let after = current(&db.pool, sandbox_id).await?;
     assert_about(
-        after[1].updated_at,
-        before[1].updated_at - time::Duration::seconds(301),
+        after.updated_at,
+        before.updated_at - time::Duration::seconds(301),
     );
-    assert_eq!(after[1].created_at, before[1].created_at);
+    assert_eq!(after.created_at, before.created_at);
     // Past the 300 s ownership window, as the restore claim reads it.
     let ownership = restore_lease::restore_ownership_snapshot(&db.pool, sandbox_id, 300)
         .await?
@@ -98,12 +108,12 @@ async fn execution_idle_past_ownership_ttl_backdates_only_that_generation() -> T
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn executions_idle_for_an_hour_backdates_every_execution_of_the_sandbox() -> TestResult {
+async fn executions_idle_for_an_hour_backdates_the_execution_of_the_sandbox() -> TestResult {
     let db = pg_test_db().await?;
     let sandbox_id = with_two_executions(&db.pool).await?;
     let other = with_two_executions(&db.pool).await?;
-    let before = executions(&db.pool, sandbox_id).await?;
-    let other_before = executions(&db.pool, other).await?;
+    let before = current(&db.pool, sandbox_id).await?;
+    let other_before = current(&db.pool, other).await?;
 
     aged::executions_idle_for_an_hour(&db.pool, sandbox_id).await?;
     assert_eq!(
@@ -114,28 +124,16 @@ async fn executions_idle_for_an_hour_backdates_every_execution_of_the_sandbox() 
         Some(DbErrorKind::NotFound)
     );
 
-    let after = executions(&db.pool, sandbox_id).await?;
-    assert_eq!(
-        after.iter().map(|row| row.generation).collect::<Vec<_>>(),
-        [1, 2]
+    let after = current(&db.pool, sandbox_id).await?;
+    assert_eq!(after.generation, 2);
+    assert_about(
+        after.updated_at,
+        before.updated_at - time::Duration::hours(1),
     );
-    for (after, before) in after.iter().zip(&before) {
-        assert_about(
-            after.updated_at,
-            before.updated_at - time::Duration::hours(1),
-        );
-        assert_eq!(after.created_at, before.created_at);
-    }
-    let other_after = executions(&db.pool, other).await?;
+    assert_eq!(after.created_at, before.created_at);
     assert_eq!(
-        other_after
-            .iter()
-            .map(|row| row.updated_at)
-            .collect::<Vec<_>>(),
-        other_before
-            .iter()
-            .map(|row| row.updated_at)
-            .collect::<Vec<_>>(),
+        current(&db.pool, other).await?.updated_at,
+        other_before.updated_at
     );
     Ok(())
 }
@@ -144,24 +142,27 @@ async fn executions_idle_for_an_hour_backdates_every_execution_of_the_sandbox() 
 async fn active_execution_claimed_ten_minutes_ago_backdates_only_the_active_claim() -> TestResult {
     let db = pg_test_db().await?;
     let sandbox_id = with_two_executions(&db.pool).await?;
-    let before = executions(&db.pool, sandbox_id).await?;
+    let retired = with_executions(&db.pool, &[(1, true), (2, false)]).await?;
+    let before = current(&db.pool, sandbox_id).await?;
 
     aged::active_execution_claimed_ten_minutes_ago(&db.pool, sandbox_id).await?;
-    assert_eq!(
-        aged::active_execution_claimed_ten_minutes_ago(&db.pool, SandboxId::new())
-            .await
-            .err()
-            .map(|error| error.kind()),
-        Some(DbErrorKind::NotFound)
-    );
+    for missing in [SandboxId::new(), retired] {
+        assert_eq!(
+            aged::active_execution_claimed_ten_minutes_ago(&db.pool, missing)
+                .await
+                .err()
+                .map(|error| error.kind()),
+            Some(DbErrorKind::NotFound),
+            "{missing}"
+        );
+    }
 
-    let after = executions(&db.pool, sandbox_id).await?;
-    assert_eq!(after[0].created_at, before[0].created_at, "retired");
+    let after = current(&db.pool, sandbox_id).await?;
     assert_about(
-        after[1].created_at,
-        before[1].created_at - time::Duration::minutes(10),
+        after.created_at,
+        before.created_at - time::Duration::minutes(10),
     );
-    assert_eq!(after[1].updated_at, before[1].updated_at);
+    assert_eq!(after.updated_at, before.updated_at);
     Ok(())
 }
 
@@ -389,7 +390,7 @@ async fn restore_execution_interrupted_ten_minutes_ago_backdates_only_generation
 {
     let db = pg_test_db().await?;
     let sandbox_id = with_two_executions(&db.pool).await?;
-    let before = executions(&db.pool, sandbox_id).await?;
+    let before = current(&db.pool, sandbox_id).await?;
     let first_only = seed_sandbox(&db.pool, SandboxSeed::default()).await?;
     seed_execution(&db.pool, first_only, ExecutionSeed::default()).await?;
 
@@ -399,19 +400,12 @@ async fn restore_execution_interrupted_ten_minutes_ago_backdates_only_generation
         Some(DbErrorKind::NotFound)
     );
 
-    let after = executions(&db.pool, sandbox_id).await?;
-    assert_eq!(
-        (after[0].created_at, after[0].updated_at),
-        (before[0].created_at, before[0].updated_at)
-    );
+    let after = current(&db.pool, sandbox_id).await?;
     assert_about(
-        after[1].created_at,
-        before[1].created_at - time::Duration::minutes(10),
+        after.created_at,
+        before.created_at - time::Duration::minutes(10),
     );
-    assert_eq!(
-        after[1].updated_at, after[1].created_at,
-        "one statement's NOW()"
-    );
+    assert_eq!(after.updated_at, after.created_at, "one statement's NOW()");
     Ok(())
 }
 
@@ -940,7 +934,7 @@ async fn execution_idle_ages_move_updated_at_on_the_rows_they_name() -> TestResu
     let every = with_two_executions(&db.pool).await?;
     let active = with_two_executions(&db.pool).await?;
     let second = with_two_executions(&db.pool).await?;
-    let before = executions(&db.pool, every).await?;
+    let before = current(&db.pool, every).await?;
     let idle = Duration::from_secs(1200);
 
     aged::executions_idle_for(&db.pool, every, idle).await?;
@@ -955,35 +949,25 @@ async fn execution_idle_ages_move_updated_at_on_the_rows_they_name() -> TestResu
     }
 
     let twenty_minutes = time::Duration::minutes(20);
-    let every = executions(&db.pool, every).await?;
-    for (after, before) in every.iter().zip(&before) {
+    for id in [every, active, second] {
+        let after = current(&db.pool, id).await?;
         assert_about(after.updated_at, before.updated_at - twenty_minutes);
-        assert_eq!(after.created_at, before.created_at);
+        assert_about(after.created_at, before.created_at);
     }
-    // Generation 2 is the active one, so both move only it.
-    for id in [active, second] {
-        let rows = executions(&db.pool, id).await?;
-        assert_about(rows[0].updated_at, before[0].updated_at);
-        assert_about(rows[1].updated_at, before[1].updated_at - twenty_minutes);
-    }
-    // With generation 2 retired and generation 3 active, each names its own.
-    let active = with_executions(&db.pool, &[(1, false), (2, false), (3, true)]).await?;
-    let second = with_executions(&db.pool, &[(1, false), (2, false), (3, true)]).await?;
-    let before = executions(&db.pool, active).await?;
-    aged::active_execution_idle_for(&db.pool, active, idle).await?;
-    aged::second_generation_idle_for(&db.pool, second, idle).await?;
-    for (id, moved) in [(active, 3), (second, 2)] {
-        for row in executions(&db.pool, id).await? {
-            let was = before
-                .iter()
-                .find(|was| was.generation == row.generation)
-                .ok_or("generation")?;
-            if row.generation == moved {
-                assert_about(row.updated_at, was.updated_at - twenty_minutes);
-            } else {
-                assert_about(row.updated_at, was.updated_at);
-            }
-        }
+    // With generation 3 current, only the active-execution age finds it,
+    // and with generation 2 current but retired, only the generation age.
+    let third = with_executions(&db.pool, &[(1, false), (2, false), (3, true)]).await?;
+    let retired = with_executions(&db.pool, &[(1, false), (2, false)]).await?;
+    let before = current(&db.pool, third).await?;
+    aged::active_execution_idle_for(&db.pool, third, idle).await?;
+    assert_not_found(aged::second_generation_idle_for(&db.pool, third, idle).await);
+    assert_not_found(aged::active_execution_idle_for(&db.pool, retired, idle).await);
+    aged::second_generation_idle_for(&db.pool, retired, idle).await?;
+    for id in [third, retired] {
+        assert_about(
+            current(&db.pool, id).await?.updated_at,
+            before.updated_at - twenty_minutes,
+        );
     }
     Ok(())
 }
@@ -994,40 +978,39 @@ async fn execution_created_ages_move_created_at_on_the_rows_they_name() -> TestR
     let one = with_two_executions(&db.pool).await?;
     let with_idle = with_two_executions(&db.pool).await?;
     let every = with_two_executions(&db.pool).await?;
-    let before = executions(&db.pool, one).await?;
+    let before = current(&db.pool, one).await?;
 
-    aged::execution_created_ago(&db.pool, one, 1, Duration::from_secs(3 * 3600)).await?;
+    aged::execution_created_ago(&db.pool, one, 2, Duration::from_secs(3 * 3600)).await?;
     aged::execution_created_and_idle_for(&db.pool, with_idle, 2, Duration::from_secs(600)).await?;
     aged::executions_created_an_hour_ago(&db.pool, every).await?;
-    assert_not_found(aged::execution_created_ago(&db.pool, one, 3, Duration::from_secs(1)).await);
-    assert_not_found(
-        aged::execution_created_and_idle_for(&db.pool, one, 3, Duration::from_secs(1)).await,
-    );
+    // Generation 1 was replaced, and generation 3 was never run.
+    for generation in [1, 3] {
+        assert_not_found(
+            aged::execution_created_ago(&db.pool, one, generation, Duration::from_secs(1)).await,
+        );
+        assert_not_found(
+            aged::execution_created_and_idle_for(&db.pool, one, generation, Duration::from_secs(1))
+                .await,
+        );
+    }
     assert_not_found(aged::executions_created_an_hour_ago(&db.pool, SandboxId::new()).await);
 
-    let one = executions(&db.pool, one).await?;
-    assert_about(
-        one[0].created_at,
-        before[0].created_at - time::Duration::hours(3),
-    );
-    assert_eq!(one[0].updated_at, before[0].updated_at);
-    assert_eq!(one[1].created_at, before[1].created_at);
-    let with_idle = executions(&db.pool, with_idle).await?;
-    assert_about(with_idle[0].created_at, before[0].created_at);
+    let one = current(&db.pool, one).await?;
+    assert_about(one.created_at, before.created_at - time::Duration::hours(3));
+    assert_eq!(one.updated_at, before.updated_at);
+    let with_idle = current(&db.pool, with_idle).await?;
     assert_eq!(
-        with_idle[1].updated_at - with_idle[1].created_at,
+        with_idle.updated_at - with_idle.created_at,
         time::Duration::minutes(1)
     );
     assert_about(
-        with_idle[1].updated_at,
-        before[1].updated_at - time::Duration::minutes(10),
+        with_idle.updated_at,
+        before.updated_at - time::Duration::minutes(10),
     );
-    for row in executions(&db.pool, every).await? {
-        assert_about(
-            row.created_at,
-            before[0].created_at - time::Duration::hours(1),
-        );
-    }
+    assert_about(
+        current(&db.pool, every).await?.created_at,
+        before.created_at - time::Duration::hours(1),
+    );
     Ok(())
 }
 
@@ -1105,19 +1088,22 @@ async fn active_execution_ages_move_only_the_active_execution() -> TestResult {
     let inside_ttl = with_two_executions(&db.pool).await?;
     let written = with_two_executions(&db.pool).await?;
     let generation = with_two_executions(&db.pool).await?;
-    let before = executions(&db.pool, past_ttl).await?;
+    let retired = with_executions(&db.pool, &[(1, true), (2, false)]).await?;
+    let before = current(&db.pool, past_ttl).await?;
 
     aged::active_execution_idle_past_ownership_ttl(&db.pool, past_ttl).await?;
     aged::active_execution_idle_290_seconds(&db.pool, inside_ttl).await?;
     aged::active_execution_last_written_ago(&db.pool, written, Duration::from_secs(1200)).await?;
     aged::execution_last_written_ago(&db.pool, generation, 2, Duration::from_secs(1800)).await?;
-    let missing = SandboxId::new();
-    assert_not_found(aged::active_execution_idle_past_ownership_ttl(&db.pool, missing).await);
-    assert_not_found(aged::active_execution_idle_290_seconds(&db.pool, missing).await);
-    assert_not_found(
-        aged::active_execution_last_written_ago(&db.pool, missing, Duration::from_secs(1)).await,
-    );
-    // Generation 1 is retired, so it is not the active execution.
+    for missing in [SandboxId::new(), retired] {
+        assert_not_found(aged::active_execution_idle_past_ownership_ttl(&db.pool, missing).await);
+        assert_not_found(aged::active_execution_idle_290_seconds(&db.pool, missing).await);
+        assert_not_found(
+            aged::active_execution_last_written_ago(&db.pool, missing, Duration::from_secs(1))
+                .await,
+        );
+    }
+    // Generation 1 was replaced, so it is not the active execution.
     assert_not_found(
         aged::execution_last_written_ago(&db.pool, generation, 1, Duration::from_secs(1)).await,
     );
@@ -1128,10 +1114,9 @@ async fn active_execution_ages_move_only_the_active_execution() -> TestResult {
         (written, time::Duration::minutes(20)),
         (generation, time::Duration::minutes(30)),
     ] {
-        let rows = executions(&db.pool, id).await?;
-        assert_about(rows[0].updated_at, before[0].updated_at);
-        assert_about(rows[1].updated_at, before[1].updated_at - age);
-        assert_about(rows[1].created_at, before[1].created_at);
+        let row = current(&db.pool, id).await?;
+        assert_about(row.updated_at, before.updated_at - age);
+        assert_about(row.created_at, before.created_at);
     }
     Ok(())
 }
@@ -1140,15 +1125,14 @@ async fn active_execution_ages_move_only_the_active_execution() -> TestResult {
 async fn active_execution_last_updated_at_sets_the_instant() -> TestResult {
     let db = pg_test_db().await?;
     let sandbox_id = with_two_executions(&db.pool).await?;
-    let before = executions(&db.pool, sandbox_id).await?;
+    let retired = with_executions(&db.pool, &[(1, true), (2, false)]).await?;
     let at = time::OffsetDateTime::from_unix_timestamp(1_704_067_200)?;
 
     aged::active_execution_last_updated_at(&db.pool, sandbox_id, at).await?;
     assert_not_found(aged::active_execution_last_updated_at(&db.pool, SandboxId::new(), at).await);
+    assert_not_found(aged::active_execution_last_updated_at(&db.pool, retired, at).await);
 
-    let after = executions(&db.pool, sandbox_id).await?;
-    assert_eq!(after[1].updated_at, at);
-    assert_eq!(after[0].updated_at, before[0].updated_at);
+    assert_eq!(current(&db.pool, sandbox_id).await?.updated_at, at);
     Ok(())
 }
 
@@ -1186,18 +1170,7 @@ async fn activation_lapses_a_second_ago_run_out_the_leases_they_name() -> TestRe
     let active = failed_mid_activation(&db.pool).await?;
     let generation = failed_mid_activation(&db.pool).await?;
     let every = failed_mid_activation(&db.pool).await?;
-    let retired = seed_execution(
-        &db.pool,
-        every,
-        ExecutionSeed {
-            generation: 0,
-            active: false,
-            state: "replaced".to_owned(),
-            ..ExecutionSeed::default()
-        },
-    )
-    .await?;
-    let before = executions(&db.pool, every).await?;
+    let before = current(&db.pool, every).await?;
 
     aged::activation_attempt_lapsed_a_second_ago(&db.pool, active).await?;
     aged::execution_activation_lapsed_a_second_ago(&db.pool, generation, 1).await?;
@@ -1210,16 +1183,13 @@ async fn activation_lapses_a_second_ago_run_out_the_leases_they_name() -> TestRe
     for id in [active, generation, every] {
         assert!(abandoned(&db.pool, id).await?, "{id}");
     }
-    // Every execution, the retired one too.
-    let after = executions(&db.pool, every).await?;
-    assert_eq!(after[0].id, retired);
-    for row in &after {
-        assert_about(
-            row.activation_attempt_expires_at
-                .ok_or("no activation lease")?,
-            before[1].updated_at - time::Duration::seconds(1),
-        );
-    }
+    assert_about(
+        current(&db.pool, every)
+            .await?
+            .activation_attempt_expires_at
+            .ok_or("no activation lease")?,
+        before.updated_at - time::Duration::seconds(1),
+    );
     Ok(())
 }
 

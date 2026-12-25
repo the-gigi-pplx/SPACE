@@ -337,8 +337,7 @@ async fn started_pooled_adoption_publishes_a_legacy_route_after_the_wake_ack() -
 /// `55P03`, the error a route publication that loses a lock race under
 /// `lock_timeout` raises.
 async fn refuse_route_publications(pool: &PgPool) -> TestResult {
-    let table = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
-    sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(format!(
+    sqlx::raw_sql(sql!(
         "CREATE FUNCTION test_refuse_route_publication() RETURNS trigger
          LANGUAGE plpgsql AS $$
          BEGIN
@@ -346,11 +345,12 @@ async fn refuse_route_publications(pool: &PgPool) -> TestResult {
                  MESSAGE = 'injected lost lock race on route publication';
          END $$;
          CREATE TRIGGER test_refuse_route_publication
-         BEFORE UPDATE OF route_activation_id ON {table}
+         BEFORE UPDATE OF execution_route_activation_id ON sandboxes
          FOR EACH ROW
-         WHEN (OLD.route_activation_id IS NULL AND NEW.route_activation_id IS NOT NULL)
+         WHEN (OLD.execution_route_activation_id IS NULL
+               AND NEW.execution_route_activation_id IS NOT NULL)
          EXECUTE FUNCTION test_refuse_route_publication();"
-    ))))
+    ))
     .execute(pool)
     .await?;
     Ok(())

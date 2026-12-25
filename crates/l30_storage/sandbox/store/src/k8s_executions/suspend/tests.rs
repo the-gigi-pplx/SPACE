@@ -234,20 +234,22 @@ async fn mark_forgotten_committed_needs_a_suspending_sandbox_and_no_successor() 
     insert_execution(pool, other_pod, 1, "forgotten", false).await?;
     let wrong_generation = insert_sandbox(pool, "suspending").await?;
     insert_execution(pool, wrong_generation, 1, "forgotten", false).await?;
-    for (sandbox_id, generation, pod_uid) in [
-        (succeeded, 1, "uid-1"),
-        (started, 1, "uid-1"),
-        (still_active, 1, "uid-1"),
-        (replaced, 1, "uid-1"),
-        (other_pod, 1, "uid-2"),
-        (wrong_generation, 2, "uid-1"),
+    // Each row's current execution, which the successor replaced generation
+    // 1 with in `succeeded`, is left as it was.
+    for (sandbox_id, generation, pod_uid, current) in [
+        (succeeded, 1, "uid-1", 2),
+        (started, 1, "uid-1", 1),
+        (still_active, 1, "uid-1", 1),
+        (replaced, 1, "uid-1", 1),
+        (other_pod, 1, "uid-2", 1),
+        (wrong_generation, 2, "uid-1", 1),
     ] {
-        let before = execution(pool, sandbox_id, 1).await?;
+        let before = execution(pool, sandbox_id, current).await?;
         assert_eq!(
             mark_forgotten_committed(pool, sandbox_id, generation, pod_uid, "suspended").await?,
             0
         );
-        assert_eq!(execution(pool, sandbox_id, 1).await?, before);
+        assert_eq!(execution(pool, sandbox_id, current).await?, before);
     }
     Ok(())
 }

@@ -113,9 +113,11 @@ async fn k8s_executions_decode_the_columns_they_alias_or_trim() -> TestResult {
     insert_execution(&db.pool, id, 2, "uid-2", None, "running", true).await?;
     let sandbox_id = SandboxId::from_uuid(id);
 
+    // Generation 2 recorded no node, so it's generation 1's, as the claim
+    // that replaced it kept it: trimmed.
     assert_eq!(
         k8s_executions::latest_k8s_node_name(&db.pool, sandbox_id).await?,
-        Some(" node-a ".to_string())
+        Some("node-a".to_string())
     );
     assert_eq!(
         k8s_executions::inactive_k8s_node_names(&db.pool, sandbox_id).await?,
@@ -190,7 +192,7 @@ async fn k8s_executions_decode_the_columns_they_alias_or_trim() -> TestResult {
             )
         })
         .collect::<Vec<_>>();
-    assert_eq!(pod_uids, [(2, Some("uid-2".to_string())), (1, None)]);
+    assert_eq!(pod_uids, [(2, Some("uid-2".to_string()))]);
     Ok(())
 }
 
@@ -229,7 +231,7 @@ async fn debug_executions_read_activation_ids() -> TestResult {
             )
         })
         .collect::<Vec<_>>();
-    assert_eq!(ids, [(2, Some(attempt), Some(route)), (1, None, None)]);
+    assert_eq!(ids, [(2, Some(attempt), Some(route))]);
     Ok(())
 }
 

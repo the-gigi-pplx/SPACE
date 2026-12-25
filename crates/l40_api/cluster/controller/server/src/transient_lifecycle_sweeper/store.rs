@@ -637,10 +637,10 @@ impl SweepSink for SubstrateSweepSink {
             tx.rollback().await?;
             return Ok(None);
         };
-        // Then the active execution's, which the pod-IP writers take, so the
-        // CAS's "no pod IP" check reads a committed IP rather than racing one.
-        // If an execution-only writer holds that lock, defer to the next tick
-        // rather than waiting while holding the sandbox lock.
+        // The execution is on the same row, so the pod-IP writers' lock is
+        // this one: the CAS's "no pod IP" check reads a committed IP rather
+        // than racing one. The active execution's lock below is then already
+        // held, and its defer arm is unreachable.
         let execution_locked = transient_sweeper::lock_active_nowait(&mut tx, sandbox_id).await;
         match execution_locked {
             Ok(_) => {}

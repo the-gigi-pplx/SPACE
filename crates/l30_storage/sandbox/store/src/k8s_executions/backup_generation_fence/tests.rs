@@ -46,17 +46,61 @@ async fn share_lock_from_generation_share_locks_the_executions_from_the_generati
             },
         ]
     );
-    // `FOR SHARE`, not `FOR KEY SHARE`: a `FOR NO KEY UPDATE` waits. And not
-    // `FOR NO KEY UPDATE` or `FOR UPDATE`: another `FOR SHARE` doesn't.
-    for id in [captured.id, newer.id] {
-        assert!(execution_no_key_update_blocked(pool, id).await?);
-        assert!(!execution_share_blocked(pool, id).await?);
-    }
-    // Below the generation, nothing is locked.
-    assert!(!execution_no_key_update_blocked(pool, older.id).await?);
+    // `FOR SHARE` of the sandbox row, which holds all three, not `FOR KEY
+    // SHARE`: a `FOR NO KEY UPDATE` waits. And not `FOR NO KEY UPDATE` or
+    // `FOR UPDATE`: another `FOR SHARE` doesn't.
+    assert_eq!((older.id, captured.id), (newer.id, newer.id));
+    assert!(execution_no_key_update_blocked(pool, newer.id).await?);
+    assert!(!execution_share_blocked(pool, newer.id).await?);
     tx.commit().await?;
-    for id in [captured.id, newer.id] {
-        assert!(!execution_no_key_update_blocked(pool, id).await?);
-    }
+    assert!(!execution_no_key_update_blocked(pool, newer.id).await?);
+    Ok(())
+}
+
+/// A claim folds what the fence needs of the execution it replaces into the
+/// row: a materialized one supersedes every generation below it, and one
+/// retired as `replaced` supersedes its own.
+#[tokio::test(flavor = "current_thread")]
+async fn share_lock_from_generation_reads_the_replaced_executions_a_claim_folded() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let sandbox_id = insert_sandbox(pool, "started").await?;
+    insert_execution(pool, sandbox_id, 1, "replaced", false, None).await?;
+    insert_execution(pool, sandbox_id, 2, "suspended", false, Some("uid-2")).await?;
+    insert_execution(pool, sandbox_id, 3, "replaced", false, None).await?;
+    insert_execution(pool, sandbox_id, 4, "creating", true, None).await?;
+
+    let read = |generation| async move {
+        let mut tx = pool.begin().await?;
+        let mut rows =
+            share_lock_from_generation(&mut *tx, sandbox_id, ExecutionGeneration::new(generation)?)
+                .await?;
+        tx.rollback().await?;
+        rows.sort_by_key(|row| row.generation);
+        TestResult::Ok(rows)
+    };
+    let row = |generation, active, replaced, materialized| FenceRow {
+        generation,
+        active,
+        replaced,
+        materialized,
+    };
+    // Generation 1's replacement is below generation 2's pod, so it's gone
+    // from `replaced_generations`: generation 2 supersedes it anyway.
+    assert_eq!(
+        read(1).await?,
+        [
+            row(2, false, false, true),
+            row(3, false, true, false),
+            row(4, true, false, false),
+        ]
+    );
+    assert_eq!(
+        read(3).await?,
+        [row(3, false, true, false), row(4, true, false, false)]
+    );
+    assert_eq!(read(5).await?, []);
     Ok(())
 }

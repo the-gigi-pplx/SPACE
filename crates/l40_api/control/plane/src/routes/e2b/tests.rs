@@ -5068,10 +5068,7 @@ async fn connect_route_rejects_missing_restore_context_and_preserves_recovery_st
     executions.sort_by_key(|execution| execution.0);
     assert_eq!(
         executions,
-        vec![
-            (1, false, "forgotten".to_string(), None, None, None),
-            (2, true, "recovery_failed".to_string(), None, None, None),
-        ]
+        vec![(2, true, "recovery_failed".to_string(), None, None, None)]
     );
 
     Ok(())
@@ -5113,13 +5110,7 @@ async fn connect_route_recovers_missing_pod_after_current_suspend_snapshot(
     )
     .await?;
     let executions = execution_states(&fixture.app_state.pool, fixture.sandbox_id).await?;
-    assert_eq!(
-        executions,
-        vec![
-            (1, false, "suspended".to_string()),
-            (2, true, "running".to_string()),
-        ]
-    );
+    assert_eq!(executions, vec![(2, true, "running".to_string())]);
     let pod_creates = fixture
         .app_state
         .pod_creates
@@ -5193,7 +5184,6 @@ async fn connect_route_answers_a_lost_route_publication_race_with_a_paced_503() 
     insert_connect_route_observed_state(pool, sandbox_id, worker, "paused").await?;
     let tries =
         crate::controllers::substrate::kubernetes::test_fixtures::ACKNOWLEDGED_ROUTE_PUBLISH_TRIES;
-    let table = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(format!(
         "CREATE SEQUENCE test_route_publications;
          CREATE FUNCTION test_route_publication_refusal() RETURNS trigger
@@ -5207,9 +5197,10 @@ async fn connect_route_answers_a_lost_route_publication_race_with_a_paced_503() 
              RETURN NEW;
          END $$;
          CREATE TRIGGER test_route_publication_refusal
-         BEFORE UPDATE OF route_activation_id ON {table}
+         BEFORE UPDATE OF execution_route_activation_id ON sandboxes
          FOR EACH ROW
-         WHEN (OLD.route_activation_id IS NULL AND NEW.route_activation_id IS NOT NULL)
+         WHEN (OLD.execution_route_activation_id IS NULL
+               AND NEW.execution_route_activation_id IS NOT NULL)
          EXECUTE FUNCTION test_route_publication_refusal();"
     ))))
     .execute(pool)
@@ -5412,13 +5403,7 @@ async fn runtime_client_recovers_missing_suspending_pod(
 
     // Assert.
     let executions = execution_states(&fixture.app_state.pool, fixture.sandbox_id).await?;
-    assert_eq!(
-        executions,
-        vec![
-            (1, false, "suspended".to_string()),
-            (2, true, "running".to_string()),
-        ]
-    );
+    assert_eq!(executions, vec![(2, true, "running".to_string())]);
     let pod_creates = fixture
         .app_state
         .pod_creates

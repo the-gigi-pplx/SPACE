@@ -1109,13 +1109,8 @@ pub fn suspended_projection_lifecycle_eligible_with_node_evidence(
              LOWER(TRIM({sandbox_alias}.lifecycle)) IN ('started', 'paused', 'restoring')\n\
              OR (\n\
                  LOWER(TRIM({sandbox_alias}.lifecycle)) = 'suspending'\n\
-                 AND EXISTS (\n\
-                     SELECT 1\n\
-                       FROM sandbox_k8s_executions execution\n\
-                      WHERE execution.sandbox_id = {sandbox_alias}.id\n\
-                        AND execution.active\n\
-                        AND execution.state = 'suspended'\n\
-                 )\n\
+                 AND {sandbox_alias}.execution_active\n\
+                 AND {sandbox_alias}.execution_state = 'suspended'\n\
                  AND ({committed_suspend_evidence})\n\
              )\n\
              {node_suspend_branch}\n\
@@ -1129,25 +1124,26 @@ pub fn suspended_projection_lifecycle_eligible_with_node_evidence(
 /// repair historically cleared that field. The durable artifact still has to
 /// match the active node and postdate the suspend lifecycle transition. Every
 /// comparison is against the same sandbox row lock held by the projection
-/// transaction.
+/// transaction. `sandbox_alias` names the sandbox row, whose execution_*
+/// columns hold its current execution.
 pub fn node_published_execution_identity_matches(
-    execution_alias: &str,
+    sandbox_alias: &str,
     generation_expression: &str,
     pod_uid_expression: &str,
     pod_uid_missing_authority: &str,
 ) -> String {
     format!(
-        "{execution_alias}.generation = {generation_expression}\n\
+        "{sandbox_alias}.execution_generation = {generation_expression}\n\
          AND (\n\
-             {execution_alias}.pod_uid = {pod_uid_expression}\n\
-             OR ({pod_uid_missing_authority} AND {execution_alias}.pod_uid IS NULL)\n\
+             {sandbox_alias}.execution_pod_uid = {pod_uid_expression}\n\
+             OR ({pod_uid_missing_authority} AND {sandbox_alias}.execution_pod_uid IS NULL)\n\
          )"
     )
 }
 
 pub fn node_published_suspend_evidence(sandbox_alias: &str, input_alias: &str) -> String {
     let identity_match = node_published_execution_identity_matches(
-        "execution",
+        sandbox_alias,
         &format!("{input_alias}.execution_generation"),
         &format!("{input_alias}.pod_uid"),
         "TRUE",
@@ -1156,14 +1152,9 @@ pub fn node_published_suspend_evidence(sandbox_alias: &str, input_alias: &str) -
         "LOWER(TRIM({sandbox_alias}.lifecycle)) = 'suspending'\n\
          AND {input_alias}.execution_generation IS NOT NULL\n\
          AND {input_alias}.pod_uid IS NOT NULL\n\
-         AND EXISTS (\n\
-             SELECT 1\n\
-               FROM sandbox_k8s_executions execution\n\
-              WHERE execution.sandbox_id = {sandbox_alias}.id\n\
-                AND execution.active\n\
-                AND execution.state = 'running'\n\
-                AND {identity_match}\n\
-         )\n\
+         AND {sandbox_alias}.execution_active\n\
+         AND {sandbox_alias}.execution_state = 'running'\n\
+         AND {identity_match}\n\
          AND {input_alias}.current_local_artifact_id IS NOT NULL\n\
          AND {input_alias}.current_local_artifact_kind = 'full'\n\
          AND {input_alias}.current_local_artifact_origin = 'suspend'\n\

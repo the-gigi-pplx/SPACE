@@ -19,7 +19,6 @@ use crate::controllers::substrate::kubernetes::test_fixtures::ACKNOWLEDGED_ROUTE
 /// none, which a legacy resident's activation makes once the node
 /// acknowledged its Wake, with `55P03`.
 async fn refuse_first_route_publications(pool: &PgPool, refusals: u32) -> TestResult {
-    let table = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(format!(
         "CREATE SEQUENCE test_route_publications;
          CREATE FUNCTION test_route_publication_refusal() RETURNS trigger
@@ -33,9 +32,10 @@ async fn refuse_first_route_publications(pool: &PgPool, refusals: u32) -> TestRe
              RETURN NEW;
          END $$;
          CREATE TRIGGER test_route_publication_refusal
-         BEFORE UPDATE OF route_activation_id ON {table}
+         BEFORE UPDATE OF execution_route_activation_id ON sandboxes
          FOR EACH ROW
-         WHEN (OLD.route_activation_id IS NULL AND NEW.route_activation_id IS NOT NULL)
+         WHEN (OLD.execution_route_activation_id IS NULL
+               AND NEW.execution_route_activation_id IS NOT NULL)
          EXECUTE FUNCTION test_route_publication_refusal();"
     ))))
     .execute(pool)

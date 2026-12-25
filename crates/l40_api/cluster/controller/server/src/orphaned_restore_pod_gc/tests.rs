@@ -2274,6 +2274,9 @@ mod postgres_backed {
         claim_execution(pool, sandbox, 1, Some("uid-1")).await?;
         retire(pool, sandbox, 1, "replaced").await?;
         claim_execution(pool, sandbox, 2, Some("uid-2")).await?;
+        // Materialized through its pod UID alone, which the claim that
+        // replaces it reads.
+        recorded_before_materialization_record(pool, sandbox, 2).await?;
         publish_suspended(pool, sandbox).await?;
         // A restore whose first claim never created a pod.
         claim_user_restore(pool, SandboxId::from_uuid(sandbox), 0)
@@ -2304,7 +2307,6 @@ mod postgres_backed {
         claim_execution(pool, active_below, 1, Some("uid-first")).await?;
         retire(pool, active_below, 1, "replaced").await?;
         claim_execution(pool, active_below, 2, Some("uid-a")).await?;
-        recorded_before_materialization_record(pool, sandbox, 2).await?;
 
         let states = store
             .classify_sandboxes(&[

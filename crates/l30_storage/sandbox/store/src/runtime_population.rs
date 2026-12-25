@@ -56,8 +56,7 @@ pub struct SandboxPopulationRow {
 /// and stays below PostgreSQL's join-collapse limit:
 ///
 /// 1. Lifecycles outside `suspended`, `restoring` and `failed` read only
-///    `sandbox_observed_states`, never probing `snapshots` or
-///    `sandbox_k8s_executions`.
+///    `sandbox_observed_states`, never probing `snapshots`.
 /// 2. Direct `suspended` and `restoring` rows (`managed_by = $1`) probe
 ///    `snapshots` alone with `LIMIT 1`: source-node Direct restore uses the
 ///    newest `full` snapshot regardless of upload state, and remote Direct
@@ -80,7 +79,7 @@ pub struct SandboxPopulationRow {
 ///    only across that transient in-flight set, also backed by
 ///    `idx_snapshots_sandbox_ready_latest_covering`.
 /// 5. `failed` rows check live observations first, then gate the
-///    `sandbox_k8s_executions` probe, `failed_repair_revert_eligibility` and
+///    execution-column probe, `failed_repair_revert_eligibility` and
 ///    repair snapshot selection behind `LIMIT 1` lateral subqueries so
 ///    PostgreSQL keeps their `One-Time Filter`s intact instead of pulling
 ///    nested `EXISTS` sublinks into the outer join graph.
@@ -247,11 +246,9 @@ static SANDBOX_POPULATION_QUERY: LazyLock<String> = LazyLock::new(|| {
                         OR sb.active_node_id IS NOT NULL)
              LEFT JOIN LATERAL (
                  SELECT TRUE AS present
-                 FROM sandbox_k8s_executions e
                  WHERE sb.managed_by = $2
                    AND sos.sandbox_id IS NULL
-                   AND e.sandbox_id = sb.id
-                   AND (e.active OR e.pod_ip IS NOT NULL)
+                   AND (sb.execution_active OR sb.execution_pod_ip IS NOT NULL)
                  LIMIT 1
              ) live_execution ON TRUE
              LEFT JOIN LATERAL (

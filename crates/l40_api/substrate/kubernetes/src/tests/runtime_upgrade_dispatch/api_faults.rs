@@ -427,21 +427,19 @@ async fn materialization_reports_its_upgrade_pod(
             .bind(sandbox_id)
             .execute(&db.pool)
             .await?;
-            let create_trigger = format!(
+            sqlx::raw_sql(sql!(
                 "CREATE FUNCTION fail_pod_metadata_persist() RETURNS trigger AS $$
                  BEGIN
                      RAISE EXCEPTION 'simulated pod metadata persistence failure';
                  END;
                  $$ LANGUAGE plpgsql;
                  CREATE TRIGGER fail_pod_metadata_persist
-                 BEFORE UPDATE OF pod_uid ON {}
-                 FOR EACH ROW WHEN (NEW.pod_uid IS NOT NULL)
-                 EXECUTE FUNCTION fail_pod_metadata_persist();",
-                pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?
-            );
-            sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(create_trigger.as_str())))
-                .execute(&db.pool)
-                .await?;
+                 BEFORE UPDATE OF execution_pod_uid ON sandboxes
+                 FOR EACH ROW WHEN (NEW.execution_pod_uid IS NOT NULL)
+                 EXECUTE FUNCTION fail_pod_metadata_persist();"
+            ))
+            .execute(&db.pool)
+            .await?;
             *cluster.pods.pod.lock().unwrap() = Some(serde_json::json!({
                 "apiVersion": "v1",
                 "kind": "Pod",
@@ -1331,24 +1329,23 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
         // look before the API drops the pod, while `DeletingUnrecordedGoneBeforeWait`
         // and `UnrecordedGoneBeforeWaitCachedPredecessor` drop the pod before
         // the wait's first poll.
-        let create_trigger = format!(
+        sqlx::raw_sql(sql!(
             "CREATE FUNCTION keep_execution_unrecorded() RETURNS trigger AS $$
              BEGIN
-                 NEW.state := 'creating';
-                 NEW.pod_uid := NULL;
-                 NEW.pod_ip := NULL;
-                 NEW.k8s_node_name := NULL;
+                 NEW.execution_state := 'creating';
+                 NEW.execution_pod_uid := NULL;
+                 NEW.execution_pod_ip := NULL;
+                 NEW.execution_k8s_node_name := NULL;
                  RETURN NEW;
              END;
              $$ LANGUAGE plpgsql;
              CREATE TRIGGER keep_execution_unrecorded
-             BEFORE UPDATE ON {}
-             FOR EACH ROW EXECUTE FUNCTION keep_execution_unrecorded();",
-            pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?
-        );
-        sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(create_trigger.as_str())))
-            .execute(&pool)
-            .await?;
+             BEFORE UPDATE ON sandboxes
+             FOR EACH ROW WHEN (NEW.execution_generation IS NOT NULL)
+             EXECUTE FUNCTION keep_execution_unrecorded();"
+        ))
+        .execute(&pool)
+        .await?;
         sqlx::query(sql!(
             "UPDATE sandbox_k8s_executions SET updated_at = updated_at
               WHERE sandbox_id = $1 AND active"

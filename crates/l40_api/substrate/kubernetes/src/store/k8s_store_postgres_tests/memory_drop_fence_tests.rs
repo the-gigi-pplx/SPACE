@@ -233,8 +233,8 @@ async fn open_claim_then_seal_blocks_on_row_lock_and_loses_after_claim_commits()
     let (sandbox_id, _) = seed_droppable_suspended_sandbox(pool).await?;
 
     // Pause `ensure_active_execution_claim_for_lifecycle` after it acquires
-    // `FOR UPDATE` on `sandboxes` and right as it inserts the active
-    // `sandbox_k8s_executions` row, before commit.
+    // `FOR UPDATE` on `sandboxes` and right as it makes a new active
+    // execution the row's current one, before commit.
     sqlx::raw_sql(
         "CREATE FUNCTION pause_active_execution_insert() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -242,8 +242,9 @@ async fn open_claim_then_seal_blocks_on_row_lock_and_loses_after_claim_commits()
              RETURN NEW;
          END $$;
          CREATE TRIGGER pause_active_execution_insert
-         BEFORE INSERT ON sandbox_k8s_executions FOR EACH ROW
-         WHEN (NEW.active)
+         BEFORE UPDATE OF execution_generation ON sandboxes FOR EACH ROW
+         WHEN (NEW.execution_active
+               AND NEW.execution_generation IS DISTINCT FROM OLD.execution_generation)
          EXECUTE FUNCTION pause_active_execution_insert();",
     )
     .execute(pool)

@@ -161,26 +161,21 @@ pub(super) const LEASE_EXPIRED: &str = crate::seal_free!("s");
 
 /// The node checks: neither the placement's node nor the node of the newest
 /// execution that names one has a `node_k8s` mapping, and an execution names a
-/// node.
+/// node. That node is the current execution's, or else the newest one a claim
+/// moved to the end of `stopped_residue_k8s_node_names`.
 pub(super) const NODE_GONE: &str = "NOT EXISTS (
                 SELECT 1 FROM node_k8s nk WHERE nk.node_id = s.target_node_id
             )
-            AND EXISTS (
-                SELECT 1
-                  FROM sandbox_k8s_executions ske
-                 WHERE ske.sandbox_id = s.id
-                   AND ske.k8s_node_name IS NOT NULL
-            )
+            AND COALESCE(
+                    s.execution_k8s_node_name,
+                    s.stopped_residue_k8s_node_names[cardinality(s.stopped_residue_k8s_node_names)]
+                ) IS NOT NULL
             AND NOT EXISTS (
                 SELECT 1
                   FROM node_k8s nk
-                 WHERE nk.k8s_node_name = (
-                     SELECT ske.k8s_node_name
-                       FROM sandbox_k8s_executions ske
-                      WHERE ske.sandbox_id = s.id
-                        AND ske.k8s_node_name IS NOT NULL
-                      ORDER BY ske.generation DESC
-                      LIMIT 1
+                 WHERE nk.k8s_node_name = COALESCE(
+                     s.execution_k8s_node_name,
+                     s.stopped_residue_k8s_node_names[cardinality(s.stopped_residue_k8s_node_names)]
                  )
             )";
 

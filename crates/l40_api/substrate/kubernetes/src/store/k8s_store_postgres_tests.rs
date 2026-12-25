@@ -4605,7 +4605,8 @@ async fn concurrent_handler_does_not_claim_g7_while_g6_create_is_in_flight(
         .iter()
         .map(|execution| execution.generation)
         .collect();
-    assert_eq!(generations, vec![1, 2, 3, 4, 5, 6]);
+    // The row holds only the current execution.
+    assert_eq!(generations, vec![6]);
 
     // The lifecycle leaves the attempt's `started` target (a pause's
     // post-action stamp keeps the execution active), then comes back.
@@ -10261,10 +10262,18 @@ async fn retired_pool_reserved_generation_moves_cold_create_past_the_pool_pod() 
         .into_iter()
         .map(|execution| (execution.generation, execution.active, execution.state))
         .collect();
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0], (1, false, "replaced".to_string()));
-    assert_eq!(rows[1].0, 2);
-    assert!(rows[1].1);
+    // The row holds the current execution; the claim retired the reserved
+    // generation 1 as replaced.
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, 2);
+    assert!(rows[0].1);
+    let replaced: Vec<i64> = sqlx::query_scalar(sql!(
+        "SELECT replaced_generations FROM sandboxes WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(&fixture.pool)
+    .await?;
+    assert_eq!(replaced, [1]);
 
     // A later activation (restore, wake) continues from generation 2, once
     // the generation-2 claim is abandoned unmaterialized.

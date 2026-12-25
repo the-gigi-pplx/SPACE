@@ -103,12 +103,7 @@ pub async fn restore_pin_state(
                                         (SELECT placed.k8s_node_name
                                            FROM node_k8s placed
                                           WHERE placed.node_id = COALESCE(s.target_node_id, s.active_node_id)),
-                                        (SELECT ske.k8s_node_name
-                                           FROM sandbox_k8s_executions ske
-                                          WHERE ske.sandbox_id = s.id
-                                            AND ske.k8s_node_name IS NOT NULL
-                                          ORDER BY ske.generation DESC
-                                          LIMIT 1))
+                                        (COALESCE(s.execution_k8s_node_name, s.stopped_residue_k8s_node_names[cardinality(s.stopped_residue_k8s_node_names)])))
                                 AND n.managed_by = $2
                                 AND n.role = 'worker'
                                 AND COALESCE(n.state, 'registered') != 'deleted'
@@ -270,12 +265,7 @@ pub async fn pin_restore_source(
                                     (SELECT placed.k8s_node_name
                                        FROM node_k8s placed
                                       WHERE placed.node_id = COALESCE(s.target_node_id, s.active_node_id)),
-                                    (SELECT ske.k8s_node_name
-                                       FROM sandbox_k8s_executions ske
-                                      WHERE ske.sandbox_id = s.id
-                                        AND ske.k8s_node_name IS NOT NULL
-                                      ORDER BY ske.generation DESC
-                                      LIMIT 1))
+                                    (COALESCE(s.execution_k8s_node_name, s.stopped_residue_k8s_node_names[cardinality(s.stopped_residue_k8s_node_names)])))
                             AND n.managed_by = $5
                             AND n.role = 'worker'
                             AND COALESCE(n.state, 'registered') != 'deleted'

@@ -296,13 +296,10 @@ async fn acknowledged_route_publication_is_idempotent_and_its_check_is_retryable
     // A plain read takes no row lock, so it loses a race only to a lock on
     // the whole table, as DDL takes.
     let (store, _) = bounded_store(&fixture, "SET lock_timeout = '100ms'").await?;
-    let table = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
     let mut blocker = fixture.pool.begin().await?;
-    sqlx::query(sqlx::AssertSqlSafe(sql!(format!(
-        "LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"
-    ))))
-    .execute(&mut *blocker)
-    .await?;
+    sqlx::query(sql!("LOCK TABLE sandboxes IN ACCESS EXCLUSIVE MODE"))
+        .execute(&mut *blocker)
+        .await?;
     let error = store
         .acknowledged_route_activation_id(sandbox_id, generation, RESIDENT_POD_UID)
         .await

@@ -797,6 +797,9 @@ mod kubernetes_tests {
         let service = tower::service_fn(move |req: Request<Body>| {
             let post_attempted = Arc::clone(&post_attempted);
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 let (status, reason, message) = match (method, path.as_str()) {
@@ -853,6 +856,9 @@ mod kubernetes_tests {
             let request_started = Arc::clone(&request_started);
             let release_request = Arc::clone(&release_request);
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 let (status, message, reason) = match (method, path.as_str()) {
@@ -897,6 +903,9 @@ mod kubernetes_tests {
         let service = tower::service_fn(move |req: Request<Body>| {
             let deleted_pods = Arc::clone(&deleted_pods);
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 match (method, path.as_str()) {
@@ -994,6 +1003,9 @@ mod kubernetes_tests {
             let captured_pod_creates = Arc::clone(&captured_pod_creates);
             let deleted_pods = Arc::clone(&deleted_pods);
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 match (method, path.as_str()) {
@@ -1151,6 +1163,9 @@ mod kubernetes_tests {
             let captured_pod_creates = Arc::clone(&captured_pod_creates);
             let create_attempts = Arc::clone(&create_attempts);
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 match (method, path.as_str()) {
@@ -1292,6 +1307,9 @@ mod kubernetes_tests {
         let service = tower::service_fn(move |req: Request<Body>| {
             let pod_gets = Arc::clone(&pod_gets);
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 match (method, path.as_str()) {
@@ -1406,6 +1424,20 @@ mod kubernetes_tests {
             .into_iter()
             .find(|execution| execution.generation == generation)
             .ok_or_else(|| format!("sandbox {sandbox_id} has no execution at {generation}").into())
+    }
+
+    /// The generations the sandbox's claims retired as `replaced`, from the
+    /// lowest one a materialized execution doesn't already supersede.
+    async fn replaced_generations(
+        pool: &PgPool,
+        sandbox_id: SandboxId,
+    ) -> Result<Vec<i64>, BoxError> {
+        Ok(sqlx::query_scalar(sql!(
+            "SELECT replaced_generations FROM sandboxes WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(pool)
+        .await?)
     }
 
     async fn active_execution_row_at(
@@ -3375,6 +3407,9 @@ mod kubernetes_tests {
             let terminal_observed = Arc::clone(&terminal_observed);
             let pod_creates = Arc::clone(&pod_creates);
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 let mut status = StatusCode::OK;
@@ -3895,8 +3930,8 @@ mod kubernetes_tests {
             StartedRecoveryObservation::Pending
         );
 
-        let retired_state = execution_row_at(&pool, sandbox_id, 2).await?.state;
-        assert_eq!(retired_state, "replaced");
+        // The claim retired generation 2 as replaced.
+        assert!(replaced_generations(&pool, sandbox_id).await?.contains(&2));
 
         // Arrange a source-node loss after the local restore handoff.
         if observation.snapshot_state() == pplx_space_snapshot_model::SnapshotState::Creating {
@@ -7558,7 +7593,7 @@ mod kubernetes_tests {
             .iter()
             .map(|e| (e.generation, e.active))
             .collect();
-        assert_eq!(executions, vec![(1, false), (2, true)]);
+        assert_eq!(executions, vec![(2, true)]);
         assert_eq!(
             request_count.load(Ordering::SeqCst),
             1,
@@ -7603,13 +7638,7 @@ mod kubernetes_tests {
             .iter()
             .map(|e| (e.generation, e.active, e.state.clone()))
             .collect();
-        assert_eq!(
-            executions,
-            vec![
-                (1, false, "forgotten".to_string()),
-                (2, true, "recovery_failed".to_string()),
-            ]
-        );
+        assert_eq!(executions, vec![(2, true, "recovery_failed".to_string())]);
         let active = active_execution_row(&pool, sandbox_id).await?;
         let activation_attempt_cleared = active.activation_attempt_id.is_none()
             && active.activation_attempt_expires_at.is_none()
@@ -7987,8 +8016,9 @@ mod kubernetes_tests {
             "first-create replacement should allocate the next on-demand generation"
         );
 
-        let stale_state = execution_row_at(&pool, sandbox_id, 2).await?.state;
-        assert_eq!(stale_state, "replaced");
+        // The fixture retired generation 1 as replaced, and the claim
+        // retired generation 2.
+        assert_eq!(replaced_generations(&pool, sandbox_id).await?, [1, 2]);
 
         Ok(())
     }
@@ -8570,7 +8600,7 @@ mod kubernetes_tests {
             "CREATE FUNCTION fail_test_pod_metadata_persist() RETURNS trigger
              LANGUAGE plpgsql AS $$
              BEGIN
-                 IF NEW.pod_uid IS NOT NULL THEN
+                 IF NEW.execution_pod_uid IS NOT NULL THEN
                      RAISE EXCEPTION 'injected pod metadata persistence failure';
                  END IF;
                  RETURN NEW;
@@ -8579,17 +8609,13 @@ mod kubernetes_tests {
         )
         .execute(pool)
         .await?;
-        // A row trigger needs the table, which a schema variant may have
-        // renamed out from under a compatibility view.
-        let create_trigger = format!(
+        sqlx::query(sql!(
             "CREATE TRIGGER fail_test_pod_metadata_persist
-             BEFORE UPDATE OF pod_uid ON {}
-             FOR EACH ROW EXECUTE FUNCTION fail_test_pod_metadata_persist()",
-            pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?
-        );
-        sqlx::query(sqlx::AssertSqlSafe(sql!(create_trigger.as_str())))
-            .execute(pool)
-            .await?;
+             BEFORE UPDATE OF execution_pod_uid ON sandboxes
+             FOR EACH ROW EXECUTE FUNCTION fail_test_pod_metadata_persist()"
+        ))
+        .execute(pool)
+        .await?;
         Ok(())
     }
 
@@ -10938,7 +10964,7 @@ mod kubernetes_tests {
         );
         assert_eq!(
             executions(sandbox_id).await?,
-            vec![(1, false), (2, true)],
+            vec![(2, true)],
             "{end:?}: the retry must claim a fresh execution"
         );
 
@@ -13969,11 +13995,26 @@ mod kubernetes_tests {
         captured_deletes: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
         live_pod: Option<Pod>,
     ) -> Client {
+        delete_capturing_kubernetes_client_listing(captured_deletes, live_pod, Vec::new())
+    }
+
+    /// [`delete_capturing_kubernetes_client`] whose sandbox pod list holds
+    /// `listed`.
+    fn delete_capturing_kubernetes_client_listing(
+        captured_deletes: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        live_pod: Option<Pod>,
+        listed: Vec<Pod>,
+    ) -> Client {
         let live_pod = Arc::new(live_pod);
+        let listed = Arc::new(listed);
         let service = tower::service_fn(move |req: Request<Body>| {
             let captured_deletes = Arc::clone(&captured_deletes);
             let live_pod = Arc::clone(&live_pod);
+            let listed = Arc::clone(&listed);
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&listed);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 // The teardown's own pod read, before the fence's. Answering it
@@ -14280,9 +14321,28 @@ mod kubernetes_tests {
             ..Default::default()
         };
         let captured_deletes = Arc::new(Mutex::new(Vec::new()));
+        // The sandbox row holds only generation 2: generation 1's pod is
+        // found by its labels.
+        let stale = labeled_sandbox_pod(
+            Pod {
+                metadata: kube::api::ObjectMeta {
+                    name: Some(stale_pod.clone()),
+                    namespace: Some("space".to_string()),
+                    uid: Some("uid-stale".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            sandbox_id,
+            1,
+        );
         let substrate = substrate_with_store_client_proxy_port_and_pod(
             pool.clone(),
-            delete_capturing_kubernetes_client(Arc::clone(&captured_deletes), Some(live.clone())),
+            delete_capturing_kubernetes_client_listing(
+                Arc::clone(&captured_deletes),
+                Some(live.clone()),
+                vec![stale, labeled_sandbox_pod(live.clone(), sandbox_id, 2)],
+            ),
             DEFAULT_SANDBOX_PROXY_PORT,
             Some(live),
         );
@@ -15660,6 +15720,9 @@ mod kubernetes_tests {
         let service = tower::service_fn(move |req: Request<Body>| {
             let race_pool = race_pool.clone();
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let path = req.uri().path().to_string();
                 if req.method() == Method::DELETE
                     && path.starts_with("/api/v1/namespaces/space/pods/")
@@ -16043,6 +16106,9 @@ mod kubernetes_tests {
             let race_pool = race_pool.clone();
             let race_successor = race_successor.clone();
             async move {
+                if is_sandbox_pod_list_request(&req) {
+                    return pod_list_response(&[]);
+                }
                 let method = req.method().clone();
                 let path = req.uri().path().to_string();
                 if method == Method::GET && path.starts_with("/api/v1/namespaces/space/pods/") {

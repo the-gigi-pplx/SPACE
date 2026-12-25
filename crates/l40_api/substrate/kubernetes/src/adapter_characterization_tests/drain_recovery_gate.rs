@@ -586,7 +586,13 @@ async fn a_lost_pod_without_a_v2_drain_still_unplaces_a_resident_sandbox() -> Te
                     .await??;
                     assert!(reachable.is_none(), "{case}");
                 }
-                assert!(!execution_row(pool, sandbox_id, 1).await?.1, "{case}");
+                // Generation 1 is retired, or a recovery's claim replaced it.
+                assert!(
+                    !execution_row(pool, sandbox_id, 1)
+                        .await
+                        .is_ok_and(|row| row.1),
+                    "{case}"
+                );
                 assert_eq!(
                     placement(pool, sandbox_id).await?,
                     ("unplaced".to_owned(), None),

@@ -224,7 +224,9 @@ async fn seed(pool: &PgPool, history: History) -> TestResult<SandboxId> {
         return Err("the wake stamp was refused".into());
     }
     tx.commit().await?;
-    let mut executions = 1;
+    // The row holds one execution, the successor's when one replaced the
+    // first.
+    let executions = 1;
     if history.replaced_execution {
         if !finish_generation(pool, id, 1, "replaced").await? {
             return Err("the first execution was not retired".into());
@@ -235,7 +237,6 @@ async fn seed(pool: &PgPool, history: History) -> TestResult<SandboxId> {
         if !record_pod_metadata(pool, id, 2, Some("successor-uid"), Some(POD_IP)).await? {
             return Err("the successor's pod was not recorded".into());
         }
-        executions = 2;
     }
     if !history.backup_after_episode {
         register_ready_backup(pool, id, node, artifact).await?;

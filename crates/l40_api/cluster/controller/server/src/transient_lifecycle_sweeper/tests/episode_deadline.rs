@@ -25,6 +25,7 @@ use pplx_space_sandbox_store::k8s_executions::materialize::record_node_name;
 use pplx_space_sandbox_store::k8s_executions::pod_placement::refresh_selected_route_pod_ip;
 use pplx_space_sandbox_store::restore_lease::claim_markerless_restoring_lease;
 use pplx_space_sandbox_test_fixtures::aged;
+use pplx_space_sql_locator::sql;
 use pplx_space_test_env::{TestEnv, TestResult};
 use sqlx::PgPool;
 
@@ -366,14 +367,12 @@ async fn restore_lease_held(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<
     Ok(open.is_some())
 }
 
-/// A pod-IP writer locks the active execution, not the sandbox, so the revert
-/// takes that lock too before it decides the episode has no pod IP. It
-/// doesn't wait for it: while a writer holds it, the revert claims nothing
-/// and returns at once. Afterwards, an IP that committed keeps the row
-/// `restoring`, and a write that rolled back leaves it to the revert. Both
-/// revert modes.
+/// A pod-IP writer locks the sandbox row, which holds the execution, so the
+/// revert waits for it before it decides the episode has no pod IP. An IP
+/// that committed keeps the row `restoring`, and a write that rolled back
+/// leaves it to the revert. Both revert modes.
 #[tokio::test(flavor = "current_thread")]
-async fn a_revert_defers_while_a_pod_ip_writer_holds_the_execution() -> TestResult {
+async fn a_revert_waits_for_a_pod_ip_writer_and_reads_what_it_committed() -> TestResult {
     let db = pg_test_db_with_max_connections(3).await?;
     let pool = &db.pool;
 
@@ -386,14 +385,21 @@ async fn a_revert_defers_while_a_pod_ip_writer_holds_the_execution() -> TestResu
 
             let mut writer = pool.begin().await?;
             record_pod_ip(&mut *writer, id, attempt).await?;
+            let holder: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+                .fetch_one(&mut *writer)
+                .await?;
 
-            let held = bounded(async {
-                Ok(sink
-                    .revert_to_suspended(id, SandboxLifecycle::Restoring, age(), &fence)
-                    .await?)
+            let revert = sink.revert_to_suspended(id, SandboxLifecycle::Restoring, age(), &fence);
+            tokio::pin!(revert);
+            bounded(async {
+                tokio::select! {
+                    result = &mut revert => {
+                        Err(format!("{case}: finished under the writer's lock: {result:?}").into())
+                    }
+                    waited = blocked_by(pool, holder) => waited,
+                }
             })
             .await?;
-            assert!(held.is_none(), "{case}: deferred while the writer holds it");
             assert_eq!(lifecycle_of(pool, id).await?, "restoring", "{case}");
 
             if commit {
@@ -401,16 +407,33 @@ async fn a_revert_defers_while_a_pod_ip_writer_holds_the_execution() -> TestResu
             } else {
                 writer.rollback().await?;
             }
-            let reverted = sink
-                .revert_to_suspended(id, SandboxLifecycle::Restoring, age(), &fence)
-                .await?
-                .is_some();
+            let reverted = bounded(async { Ok(revert.await?) }).await?.is_some();
             assert_eq!(reverted, !commit, "{case}");
             let expected = if commit { "restoring" } else { "suspended" };
             assert_eq!(lifecycle_of(pool, id).await?, expected, "{case}");
         }
     }
     Ok(())
+}
+
+/// Poll until some backend waits on a lock `holder` holds.
+async fn blocked_by(pool: &PgPool, holder: i32) -> TestResult {
+    loop {
+        let blocked: bool = sqlx::query_scalar(sql!(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                  WHERE datname = current_database()
+                    AND $1 = ANY(pg_blocking_pids(pid))
+             )"
+        ))
+        .bind(holder)
+        .fetch_one(pool)
+        .await?;
+        if blocked {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Unset keeps the default deadline, a positive number of seconds replaces

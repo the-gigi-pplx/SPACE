@@ -206,10 +206,7 @@ async fn state_compare_and_set_writes_only_from_the_expected_state() -> TestResu
     );
     assert_eq!(
         rows(pool, sandbox).await?,
-        vec![
-            (1, "creating".to_string(), false),
-            (2, "recovering".to_string(), true),
-        ]
+        vec![(2, "recovering".to_string(), true)]
     );
     Ok(())
 }

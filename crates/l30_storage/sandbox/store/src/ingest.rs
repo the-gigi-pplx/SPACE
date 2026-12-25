@@ -358,16 +358,19 @@ where
     /// Built once: every input is a literal or a bind placeholder.
     static FINALIZATION_QUERY: LazyLock<String> = LazyLock::new(|| {
         let exact_execution_identity = node_published_execution_identity_matches(
-            "e",
-            "candidate.published_execution_generation",
-            "candidate.published_pod_uid",
-            "candidate.published_pod_uid_was_missing",
+            "s",
+            "raw.published_execution_generation",
+            "raw.published_pod_uid",
+            "raw.published_pod_uid_was_missing",
         );
         let idle = crate::idle_fence!("s");
+        let retire = crate::retire_execution_set!("s", "'suspended'");
         crate::lifecycle_lease::idle_write(
 &sql!(format!(
             "WITH candidate AS (
-             SELECT raw.*
+             SELECT raw.*,
+                    (raw.published_execution_generation IS NULL
+                     OR (s.execution_active AND {exact_execution_identity})) AS eligible
                FROM UNNEST(
                    $1::UUID[], $2::BOOL[], $3::UUID[], $4::TEXT[], $5::TEXT[],
                    $6::BIGINT[], $7::TEXT[], $8::BOOL[], $9::UUID[]
@@ -390,31 +393,10 @@ where
                 -- An open operation owns the row: nothing here retires it.
                 AND {idle}
          ),
-         retired_execution AS (
-             UPDATE sandbox_k8s_executions e
-                SET active = FALSE,\n\
-                    state = 'suspended',\n\
-                    pod_ip = NULL,\n\
-                    terminated_at = COALESCE(e.terminated_at, NOW()),\n\
-                    updated_at = NOW()
-               FROM candidate
-              WHERE e.sandbox_id = candidate.id
-                AND e.active
-                AND (
-                    candidate.published_execution_generation IS NULL
-                    OR ({exact_execution_identity})
-                )
-             RETURNING e.sandbox_id
-         ),
          eligible_candidate AS (
              SELECT candidate.*
                FROM candidate
-              WHERE candidate.published_execution_generation IS NULL
-                 OR EXISTS (
-                     SELECT 1
-                       FROM retired_execution retired
-                      WHERE retired.sandbox_id = candidate.id
-                 )
+              WHERE candidate.eligible
          ),
          reset_port_exposures AS (
              UPDATE sandbox_port_exposures spe
@@ -457,7 +439,8 @@ where
              WHEN candidate.captured_artifact_id IS NOT NULL THEN 'suspend'
              WHEN candidate.clear_marker THEN NULL
              ELSE s.current_local_artifact_origin
-         END
+         END,
+         {retire}
            FROM eligible_candidate candidate
           WHERE s.id = candidate.id
           RETURNING s.id, candidate.clear_marker"
@@ -900,8 +883,7 @@ pub async fn converge_published_stopped(
 /// generation, activation attempt and target state; a route activation to be
 /// present; and either a `created` lifecycle (for a `created` target) or a
 /// running execution with a pod IP (for `started` and `paused`). Only matching
-/// receipts lock sandboxes still on `node_id`, before updating their executions
-/// to match teardown's lock order. The lifecycle projection also requires
+/// receipts lock sandboxes still on `node_id`. The lifecycle projection also requires
 /// that the row is outside the suspend, hold and delete lifecycles: if a newer
 /// suspend owns the row, the attempt is still released but its stale target
 /// is not projected.
@@ -927,15 +909,14 @@ pub async fn release_completed_activations(
             "SELECT sandbox.id
                FROM jsonb_to_recordset($2::jsonb) AS input({TRANSITION_RECEIPT_RECORD_COLUMNS})
                JOIN sandboxes sandbox ON sandbox.id = input.sandbox_id
-               JOIN sandbox_k8s_executions execution ON execution.sandbox_id = sandbox.id
               WHERE sandbox.active_node_id = $1
                 AND input.transition_receipt_kind = $3
                 AND input.published_lifecycle = input.transition_receipt_target_state
-                AND execution.active
-                AND execution.generation = input.transition_receipt_execution_generation
-                AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
-                AND execution.route_activation_id IS NOT NULL
-                AND execution.activation_attempt_target_state = input.transition_receipt_target_state
+                AND sandbox.execution_active
+                AND sandbox.execution_generation = input.transition_receipt_execution_generation
+                AND sandbox.execution_activation_attempt_id = input.transition_receipt_activation_attempt_id
+                AND sandbox.execution_route_activation_id IS NOT NULL
+                AND sandbox.execution_activation_attempt_target_state = input.transition_receipt_target_state
                 AND (
                     (
                         input.transition_receipt_target_state = 'created'
@@ -943,8 +924,8 @@ pub async fn release_completed_activations(
                     )
                     OR (
                         input.transition_receipt_target_state IN ('started', 'paused')
-                        AND execution.state = 'running'
-                        AND execution.pod_ip IS NOT NULL
+                        AND sandbox.execution_state = 'running'
+                        AND sandbox.execution_pod_ip IS NOT NULL
                     )
                 )
               ORDER BY sandbox.id
@@ -963,29 +944,34 @@ pub async fn release_completed_activations(
         return Ok(Vec::new());
     }
     let idle = crate::idle_fence!("sandbox");
+    // The release and the lifecycle projection are one update of the sandbox
+    // row, which holds the execution: the release lands whenever the receipt
+    // still names the active execution's attempt, the projection only outside
+    // the suspend, hold and delete lifecycles.
+    let projects = "LOWER(TRIM(sandbox.lifecycle)) NOT IN (\
+                    'suspending', 'suspended', 'quarantined', 'deleting', 'deleted')";
     let query = crate::lifecycle_lease::idle_write(
 &format!(
         "WITH input AS (
              SELECT *
                FROM jsonb_to_recordset($2::jsonb) AS published({TRANSITION_RECEIPT_RECORD_COLUMNS})
          ), locked AS MATERIALIZED (
-             SELECT execution.id AS execution_id,
+             SELECT sandbox.id AS sandbox_id,
                     input.transition_receipt_execution_generation,
                     input.transition_receipt_activation_attempt_id,
                     input.transition_receipt_target_state
                FROM input
                JOIN sandboxes sandbox ON sandbox.id = input.sandbox_id
-               JOIN sandbox_k8s_executions execution ON execution.sandbox_id = sandbox.id
               WHERE sandbox.id = ANY($4::uuid[])
                 AND sandbox.active_node_id = $1
                 AND input.transition_receipt_kind = $3
                 AND input.published_lifecycle = input.transition_receipt_target_state
                 -- Retained receipts that no longer match need no sandbox lock.
-                AND execution.active
-                AND execution.generation = input.transition_receipt_execution_generation
-                AND execution.activation_attempt_id = input.transition_receipt_activation_attempt_id
-                AND execution.route_activation_id IS NOT NULL
-                AND execution.activation_attempt_target_state = input.transition_receipt_target_state
+                AND sandbox.execution_active
+                AND sandbox.execution_generation = input.transition_receipt_execution_generation
+                AND sandbox.execution_activation_attempt_id = input.transition_receipt_activation_attempt_id
+                AND sandbox.execution_route_activation_id IS NOT NULL
+                AND sandbox.execution_activation_attempt_target_state = input.transition_receipt_target_state
                 AND (
                     (
                         input.transition_receipt_target_state = 'created'
@@ -993,8 +979,8 @@ pub async fn release_completed_activations(
                     )
                     OR (
                         input.transition_receipt_target_state IN ('started', 'paused')
-                        AND execution.state = 'running'
-                        AND execution.pod_ip IS NOT NULL
+                        AND sandbox.execution_state = 'running'
+                        AND sandbox.execution_pod_ip IS NOT NULL
                     )
                 )
                 AND (
@@ -1006,66 +992,62 @@ pub async fn release_completed_activations(
                 AND {idle}
               ORDER BY sandbox.id
               FOR NO KEY UPDATE OF sandbox
-         ), released AS (
-             UPDATE sandbox_k8s_executions execution
-                SET activation_attempt_id = NULL,
-                    activation_attempt_expires_at = NULL,
-                    activation_attempt_target_state = NULL,
-                    updated_at = GREATEST(
-                        NOW(),
-                        clock_timestamp(),
-                        execution.updated_at + INTERVAL '1 microsecond'
-                    )
-               FROM locked
-              WHERE execution.id = locked.execution_id
-                -- Execution-only writers can change these without the sandbox lock.
-                AND execution.active
-                AND execution.generation = locked.transition_receipt_execution_generation
-                AND execution.activation_attempt_id = locked.transition_receipt_activation_attempt_id
-                AND execution.route_activation_id IS NOT NULL
-                AND execution.activation_attempt_target_state = locked.transition_receipt_target_state
-                AND (
-                    locked.transition_receipt_target_state = 'created'
-                    OR (execution.state = 'running' AND execution.pod_ip IS NOT NULL)
-                )
-              RETURNING execution.sandbox_id, locked.transition_receipt_target_state
-         )
+         ), written AS (
          UPDATE sandboxes sandbox
-            SET lifecycle = released.transition_receipt_target_state,
+            SET execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_updated_at = GREATEST(
+                    NOW(),
+                    clock_timestamp(),
+                    sandbox.execution_updated_at + INTERVAL '1 microsecond'
+                ),
+                lifecycle = CASE WHEN {projects}
+                    THEN locked.transition_receipt_target_state
+                    ELSE sandbox.lifecycle
+                END,
                 placement = CASE
-                    WHEN released.transition_receipt_target_state IN ('started', 'paused')
+                    WHEN {projects} AND locked.transition_receipt_target_state IN ('started', 'paused')
                     THEN 'on_node'
                     ELSE sandbox.placement
                 END,
                 command_ready_pending = CASE
-                    WHEN released.transition_receipt_target_state = 'started'
+                    WHEN {projects} AND locked.transition_receipt_target_state = 'started'
                     THEN FALSE
                     ELSE sandbox.command_ready_pending
                 END,
                 current_local_artifact_id = CASE
-                    WHEN released.transition_receipt_target_state IN ('started', 'paused')
+                    WHEN {projects} AND locked.transition_receipt_target_state IN ('started', 'paused')
                      AND sandbox.current_local_artifact_kind = 'disk'
                     THEN NULL
                     ELSE sandbox.current_local_artifact_id
                 END,
                 current_local_artifact_kind = CASE
-                    WHEN released.transition_receipt_target_state IN ('started', 'paused')
+                    WHEN {projects} AND locked.transition_receipt_target_state IN ('started', 'paused')
                      AND sandbox.current_local_artifact_kind = 'disk'
                     THEN NULL
                     ELSE sandbox.current_local_artifact_kind
                 END,
                 current_local_artifact_origin = CASE
-                    WHEN released.transition_receipt_target_state IN ('started', 'paused')
+                    WHEN {projects} AND locked.transition_receipt_target_state IN ('started', 'paused')
                      AND sandbox.current_local_artifact_kind = 'disk'
                     THEN NULL
                     ELSE sandbox.current_local_artifact_origin
                 END
-           FROM released
-          WHERE sandbox.id = released.sandbox_id
-            AND LOWER(TRIM(sandbox.lifecycle)) NOT IN (
-                'suspending', 'suspended', 'quarantined', 'deleting', 'deleted'
+           FROM locked
+          WHERE sandbox.id = locked.sandbox_id
+            -- Rechecked on the row the update writes.
+            AND sandbox.execution_active
+            AND sandbox.execution_generation = locked.transition_receipt_execution_generation
+            AND sandbox.execution_activation_attempt_id = locked.transition_receipt_activation_attempt_id
+            AND sandbox.execution_route_activation_id IS NOT NULL
+            AND sandbox.execution_activation_attempt_target_state = locked.transition_receipt_target_state
+            AND (
+                locked.transition_receipt_target_state = 'created'
+                OR (sandbox.execution_state = 'running' AND sandbox.execution_pod_ip IS NOT NULL)
             )
-         RETURNING sandbox.id"
+         RETURNING sandbox.id, {projects} AS projected
+         ) SELECT id FROM written WHERE projected"
     ), "sandbox");
     let projected = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))
         .bind(node_id)

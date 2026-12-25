@@ -189,6 +189,9 @@ pub fn blocking_failed_pod_create_kubernetes_client(
         let request_started = Arc::clone(&request_started);
         let release_request = Arc::clone(&release_request);
         async move {
+            if is_sandbox_pod_list_request(&req) {
+                return pod_list_response(&[]);
+            }
             let method = req.method().clone();
             let path = req.uri().path().to_string();
             match (method, path.as_str()) {
@@ -262,6 +265,9 @@ pub fn mock_kubernetes_client_with_pod_create_assertion(
         let captured_pod_creates = Arc::clone(&captured_pod_creates);
         let assert_pod = Arc::clone(&assert_pod);
         async move {
+            if is_sandbox_pod_list_request(&req) {
+                return pod_list_response(&[]);
+            }
             let method = req.method().clone();
             let path = req.uri().path().to_string();
             match (method, path.as_str()) {
@@ -411,6 +417,9 @@ pub fn running_pod_kubernetes_client_with_create_barrier(
         let created_pod = Arc::clone(&created_pod);
         let create_barrier = create_barrier.clone();
         async move {
+            if is_sandbox_pod_list_request(&req) {
+                return pod_list_response(&[]);
+            }
             let method = req.method().clone();
             let path = req.uri().path().to_string();
             match (method, path.as_str()) {
@@ -537,6 +546,9 @@ pub fn deleted_pod_kubernetes_client(
     let service = tower::service_fn(move |req: Request<Body>| {
         let delete_attempts = Arc::clone(&delete_attempts);
         async move {
+            if is_sandbox_pod_list_request(&req) {
+                return pod_list_response(&[]);
+            }
             let method = req.method().clone();
             let path = req.uri().path().to_string();
             let expected_path = format!("/api/v1/namespaces/space/pods/{pod_name}");
@@ -1332,14 +1344,27 @@ where
                 query,
                 body,
             };
-            log.lock()
-                .expect("kube log mutex poisoned")
-                .push(request.clone());
             let once_body = |bytes: Vec<u8>| {
                 http_body_util::Full::new(Bytes::from(bytes))
                     .map_err(|never: Infallible| -> BoxError { match never {} })
                     .boxed_unsync()
             };
+            // Teardown's list of the older generations' pods finds none,
+            // and it stays out of the log, which pins the requests a
+            // scenario makes of named pods.
+            if is_sandbox_pod_list(&request.method, &request.path)
+                && request.query.as_deref().is_some_and(selects_one_sandbox)
+            {
+                return Ok::<_, BoxError>(
+                    http::Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "application/json")
+                        .body(once_body(serde_json::to_vec(&pod_list_json(&[]))?))?,
+                );
+            }
+            log.lock()
+                .expect("kube log mutex poisoned")
+                .push(request.clone());
             match reply(request).await {
                 KubeReply::Json(status, body) => Ok::<_, BoxError>(
                     http::Response::builder()
@@ -1400,6 +1425,54 @@ pub fn pod_reply(pod: &Pod) -> KubeReply {
         StatusCode::OK,
         serde_json::to_value(pod).expect("pod serializes"),
     )
+}
+
+/// Whether a request is teardown's label-selected list of a sandbox's pods,
+/// which finds the pods of the generations before the current one.
+pub fn is_sandbox_pod_list(method: &Method, path: &str) -> bool {
+    *method == Method::GET && path == "/api/v1/namespaces/space/pods"
+}
+
+/// [`is_sandbox_pod_list`] for a request whose query is at hand.
+pub fn is_sandbox_pod_list_request<B>(request: &http::Request<B>) -> bool {
+    is_sandbox_pod_list(request.method(), request.uri().path())
+        && request.uri().query().is_some_and(selects_one_sandbox)
+}
+
+/// Whether a pod list's query selects one sandbox's pods by its sandbox-id
+/// label, as teardown's does, rather than a reflector's or watcher's list.
+pub fn selects_one_sandbox(query: &str) -> bool {
+    query.contains("labelSelector=space.pplx.net%2Fsandbox-id%3D") && !query.contains("watch=")
+}
+
+/// A `PodList` body holding `pods`.
+pub fn pod_list_json(pods: &[Pod]) -> serde_json::Value {
+    serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "PodList",
+        "metadata": {},
+        "items": pods,
+    })
+}
+
+/// A `200` answer to [`is_sandbox_pod_list_request`] holding `pods`.
+pub fn pod_list_response(pods: &[Pod]) -> Result<Response<Body>, BoxError> {
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&pod_list_json(pods))?))?)
+}
+
+/// `pod` with the sandbox-id and execution-generation labels a sandbox pod
+/// carries, so the label-selected pod list finds it.
+pub fn labeled_sandbox_pod(mut pod: Pod, sandbox_id: SandboxId, generation: i64) -> Pod {
+    let labels = pod.metadata.labels.get_or_insert_with(BTreeMap::new);
+    labels.insert(SANDBOX_ID_ANNOTATION.to_string(), sandbox_id.to_string());
+    labels.insert(
+        SANDBOX_EXECUTION_GENERATION_ANNOTATION.to_string(),
+        generation.to_string(),
+    );
+    pod
 }
 
 pub fn pod_path(pod_name: &str) -> String {

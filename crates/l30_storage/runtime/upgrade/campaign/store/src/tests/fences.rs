@@ -222,7 +222,9 @@ async fn external_operation_and_stopped_ownership_fences_classify_races_and_hand
     assert_eq!(own(stopped_at, &pod_ok).await?, Owned);
     run_id(sql!("UPDATE sandboxes SET evacuation_restore_target = NULL, current_local_artifact_id = NULL, current_local_artifact_kind = NULL, current_local_artifact_origin = NULL WHERE id = $1"), sbx).await?;
     sqlx::query(sql!("UPDATE sandbox_k8s_executions SET state = 'replaced', active = FALSE, terminated_at = $2, updated_at = $2 WHERE sandbox_id = $1 AND generation = 1")).bind(sbx).bind(halted_at).execute(pool).await?;
-    sqlx::query(sql!("INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_materialized_at, state, active, activation_attempt_id, activation_attempt_expires_at, route_activation_id) VALUES ($1, 2, 'sbx-g2', 'space', 'pod-gen-2', $2, 'running', TRUE, $3, NOW() + INTERVAL '5 minutes', $4)"))
+    // The replacement claim comes when generation 1 is retired: its
+    // `created_at` is what bounds that retirement once generation 1 is gone.
+    sqlx::query(sql!("INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_materialized_at, state, active, activation_attempt_id, activation_attempt_expires_at, route_activation_id, created_at) VALUES ($1, 2, 'sbx-g2', 'space', 'pod-gen-2', $2, 'running', TRUE, $3, NOW() + INTERVAL '5 minutes', $4, $2)"))
         .bind(sbx).bind(halted_at).bind(Uuid::now_v7()).bind(Uuid::now_v7()).execute(pool).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, InFlight);
     run_id(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = 2"), sbx).await?;

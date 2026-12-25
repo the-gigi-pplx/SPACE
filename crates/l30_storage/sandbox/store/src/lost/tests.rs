@@ -69,18 +69,18 @@ async fn insert_execution(
     state: &str,
     active: bool,
 ) -> TestResult<Uuid> {
-    let id = Uuid::now_v7();
+    // The execution lives on the sandbox row, which is its id.
+    let id = sandbox_id.as_uuid();
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions
-            (id, sandbox_id, generation, pod_name, pod_namespace, pod_ip, state,
+            (sandbox_id, generation, pod_name, pod_namespace, pod_ip, state,
              active, terminated_at)
-         VALUES ($1, $2, $3, $4, 'space-sandboxes', '10.0.0.5'::INET,
-                 $5, $6, CASE WHEN $6 THEN NULL ELSE NOW() - INTERVAL '1 day' END)"
+         VALUES ($1, $2, $3, 'space-sandboxes', '10.0.0.5'::INET,
+                 $4, $5, CASE WHEN $5 THEN NULL ELSE NOW() - INTERVAL '1 day' END)"
     ))
-    .bind(id)
     .bind(sandbox_id)
     .bind(generation)
-    .bind(format!("sbx-test-{id}"))
+    .bind(format!("sbx-test-{id}-g{generation}"))
     .bind(state)
     .bind(active)
     .execute(pool)
@@ -185,13 +185,11 @@ async fn write_off_lost_sandboxes_clears_only_the_gone_nodes_rows() -> TestResul
     let bystander = insert_failed_on_node(pool, gone).await?;
 
     let lost_active = insert_execution(pool, lost, 2, "running", true).await?;
-    let lost_inactive = insert_execution(pool, lost, 1, "terminated", false).await?;
     let bystander_active = insert_execution(pool, bystander, 1, "running", true).await?;
     insert_queue_row(pool, gone, lost).await?;
     insert_queue_row(pool, live, lost).await?;
     insert_queue_row(pool, gone, bystander).await?;
     let upload = insert_quiet_upload(pool, lost, gone).await?;
-    let inactive_before = execution(pool, lost_inactive).await?;
 
     let mut tx = pool.begin().await?;
     write_off_lost_sandboxes(&mut *tx, gone, &[lost]).await?;
@@ -212,7 +210,6 @@ async fn write_off_lost_sandboxes_clears_only_the_gone_nodes_rows() -> TestResul
     assert_eq!(state, "forgotten");
     assert!(pod_ip_cleared);
     assert!(terminated_at.is_some());
-    assert_eq!(execution(pool, lost_inactive).await?, inactive_before);
     let (active, state, pod_ip_cleared, terminated_at) = execution(pool, bystander_active).await?;
     assert!(active);
     assert_eq!(state, "running");

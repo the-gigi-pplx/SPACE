@@ -614,10 +614,10 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
     sqlx::raw_sql(sql!(
         "CREATE SEQUENCE _retire_seq;
          CREATE FUNCTION fail_k8s_exec_retire_once() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN IF OLD.active AND NOT NEW.active THEN CASE nextval('_retire_seq') WHEN 1, 3 THEN RAISE EXCEPTION 'fail';
-             WHEN 4 THEN INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state) SELECT '01950000-0000-7000-8000-000000000099'::uuid, org_id, 'delete_sandbox', 'sandbox', OLD.sandbox_id::text, 'running' FROM sandboxes WHERE id = OLD.sandbox_id;
+         BEGIN IF OLD.execution_active AND NOT NEW.execution_active THEN CASE nextval('_retire_seq') WHEN 1, 3 THEN RAISE EXCEPTION 'fail';
+             WHEN 4 THEN INSERT INTO public_operations (operation_id, org_id, kind, target_type, target_id, state) SELECT '01950000-0000-7000-8000-000000000099'::uuid, org_id, 'delete_sandbox', 'sandbox', OLD.id::text, 'running' FROM sandboxes WHERE id = OLD.id;
              ELSE NULL; END CASE; END IF; RETURN NEW; END; $$;
-         CREATE TRIGGER trg_fail_k8s_exec_retire_once BEFORE UPDATE ON sandbox_k8s_executions FOR EACH ROW EXECUTE FUNCTION fail_k8s_exec_retire_once();
+         CREATE TRIGGER trg_fail_k8s_exec_retire_once BEFORE UPDATE ON sandboxes FOR EACH ROW EXECUTE FUNCTION fail_k8s_exec_retire_once();
          CREATE FUNCTION complete_att_on_settle() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN IF (SELECT is_called FROM _retire_seq) AND NEW.lifecycle = 'deleting' THEN UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL, route_activation_id = CASE WHEN pod_name = 'sbx-sup-pod' THEN '01950000-0000-7000-8000-000000000088'::uuid ELSE route_activation_id END WHERE sandbox_id = NEW.id AND activation_attempt_id IS NOT NULL; END IF; RETURN NULL; END; $$;
          CREATE CONSTRAINT TRIGGER trg_complete_att_on_settle AFTER UPDATE ON sandboxes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION complete_att_on_settle();"

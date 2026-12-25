@@ -784,8 +784,6 @@ def _service_backed_rust_test(name, needs_pg, needs_redis, is_priv_rbe, companio
         services.append("//bazel/itest:postgres_setup")
         itest_env["SPACE_ITEST_POSTGRES_LABEL"] = "//bazel/itest:postgres"
         if native.package_name() == "crates/l30_storage/db/migrate":
-            services.append("//bazel/itest:bare_postgres")
-            itest_env["SPACE_ITEST_BARE_POSTGRES_LABEL"] = "//bazel/itest:bare_postgres"
             itest_env["SPACE_ITEST_POSTGRES_LAUNCHER"] = "$(rlocationpath //bazel/itest:postgres_launcher)"
             itest_env["SPACE_ITEST_POSTGRES_INITDB"] = "$(rlocationpath //bazel/itest:postgres_initdb)"
             itest_env["SPACE_ITEST_POSTGRES_BIN"] = "$(rlocationpath //bazel/itest:postgres_bin)"

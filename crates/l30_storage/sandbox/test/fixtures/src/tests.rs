@@ -418,8 +418,9 @@ async fn seed_execution_default_writes_the_column_defaults() -> TestResult {
 
     let row = only_execution(&db.pool, sandbox_id).await?;
     assert_eq!(row.id, id);
+    assert_eq!(row.id, sandbox_id.as_uuid());
     assert_eq!(row.generation, 1);
-    assert_eq!(row.pod_name, format!("sbx-fixture-{id}"));
+    assert_eq!(row.pod_name, format!("sbx-fixture-{sandbox_id}-g1"));
     assert_eq!(row.pod_namespace, "space");
     assert_eq!(row.pod_uid, None);
     assert_eq!(row.pod_ip, None);

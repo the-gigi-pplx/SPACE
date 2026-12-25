@@ -643,14 +643,7 @@ pub async fn restore_source_plan(
                    FROM node_k8s nk
                   WHERE nk.node_id = COALESCE(s.target_node_id, s.active_node_id)
              ) AS mapped_name,
-             (
-                 SELECT ske.k8s_node_name
-                   FROM sandbox_k8s_executions ske
-                  WHERE ske.sandbox_id = s.id
-                    AND ske.k8s_node_name IS NOT NULL
-                  ORDER BY ske.generation DESC
-                  LIMIT 1
-             ) AS execution_name,
+             COALESCE(s.execution_k8s_node_name, s.stopped_residue_k8s_node_names[cardinality(s.stopped_residue_k8s_node_names)]) AS execution_name,
              COALESCE(s.target_node_id, s.active_node_id) AS placement_node_id,
              -- `active_node_id` alone, deliberately, and *not* the
              -- `COALESCE` above: a re-placement with a target chosen and

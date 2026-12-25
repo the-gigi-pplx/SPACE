@@ -31,7 +31,6 @@ const POD_UID: &str = "refresh-race-pod-uid";
 /// `55P03`. Its guard on the whole route tells the refresh from the other
 /// writes of the pod's address.
 async fn refuse_first_pod_ip_refreshes(pool: &PgPool, refusals: u32) -> TestResult {
-    let table = pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(format!(
         "CREATE SEQUENCE test_pod_ip_refreshes;
          CREATE FUNCTION test_pod_ip_refresh_refusal() RETURNS trigger
@@ -47,7 +46,7 @@ async fn refuse_first_pod_ip_refreshes(pool: &PgPool, refusals: u32) -> TestResu
              END IF;
              RETURN NEW;
          END $$;
-         CREATE TRIGGER test_pod_ip_refresh_refusal BEFORE UPDATE OF pod_ip ON {table}
+         CREATE TRIGGER test_pod_ip_refresh_refusal BEFORE UPDATE OF execution_pod_ip ON sandboxes
          FOR EACH ROW EXECUTE FUNCTION test_pod_ip_refresh_refusal();"
     ))))
     .execute(pool)

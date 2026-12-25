@@ -175,10 +175,9 @@ async fn lock_plan_locks_only_the_row_for_a_forgotten_or_deleting_guard() -> Tes
     };
     let pool = &db.pool;
     let forgotten = insert_sandbox(pool, "started").await?;
-    let forgotten_execution =
-        insert_execution(pool, forgotten, 1, "forgotten", false, None).await?;
+    insert_execution(pool, forgotten, 1, "forgotten", false, None).await?;
     let deleting = insert_sandbox(pool, "deleting").await?;
-    let deleting_execution = insert_execution(pool, deleting, 1, "running", true, None).await?;
+    insert_execution(pool, deleting, 1, "running", true, None).await?;
     let forgotten_guard = OrphanGuard::Forgotten {
         active_execution_required_lifecycles: ACTIVE_REQUIRED,
     };
@@ -200,17 +199,12 @@ async fn lock_plan_locks_only_the_row_for_a_forgotten_or_deleting_guard() -> Tes
     assert!(!sandbox_key_share_blocked(pool, deleting).await?);
     tx.rollback().await?;
 
-    // `FOR UPDATE OF s`: the sandbox row, not its executions.
-    for (sandbox_id, execution, guard, lifecycle) in [
-        (
-            forgotten,
-            &forgotten_execution,
-            forgotten_guard,
-            SandboxLifecycle::Started,
-        ),
+    // `FOR UPDATE OF s`: the sandbox row, which carries the execution, so
+    // there's no separate execution lock left to spare.
+    for (sandbox_id, guard, lifecycle) in [
+        (forgotten, forgotten_guard, SandboxLifecycle::Started),
         (
             deleting,
-            &deleting_execution,
             OrphanGuard::LegacyDeleting,
             SandboxLifecycle::Deleting,
         ),
@@ -221,7 +215,6 @@ async fn lock_plan_locks_only_the_row_for_a_forgotten_or_deleting_guard() -> Tes
             .expect("the row matches the guard");
         assert_eq!(plan.from_lifecycle, lifecycle);
         assert!(sandbox_key_share_blocked(pool, sandbox_id).await?);
-        assert!(!execution_key_share_blocked(pool, execution.id).await?);
         tx.commit().await?;
         assert!(!sandbox_key_share_blocked(pool, sandbox_id).await?);
 

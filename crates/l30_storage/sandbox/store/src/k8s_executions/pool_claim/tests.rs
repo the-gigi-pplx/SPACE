@@ -100,18 +100,15 @@ async fn insert_first_generation_records_the_slots_pod_once() -> TestResult {
         )]
     );
 
-    // A second claim for the same sandbox fails on the unique indexes and
-    // leaves the first.
+    // A second claim for the same sandbox finds it already has an execution,
+    // fails, and leaves the first.
     let mut tx = pool.begin().await?;
     let error = sqlx::Error::from(
         insert_first_generation(&mut *tx, sandbox, &source("pod-b", Some("uid-b")), slot_id)
             .await
             .expect_err("the sandbox already has generation 1"),
     );
-    assert!(
-        matches!(&error, sqlx::Error::Database(db_error) if db_error.code().as_deref() == Some("23505")),
-        "{error}"
-    );
+    assert!(matches!(&error, sqlx::Error::RowNotFound), "{error}");
     tx.rollback().await?;
     assert_eq!(read_executions(pool, sandbox).await?, inserted);
 

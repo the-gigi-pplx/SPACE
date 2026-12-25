@@ -495,7 +495,9 @@ async fn sandbox_population_matches_reference_across_all_cohorts() -> TestResult
         }
     }
 
-    let e_ip_old: &[ExecSeed] = &[(1, false, Some("10.244.1.9")), (2, false, None)];
+    // The row keeps only the current execution, so the pod IP that blocks is
+    // the current (retired) one's: a replaced execution's IP isn't kept.
+    let e_ip_old: &[ExecSeed] = &[(1, false, None), (2, false, Some("10.244.1.9"))];
     let e_ip_act: &[ExecSeed] = &[(1, false, Some("10.244.1.8")), (2, true, None)];
     for (execs, snap_opt) in [
         (&[(1, true, None)][..], Some("exec-blocks")),

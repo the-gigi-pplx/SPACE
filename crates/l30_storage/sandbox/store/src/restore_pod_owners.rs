@@ -29,7 +29,10 @@ pub struct RestorePodOwnerRow {
 /// For each of `sandbox_ids`, paired by position with the lowest pod
 /// generation scanned for it in `floor_generations`: one row per execution
 /// that is active or at or above its floor, or one with `NULL` execution
-/// columns when there is none. A single statement, so the active execution
+/// columns when there is none. The row holds the current execution; the
+/// replaced ones come from what their claims folded into
+/// `superseded_below_generation` and `replaced_generations`, one row per
+/// generation. A single statement, so the active execution
 /// and the rows above the floor come from one snapshot. Read-only and
 /// unlocked.
 ///
@@ -43,14 +46,27 @@ pub async fn list(
 ) -> Result<Vec<RestorePodOwnerRow>, SandboxStoreError> {
     Ok(sqlx::query_as::<_, RestorePodOwnerRow>(sql!(
         "SELECT s.id, s.managed_by, s.lifecycle,
-                    e.generation, e.active, e.state = 'replaced' AS replaced,
-                    e.pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(e.pod_uid), '') IS NOT NULL
-                        AS materialized
+                    e.generation, e.active, e.replaced, e.materialized
                FROM UNNEST($1::uuid[], $2::bigint[]) AS p(sandbox_id, floor_generation)
                JOIN sandboxes s ON s.id = p.sandbox_id
-               LEFT JOIN sandbox_k8s_executions e
-                 ON e.sandbox_id = s.id
-                AND (e.active OR e.generation >= p.floor_generation)
+               LEFT JOIN LATERAL (
+                   SELECT s.execution_generation AS generation,
+                          s.execution_active AS active,
+                          s.execution_state = 'replaced' AS replaced,
+                          s.execution_pod_materialized_at IS NOT NULL
+                              OR NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT NULL AS materialized
+                    WHERE s.execution_generation IS NOT NULL
+                      AND (s.execution_active OR s.execution_generation >= p.floor_generation)
+                   UNION ALL
+                   SELECT s.superseded_below_generation, FALSE,
+                          s.superseded_below_generation = ANY (s.replaced_generations), TRUE
+                    WHERE s.superseded_below_generation >= p.floor_generation
+                   UNION ALL
+                   SELECT g, FALSE, TRUE, FALSE
+                     FROM UNNEST(s.replaced_generations) AS g
+                    WHERE g >= p.floor_generation
+                      AND g IS DISTINCT FROM s.superseded_below_generation
+               ) e ON TRUE
               WHERE s.lifecycle <> 'deleted'"
     ))
     .bind(sandbox_ids)

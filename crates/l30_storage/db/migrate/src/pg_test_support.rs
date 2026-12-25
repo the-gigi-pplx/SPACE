@@ -9,30 +9,21 @@
 //! as runfiles and names them in [`POSTGRES_LAUNCHER_ENV`] and its two
 //! siblings. The fixture then starts a server of its own from those, with no
 //! container runtime and no image pull.
-//!
-//! [`bare_postgres_server`] instead returns the bare server nextest's
-//! `bare-postgres` setup script starts for the run, when it published one. A
-//! published server that cannot be reached fails the test rather than
-//! skipping it: the run asked for that server.
 
 use std::net::TcpListener;
 use std::process::{Child, Command, Stdio};
-use std::str::FromStr as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use pplx_space_sql_locator::sql;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection as _, PgConnection, PgPool};
 use testcontainers::{ContainerAsync, ImageExt, core::Mount, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres as PostgresImage;
 
 pub(crate) use pplx_space_test_env::TestResult;
 
-/// The bare server `ci/scripts/setup-nextest-postgres.sh --bare` starts for a
-/// nextest run: nothing applied, and no other suite's tests on it.
-const BARE_POSTGRES_ADMIN_URL_ENV: &str = "SPACE_TEST_BARE_POSTGRES_ADMIN_URL";
 /// `//bazel/itest:postgres_launcher` and the `initdb` and `postgres` binaries
 /// it runs, which `bazel/itest/service_test_wrapper.sh` resolves from the
 /// test's runfiles.
@@ -142,72 +133,6 @@ impl Drop for LocalPostgresProcess {
             removal_started.elapsed().as_secs_f64()
         );
     }
-}
-
-/// A server to create databases on, and the container or local process running
-/// it when this test started one.
-pub(crate) struct PostgresServer {
-    /// `host:port`.
-    server: String,
-    _owner: Option<Arc<OwnedPostgres>>,
-}
-
-impl PostgresServer {
-    /// A superuser connection to the server's `postgres` database.
-    pub(crate) async fn connect_admin(&self) -> TestResult<PgConnection> {
-        Ok(PgConnection::connect(&self.database_url("postgres")).await?)
-    }
-
-    /// A fixture on this server's `database`, which keeps the backing server
-    /// running.
-    pub(crate) async fn database(&self, database: &str) -> TestResult<PostgresFixture> {
-        let pool = PgPoolOptions::new()
-            .max_connections(2)
-            .connect(&self.database_url(database))
-            .await?;
-        Ok(PostgresFixture {
-            pool,
-            server: self.server.clone(),
-            database: database.to_owned(),
-            _owner: self._owner.clone(),
-        })
-    }
-
-    fn database_url(&self, database: &str) -> String {
-        format!(
-            "postgres://postgres@{}/{database}?sslmode=disable",
-            self.server
-        )
-    }
-}
-
-/// The run's bare server when nextest's setup script published one, else a
-/// throwaway server of this test's own. Cluster-global state such as roles is
-/// shared with every other test given the bare server.
-pub(crate) async fn bare_postgres_server() -> TestResult<Option<PostgresServer>> {
-    let admin_url = match std::env::var(BARE_POSTGRES_ADMIN_URL_ENV) {
-        Ok(admin_url) => admin_url,
-        Err(std::env::VarError::NotPresent) => {
-            let Some(fixture) = postgres_fixture().await? else {
-                return Ok(None);
-            };
-            fixture.pool.close().await;
-            return Ok(Some(PostgresServer {
-                server: fixture.server,
-                _owner: fixture._owner,
-            }));
-        }
-        Err(std::env::VarError::NotUnicode(value)) => {
-            return Err(
-                format!("{BARE_POSTGRES_ADMIN_URL_ENV}={value:?} is not valid UTF-8").into(),
-            );
-        }
-    };
-    let options = PgConnectOptions::from_str(&admin_url)?;
-    Ok(Some(PostgresServer {
-        server: format!("{}:{}", options.get_host(), options.get_port()),
-        _owner: None,
-    }))
 }
 
 /// A server of this test's own, started from the test's runfiles.

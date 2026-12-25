@@ -456,10 +456,7 @@ async fn recoverable_resident_reverts_to_suspended_off_the_node() -> TestResult 
     assert_eq!(sandbox_row(&pool, sandbox_id).await?, unplaced("suspended"));
     assert_eq!(
         executions(&pool, sandbox_id).await?,
-        vec![
-            (1, "replaced".to_owned(), false),
-            (2, "suspended".to_owned(), false),
-        ]
+        vec![(2, "suspended".to_owned(), false)]
     );
     Ok(())
 }
@@ -1308,37 +1305,31 @@ async fn an_empty_pod_name_set_never_proves_absence() {
 }
 
 #[tokio::test]
-async fn pod_refs_name_every_generation_in_its_recorded_namespace() -> TestResult {
+async fn pod_refs_name_the_current_generation_in_its_recorded_namespace() -> TestResult {
     let db = pg_test_db().await?;
     let pool = db.pool.clone();
-    // Generation 1 was created before the deployment moved its sandboxes to
-    // another namespace.
+    // The current execution was created before the deployment moved its
+    // sandboxes to another namespace. The row holds only the current
+    // execution, so the one it replaced isn't named.
     let (_node_id, sandbox_id) = resident_with(
         &pool,
         &[
+            Execution::REPLACED,
             Execution {
                 pod_namespace: "sandboxes-previous",
-                ..Execution::REPLACED
+                ..Execution::STALLED_RECOVERY
             },
-            Execution::STALLED_RECOVERY,
         ],
     )
     .await?;
 
     assert_eq!(
         pod_refs(&pool, sandbox_id).await?,
-        vec![
-            PodRef {
-                generation: ExecutionGeneration::new(2)?,
-                pod_namespace: "sandboxes".to_owned(),
-                pod_name: pod_name(sandbox_id, 2),
-            },
-            PodRef {
-                generation: ExecutionGeneration::new(1)?,
-                pod_namespace: "sandboxes-previous".to_owned(),
-                pod_name: pod_name(sandbox_id, 1),
-            },
-        ]
+        vec![PodRef {
+            generation: ExecutionGeneration::new(2)?,
+            pod_namespace: "sandboxes-previous".to_owned(),
+            pod_name: pod_name(sandbox_id, 2),
+        }]
     );
     Ok(())
 }

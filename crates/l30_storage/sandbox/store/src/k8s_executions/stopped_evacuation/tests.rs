@@ -70,16 +70,17 @@ async fn seed_exec(
     live: bool,
     op: Option<Uuid>,
 ) -> TestResult<Uuid> {
-    let exec_id = Uuid::now_v7();
+    // The execution lives on the sandbox row, which is its id.
+    let exec_id = sb.as_uuid();
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions
-            (id, sandbox_id, generation, pod_name, pod_namespace, state, active,
+            (sandbox_id, generation, pod_name, pod_namespace, state, active,
              activation_attempt_id, activation_attempt_target_state, activation_attempt_expires_at,
              runtime_upgrade_operation_id, runtime_upgrade_target_environment_ref, runtime_upgrade_authorization_id)
-         VALUES ($1, $2, 1, $3, 'space-sandboxes', 'creating', TRUE, $4, $5,
-                 CASE WHEN $6 THEN NOW() + INTERVAL '1 hour' ELSE NOW() - INTERVAL '1 hour' END, $7, $8, $9)"
+         VALUES ($1, 1, $2, 'space-sandboxes', 'creating', TRUE, $3, $4,
+                 CASE WHEN $5 THEN NOW() + INTERVAL '1 hour' ELSE NOW() - INTERVAL '1 hour' END, $6, $7, $8)"
     ))
-    .bind(exec_id).bind(sb).bind(format!("sbx-{}-1", sb.as_uuid()))
+    .bind(sb).bind(format!("sbx-{}-1", sb.as_uuid()))
     .bind(holder).bind(target).bind(live).bind(op).bind(op.map(|_| TARGET)).bind(op.map(|_| AUTH))
     .execute(pool).await?;
     Ok(exec_id)

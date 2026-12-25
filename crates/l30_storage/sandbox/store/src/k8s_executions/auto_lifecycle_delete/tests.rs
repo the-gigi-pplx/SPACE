@@ -15,7 +15,7 @@ async fn lock_latest_execution_evidence_locks_only_the_latest_execution() -> Tes
     };
     let pool = &db.pool;
     let sandbox_id = insert_sandbox(pool, "suspended").await?;
-    let older = insert_execution(pool, sandbox_id, 1, "replaced", false, None).await?;
+    insert_execution(pool, sandbox_id, 1, "replaced", false, None).await?;
     let latest = insert_execution(pool, sandbox_id, 2, "suspended", false, None).await?;
 
     let mut tx = pool.begin().await?;
@@ -26,10 +26,9 @@ async fn lock_latest_execution_evidence_locks_only_the_latest_execution() -> Tes
     assert_eq!(evidence.route_activation_id, None);
     assert!(!evidence.publisher_owns_execution);
     assert!(!evidence.creating_snapshot_exists);
-    // `FOR UPDATE OF execution`, the statement's one `FROM` relation: the
-    // latest execution only, so that even a key-share lock waits on it.
+    // `FOR UPDATE` of the sandbox row that holds the latest execution, so
+    // that even a key-share lock waits on it.
     assert!(execution_key_share_blocked(pool, latest.id).await?);
-    assert!(!execution_key_share_blocked(pool, older.id).await?);
     tx.commit().await?;
     assert!(!execution_key_share_blocked(pool, latest.id).await?);
 

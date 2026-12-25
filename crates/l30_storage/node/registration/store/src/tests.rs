@@ -82,14 +82,10 @@ async fn node_k8s(executor: &mut PgConnection, node_id: NodeId) -> TestDbResult<
     let Some((k8s_node_uid, instance_id, updated_at)) = row else {
         return Ok(None);
     };
-    // A schema variant can make `node_k8s` a view, which has no `xmin`.
-    let version = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(format!(
-        "SELECT xmin::TEXT FROM {} WHERE node_id = $1",
-        pplx_space_db_test_fixtures::physical_table("node_k8s")?
-    ))))
-    .bind(node_id)
-    .fetch_one(&mut *executor)
-    .await?;
+    let version = sqlx::query_scalar(sql!("SELECT xmin::TEXT FROM node_k8s WHERE node_id = $1"))
+        .bind(node_id)
+        .fetch_one(&mut *executor)
+        .await?;
     Ok(Some(NodeK8s {
         k8s_node_uid,
         instance_id,

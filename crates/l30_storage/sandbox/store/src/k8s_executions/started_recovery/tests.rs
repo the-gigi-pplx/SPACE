@@ -222,10 +222,10 @@ async fn lock_recovering_execution_locks_only_the_execution_until_the_transactio
                 activation_attempt_target_state: Some("started".to_string()),
             })
         );
-        // `FOR UPDATE OF e`: the execution row refuses `FOR KEY SHARE`, and
-        // the joined `sandboxes` row stays unlocked.
+        // `FOR UPDATE`: the sandbox row that holds the execution refuses
+        // `FOR KEY SHARE`.
         assert!(execution_key_share_blocked(pool, sandbox_id, 3).await?);
-        assert!(!sandbox_row_locked(pool, sandbox_id).await?);
+        assert!(sandbox_row_locked(pool, sandbox_id).await?);
         if commit {
             tx.commit().await?;
         } else {

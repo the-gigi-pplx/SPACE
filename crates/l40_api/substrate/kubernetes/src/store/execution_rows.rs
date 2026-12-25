@@ -359,51 +359,17 @@ impl K8sStore {
             .db_context("failed to query sandbox prior state")
     }
 
-    /// Tracked pod names for generations strictly older than `generation`.
-    ///
-    /// The unfenced teardown deletes *every* recorded pod name, which is how
-    /// stale generations get collected — nothing else reliably does, since a
-    /// retired sandbox leaves the failed-cleanup scan. A fenced teardown can't
-    /// use that list wholesale: on a race it includes a successor's pod, which
-    /// the caller never observed. Bounding it below the fenced generation
-    /// keeps the collection and excludes the successor by construction.
-    pub(crate) async fn tracked_execution_pod_names_before_generation(
+    /// The sandbox's current execution: the bound teardown lists the pods of
+    /// earlier generations under (see `labeled_sandbox_pod_names`), and its
+    /// recorded pod name; `None` when it has none.
+    pub(crate) async fn execution_gc_bound(
         &self,
         sandbox_id: SandboxId,
-        generation: i64,
-    ) -> Result<Vec<String>, SubstrateError> {
-        pplx_space_sandbox_store::k8s_executions::pod_names_before_generation(
-            &self.pool, sandbox_id, generation,
-        )
-        .await
-        .db_context("failed to query prior-generation Kubernetes execution pods")
-    }
-
-    /// Pod names on *inactive* execution rows.
-    ///
-    /// No successor can own one: a successor's pod is recorded on the active
-    /// row. So this is the set a caller that observed no active execution may
-    /// still collect — the orphan left when a create cleanup marked its row
-    /// inactive and then failed its Kubernetes delete, which no other pass
-    /// retries because they all select active rows.
-    pub(crate) async fn inactive_execution_pod_names(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<Vec<String>, SubstrateError> {
-        pplx_space_sandbox_store::k8s_executions::inactive_pod_names(&self.pool, sandbox_id)
+    ) -> Result<Option<pplx_space_sandbox_store::k8s_executions::ExecutionGcBound>, SubstrateError>
+    {
+        pplx_space_sandbox_store::k8s_executions::execution_gc_bound(&self.pool, sandbox_id)
             .await
-            .db_context("failed to query inactive Kubernetes execution pods")
-    }
-
-    /// Return every pod name recorded for the sandbox so sandbox deletion can
-    /// issue idempotent deletes for stale generations as well as the active one.
-    pub(crate) async fn tracked_execution_pod_names(
-        &self,
-        sandbox_id: SandboxId,
-    ) -> Result<Vec<String>, SubstrateError> {
-        pplx_space_sandbox_store::k8s_executions::pod_names(&self.pool, sandbox_id)
-            .await
-            .db_context("failed to query Kubernetes execution pods")
+            .db_context("failed to read the sandbox's current Kubernetes execution generation")
     }
 
     pub(super) async fn lock_sandbox_for_execution_mutation_in(

@@ -86,6 +86,20 @@ async fn read_execution(
     .await?)
 }
 
+/// Whether `sandbox_id` holds no execution at `generation`: its row keeps only
+/// the current one.
+async fn no_execution(pool: &PgPool, sandbox_id: SandboxId, generation: i64) -> TestResult<bool> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = $2
+         )"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .fetch_one(pool)
+    .await?)
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn refresh_selected_route_pod_ip_writes_only_under_the_whole_route() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -117,7 +131,6 @@ async fn refresh_selected_route_pod_ip_writes_only_under_the_whole_route() -> Te
     )
     .await?;
     let before = read_execution(pool, sandbox, 2).await?;
-    let retired_before = read_execution(pool, sandbox, 1).await?;
     let name = pod_name(sandbox, 2);
 
     // Each part of the route that no longer owns the row: another
@@ -137,7 +150,10 @@ async fn refresh_selected_route_pod_ip_writes_only_under_the_whole_route() -> Te
         );
     }
     assert_eq!(read_execution(pool, sandbox, 2).await?, before);
-    assert_eq!(read_execution(pool, sandbox, 1).await?, retired_before);
+    assert!(
+        no_execution(pool, sandbox, 1).await?,
+        "generation 1 was replaced"
+    );
 
     // The whole route: a `created` row becomes `running` at the new address.
     assert!(
@@ -195,14 +211,16 @@ async fn record_confirmed_pod_ip_takes_only_an_unaddressed_created_row_of_the_po
     .bind(sandbox)
     .execute(pool)
     .await?;
-    let retired_before = read_execution(pool, sandbox, 1).await?;
     let before = read_execution(pool, sandbox, 2).await?;
 
     // A retired generation, one that was never minted, and another pod.
     for (generation, uid) in [(1, "uid-old"), (3, "uid-a"), (2, "uid-b")] {
         assert!(!record_confirmed_pod_ip(pool, sandbox, generation, uid, "10.1.0.9").await?);
     }
-    assert_eq!(read_execution(pool, sandbox, 1).await?, retired_before);
+    assert!(
+        no_execution(pool, sandbox, 1).await?,
+        "generation 1 was replaced"
+    );
     assert_eq!(read_execution(pool, sandbox, 2).await?, before);
 
     // The unaddressed `created` row of the pod becomes `running` there.
@@ -274,7 +292,6 @@ async fn claim_pod_materialization_claims_only_the_active_generation() -> TestRe
     let sandbox = insert_sandbox(pool).await?;
     insert_execution(pool, sandbox, 1, "forgotten", false, Some("uid-old"), None).await?;
     insert_execution(pool, sandbox, 2, "running", true, Some("uid-a"), None).await?;
-    let retired_before = read_execution(pool, sandbox, 1).await?;
     let before = read_execution(pool, sandbox, 2).await?;
 
     // A retired generation, and one that was never minted.
@@ -282,7 +299,10 @@ async fn claim_pod_materialization_claims_only_the_active_generation() -> TestRe
     assert!(!claim_pod_materialization(&mut *tx, sandbox, 1, None).await?);
     assert!(!claim_pod_materialization(&mut *tx, sandbox, 3, None).await?);
     tx.commit().await?;
-    assert_eq!(read_execution(pool, sandbox, 1).await?, retired_before);
+    assert!(
+        no_execution(pool, sandbox, 1).await?,
+        "generation 1 was replaced"
+    );
     assert_eq!(read_execution(pool, sandbox, 2).await?, before);
 
     let mut tx = pool.begin().await?;

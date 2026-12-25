@@ -89,8 +89,17 @@ impl KubernetesSubstrate {
         sandbox_id: SandboxId,
         placement_clock: PlacementClock,
     ) -> Result<RetireExecutionOutcome, SubstrateError> {
-        self.delete_tracked_pods(self.store.tracked_execution_pod_names(sandbox_id).await?)
-            .await?;
+        // Every pod up to the current generation, the active one's included.
+        let pods = match self.store.execution_gc_bound(sandbox_id).await? {
+            None => Vec::new(),
+            Some(current) => {
+                self.gc_pod_names(sandbox_id, current, |generation, current| {
+                    generation <= current.generation
+                })
+                .await?
+            }
+        };
+        self.delete_tracked_pods(pods).await?;
 
         self.store
             .forget_pod_tracking(sandbox_id, placement_clock)

@@ -1120,12 +1120,9 @@ impl KubernetesSubstrate {
             // nothing else reliably collects them once this sandbox leaves the
             // failed-cleanup scan. The successor's own generation is excluded
             // by the bound, not by a name comparison.
+            let fenced_generation = fenced.identity.generation.unwrap_or(i64::MIN);
             let older_pods = self
-                .store
-                .tracked_execution_pod_names_before_generation(
-                    sandbox_id,
-                    fenced.identity.generation.unwrap_or(i64::MIN),
-                )
+                .labeled_pod_names(sandbox_id, |generation| generation < fenced_generation)
                 .await?;
             if !pods_deleted && !older_pods.is_empty() {
                 Self::admit_rollback_dispatch(claim_slot)?;
@@ -1194,6 +1191,43 @@ impl KubernetesSubstrate {
                 self.node_worker_client(node_name).await
             }
         }
+    }
+
+    /// [`labeled_sandbox_pod_names`] of `sandbox_id` whose generation `keep`
+    /// accepts.
+    pub(crate) async fn labeled_pod_names(
+        &self,
+        sandbox_id: SandboxId,
+        keep: impl Fn(i64) -> bool,
+    ) -> Result<Vec<String>, SubstrateError> {
+        labeled_sandbox_pod_names(&self.k8s, sandbox_id, keep)
+            .await
+            .map_err(|err| SubstrateError::Failed {
+                message: format!("failed to list the pods of sandbox {sandbox_id}: {err}"),
+            })
+    }
+
+    /// The pods [`Self::labeled_pod_names`] finds for the generations `keep`
+    /// accepts, given the current execution, plus the current execution's
+    /// recorded pod name when `keep` accepts its generation: a pod whose
+    /// labels the list doesn't see (or doesn't see yet) is still collected
+    /// by the name the row recorded.
+    pub(crate) async fn gc_pod_names(
+        &self,
+        sandbox_id: SandboxId,
+        current: pplx_space_sandbox_store::k8s_executions::ExecutionGcBound,
+        keep: impl Fn(i64, &pplx_space_sandbox_store::k8s_executions::ExecutionGcBound) -> bool,
+    ) -> Result<Vec<String>, SubstrateError> {
+        let mut names = self
+            .labeled_pod_names(sandbox_id, |generation| keep(generation, &current))
+            .await?;
+        if keep(current.generation, &current)
+            && let Some(name) = &current.pod_name
+            && !names.contains(name)
+        {
+            names.push(name.clone());
+        }
+        Ok(names)
     }
 
     /// Idempotent best-effort delete of each tracked pod name. An already-gone
@@ -1315,7 +1349,18 @@ impl KubernetesSubstrate {
         // Deleting first is safe in the other direction: a successor's pod is
         // recorded on the *active* row, so nothing here can be one, even if an
         // execution appears while this runs.
-        let inactive = self.store.inactive_execution_pod_names(sandbox_id).await?;
+        // The pods of the generations at or below the current one, or below
+        // it when it's active: a successor's generation is past it.
+        let inactive = match self.store.execution_gc_bound(sandbox_id).await? {
+            None => Vec::new(),
+            Some(current) => {
+                self.gc_pod_names(sandbox_id, current, |generation, current| {
+                    generation < current.generation
+                        || (!current.active && generation == current.generation)
+                })
+                .await?
+            }
+        };
         if !claim_slot.is_some_and(|s| s.are_pods_deleted()) && !inactive.is_empty() {
             Self::admit_rollback_dispatch(claim_slot)?;
             self.sweep_tracked_pods(inactive, claim_slot).await?;

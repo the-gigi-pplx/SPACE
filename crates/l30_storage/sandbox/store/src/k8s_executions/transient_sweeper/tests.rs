@@ -190,14 +190,13 @@ async fn lock_active_nowait_locks_the_active_execution_for_update_or_fails_fast(
     };
     let pool = &db.pool;
     let sandbox_id = insert_sandbox(pool, "restoring").await?;
-    let retired = insert_execution(pool, sandbox_id, 1, "replaced", false, None).await?;
+    insert_execution(pool, sandbox_id, 1, "replaced", false, None).await?;
     let active = insert_execution(pool, sandbox_id, 2, "running", true, None).await?;
 
     let mut tx = pool.begin().await?;
     lock_active_nowait(&mut *tx, sandbox_id).await?;
     // `FOR UPDATE`: even a key-share lock waits, until the transaction ends.
     assert!(execution_key_share_blocked(pool, active.id).await?);
-    assert!(!execution_key_share_blocked(pool, retired.id).await?);
     tx.commit().await?;
     assert!(!execution_key_share_blocked(pool, active.id).await?);
 

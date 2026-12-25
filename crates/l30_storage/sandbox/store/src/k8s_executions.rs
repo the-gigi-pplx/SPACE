@@ -51,6 +51,43 @@ pub mod suspended_reaper;
 pub mod transient_sweeper;
 pub mod transition;
 
+/// The `SET` items that retire the active execution of sandbox row `$row` as
+/// `$state` (a quoted SQL literal) in the same update as the row's own
+/// lifecycle write: `retire_execution_set!("s", "'suspended'")`. A row whose
+/// execution is already retired, or that has none, keeps it as it is.
+#[macro_export]
+macro_rules! retire_execution_set {
+    ($row:literal, $state:literal) => {
+        concat!(
+            "execution_state = CASE WHEN ",
+            $row,
+            ".execution_active THEN ",
+            $state,
+            " ELSE ",
+            $row,
+            ".execution_state END, ",
+            "execution_pod_ip = CASE WHEN ",
+            $row,
+            ".execution_active THEN NULL ELSE ",
+            $row,
+            ".execution_pod_ip END, ",
+            "execution_terminated_at = CASE WHEN ",
+            $row,
+            ".execution_active THEN COALESCE(",
+            $row,
+            ".execution_terminated_at, NOW()) ELSE ",
+            $row,
+            ".execution_terminated_at END, ",
+            "execution_updated_at = CASE WHEN ",
+            $row,
+            ".execution_active THEN NOW() ELSE ",
+            $row,
+            ".execution_updated_at END, ",
+            "execution_active = FALSE"
+        )
+    };
+}
+
 /// The sandbox's active execution, as [`active_execution`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ActiveExecutionRecord {
@@ -108,6 +145,13 @@ pub struct ExecutionCurrency {
 /// that execution's pod was placed on one of `node_ids` (its Kubernetes node
 /// is registered as one of them). `None` when there is no such execution, or
 /// it ran elsewhere.
+///
+/// The row keeps only the current execution, so a generation older than it
+/// reads as retired (`active` false) to a caller on any node the sandbox's
+/// executions recorded: the current one's, or one a claim kept in
+/// `stopped_residue_k8s_node_names`. Which of those nodes ran that older
+/// generation isn't kept, and the answer is the same for each: generations
+/// only go up, so an older one can't be current again.
 pub async fn execution_currency_on_nodes(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -115,12 +159,21 @@ pub async fn execution_currency_on_nodes(
     node_ids: &[NodeId],
 ) -> Result<Option<ExecutionCurrency>, DbError> {
     Ok(sqlx::query_as::<_, ExecutionCurrency>(sql!(
-        "SELECT e.active, e.pod_uid, e.route_activation_id
-           FROM sandbox_k8s_executions e
-           JOIN node_k8s nk ON nk.k8s_node_name = e.k8s_node_name
-          WHERE e.sandbox_id = $1
-            AND e.generation = $2
-            AND nk.node_id = ANY($3)"
+        "SELECT s.execution_generation = $2 AND s.execution_active AS active,
+                CASE WHEN s.execution_generation = $2 THEN s.execution_pod_uid END AS pod_uid,
+                CASE WHEN s.execution_generation = $2
+                     THEN s.execution_route_activation_id END AS route_activation_id
+           FROM sandboxes s
+          WHERE s.id = $1
+            AND s.execution_generation >= $2
+            AND EXISTS (
+                SELECT 1
+                  FROM node_k8s nk
+                 WHERE nk.node_id = ANY($3)
+                   AND (nk.k8s_node_name = s.execution_k8s_node_name
+                        OR (s.execution_generation > $2
+                            AND nk.k8s_node_name = ANY (s.stopped_residue_k8s_node_names)))
+            )"
     ))
     .bind(sandbox_id)
     .bind(generation.get())
@@ -383,37 +436,45 @@ pub async fn newest_first(
 }
 
 /// The Kubernetes node the newest execution of `sandbox_id` that recorded one
-/// ran on; `None` when none did. The unique index on
-/// `(sandbox_id, generation)` makes the pick deterministic.
+/// ran on; `None` when none did. That's the current execution's node, else
+/// the last node in `stopped_residue_k8s_node_names`, which a claim keeps
+/// newest last (trimmed, so a replaced execution's name comes back trimmed).
 pub async fn latest_k8s_node_name(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<String>, DbError> {
-    Ok(sqlx::query_scalar::<_, String>(sql!(
-        "SELECT ske.k8s_node_name
-           FROM sandbox_k8s_executions ske
-          WHERE ske.sandbox_id = $1
-            AND ske.k8s_node_name IS NOT NULL
-          ORDER BY ske.generation DESC
-          LIMIT 1"
+    Ok(sqlx::query_scalar::<_, Option<String>>(sql!(
+        "SELECT COALESCE(
+                    s.execution_k8s_node_name,
+                    s.stopped_residue_k8s_node_names[cardinality(s.stopped_residue_k8s_node_names)]
+                )
+           FROM sandboxes s
+          WHERE s.id = $1"
     ))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
-    .await?)
+    .await?
+    .flatten())
 }
 
 /// The trimmed, distinct Kubernetes node names the inactive executions of
-/// `sandbox_id` recorded, sorted; blank names are skipped.
+/// `sandbox_id` recorded, sorted; blank names are skipped. Those are the
+/// nodes of the executions a claim replaced (`stopped_residue_k8s_node_names`)
+/// and the current execution's node when it's retired.
 pub async fn inactive_k8s_node_names(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Vec<String>, DbError> {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT DISTINCT BTRIM(k8s_node_name)
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1
-                AND NOT active
-                AND NULLIF(BTRIM(k8s_node_name), '') IS NOT NULL
+        "SELECT DISTINCT BTRIM(node)
+               FROM sandboxes s
+              CROSS JOIN LATERAL UNNEST(
+                  s.stopped_residue_k8s_node_names
+                  || CASE WHEN s.execution_active THEN '{}'::TEXT[]
+                          ELSE ARRAY[s.execution_k8s_node_name] END
+              ) AS node
+              WHERE s.id = $1
+                AND NULLIF(BTRIM(node), '') IS NOT NULL
               ORDER BY 1"
     ))
     .bind(sandbox_id)
@@ -560,8 +621,9 @@ pub async fn successor_exists(
 }
 
 /// Whether the execution of `sandbox_id` at `generation` that names
-/// `pod_name` is retired (`active = FALSE`); `false` when there is no such
-/// execution.
+/// `pod_name` is retired: it's the current execution and inactive, or a
+/// later generation replaced it. `false` when the sandbox has no execution at
+/// or past `generation`.
 pub async fn generation_retired(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -571,11 +633,12 @@ pub async fn generation_retired(
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT EXISTS (
                  SELECT 1
-                   FROM sandbox_k8s_executions
-                  WHERE sandbox_id = $1
-                    AND generation = $2
-                    AND pod_name = $3
-                    AND NOT active
+                   FROM sandboxes
+                  WHERE id = $1
+                    AND (execution_generation > $2
+                         OR (execution_generation = $2
+                             AND execution_pod_name = $3
+                             AND NOT execution_active))
              )"
     ))
     .bind(sandbox_id)
@@ -585,50 +648,34 @@ pub async fn generation_retired(
     .await?)
 }
 
-/// The pod name of every execution `sandbox_id` has recorded.
-pub async fn pod_names(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-) -> Result<Vec<String>, DbError> {
-    Ok(sqlx::query_scalar::<_, String>(sql!(
-        "SELECT pod_name FROM sandbox_k8s_executions WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id)
-    .fetch_all(executor.into_sqlx())
-    .await?)
+/// The current execution of a sandbox as [`execution_gc_bound`] reads it.
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+pub struct ExecutionGcBound {
+    pub generation: i64,
+    pub active: bool,
+    /// The recorded pod name; `None` when blank.
+    pub pod_name: Option<String>,
 }
 
-/// The pod names of the executions of `sandbox_id` older than `generation`.
-pub async fn pod_names_before_generation(
+/// The current execution of `sandbox_id`: its generation, whether it's
+/// active, and its recorded pod name; `None` when it has none. Every earlier
+/// generation is retired, and a successor's generation is greater, so
+/// teardown collects the pods of the generations at or below it (below it,
+/// when it's active) by label, and the recorded name of the current one.
+pub async fn execution_gc_bound(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    generation: i64,
-) -> Result<Vec<String>, DbError> {
-    Ok(sqlx::query_scalar::<_, String>(sql!(
-        "SELECT pod_name
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1
-                AND generation < $2"
+) -> Result<Option<ExecutionGcBound>, DbError> {
+    Ok(sqlx::query_as::<_, ExecutionGcBound>(sql!(
+        "SELECT execution_generation AS generation,
+                execution_active AS active,
+                NULLIF(BTRIM(execution_pod_name), '') AS pod_name
+               FROM sandboxes
+              WHERE id = $1
+                AND execution_generation IS NOT NULL"
     ))
     .bind(sandbox_id)
-    .bind(generation)
-    .fetch_all(executor.into_sqlx())
-    .await?)
-}
-
-/// The pod names of the inactive executions of `sandbox_id`.
-pub async fn inactive_pod_names(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-) -> Result<Vec<String>, DbError> {
-    Ok(sqlx::query_scalar::<_, String>(sql!(
-        "SELECT pod_name
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1
-                AND NOT active"
-    ))
-    .bind(sandbox_id)
-    .fetch_all(executor.into_sqlx())
+    .fetch_optional(executor.into_sqlx())
     .await?)
 }
 

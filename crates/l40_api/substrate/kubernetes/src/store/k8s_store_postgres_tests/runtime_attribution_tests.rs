@@ -515,11 +515,11 @@ async fn a_write_that_waited_on_the_row_lock_reads_the_committed_record() -> Tes
     Ok(())
 }
 
-/// With attribution off, filling a pod UID writes only the execution row:
-/// the record stays as it was, whatever the pod's label, and the fill takes
-/// no `sandboxes` lock, so a held one doesn't block it.
+/// With attribution off, filling a pod UID writes only the execution: the
+/// record stays as it was, whatever the pod's label. The execution is on the
+/// sandbox row, so a held row lock holds the fill until it ends.
 #[tokio::test]
-async fn with_attribution_off_the_uid_fill_leaves_the_record_and_its_lock_alone() -> TestResult {
+async fn with_attribution_off_the_uid_fill_leaves_the_record_alone() -> TestResult {
     let fixture = postgres_store_with_max_connections(4).await?;
     let store = K8sStore::new(
         fixture.pool.clone(),
@@ -550,13 +550,18 @@ async fn with_attribution_off_the_uid_fill_leaves_the_record_and_its_lock_alone(
         .ok_or("the sandbox row locks")?;
 
     let beta = client("beta");
-    let filled = tokio::time::timeout(
-        Duration::from_secs(5),
-        store.backfill_missing_pod_uid(sandbox_id, &identity, "observed-pod", Some(&beta)),
-    )
-    .await
-    .expect("the fill doesn't wait on the sandbox row lock")?;
+    let fill = store.backfill_missing_pod_uid(sandbox_id, &identity, "observed-pod", Some(&beta));
+    tokio::pin!(fill);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut fill)
+            .await
+            .is_err(),
+        "the fill waits on the sandbox row lock"
+    );
     holder.rollback().await?;
+    let filled = tokio::time::timeout(Duration::from_secs(5), fill)
+        .await
+        .expect("the fill finishes once the lock ends")?;
 
     assert!(filled);
     assert_eq!(

@@ -74,9 +74,12 @@ pub async fn list(
             AND e.created_at < NOW() - INTERVAL '10 minutes'
             AND e.activation_attempt_id IS NULL
             AND (e.k8s_node_name IS NULL OR e.k8s_node_name = n.k8s_node_name)
-            AND NOT EXISTS (
-                SELECT 1 FROM sandbox_k8s_executions other
-                 WHERE other.sandbox_id = s.id AND other.id <> e.id)
+            -- The listed execution is the only one that left a trace: no
+            -- claim folded a replaced, pod-materialized, or node-naming
+            -- predecessor into the row.
+            AND s.superseded_below_generation IS NULL
+            AND cardinality(s.replaced_generations) = 0
+            AND cardinality(s.stopped_residue_k8s_node_names) = 0
             AND NOT EXISTS (
                 SELECT 1 FROM public_operations op
                  WHERE op.target_id IN (s.id::TEXT, 'sbx_' || s.id::TEXT)

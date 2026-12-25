@@ -1351,12 +1351,7 @@ fn unrestorable_restoring_guards() -> String {
                  WHERE e.sandbox_id = sandboxes.id
                    AND e.active
             )
-            AND NOT EXISTS (
-                SELECT 1
-                  FROM sandbox_k8s_executions ske
-                 WHERE ske.sandbox_id = sandboxes.id
-                   AND ske.k8s_node_name IS NOT NULL
-            )
+            AND COALESCE(sandboxes.execution_k8s_node_name, sandboxes.stopped_residue_k8s_node_names[cardinality(sandboxes.stopped_residue_k8s_node_names)]) IS NULL
             AND NOT {source_snapshot}
             AND NOT {pinnable_pre_claim}
             AND NOT (sandboxes.managed_by = $4 AND {k8s_source})

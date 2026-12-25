@@ -84,7 +84,6 @@ space_rust_test(
     srcs = [
         "src/bootstrap_roles.rs",
         "src/bootstrap_roles/tests.rs",
-        "src/bootstrap_roles/tests/execution_record_view_tests.rs",
         "src/bootstrap_roles/tests/postgres_bootstrap_tests.rs",
         "src/lib.rs",
         "src/migration_retry.rs",

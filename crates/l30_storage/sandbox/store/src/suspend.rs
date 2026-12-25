@@ -204,8 +204,8 @@ where
 /// execution, invalidate open port exposures and leave the row `suspended`
 /// and unplaced, with `artifact_id` as its current local `suspend` artifact.
 ///
-/// One statement whose CTEs also write `sandbox_k8s_executions` and the port
-/// exposures. It has no lifecycle
+/// One statement: it retires the execution on the row itself and a CTE
+/// writes the port exposures. It has no lifecycle
 /// predicate of its own and matches the row by id alone: it relies on the
 /// caller's sandbox and execution row locks and the re-checks it made under
 /// them in the same transaction. The caller must pass its open transaction.
@@ -225,18 +225,6 @@ where
                    FROM sandboxes
                   WHERE id = $1
                     AND public.sandbox_lifecycle_fence_assert($1, $5)
-             ),
-             retired_execution AS (\n\
-                 UPDATE sandbox_k8s_executions e\n\
-                    SET active = FALSE,\n\
-                        state = 'suspended',\n\
-                        pod_ip = NULL,\n\
-                        terminated_at = COALESCE(e.terminated_at, NOW()),\n\
-                        updated_at = NOW()\n\
-                   FROM candidate\n\
-                  WHERE e.sandbox_id = candidate.id\n\
-                    AND e.active\n\
-                  RETURNING e.sandbox_id\n\
              ),
              reset_port_exposures AS (\n\
                  UPDATE sandbox_port_exposures spe\n\
@@ -260,6 +248,13 @@ where
                     current_local_artifact_id = $2,\n\
                     current_local_artifact_kind = $3,\n\
                     current_local_artifact_origin = $4,
+                    execution_active = FALSE,
+                    execution_state = CASE WHEN s.execution_active THEN 'suspended' ELSE s.execution_state END,
+                    execution_pod_ip = CASE WHEN s.execution_active THEN NULL ELSE s.execution_pod_ip END,
+                    execution_terminated_at = CASE WHEN s.execution_active
+                                                   THEN COALESCE(s.execution_terminated_at, NOW())
+                                                   ELSE s.execution_terminated_at END,
+                    execution_updated_at = CASE WHEN s.execution_active THEN NOW() ELSE s.execution_updated_at END,
                     op_kind = NULL, op_owner = NULL, op_origin = NULL,
                     op_opened_at = NULL, op_deadline = NULL,
                     last_outcome = CASE WHEN s.op_kind IS NULL THEN s.last_outcome ELSE 'completed' END,

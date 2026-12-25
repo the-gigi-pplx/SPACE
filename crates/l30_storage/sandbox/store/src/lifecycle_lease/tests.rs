@@ -965,13 +965,14 @@ async fn open(pool: &PgPool, id: SandboxId, kind: OperationKind) -> TestResult<E
     Ok(opened(&acquired).unwrap_or_else(|| panic!("{kind:?} opens: {acquired:?}")))
 }
 
-async fn generations_of(pool: &PgPool, id: SandboxId) -> TestResult<Vec<i64>> {
+/// The generation of the sandbox's current execution; the row keeps no
+/// other.
+async fn current_generation(pool: &PgPool, id: SandboxId) -> TestResult<Option<i64>> {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT generation FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 ORDER BY generation"
+        "SELECT execution_generation FROM sandboxes WHERE id = $1"
     ))
     .bind(id)
-    .fetch_all(pool)
+    .fetch_one(pool)
     .await?)
 }
 
@@ -1019,7 +1020,7 @@ async fn an_executions_generation_is_the_epoch_that_created_it() -> TestResult {
         fenced(id, wake, claim_execution(pool, id)).await?,
         wake.get()
     );
-    assert_eq!(generations_of(pool, id).await?, vec![1, 3, 4, 5, 7]);
+    assert_eq!(current_generation(pool, id).await?, Some(7));
 
     // The direct substrate's reservations count too.
     let direct = insert_sandbox(pool, "started").await?;
@@ -1072,7 +1073,7 @@ async fn generations_stay_monotonic_across_old_new_old_flips() -> TestResult {
     assert_eq!(new, Epoch::new(7));
     assert_eq!(fenced(id, new, claim_execution(pool, id)).await?, 7);
     assert!(close(pool, id, new, Outcome::Completed).await?);
-    assert_eq!(generations_of(pool, id).await?, (1..=7).collect::<Vec<_>>());
+    assert_eq!(current_generation(pool, id).await?, Some(7));
 
     // An existing sandbox far ahead of its lease: generations up to 9 and a
     // lease at 4. The first new open jumps to 10 and mints 10.
@@ -1128,7 +1129,7 @@ async fn a_late_actors_mint_under_a_stale_epoch_is_refused() -> TestResult {
         .await
         .expect_err("the superseded actor's mint is refused");
     assert!(is_fence_refusal(&refused), "{refused}");
-    assert_eq!(generations_of(pool, id).await?, vec![1]);
+    assert_eq!(current_generation(pool, id).await?, Some(1));
 
     assert_eq!(
         fenced(id, reconciler, claim_execution(pool, id)).await?,
@@ -1304,7 +1305,7 @@ async fn a_sandboxs_first_execution_is_generation_one_whatever_the_epoch() -> Te
     let next = open(pool, id, OperationKind::Start).await?;
     assert_eq!(next, Epoch::new(3));
     assert_eq!(fenced(id, next, claim_execution(pool, id)).await?, 3);
-    assert_eq!(generations_of(pool, id).await?, vec![1, 2, 3]);
+    assert_eq!(current_generation(pool, id).await?, Some(3));
     Ok(())
 }
 

@@ -101,29 +101,26 @@ async fn install_lifecycle_write_on_route_publication(pool: &PgPool) -> TestResu
          BEGIN
              UPDATE test_route_publications p
                 SET publications = p.publications + 1
-              WHERE p.sandbox_id = NEW.sandbox_id
+              WHERE p.sandbox_id = NEW.id
              RETURNING p.publications, p.lifecycle INTO publications, target;
              IF publications = 1 THEN
-                 UPDATE sandboxes SET lifecycle = target WHERE id = NEW.sandbox_id;
+                 UPDATE sandboxes SET lifecycle = target WHERE id = NEW.id;
              END IF;
              RETURN NEW;
          END $$"
     ))
     .execute(pool)
     .await?;
-    // A row trigger needs the table, which a schema variant may have renamed
-    // out from under a compatibility view.
-    let create_trigger = format!(
+    sqlx::query(sql!(
         "CREATE TRIGGER test_lifecycle_on_route_publication
-         AFTER UPDATE OF route_activation_id ON {}
+         AFTER UPDATE OF execution_route_activation_id ON sandboxes
          FOR EACH ROW
-         WHEN (OLD.route_activation_id IS NULL AND NEW.route_activation_id IS NOT NULL)
-         EXECUTE FUNCTION test_lifecycle_on_route_publication()",
-        pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?
-    );
-    sqlx::query(sqlx::AssertSqlSafe(sql!(create_trigger.as_str())))
-        .execute(pool)
-        .await?;
+         WHEN (OLD.execution_route_activation_id IS NULL
+               AND NEW.execution_route_activation_id IS NOT NULL)
+         EXECUTE FUNCTION test_lifecycle_on_route_publication()"
+    ))
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -1211,8 +1208,8 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
                     // The missing pod's cleanup waits, not a claim, which
                     // would run only after it retired generation 1.
                     assert_eq!(
-                        generation_one(pool, sandbox_id).await?,
-                        ("running".to_owned(), true),
+                        current_execution(pool, sandbox_id).await?,
+                        (1, "running".to_owned(), true),
                         "{case}"
                     );
                 }
@@ -1235,9 +1232,11 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "{case}"
         );
         if pod_seed == SandboxPod::Missing {
-            assert_eq!(
-                generation_one(pool, sandbox_id).await?,
-                ("forgotten".to_owned(), false),
+            // The row holds the current execution: the recreated pod's,
+            // which replaced the one the cleanup retired.
+            let (generation, _, active) = current_execution(pool, sandbox_id).await?;
+            assert!(
+                generation > 1 && active,
                 "{case}: the cleanup retired the lost pod's execution"
             );
         }
@@ -1245,14 +1244,17 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
     Ok(())
 }
 
-/// `(state, active)` of the sandbox's generation-1 execution.
-async fn generation_one(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<(String, bool)> {
+/// `(generation, state, active)` of the sandbox's current execution.
+async fn current_execution(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<(i64, String, bool)> {
     pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
         .await?
         .into_iter()
-        .find(|execution| execution.generation == 1)
-        .map(|execution| (execution.state, execution.active))
-        .ok_or_else(|| format!("sandbox {sandbox_id} has no generation-1 execution").into())
+        .next()
+        .map(|execution| (execution.generation, execution.state, execution.active))
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no execution").into())
 }
 
 /// Same outcome as on direct: stop and kill are not drain-gated, and on a

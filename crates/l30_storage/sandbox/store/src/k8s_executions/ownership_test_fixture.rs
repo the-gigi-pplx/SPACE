@@ -49,16 +49,16 @@ pub(crate) async fn insert_execution(
     active: bool,
     pod_uid: Option<&str>,
 ) -> TestResult<SeededExecution> {
-    let id = Uuid::now_v7();
-    let pod_name = format!("sbx-test-{id}");
+    // The execution lives on the sandbox row, which is its id.
+    let id = sandbox_id.as_uuid();
+    let pod_name = format!("sbx-test-{id}-g{generation}");
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions
-            (id, sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
+            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
              state, active, terminated_at)
-         VALUES ($1, $2, $3, $4, 'space-sandboxes', $5, '10.0.0.5'::INET,
-                 $6, $7, CASE WHEN $7 THEN NULL ELSE NOW() - INTERVAL '1 day' END)"
+         VALUES ($1, $2, $3, 'space-sandboxes', $4, '10.0.0.5'::INET,
+                 $5, $6, CASE WHEN $6 THEN NULL ELSE NOW() - INTERVAL '1 day' END)"
     ))
-    .bind(id)
     .bind(sandbox_id)
     .bind(generation)
     .bind(&pod_name)
@@ -70,18 +70,15 @@ pub(crate) async fn insert_execution(
     Ok(SeededExecution { id, pod_name })
 }
 
-/// The execution row's live tuple's inserting transaction id: it changes
-/// exactly when a statement wrote the row. A schema variant can make
-/// `sandbox_k8s_executions` a view, which has no `xmin`, so this reads the
-/// table behind it.
+/// The execution's sandbox row's live tuple's inserting transaction id: it
+/// changes exactly when a statement wrote the row.
 pub(crate) async fn execution_version(pool: &PgPool, id: Uuid) -> TestResult<String> {
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(format!(
-        "SELECT xmin::TEXT FROM {} WHERE id = $1",
-        pplx_space_db_test_fixtures::physical_table("sandbox_k8s_executions")?
-    ))))
-    .bind(id)
-    .fetch_one(pool)
-    .await?)
+    Ok(
+        sqlx::query_scalar(sql!("SELECT xmin::TEXT FROM sandboxes WHERE id = $1"))
+            .bind(id)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 /// The execution row's `active` and `state`, as stored.

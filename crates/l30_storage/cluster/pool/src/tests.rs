@@ -3984,11 +3984,10 @@ async fn insert_execution(
 ) -> TestResult {
     sqlx::query(
         "INSERT INTO sandbox_k8s_executions (
-             id, sandbox_id, generation, pod_name, pod_namespace, state, active
+             sandbox_id, generation, pod_name, pod_namespace, state, active
          )
-         VALUES ($1, $2, $3, $4, 'sandboxes', $5, $6)",
+         VALUES ($1, $2, $3, 'sandboxes', $4, $5)",
     )
-    .bind(Uuid::now_v7())
     .bind(sandbox_id)
     .bind(generation)
     .bind(pod_name)

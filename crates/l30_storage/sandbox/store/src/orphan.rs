@@ -213,6 +213,7 @@ where
                     current_local_artifact_id = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_kind END,\n\
                     current_local_artifact_origin = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_origin END,
+                    {retire_suspended},
                     {bump}
                FROM pre
               WHERE s.id = pre.id
@@ -221,18 +222,6 @@ where
                         pre.from_lifecycle,
                         pre.active_node_id,
                         pre.clear_marker
-         ),
-         retired_execution AS (\n\
-             UPDATE sandbox_k8s_executions e\n\
-                SET active = FALSE,\n\
-                    state = 'suspended',\n\
-                    pod_ip = NULL,\n\
-                    terminated_at = COALESCE(e.terminated_at, NOW()),\n\
-                    updated_at = NOW()\n\
-               FROM updated_sandbox\n\
-              WHERE e.sandbox_id = updated_sandbox.id\n\
-                AND e.active\n\
-              RETURNING e.sandbox_id\n\
          ),
          reset_port_exposures AS (\n\
              UPDATE sandbox_port_exposures spe\n\
@@ -252,6 +241,7 @@ where
            FROM updated_sandbox",
         idle = crate::idle_fence!("s"),
         bump = crate::idle_bump!("s"),
+        retire_suspended = crate::retire_execution_set!("s", "'suspended'"),
     );
     fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
 }
@@ -319,6 +309,7 @@ where
                     command_ready_pending = FALSE,
                     target_node_id = NULL,
                     placement_changed_at = NULL,
+                    {retire_quarantined},
                     {bump}
                FROM pre
               WHERE s.id = pre.id
@@ -327,18 +318,6 @@ where
                         pre.from_lifecycle,
                         pre.active_node_id,
                         FALSE AS clear_marker
-         ),
-         retired_execution AS (\n\
-             UPDATE sandbox_k8s_executions e\n\
-                SET active = FALSE,\n\
-                    state = 'quarantined',\n\
-                    pod_ip = NULL,\n\
-                    terminated_at = COALESCE(e.terminated_at, NOW()),\n\
-                    updated_at = NOW()\n\
-               FROM updated_sandbox\n\
-              WHERE e.sandbox_id = updated_sandbox.id\n\
-                AND e.active\n\
-              RETURNING e.sandbox_id\n\
          ),
          reset_port_exposures AS (\n\
              UPDATE sandbox_port_exposures spe\n\
@@ -358,6 +337,7 @@ where
            FROM updated_sandbox",
         idle = crate::idle_fence!("s"),
         bump = crate::idle_bump!("s"),
+        retire_quarantined = crate::retire_execution_set!("s", "'quarantined'"),
     );
     fetch_guarded_resolution(tx, query, sandbox_id, stop_lifecycles, guard).await
 }
@@ -480,6 +460,7 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
                     command_ready_pending = FALSE,
                     target_node_id = NULL,
                     placement_changed_at = NULL,
+                    {retire_forgotten},
                     {bump}
                FROM pre
               WHERE s.id = pre.id
@@ -488,18 +469,6 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
                         pre.from_lifecycle,
                         pre.active_node_id,
                         FALSE AS clear_marker
-         ),
-         retired_execution AS (\n\
-             UPDATE sandbox_k8s_executions e\n\
-                SET active = FALSE,\n\
-                    state = 'forgotten',\n\
-                    pod_ip = NULL,\n\
-                    terminated_at = COALESCE(e.terminated_at, NOW()),\n\
-                    updated_at = NOW()\n\
-               FROM updated_sandbox\n\
-              WHERE e.sandbox_id = updated_sandbox.id\n\
-                AND e.active\n\
-              RETURNING e.sandbox_id\n\
          ),
          reset_port_exposures AS (\n\
              UPDATE sandbox_port_exposures spe\n\
@@ -519,6 +488,7 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
            FROM updated_sandbox",
         idle = crate::idle_fence!("s"),
         bump = crate::idle_bump!("s"),
+        retire_forgotten = crate::retire_execution_set!("s", "'forgotten'"),
     )
 }
 

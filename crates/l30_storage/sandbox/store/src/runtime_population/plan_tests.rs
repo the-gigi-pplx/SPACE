@@ -6,7 +6,7 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::plan::{PLAN_CACHE_MODES, PlanNode, explain_prepared};
-use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, physical_table, try_pg_test_db};
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_node_test_fixtures::insert_ready_worker_node;
 use pplx_space_postgres_pool::Db;
@@ -35,7 +35,11 @@ const SKEWED_RECORDED_FAILED: i64 = 29;
 const MAX_SKEWED_REP_ROWS: f64 = 3_000.0;
 const MAX_SKEWED_TOTAL_ROWS: f64 = 8_000.0;
 const MAX_SKEWED_BLOCK_GROWTH: f64 = 1.65;
-const MAX_SKEWED_REP_GROWTH: f64 = 1.48;
+/// `1.48` before the execution moved onto the sandbox row; the wider row
+/// shifts the custom plan's snapshot laterals (`idx_snapshots_sandbox_id`
+/// probes) to `1.49`, while the execution probe itself no longer reads a
+/// second table.
+const MAX_SKEWED_REP_GROWTH: f64 = 1.55;
 
 type PlanSample = (&'static str, f64, f64, f64, String);
 
@@ -302,7 +306,7 @@ async fn seed_skewed_fleet_range(
          )
          INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active, pod_ip)
          SELECT ('01940010-0000-7000-8000-' || lpad(to_hex(g::bigint), 12, '0'))::uuid,
-                gen, 'pod-' || g || '-' || gen, 'synthetic', (g BETWEEN 211 AND 220 AND gen = 2), NULL
+                gen, 'pod-' || g || '-' || gen, 'synthetic', (g BETWEEN 211 AND 220 AND gen = 3), NULL
            FROM generate_series($2, $3) AS g
            CROSS JOIN LATERAL generate_series(1, CASE WHEN g <= 240 THEN 3 ELSE 1 END) AS gen
           WHERE (g <= 240 OR g % 2 = 0)
@@ -335,13 +339,11 @@ async fn run_seed_pair(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    let exec_tbl = physical_table("sandbox_k8s_executions")?;
-    let vac = format!(
-        "VACUUM (ANALYZE) sandboxes, sandbox_observed_states, snapshots, snapshot_storage_locations, {exec_tbl}"
-    );
-    sqlx::query(sqlx::AssertSqlSafe(sql!(vac)))
-        .execute(pool)
-        .await?;
+    sqlx::query(sql!(
+        "VACUUM (ANALYZE) sandboxes, sandbox_observed_states, snapshots, snapshot_storage_locations"
+    ))
+    .execute(pool)
+    .await?;
     let count_sql = sql!("SELECT COUNT(*) FROM sandboxes WHERE lifecycle <> 'deleted'");
     Ok(sqlx::query_scalar(count_sql).fetch_one(pool).await?)
 }

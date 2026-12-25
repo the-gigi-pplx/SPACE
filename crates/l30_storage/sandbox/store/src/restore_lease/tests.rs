@@ -858,21 +858,22 @@ async fn ready_suspend_projection_rechecks_capture_order_after_lock() -> TestRes
     let id = seed_sb(pool, Some(0), None).await?;
     set_lc(pool, id, "started").await?;
     let q_setup = sql! {
-        "WITH u AS (
-             UPDATE sandboxes
-                SET placement = 'on_node',
-                    active_node_id = $2,
-                    target_node_id = $2
-              WHERE id = $1
-         )
-         INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active)
-         VALUES ($1, 5, 'pod-capture-race', 'default', TRUE)"
+        "UPDATE sandboxes
+            SET placement = 'on_node',
+                active_node_id = $2,
+                target_node_id = $2
+          WHERE id = $1"
     };
     sqlx::query(q_setup)
         .bind(id)
         .bind(nid)
         .execute(pool)
         .await?;
+    let q_execution = sql! {
+        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active)
+         VALUES ($1, 5, 'pod-capture-race', 'default', TRUE)"
+    };
+    sqlx::query(q_execution).bind(id).execute(pool).await?;
     let uri = format!("s3://t/cap-a-{id}");
     let (sn_a, _, art_a) = ins_snap(pool, id, Snap::S(5, -60.0, "ready", Some(&uri))).await?;
     let q_src = sql! { "UPDATE snapshots SET source_node_id = $2 WHERE id = $1" };

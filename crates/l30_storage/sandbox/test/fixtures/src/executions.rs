@@ -20,8 +20,8 @@ use crate::{DbError, DbTime, Executor};
 #[derive(Clone, Debug)]
 pub struct ExecutionSeed {
     pub generation: i64,
-    /// `None` writes `sbx-fixture-<uuid>`, unique across the table as the
-    /// column's index requires.
+    /// `None` writes `sbx-fixture-<sandbox id>-g<generation>`, unique per
+    /// execution.
     pub pod_name: Option<String>,
     pub pod_namespace: String,
     pub pod_uid: Option<String>,
@@ -52,8 +52,8 @@ impl Default for ExecutionSeed {
     }
 }
 
-/// Insert the execution row `seed` describes for `sandbox_id` and return
-/// its id.
+/// Make the execution `seed` describes the current one of `sandbox_id` and
+/// return its id, which is the sandbox's.
 ///
 /// Stands in for an execution no store verb can create from a test in that
 /// state: one created or last updated long ago (time passing), one a crash
@@ -66,23 +66,23 @@ pub async fn seed_execution(
     sandbox_id: SandboxId,
     seed: ExecutionSeed,
 ) -> Result<Uuid, DbError> {
-    let id = Uuid::now_v7();
-    let pod_name = seed.pod_name.unwrap_or_else(|| format!("sbx-fixture-{id}"));
+    let pod_name = seed
+        .pod_name
+        .unwrap_or_else(|| format!("sbx-fixture-{sandbox_id}-g{}", seed.generation));
     let id = sqlx::query_scalar::<_, Uuid>(sql!(
         "INSERT INTO sandbox_k8s_executions (
-             id, sandbox_id, generation, pod_name, pod_namespace, pod_uid,
+             sandbox_id, generation, pod_name, pod_namespace, pod_uid,
              pod_ip, k8s_node_name, state, active,
              created_at, updated_at, terminated_at
          )
          VALUES (
-             $1, $2, $3, $4, $5, $6, $7::INET, $8, $9, $10,
+             $1, $2, $3, $4, $5, $6::INET, $7, $8, $9,
+             NOW() + $10::BIGINT * INTERVAL '1 microsecond',
              NOW() + $11::BIGINT * INTERVAL '1 microsecond',
-             NOW() + $12::BIGINT * INTERVAL '1 microsecond',
-             NOW() + $13::BIGINT * INTERVAL '1 microsecond'
+             NOW() + $12::BIGINT * INTERVAL '1 microsecond'
          )
          RETURNING id"
     ))
-    .bind(id)
     .bind(sandbox_id)
     .bind(seed.generation)
     .bind(pod_name)

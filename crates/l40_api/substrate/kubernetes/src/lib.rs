@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use k8s_openapi::api::core::v1::{Node, Pod};
 use kube::{
     Api, Client, Error as KubeError,
-    api::{DeleteParams, PostParams},
+    api::{DeleteParams, ListParams, PostParams},
     runtime::reflector::{ObjectRef, Store},
 };
 use pplx_space_artifact_model::StorageUri;
@@ -38,6 +38,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_pod::{
     DEFAULT_SANDBOX_PROXY_PORT, ForkDiskRestorePodContext,
     MAX_SANDBOX_NETWORK_POLICY_ANNOTATION_BYTES, NodeGroupPlacement, NodeSelectorLabelsParseError,
+    SANDBOX_EXECUTION_GENERATION_ANNOTATION, SANDBOX_ID_ANNOTATION,
     SANDBOX_NETWORK_POLICY_ANNOTATION, SANDBOX_NETWORK_POLICY_AUTHORITY_ANNOTATION,
     SANDBOX_NETWORK_POLICY_GENERATION_ANNOTATION, SandboxPodCommon, SandboxPodConfig,
     SandboxPodConfigValues, SandboxPodRequest, SandboxRuntimePodMetadata, StoppedMaterialization,
@@ -808,6 +809,42 @@ async fn create_sandbox_pod_inner(
     }
     // Callers read the create response through the same view the cache holds.
     result.map(SandboxPodView::from)
+}
+
+/// The names of `sandbox_id`'s pods, found by their sandbox-id label, whose
+/// execution-generation label `keep` accepts. The sandbox row holds only its
+/// current execution, so this is how teardown finds the pods of the
+/// generations before it. A pod without a parseable generation label is left
+/// out: nothing proves it isn't a successor's. A missing namespace holds no
+/// pods.
+async fn labeled_sandbox_pod_names(
+    k8s: &KubernetesState,
+    sandbox_id: SandboxId,
+    keep: impl Fn(i64) -> bool,
+) -> Result<Vec<String>, KubeError> {
+    let pods: Api<Pod> = Api::namespaced(k8s.client.clone(), &k8s.sandbox_namespace);
+    let listed = match pods
+        .list(&ListParams::default().labels(&format!("{SANDBOX_ID_ANNOTATION}={sandbox_id}")))
+        .await
+    {
+        Ok(listed) => listed,
+        Err(KubeError::Api(status)) if status.code == 404 => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(listed
+        .items
+        .into_iter()
+        .filter_map(|pod| {
+            let generation = pod
+                .metadata
+                .labels
+                .as_ref()?
+                .get(SANDBOX_EXECUTION_GENERATION_ANNOTATION)?
+                .parse::<i64>()
+                .ok()?;
+            keep(generation).then_some(pod.metadata.name).flatten()
+        })
+        .collect())
 }
 
 async fn delete_sandbox_pod(k8s: &KubernetesState, pod_name: &str) -> Result<(), KubeError> {

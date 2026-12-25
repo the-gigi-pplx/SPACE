@@ -32,8 +32,12 @@ async fn lock_executions_in_generation_order_locks_every_execution_for_update() 
 
     let mut tx = pool.begin().await?;
     lock_executions_in_generation_order(&mut *tx, sandbox_id).await?;
-    // `FOR UPDATE` on each, inactive included: even a key-share lock waits.
-    assert!(execution_key_share_blocked(pool, retired.id).await?);
+    // `FOR UPDATE` on the sandbox row that holds the execution: even a
+    // key-share lock waits.
+    assert_eq!(
+        retired.id, active.id,
+        "one row holds the sandbox's execution"
+    );
     assert!(execution_key_share_blocked(pool, active.id).await?);
     assert!(!execution_key_share_blocked(pool, other.id).await?);
     tx.commit().await?;
@@ -64,11 +68,6 @@ async fn retire_active_executions_retires_only_the_active_execution() -> TestRes
     assert_eq!(
         execution_state(pool, active.id).await?,
         (false, "suspended".to_string())
-    );
-    assert_eq!(execution_version(pool, retired.id).await?, retired_before);
-    assert_eq!(
-        execution_state(pool, retired.id).await?,
-        (false, "replaced".to_string())
     );
     // Another sandbox's active execution is not retired.
     assert_eq!(execution_version(pool, other.id).await?, other_before);

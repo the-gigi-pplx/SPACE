@@ -316,48 +316,76 @@ pub async fn stopped_execution_ownership(
 ) -> Result<StoppedExecutionOwnership, DbError> {
     let same_stop_retired_states = [SandboxLifecycle::Stopped.as_str(), "replaced", "forgotten"];
     let drain_retired_states = [SandboxLifecycle::Stopped.as_str(), "forgotten"];
+    // The row keeps only the current execution. The halted execution is it
+    // when its generation is `expected_generation`; when it's later, a claim
+    // replaced the halted one, and the current execution is the one after it
+    // (the `cur` or `later` execution the table had). A replaced execution's
+    // own facts are gone with it, so for those the successor stands in: the
+    // claim came after the halted execution was retired, so its
+    // `execution_created_at` bounds that retirement from above. Its pod UID
+    // and state aren't checked any more once replaced; the stop episode
+    // (`lifecycle_changed_at`) and the disk pin still are.
     let code = sqlx::query_scalar::<_, i16>(sql!(
         "SELECT CASE
                     WHEN (s.evacuation_restore_target = $3 AND (s.active_node_id IS NULL
                             OR EXISTS (SELECT 1 FROM nodes n_fd WHERE n_fd.id = s.active_node_id AND n_fd.drain_phase = $14 AND n_fd.drain_mode = $15)))
-                      OR (cur.id IS NOT NULL AND cur.activation_attempt_id IS NOT NULL AND COALESCE(cur.activation_attempt_expires_at > NOW(), TRUE))
+                      OR (s.execution_active AND s.execution_activation_attempt_id IS NOT NULL
+                          AND COALESCE(s.execution_activation_attempt_expires_at > NOW(), TRUE))
                     THEN 1::int2 ELSE 2::int2 END
          FROM sandboxes s
-         JOIN sandbox_k8s_executions halted ON halted.sandbox_id = s.id AND halted.generation = $6
-         LEFT JOIN sandbox_k8s_executions cur ON cur.sandbox_id = s.id AND cur.active
          WHERE s.id = $1 AND s.managed_by = $2 AND s.lifecycle = $3 AND $13 >= $8 AND s.lifecycle_changed_at >= $13
-           AND (cur.id IS NULL OR cur.generation >= halted.generation)
-           AND NOT (cur.id IS NOT NULL AND cur.activation_attempt_id IS NOT NULL AND cur.activation_attempt_expires_at IS NOT NULL
-               AND cur.activation_attempt_expires_at <= NOW()
-               AND (cur.pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(cur.pod_uid), '') IS NOT NULL OR cur.pod_ip IS NOT NULL OR cur.route_activation_id IS NOT NULL)
-               AND NOT (cur.activation_attempt_target_state = $3 AND (
-                   (cur.terminated_at IS NULL AND (cur.pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(cur.pod_uid), '') IS NOT NULL)
-                    AND s.evacuation_restore_target IS NULL AND (halted.active OR s.current_local_artifact_id IS NOT NULL))
+           AND s.execution_generation >= $6
+           AND NOT (s.execution_active AND s.execution_activation_attempt_id IS NOT NULL
+               AND s.execution_activation_attempt_expires_at IS NOT NULL
+               AND s.execution_activation_attempt_expires_at <= NOW()
+               AND (s.execution_pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT NULL
+                    OR s.execution_pod_ip IS NOT NULL OR s.execution_route_activation_id IS NOT NULL)
+               AND NOT (s.execution_activation_attempt_target_state = $3 AND (
+                   (s.execution_terminated_at IS NULL
+                    AND (s.execution_pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT NULL)
+                    AND s.evacuation_restore_target IS NULL
+                    AND (s.execution_generation = $6 OR s.current_local_artifact_id IS NOT NULL))
                    OR (s.evacuation_restore_target = $3 AND (s.active_node_id IS NULL
                        OR EXISTS (SELECT 1 FROM nodes n_fd WHERE n_fd.id = s.active_node_id AND n_fd.drain_phase = $14 AND n_fd.drain_mode = $15))))))
-           AND ((s.lifecycle_changed_at = $13 AND halted.active AND halted.terminated_at IS NULL
-                 AND (NULLIF(BTRIM(halted.pod_uid), '') = $7
-                      OR (NULLIF(BTRIM(halted.pod_uid), '') IS NULL AND halted.pod_materialized_at IS NOT NULL AND halted.updated_at >= $8)
-                      OR (halted.activation_attempt_id IS NOT NULL AND COALESCE(halted.activation_attempt_expires_at > NOW(), TRUE)
-                          AND halted.pod_materialized_at IS NOT NULL AND halted.updated_at >= $8))
+           AND ((s.lifecycle_changed_at = $13 AND s.execution_generation = $6 AND s.execution_active
+                 AND s.execution_terminated_at IS NULL
+                 AND (NULLIF(BTRIM(s.execution_pod_uid), '') = $7
+                      OR (NULLIF(BTRIM(s.execution_pod_uid), '') IS NULL AND s.execution_pod_materialized_at IS NOT NULL AND s.execution_updated_at >= $8)
+                      OR (s.execution_activation_attempt_id IS NOT NULL AND COALESCE(s.execution_activation_attempt_expires_at > NOW(), TRUE)
+                          AND s.execution_pod_materialized_at IS NOT NULL AND s.execution_updated_at >= $8))
                  AND (s.current_local_artifact_id IS NULL OR (s.current_local_artifact_kind = $4 AND s.current_local_artifact_origin = $5)))
-                OR (NOT halted.active AND halted.terminated_at IS NOT NULL AND halted.terminated_at >= $8
-                    AND NOT (halted.activation_attempt_id IS NOT NULL AND COALESCE(halted.activation_attempt_target_state <> $3, TRUE))
-                    AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions later
-                        WHERE later.sandbox_id = s.id AND later.generation > halted.generation AND NOT later.active AND later.activation_attempt_id IS NOT NULL
-                          AND COALESCE(later.activation_attempt_target_state <> $3, TRUE)
-                          AND (later.pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(later.pod_uid), '') IS NOT NULL OR later.pod_ip IS NOT NULL OR later.route_activation_id IS NOT NULL))
-                    AND ((s.lifecycle_changed_at = $13 AND s.current_local_artifact_id IS NULL AND (cur.id IS NULL OR cur.activation_attempt_id IS NOT NULL)
-                          AND NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions later
-                              WHERE later.sandbox_id = s.id AND later.generation > halted.generation AND NOT later.active
-                                AND (later.pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(later.pod_uid), '') IS NOT NULL OR later.pod_ip IS NOT NULL OR later.route_activation_id IS NOT NULL))
-                          AND halted.state = ANY($11)
-                          AND (NULLIF(BTRIM(halted.pod_uid), '') = $7 OR (NULLIF(BTRIM(halted.pod_uid), '') IS NULL AND halted.pod_materialized_at IS NOT NULL AND halted.updated_at >= $8)))
-                         OR (s.current_local_artifact_id IS NOT NULL AND NULLIF(BTRIM(halted.pod_uid), '') = $7 AND halted.state = ANY($12)
+                OR (NOT (s.execution_generation = $6 AND s.execution_active)
+                    AND CASE WHEN s.execution_generation = $6
+                             THEN s.execution_terminated_at >= $8
+                                  AND NOT (s.execution_activation_attempt_id IS NOT NULL
+                                           AND COALESCE(s.execution_activation_attempt_target_state <> $3, TRUE))
+                             ELSE s.execution_created_at >= $8
+                                  AND NOT (NOT s.execution_active AND s.execution_activation_attempt_id IS NOT NULL
+                                           AND COALESCE(s.execution_activation_attempt_target_state <> $3, TRUE)
+                                           AND (s.execution_pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT NULL
+                                                OR s.execution_pod_ip IS NOT NULL OR s.execution_route_activation_id IS NOT NULL))
+                        END
+                    AND ((s.lifecycle_changed_at = $13 AND s.current_local_artifact_id IS NULL
+                          AND (NOT s.execution_active OR s.execution_activation_attempt_id IS NOT NULL)
+                          AND CASE WHEN s.execution_generation = $6
+                                   THEN s.execution_state = ANY($11)
+                                        AND (NULLIF(BTRIM(s.execution_pod_uid), '') = $7
+                                             OR (NULLIF(BTRIM(s.execution_pod_uid), '') IS NULL AND s.execution_pod_materialized_at IS NOT NULL
+                                                 AND s.execution_updated_at >= $8))
+                                   ELSE NOT (NOT s.execution_active
+                                             AND (s.execution_pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT NULL
+                                                  OR s.execution_pod_ip IS NOT NULL OR s.execution_route_activation_id IS NOT NULL))
+                              END)
+                         OR (s.current_local_artifact_id IS NOT NULL
+                             AND (s.execution_generation > $6
+                                  OR (NULLIF(BTRIM(s.execution_pod_uid), '') = $7 AND s.execution_state = ANY($12)))
                              AND s.current_local_artifact_kind = $4 AND s.current_local_artifact_origin = $5
                              AND EXISTS (SELECT 1 FROM snapshots sn
                                  WHERE sn.sandbox_id = s.id AND sn.local_artifact_id = s.current_local_artifact_id
-                                   AND sn.type = $9 AND sn.state = $10 AND sn.artifact_kind = $4 AND sn.artifact_origin = $5 AND sn.timestamp <= halted.terminated_at)))))"
+                                   AND sn.type = $9 AND sn.state = $10 AND sn.artifact_kind = $4 AND sn.artifact_origin = $5
+                                   AND sn.timestamp <= CASE WHEN s.execution_generation = $6
+                                                            THEN s.execution_terminated_at
+                                                            ELSE s.execution_created_at END)))))"
     ))
     .bind(sandbox_id)
     .bind(KUBERNETES_SUBSTRATE)

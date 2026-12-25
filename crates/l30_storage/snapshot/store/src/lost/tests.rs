@@ -144,13 +144,13 @@ async fn fail_quiet_full_uploads_from_node_fails_only_the_nodes_dead_uploads() -
     )
     .await?;
 
-    let execution = Uuid::now_v7();
+    // The execution lives on the sandbox row, which is its id.
+    let execution = lost.as_uuid();
     sqlx::query(sql!(
         "INSERT INTO sandbox_k8s_executions
-            (id, sandbox_id, generation, pod_name, pod_namespace, state, active)
-         VALUES ($1, $2, 1, 'sbx-lost-test', 'space-sandboxes', 'running', TRUE)"
+            (sandbox_id, generation, pod_name, pod_namespace, state, active)
+         VALUES ($1, 1, 'sbx-lost-test', 'space-sandboxes', 'running', TRUE)"
     ))
-    .bind(execution)
     .bind(lost)
     .execute(pool)
     .await?;

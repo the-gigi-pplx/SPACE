@@ -1087,13 +1087,9 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "suspending").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 1, "running", Some("100.64.0.32")).await?;
 
-    let mut tx = Db::from(db.pool.clone()).begin().await?;
-    pplx_space_sandbox_store::row_locks::lock_id(&mut tx, sandbox_id)
-        .await?
-        .ok_or("no sandbox row to lock")?;
-    // The Kubernetes pod tracker records the pod without its UID, under the
-    // execution's row lock alone, not the sandbox row lock the finalization
-    // holds.
+    // After the candidate below was selected, the Kubernetes pod tracker
+    // records the pod without its UID. The execution lives on the sandbox
+    // row, so the tracker's write lands before the finalization's row lock.
     if !pplx_space_sandbox_store::k8s_executions::materialize::record_pod_metadata(
         &db.pool,
         sandbox_id,
@@ -1105,6 +1101,10 @@ async fn post_selection_execution_identity_change_blocks_exact_finalization() ->
     {
         return Err("no active execution at generation 1 to record a pod on".into());
     }
+    let mut tx = Db::from(db.pool.clone()).begin().await?;
+    pplx_space_sandbox_store::row_locks::lock_id(&mut tx, sandbox_id)
+        .await?
+        .ok_or("no sandbox row to lock")?;
     let projected = apply_suspended_k8s_finalization(
         &mut tx,
         &[SuspendedCaptureFinalizationCandidate {

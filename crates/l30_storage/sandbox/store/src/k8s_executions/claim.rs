@@ -2,11 +2,12 @@
 //! warm-pool reservation leaves behind, the generation minter, the `creating`
 //! claim insert that follows it, and the reset of a claim back to `creating`.
 //!
-//! The minter and the insert are one claim: the minter is correct only under
-//! the caller's lock on the `sandboxes` row, with the insert run next in the
-//! same transaction. The `(sandbox_id) WHERE active`,
-//! `(sandbox_id, generation)` and `(pod_name)` unique indexes are the
-//! backstop the insert's `ON CONFLICT DO NOTHING` reports as `None`.
+//! The minter and the claim are one claim: the minter is correct only under
+//! the caller's lock on the `sandboxes` row, with the claim run next in the
+//! same transaction. The execution is the sandbox row's execution_* columns,
+//! so a claim is an update of that row; its own filter (no active execution,
+//! and no generation at or past the claimed one) is the backstop it reports
+//! as `None`.
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
@@ -16,9 +17,8 @@ use super::ActiveExecutionRecord;
 
 /// Record generation 1 of `sandbox_id`, named `pod_name` in `pod_namespace`,
 /// as already retired (`replaced`, inactive), so its first execution takes
-/// generation 2. `false` when the sandbox already has execution rows, or
-/// another execution already has `pod_name`; it leaves those rows as they
-/// are.
+/// generation 2. `false` when the sandbox already has an execution, which it
+/// leaves as it is.
 pub async fn retire_pool_reserved_generation(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -26,15 +26,17 @@ pub async fn retire_pool_reserved_generation(
     pod_namespace: &str,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-                 sandbox_id, generation, pod_name, pod_namespace, state, active,
-                 terminated_at
-             )
-             SELECT $1, 1, $2, $3, 'replaced', FALSE, NOW()
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1
-             )
-             ON CONFLICT DO NOTHING"
+        "UPDATE sandboxes
+             SET execution_generation = 1,
+                 execution_active = FALSE,
+                 execution_pod_name = $2,
+                 execution_pod_namespace = $3,
+                 execution_state = 'replaced',
+                 execution_created_at = NOW(),
+                 execution_updated_at = NOW(),
+                 execution_terminated_at = NOW()
+             WHERE id = $1
+               AND execution_generation IS NULL"
     ))
     .bind(sandbox_id)
     .bind(pod_name)
@@ -45,8 +47,8 @@ pub async fn retire_pool_reserved_generation(
         > 0)
 }
 
-/// Mint the generation of `sandbox_id`'s next execution: one past the
-/// highest it has recorded, `1` for none.
+/// Mint the generation of `sandbox_id`'s next execution: one past its
+/// current one, `1` for none.
 ///
 /// Inside a lifecycle operation on the sandbox (its lease epoch, see
 /// `docs/transmuter/c1-golden-lifecycle`), the generation is the epoch that
@@ -61,7 +63,7 @@ pub async fn retire_pool_reserved_generation(
 /// Correct only under the caller's `FOR UPDATE` lock on the sandbox's
 /// `sandboxes` row, with [`insert_creating_claim`] run next in the same
 /// transaction: the lock keeps a second claim from minting until this one
-/// commits or rolls back, and the insert records the generation before the
+/// commits or rolls back, and the claim records the generation before the
 /// lock ends. The caller must pass its open transaction for that reason.
 /// [`super::unclaimed_generation`] reads the same allocation as a lock-free
 /// hint; change them together.
@@ -75,11 +77,11 @@ where
     let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
     Ok(sqlx::query_scalar::<_, i64>(sql!(
         "SELECT CASE
-                    WHEN MAX(generation) IS NULL THEN 1
-                    ELSE GREATEST(MAX(generation) + 1, COALESCE($2::BIGINT, 0))
+                    WHEN execution_generation IS NULL THEN 1
+                    ELSE GREATEST(execution_generation + 1, COALESCE($2::BIGINT, 0))
                 END
-             FROM sandbox_k8s_executions
-             WHERE sandbox_id = $1"
+             FROM sandboxes
+             WHERE id = $1"
     ))
     .bind(sandbox_id)
     .bind(epoch)
@@ -87,13 +89,17 @@ where
     .await?)
 }
 
-/// Insert the active `creating` execution of `sandbox_id` at the
-/// `generation` [`mint_generation`] minted, named `pod_name` in
-/// `pod_namespace`, and return it in [`super::active_execution`]'s shape,
-/// with `pod_materialized` and `create_age_expired` `false`. `None` when the
-/// insert conflicts with a unique index: the sandbox already has an active
-/// execution or one at that generation, or another execution already has
-/// `pod_name`. It leaves those rows as they are.
+/// Make the active `creating` execution at the `generation`
+/// [`mint_generation`] minted, named `pod_name` in `pod_namespace`, the
+/// current execution of `sandbox_id`, and return it in
+/// [`super::active_execution`]'s shape, with `pod_materialized` and
+/// `create_age_expired` `false`. The execution it replaces, if it recorded a
+/// node, moves that node to the end of `stopped_residue_k8s_node_names`, and
+/// leaves what the supersession fence needs of it in
+/// `superseded_below_generation` (when it materialized a pod) and
+/// `replaced_generations` (when it was retired as `replaced`). `None` when the
+/// sandbox already has an active execution, or one at that generation or a
+/// later one; it leaves it as it is.
 pub async fn insert_creating_claim(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -102,14 +108,65 @@ pub async fn insert_creating_claim(
     pod_namespace: &str,
 ) -> Result<Option<ActiveExecutionRecord>, DbError> {
     Ok(sqlx::query_as::<_, ActiveExecutionRecord>(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-                 sandbox_id, generation, pod_name, pod_namespace, state, active
-             )
-             VALUES ($1, $2, $3, $4, 'creating', TRUE)
-             ON CONFLICT DO NOTHING
-             RETURNING generation, pod_name, NULL::TEXT AS pod_uid, FALSE AS pod_materialized,
-                       state, FALSE AS create_age_expired, updated_at, activation_attempt_id,
-                       route_activation_id"
+        "UPDATE sandboxes
+             SET execution_generation = $2,
+                 execution_active = TRUE,
+                 execution_pod_name = $3,
+                 execution_pod_namespace = $4,
+                 execution_pod_uid = NULL,
+                 execution_pod_ip = NULL,
+                 execution_k8s_node_name = NULL,
+                 execution_state = 'creating',
+                 execution_created_at = NOW(),
+                 execution_updated_at = NOW(),
+                 execution_terminated_at = NULL,
+                 execution_activation_attempt_id = NULL,
+                 execution_activation_attempt_expires_at = NULL,
+                 execution_activation_attempt_target_state = NULL,
+                 execution_route_activation_id = NULL,
+                 execution_pod_materialized_at = NULL,
+                 execution_runtime_upgrade_operation_id = NULL,
+                 execution_runtime_upgrade_target_environment_ref = NULL,
+                 execution_runtime_upgrade_authorization_id = NULL,
+                 stopped_residue_k8s_node_names = CASE
+                     WHEN NULLIF(BTRIM(execution_k8s_node_name), '') IS NULL
+                         THEN stopped_residue_k8s_node_names
+                     ELSE array_remove(
+                              stopped_residue_k8s_node_names,
+                              BTRIM(execution_k8s_node_name)
+                          ) || BTRIM(execution_k8s_node_name)
+                 END,
+                 superseded_below_generation = CASE
+                     WHEN execution_pod_materialized_at IS NOT NULL
+                       OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL
+                         THEN GREATEST(superseded_below_generation, execution_generation)
+                     ELSE superseded_below_generation
+                 END,
+                 replaced_generations = ARRAY(
+                     SELECT g
+                       FROM UNNEST(
+                                replaced_generations
+                                || CASE WHEN execution_state = 'replaced'
+                                        THEN ARRAY[execution_generation]
+                                        ELSE '{}'::BIGINT[] END
+                            ) AS g
+                      WHERE g >= COALESCE(
+                                CASE WHEN execution_pod_materialized_at IS NOT NULL
+                                       OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL
+                                         THEN GREATEST(superseded_below_generation, execution_generation)
+                                     ELSE superseded_below_generation END,
+                                0)
+                      ORDER BY g
+                 )
+             WHERE id = $1
+               AND NOT execution_active
+               AND (execution_generation IS NULL OR execution_generation < $2)
+             RETURNING execution_generation AS generation, execution_pod_name AS pod_name,
+                       NULL::TEXT AS pod_uid, FALSE AS pod_materialized,
+                       execution_state AS state, FALSE AS create_age_expired,
+                       execution_updated_at AS updated_at,
+                       execution_activation_attempt_id AS activation_attempt_id,
+                       execution_route_activation_id AS route_activation_id"
     ))
     .bind(sandbox_id)
     .bind(generation)
