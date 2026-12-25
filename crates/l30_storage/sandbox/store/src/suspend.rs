@@ -141,14 +141,12 @@ async fn claim_any(
     let claimed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes s
                     SET lifecycle = 'suspending'
-                   FROM sandbox_k8s_executions e
                   WHERE s.id = $1
                     AND s.lifecycle = ANY($4)
-                    AND e.sandbox_id = s.id
-                    AND e.generation = $2
-                    AND e.active
-                    AND e.pod_uid = $3
-                    AND e.state = 'running'
+                    AND s.execution_generation = $2
+                    AND s.execution_active
+                    AND s.execution_pod_uid = $3
+                    AND s.execution_state = 'running'
                     AND ",
         crate::fence_row!("s", "$5")
     ))

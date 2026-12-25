@@ -2751,7 +2751,8 @@ class CrossNodeRestoreControl(
 
 @dataclass(frozen=True)
 class ExecutionRow:
-    """One cluster `sandbox_k8s_executions` row: the API's record of a pod intent."""
+    """The API's record of a pod intent: the sandbox row's current execution,
+    or a replaced one the row still lists in `replaced_generations`."""
 
     generation: int
     state: str

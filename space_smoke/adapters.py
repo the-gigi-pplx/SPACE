@@ -1515,10 +1515,21 @@ CHECKPOINT_ANNOTATION = "space.pplx.net/checkpoint"
 STOPPED_MATERIALIZATION_CHECKPOINT = "stopped-materialization"
 RESTORE_SOURCE_NODE_ANNOTATION = "space.pplx.net/suspend-restore-source-node"
 RESTORE_STORAGE_URI_ANNOTATION = "space.pplx.net/suspend-restore-storage-uri"
+# The sandbox row holds only its current execution; a replaced execution
+# survives as an entry of replaced_generations, listed here as a retired
+# `replaced` row with the pod name its generation had.
 SANDBOX_EXECUTIONS_SQL = """\
 SELECT generation, state, active, pod_name
-  FROM sandbox_k8s_executions
- WHERE sandbox_id = '{sandbox_id}'
+  FROM (SELECT s.execution_generation AS generation, s.execution_state AS state,
+               s.execution_active AS active, s.execution_pod_name AS pod_name
+          FROM sandboxes s
+         WHERE s.id = '{sandbox_id}'
+           AND s.execution_generation IS NOT NULL
+        UNION ALL
+        SELECT g, 'replaced', FALSE, 'space-sbx-' || REPLACE(s.id::TEXT, '-', '') || '-g' || g
+          FROM sandboxes s, UNNEST(s.replaced_generations) AS g
+         WHERE s.id = '{sandbox_id}'
+           AND g IS DISTINCT FROM s.execution_generation) AS rows
  ORDER BY generation ASC;
 """
 # The main writes of a suspend's finalization, for an execution whose VM stayed

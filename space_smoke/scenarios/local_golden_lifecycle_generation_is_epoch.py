@@ -14,7 +14,9 @@ CYCLES = 2
 # writes (node reports, sweepers) take epochs too, so the lease can move past
 # the restore's epoch once it closes: the generation lies after the suspend's
 # epoch and no later than the lease's epoch after the restore. The database
-# tests pin the exact equality.
+# tests pin the exact equality. The sandbox row holds only its current
+# execution, so the scenario keeps the generations it saw across the cycles
+# instead of reading them back at the end.
 @smoke.scenario(
     "local.golden_lifecycle_generation_is_epoch",
     sandbox=smoke.SandboxConfig(timeout=900),
@@ -41,6 +43,7 @@ def golden_lifecycle_generation_is_epoch(test: smoke.KindEcw) -> None:
             executions=[(r.generation, r.state, r.active) for r in created],
         )
 
+    seen = [r.generation for r in created]
     with test.golden_lifecycle.configured() as lease:
         settled = 0
         for cycle in range(1, CYCLES + 1):
@@ -76,14 +79,15 @@ def golden_lifecycle_generation_is_epoch(test: smoke.KindEcw) -> None:
                     f"cycle_{cycle}",
                     {"suspend_epoch": suspended.epoch, "restore_epoch": restored.epoch, "generation": active[0].generation},
                 )
+                seen.append(active[0].generation)
                 settled = restored.epoch
 
         with test.phase("generations never repeat and nothing is left open"):
-            generations = [r.generation for r in executions.executions()]
+            generations = seen
             test.verify(
-                len(set(generations)) == len(generations) and min(generations) == 1,
+                generations[0] == 1 and all(a < b for a, b in zip(generations, generations[1:])),
                 "generations repeat or don't start at 1",
-                generations=sorted(generations),
+                generations=generations,
             )
-            test.record("generations", sorted(generations))
+            test.record("generations", generations)
             lease.expect_no_strays(label="generations")

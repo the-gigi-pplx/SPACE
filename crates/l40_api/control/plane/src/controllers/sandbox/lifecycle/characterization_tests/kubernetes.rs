@@ -1033,8 +1033,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
     let pool = &db.pool;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
     let materialization_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT s\.lifecycle, n\.drain_engine, n\.drain_phase, n\.drain_mode, n\.id\s+FROM sandboxes s\s+LEFT JOIN nodes n ON n\.id = s\.active_node_id\s+WHERE s\.id = \$1\s+FOR UPDATE OF s$";
-    // A suspend's claim opens its lease, and the open locks the row first.
-    let open_lock = r"^/\*pplx_space_sandbox_store::lifecycle_lease:[0-9]+\*/ SELECT 1\s+FROM sandboxes\s+WHERE id = \$1\s+AND \(\$2::TEXT\[\] IS NULL OR LOWER\(TRIM\(lifecycle\)\) = ANY\(\$2\)\)\s+FOR UPDATE$";
+    let id_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT id FROM sandboxes WHERE id = \$1 FOR UPDATE$";
 
     for (action, prior, resident, completed, pod_seed, waits_on) in [
         (
@@ -1107,7 +1106,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "running",
             "suspended",
             SandboxPod::Cached,
-            Some(open_lock),
+            Some(id_lock),
         ),
     ] {
         let case = format!("{action:?} with the pod {pod_seed:?}");

@@ -62,9 +62,9 @@ def concurrent_restore_converges_to_one_execution(test: smoke.KindEcw) -> None:
     with test.phase("happy: suspend, then twenty concurrent connects"):
         test.pause()
         restore.wait_until_restore_portable()
-        before = len(race.executions())
+        before = race.newest_generation()
         outcomes = race.race_connects(CALLERS)
-        race.expect_converged(outcomes, executions_total=before + 1, label="happy")
+        race.expect_converged(outcomes, after_generation=before, label="happy")
         # Every caller landed, so the slowest waited out the whole restore:
         # the claim, the pod POST, the pod reaching Running and the VM serving.
         restore_seconds = max(o.elapsed_seconds for o in outcomes)
@@ -73,7 +73,7 @@ def concurrent_restore_converges_to_one_execution(test: smoke.KindEcw) -> None:
         test.expect_command(observed, stdout=marker)
 
     with test.phase("started_local_handoff: the running pod vanishes; connects recover one new generation"):
-        before_rows = race.executions()
+        before = race.newest_generation()
         deleted = race.delete_current_pod()
         # The API learns of the loss only through a connect's failed keepalive
         # touch, and the VM outlives the pod delete by its grace period; wait
@@ -84,12 +84,12 @@ def concurrent_restore_converges_to_one_execution(test: smoke.KindEcw) -> None:
         # or "the callers opened one" and "the callers joined one" would read
         # the same.
         test.verify(
-            len(race.executions()) == len(before_rows),
+            race.newest_generation() == before,
             "a recovery generation was already open before the callers fired",
             executions=[(r.generation, r.state, r.active) for r in race.executions()],
         )
         outcomes = race.race_connects(CALLERS)
-        active = race.expect_converged(outcomes, executions_total=len(before_rows) + 1, label="handoff")
+        active = race.expect_converged(outcomes, after_generation=before, label="handoff")
         pods = [p for p in race.pods() if not p.deleting]
         test.verify(
             len(pods) == 1
@@ -106,7 +106,7 @@ def concurrent_restore_converges_to_one_execution(test: smoke.KindEcw) -> None:
     with test.phase("failed_post: pod POSTs refused at admission retire their generations; one wins"):
         test.pause()
         restore.wait_until_restore_portable()
-        before = len(race.executions())
+        before = race.newest_generation()
         race.cap_namespace_pods()
         # The cap is lifted once the first refusal is visible (a retired,
         # inactive row). Unlike the stub, admission keeps refusing until then,
@@ -133,7 +133,7 @@ def concurrent_restore_converges_to_one_execution(test: smoke.KindEcw) -> None:
         # off by one once it leaves and one create would slip through.
         # `cap_namespace_pods` waits for the drain and fails if it does not
         # complete.
-        before = len(race.executions())
+        before = race.newest_generation()
         # The quota refuses every pod POST, so no restore pod ever exists.
         # Waiting callers re-claim as each refused claim is retired, until
         # every caller has had one: a refused owner returns 500 and its
@@ -153,7 +153,7 @@ def concurrent_restore_converges_to_one_execution(test: smoke.KindEcw) -> None:
         # Snapshot the generations the cap has retired right before the
         # delete — a lower bound on the refused-claim 500s, since more can be
         # retired between here and the fence and the cascade erases the rows.
-        refused = len([r for r in race.executions()[before:] if r.state == "replaced"])
+        refused = len([r for r in race.executions() if r.generation > before and r.state == "replaced"])
         test.sandbox.kill()
         delete_returned_at = time.monotonic()
         # The "no pod ever runs" window opens at the lift, so observe from

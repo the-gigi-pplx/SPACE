@@ -209,7 +209,7 @@ class ConcurrentRestoreAssertions:
             self._fixture.wait(1)
 
     def wait_for_abandoned_execution(self, *, after: int, timeout: float = 120) -> list[ExecutionRow]:
-        """Block until a row created after the first `after` rows has been retired.
+        """Block until an execution newer than generation `after` has been retired.
 
         A pod POST the apiserver refuses makes the API retire its `creating`
         claim (`abandon_created_unmaterialized_create_claim`): the row stays
@@ -220,12 +220,19 @@ class ConcurrentRestoreAssertions:
         deadline = time.monotonic() + timeout
         while True:
             rows = self._control.sandbox_executions(self._fixture.sandbox.sandbox_id)
-            if any(not r.active for r in rows[after:]) or time.monotonic() > deadline:
+            if any(not r.active for r in rows if r.generation > after) or time.monotonic() > deadline:
                 return rows
             self._fixture.wait(1)
 
     def executions(self) -> list[ExecutionRow]:
         return self._control.sandbox_executions(self._fixture.sandbox.sandbox_id)
+
+    def newest_generation(self) -> int:
+        """The newest generation the sandbox row records, 0 for none. The row
+        keeps only its current execution (and replaced ones), so verdicts
+        compare generations rather than counting rows."""
+
+        return max((r.generation for r in self.executions()), default=0)
 
     def pods(self) -> list[SandboxPodView]:
         return self._control.sandbox_pods(self._fixture.sandbox.sandbox_id)
@@ -311,11 +318,12 @@ class ConcurrentRestoreAssertions:
         self,
         outcomes: list[RestoreCallerOutcome],
         *,
-        executions_total: int,
+        after_generation: int,
         allowed_failures: dict[int, int] | None = None,
         label: str,
     ) -> ExecutionRow:
-        """Exactly one active execution and one pod; callers converged as allowed.
+        """Exactly one new execution past `after_generation`, active, and one
+        pod; callers converged as allowed.
 
         `allowed_failures` maps a status to the exact number of callers that
         may have ended with it (the hammer's `failed_post` allows exactly one
@@ -324,7 +332,7 @@ class ConcurrentRestoreAssertions:
 
         self._require_all_callers(outcomes, label)
         allowed = allowed_failures or {}
-        rows = self.executions()
+        rows = [r for r in self.executions() if r.generation > after_generation]
         active = [r for r in rows if r.active]
         pods = [p for p in self.pods() if not p.deleting]
         statuses: dict[int, int] = {}
@@ -333,7 +341,7 @@ class ConcurrentRestoreAssertions:
         expected_ok = len(outcomes) - sum(allowed.values())
         ok = (
             len(active) == 1
-            and len(rows) == executions_total
+            and len(rows) == 1
             and len(pods) == 1
             and statuses.get(200, 0) == expected_ok
             and all(statuses.get(code, 0) == n for code, n in allowed.items())
@@ -345,7 +353,7 @@ class ConcurrentRestoreAssertions:
             executions=[(r.generation, r.state, r.active) for r in rows],
             pods=[(p.pod_name, p.phase, p.execution_generation) for p in pods],
             statuses={str(k): v for k, v in statuses.items()},
-            expected_executions=executions_total,
+            after_generation=after_generation,
             allowed_failures={str(k): v for k, v in allowed.items()},
             slowest_caller_seconds=round(max(o.elapsed_seconds for o in outcomes), 1),
             sample_errors=sorted({o.detail for o in outcomes if o.status != 200})[:3],
@@ -376,7 +384,7 @@ class ConcurrentRestoreAssertions:
         """
 
         self._require_all_callers(outcomes, label)
-        rows = self.executions()[before:]
+        rows = [r for r in self.executions() if r.generation > before]
         active = [r for r in rows if r.active]
         replaced = [r for r in rows if r.state == "replaced" and not r.active]
         pods = [p for p in self.pods() if not p.deleting]
@@ -423,7 +431,9 @@ class ConcurrentRestoreAssertions:
 
         deadline = time.monotonic() + timeout
         while True:
-            rows = self._control.sandbox_executions(self._fixture.sandbox.sandbox_id)[before:]
+            rows = [
+                r for r in self._control.sandbox_executions(self._fixture.sandbox.sandbox_id) if r.generation > before
+            ]
             if rows:
                 self._fixture.record("teardown_window_rows", len(rows))
                 self._fixture.record("teardown_window_state", rows[-1].state)
