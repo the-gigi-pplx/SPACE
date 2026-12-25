@@ -1022,7 +1022,8 @@ pub async fn insert_suspend_snapshot(
 /// Lease the restore of the caller's seeded `suspended` sandbox row to
 /// another request, and spawn the "owner": a task that completes the
 /// restore out-of-band (routable execution + `started` flip) while the
-/// caller under test waits. Seed the row with
+/// caller under test waits. The owner runs as the api runs a restore: under
+/// its own lifecycle operation, which it closes once the restore completes. Seed the row with
 /// `pplx_space_sandbox_test_fixtures::insert_unplaced_k8s_sandbox`, which
 /// this module can't call.
 pub async fn seed_leased_restore_with_completer(
@@ -1054,12 +1055,30 @@ pub async fn seed_leased_restore_with_delayed_completer(
     if lease_duration.subsec_nanos() != 0 {
         return Err(format!("a restore claim leases whole seconds, not {lease_duration:?}").into());
     }
-    let restore_lease_token =
-        claim_test_user_restore(&db, sandbox_id, i64::try_from(lease_duration.as_secs())?).await?;
+    use pplx_space_sandbox_store::lifecycle_lease;
+    use pplx_space_sandbox_store::test_support::lifecycle_operation;
+    let epoch = lifecycle_operation::open_restore(&db, sandbox_id, lease_duration)
+        .await?
+        .ok_or_else(|| format!("sandbox {sandbox_id} refused the restore operation"))?;
+    let restore_lease_token = lifecycle_lease::fenced(
+        sandbox_id,
+        epoch,
+        claim_test_user_restore(&db, sandbox_id, i64::try_from(lease_duration.as_secs())?),
+    )
+    .await?;
     let completer_pool = db.clone();
     Ok(tokio::spawn(async move {
         tokio::time::sleep(completion_delay).await;
-        complete_test_restore(&completer_pool, sandbox_id, restore_lease_token).await
+        lifecycle_lease::fenced(
+            sandbox_id,
+            epoch,
+            complete_test_restore(&completer_pool, sandbox_id, restore_lease_token),
+        )
+        .await?;
+        if !lifecycle_operation::close_completed(&completer_pool, sandbox_id, epoch).await? {
+            return Err(format!("sandbox {sandbox_id}: the restore operation was not open").into());
+        }
+        Ok(())
     }))
 }
 

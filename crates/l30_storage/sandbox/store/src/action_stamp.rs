@@ -4,30 +4,32 @@
 //! dispatcher makes them, best-effort, except one: a pooled create's wake
 //! ends with [`stamp_pooled_post_wake`], and its refusal fails the create.
 //!
-//! The lifecycle lease decides whether a stamp lands
+//! Each stamp writes only over a row whose lifecycle, compared case- and
+//! whitespace-insensitively, is one its action can be in flight over with no
+//! other intent owning the row ([`ActionStamp::admitted`]): the running
+//! lifecycles ([`RUNNING`]), plus `stopped` and `restoring` for a start or a
+//! stop, and `suspended` for a suspend (a node's projection of the same
+//! suspend can land first). So a sweeper's `failed`, a quarantine, a delete's
+//! `deleting`, a drain's `suspending`, or a suspend or stop that landed
+//! during the node call keeps the row. Those writers don't all take the
+//! lifecycle lease yet, so the lease alone can't rule them out.
+//!
+//! On top of that, the lifecycle lease decides whether the stamp lands
 //! ([`crate::lifecycle_lease`]):
 //!
 //! - Inside the action's operation ([`lifecycle_lease::fenced`]) the stamp
 //!   is the operation's final write: it lands while the lease is still at the
-//!   operation's epoch and closes the operation in the same statement. No
-//!   other lifecycle operation can have moved the row since it opened, but
-//!   the background writers that don't take the lease yet (the
-//!   transient-lifecycle sweeper's `failed`, a quarantine, a drain's
-//!   evacuation claim and finalize, an idle delete) still can. So the stamp
-//!   refuses every value only one of them leaves ([`OUTSIDE_THE_LEASE`]),
-//!   and a stop also refuses `suspended`. A start writes over `suspended`,
-//!   since a Direct start cold-boots a `suspended` row and claims no
-//!   `restoring`; on Kubernetes, a drain that evacuates the sandbox during
-//!   the start's node call and finalizes `suspended` before this stamp is
-//!   the one case main refuses and this doesn't (see the README's remaining
-//!   legacy).
+//!   operation's epoch and closes the operation in the same statement. A
+//!   start also writes over `suspended`, but only one its operation opened
+//!   from and that hasn't changed since: a Direct start cold-boots a
+//!   `suspended` row and claims no `restoring`, while a `suspended` that
+//!   landed after the operation opened (a drain's evacuation) is newer than
+//!   the start and keeps the row.
 //! - Outside one (a pause or a resume, which open no lease, and a pooled
 //!   create's wake) it lands only while no operation is open and no hold is
-//!   set, and only over a row its action can have run on: one that's
-//!   [`RUNNING`], or, for a start, a stop or a suspend, also `stopped`,
-//!   `suspended` or `restoring`. So a sweeper's `failed`, a quarantine, or a
-//!   delete, suspend or stop that came and went during the node call keeps
-//!   the row.
+//!   set. A start outside an operation (only one whose gate found no lease
+//!   row, and tests) can't tell its origin, so it writes over `suspended`
+//!   as main's Direct start did.
 //!
 //! Either way a stamp refuses a row with an unsettled runtime-upgrade
 //! dispatch. A refused stamp matches zero rows: another writer won, which
@@ -55,8 +57,7 @@ pub enum ActionStamp {
     Suspend,
 }
 
-/// The lifecycles a running sandbox holds, which every stamp outside an
-/// operation may write over.
+/// The lifecycles a running sandbox holds, which every stamp may write over.
 pub const RUNNING: [&str; 8] = [
     "created",
     "creating",
@@ -66,17 +67,6 @@ pub const RUNNING: [&str; 8] = [
     "paused",
     "resuming",
     "checkpointing",
-];
-
-/// The lifecycles only a writer outside the lifecycle lease leaves on a row
-/// while an operation is open, which a stamp inside the operation refuses.
-pub const OUTSIDE_THE_LEASE: [&str; 6] = [
-    "failed",
-    "quarantined",
-    "deleting",
-    "deleted",
-    "suspending",
-    "stopping",
 ];
 
 impl ActionStamp {
@@ -90,22 +80,27 @@ impl ActionStamp {
         }
     }
 
-    /// The lifecycles this stamp may write over outside an operation.
-    fn outside_operation(self) -> Vec<&'static str> {
-        let mut from = RUNNING.to_vec();
-        if matches!(self, Self::Start | Self::Stop | Self::Suspend) {
-            from.extend(["stopped", "suspended", "restoring"]);
+    /// The lifecycles this stamp may write over outside an operation: its
+    /// [`Self::admitted`] ones, and for a start also `suspended` (see the
+    /// module docs).
+    pub(crate) fn admitted_outside_an_operation(self) -> Vec<&'static str> {
+        let mut from = self.admitted();
+        if self == Self::Start {
+            from.push("suspended");
         }
         from
     }
 
-    /// The lifecycles this stamp refuses inside its operation.
-    fn refused_in_operation(self) -> Vec<&'static str> {
-        let mut refused = OUTSIDE_THE_LEASE.to_vec();
-        if !matches!(self, Self::Start | Self::Suspend) {
-            refused.push("suspended");
+    /// The lifecycles this stamp may write over inside its operation, on top
+    /// of a start's own `suspended` origin (see the module docs).
+    pub(crate) fn admitted(self) -> Vec<&'static str> {
+        let mut from = RUNNING.to_vec();
+        match self {
+            Self::Start | Self::Stop => from.extend(["stopped", "restoring"]),
+            Self::Suspend => from.push("suspended"),
+            Self::Resume | Self::Pause => {}
         }
-        refused
+        from
     }
 }
 
@@ -125,7 +120,17 @@ pub async fn stamp_action_lifecycle(
                 "UPDATE sandboxes
                     SET lifecycle = $1
                   WHERE id = $2
-                    AND LOWER(TRIM(lifecycle)) <> ALL($4::TEXT[])
+                    AND (
+                        LOWER(TRIM(lifecycle)) = ANY($4::TEXT[])
+                        OR ($5 AND LOWER(TRIM(lifecycle)) = 'suspended'
+                            AND lifecycle_changed_at <= (
+                                SELECT go.op_opened_at
+                                  FROM sandbox_lifecycle_leases go
+                                 WHERE go.sandbox_id = $2
+                                   AND go.epoch = $3
+                                   AND go.op_kind IS NOT NULL
+                                   AND LOWER(TRIM(go.op_origin)) = 'suspended'))
+                    )
                     AND (
                         SELECT 1
                           FROM sandbox_runtime_upgrade_dispatches d
@@ -136,7 +141,8 @@ pub async fn stamp_action_lifecycle(
             .bind(stamp.lifecycle().as_str())
             .bind(id)
             .bind(Some(epoch))
-            .bind(stamp.refused_in_operation())
+            .bind(stamp.admitted())
+            .bind(stamp == ActionStamp::Start)
             .fetch_one(executor.into_sqlx())
             .await?
                 > 0
@@ -159,7 +165,7 @@ pub async fn stamp_action_lifecycle(
             .bind(stamp.lifecycle().as_str())
             .bind(id)
             .bind(None::<i64>)
-            .bind(stamp.outside_operation())
+            .bind(stamp.admitted_outside_an_operation())
             .execute(executor.into_sqlx())
             .await?
             .rows_affected()
@@ -200,10 +206,17 @@ pub async fn stamp_started_after_start(
                     ELSE current_local_artifact_origin
                 END
           WHERE id = $1
-            AND CASE WHEN $2::BIGINT IS NULL
-                     THEN LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
-                     ELSE LOWER(TRIM(lifecycle)) <> ALL($4::TEXT[])
-                END
+            AND (
+                LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
+                OR (LOWER(TRIM(lifecycle)) = 'suspended'
+                    AND lifecycle_changed_at <= (
+                        SELECT go.op_opened_at
+                          FROM sandbox_lifecycle_leases go
+                         WHERE go.sandbox_id = $1
+                           AND go.epoch = $2
+                           AND go.op_kind IS NOT NULL
+                           AND LOWER(TRIM(go.op_origin)) = 'suspended'))
+            )
             AND (
                 SELECT 1
                   FROM sandbox_runtime_upgrade_dispatches d
@@ -213,8 +226,10 @@ pub async fn stamp_started_after_start(
     )))
     .bind(id)
     .bind(epoch)
-    .bind(ActionStamp::Start.outside_operation())
-    .bind(ActionStamp::Start.refused_in_operation())
+    .bind(match epoch {
+        Some(_) => ActionStamp::Start.admitted(),
+        None => ActionStamp::Start.admitted_outside_an_operation(),
+    })
     .fetch_one(executor.into_sqlx())
     .await?
         > 0;
@@ -250,7 +265,7 @@ pub async fn stamp_pooled_post_wake(
     ))
     .bind(active_node_id)
     .bind(id)
-    .bind(ActionStamp::Resume.outside_operation())
+    .bind(ActionStamp::Resume.admitted())
     .bind(lifecycle_lease::fence_epoch(id))
     .execute(executor.into_sqlx())
     .await?;

@@ -1016,14 +1016,19 @@ async fn a_start_keeps_a_rewrite_that_landed_after_its_stamp() -> TestResult {
 /// begin from, and `restoring`, a restore its non-recovering runtime client
 /// never joins. Start's stamp writes over both: a start begins from
 /// `stopped`, and on Kubernetes a start of a `suspended` row claims
-/// `restoring`. The post-wake update takes a resume's decision: the pooled
+/// `restoring`. Outside an operation it also writes over `suspended`, as a
+/// Direct start that leaves the row `suspended` does. The post-wake update takes a resume's decision: the pooled
 /// claim inserts the row `paused` and joins no restore, so it refuses
 /// `stopped`, a stop that completed while the wake was in flight, and
 /// `restoring`, another owner's restore claim. Swept here over
 /// every stored value, so a change to that guard fails this table. Columns: `stamp` is `maybe_update_sandbox_lifecycle`
 /// with the pause stamp `paused`; `state_stamp` is start's
-/// `maybe_mark_started_after_start`, which writes `started`/`on_node`, for a
-/// start on a substrate that claims `restoring` (Kubernetes); `post_wake` is
+/// `maybe_mark_started_after_start`, which writes `started`/`on_node`, outside
+/// any operation, where a start can't tell its origin and writes over
+/// `suspended` as a Direct start does (inside its operation it writes over
+/// only the `suspended` it opened from; the store's tests cover that, and
+/// the Kubernetes characterization below covers a start that claimed
+/// `restoring`); `post_wake` is
 /// `update_and_fetch_post_wake_sandbox`. The store's `action_stamp` tests
 /// cover each stamp's own states, and the stamps that keep `suspended`.
 /// Whether a row is written is read from `xmin`, so a stamp that rewrites the
@@ -1042,7 +1047,7 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
         "paused            A        A           A",
         "resuming          A        A           A",
         "suspending        .        .           .",
-        "suspended         .        .           .",
+        "suspended         .        A           .",
         "stopping          .        .           .",
         "stopped           .        A           .",
         "deleting          .        .           .",
@@ -1051,7 +1056,7 @@ async fn post_action_stamps_write_only_over_an_in_flight_lifecycle() -> TestResu
         "failed            .        .           .",
         "deleted           .        .           .",
         "bogus             .        .           .",
-        "_Suspended_       .        .           .",
+        "_Suspended_       .        A           .",
     ];
     const KNOWN_DEFECTS: usize = 0;
 

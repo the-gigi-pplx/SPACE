@@ -285,7 +285,9 @@ async fn owned_restore_does_not_resurrect_concurrent_delete() -> Result<(), BoxE
     }
 
     // Arrange: pause an owned Restore after its lifecycle claim and Pod
-    // request, then let Delete hold the sandbox row through completion.
+    // request, then let Delete take over the Restore's expired lifecycle
+    // operation, as the reconciler would, and hold the sandbox row through
+    // completion under the new epoch.
     let db = pplx_space_db_test_fixtures::pg_test_db_with_max_connections(4).await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
@@ -356,14 +358,49 @@ async fn owned_restore_does_not_resurrect_concurrent_delete() -> Result<(), BoxE
     let teardown_locked_signal = Arc::clone(&teardown_locked);
     let release_teardown_signal = Arc::clone(&release_teardown);
     let teardown = tokio::spawn(async move {
-        let mut tx = pplx_space_postgres_pool::Db::from(teardown_pool)
+        use pplx_space_sandbox_store::lifecycle_lease;
+        // Outside any operation, the delete is refused while the Restore's is open.
+        let mut refused = pplx_space_postgres_pool::Db::from(teardown_pool.clone())
             .begin()
             .await?;
-        tear_down_for_delete(&mut tx, sandbox_id, true).await?;
-        teardown_locked_signal.add_permits(1);
-        release_teardown_signal.acquire().await?.forget();
-        tx.commit().await?;
-        Ok::<_, BoxError>(())
+        let error = tear_down_for_delete(&mut refused, sandbox_id, true)
+            .await
+            .expect_err("a delete outside any operation must not land while Restore's is open");
+        assert!(
+            error
+                .downcast_ref::<pplx_space_postgres_pool::DbError>()
+                .is_some_and(lifecycle_lease::is_fence_refusal),
+            "{error}"
+        );
+        refused.rollback().await?;
+        // Expire the Restore's operation and take it over.
+        let open: i64 = sqlx::query_scalar(pplx_space_sql_locator::sql!(
+            "UPDATE sandbox_lifecycle_leases SET op_deadline = now() - INTERVAL '1 second'
+              WHERE sandbox_id = $1 AND op_kind IS NOT NULL RETURNING epoch"
+        ))
+        .bind(sandbox_id)
+        .fetch_one(&teardown_pool)
+        .await?;
+        let epoch = lifecycle_lease::take_over(
+            &teardown_pool,
+            sandbox_id,
+            pplx_space_golden_lifecycle::lease::Epoch::new(open),
+            "delete",
+            Duration::from_secs(60),
+        )
+        .await?
+        .expect("the expired Restore operation must be taken over");
+        lifecycle_lease::fenced(sandbox_id, epoch, async {
+            let mut tx = pplx_space_postgres_pool::Db::from(teardown_pool)
+                .begin()
+                .await?;
+            tear_down_for_delete(&mut tx, sandbox_id, true).await?;
+            teardown_locked_signal.add_permits(1);
+            release_teardown_signal.acquire().await?.forget();
+            tx.commit().await?;
+            Ok::<_, BoxError>(())
+        })
+        .await
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(

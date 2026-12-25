@@ -6,7 +6,8 @@
 //! node call (start, stop, suspend, restore, delete) opens the lease first: a
 //! refusal (another operation open, an operator hold) fails the request with
 //! `409 Conflict` before the operation starts, except that a wake that finds
-//! the same wake open joins it instead (see [`joins`]). The operation then
+//! the same wake open joins it instead (see [`joins`]), and answers once it
+//! lands without running again ([`Gate::guard_joining`]). The operation then
 //! runs fenced at its epoch: once a takeover or a newer operation bumps the
 //! epoch, its lifecycle writes match nothing (`lifecycle_lease::fenced`), and
 //! the node RPCs it makes carry the epoch for the worker to refuse. Its final
@@ -14,8 +15,11 @@
 //! operation that failed or that ended without such a write.
 //!
 //! A pause or a resume is one node call and one write, so it doesn't open
-//! the lease: its write lands only while no operation is open, which is
-//! exactly what an open lease would have bought it, at no extra round trip.
+//! the lease. Before the node call the gate reads the lease once, without a
+//! lock, and refuses with `409 Conflict` while an operation is open or a
+//! hold is set, so neither pauses or resumes a VM another operation owns or
+//! an operator froze. Its write then lands only while that still holds: one
+//! read instead of an acquire and a close.
 //!
 //! An engine retry of a public operation whose attempt failed reopens the
 //! lease at the same epoch: the operation ID is the lease's key.
@@ -179,9 +183,10 @@ impl Gate {
     }
 
     /// Runs `operation` under the lease for `kind`. With `kind` `None` (not a
-    /// lifecycle operation) or a pause or a resume (see the module docs), it
-    /// runs unfenced, and its lifecycle writes land only while no operation is
-    /// open.
+    /// lifecycle operation) it runs unfenced. A pause or a resume (see the
+    /// module docs) also runs unfenced, but only once a read of the lease
+    /// finds no operation open and no hold set, and its lifecycle write lands
+    /// only while that still holds.
     ///
     /// The lease opens with one conditional write that bumps the epoch (or,
     /// for a retry of the public operation whose attempt failed, keeps it).
@@ -200,9 +205,65 @@ impl Gate {
     where
         F: Future<Output = Result<T, ControllerError>>,
     {
-        let Some(kind) = kind.filter(|kind| opens_lease(*kind)) else {
+        self.run(db, sandbox_id, kind, operation, None::<fn() -> T>)
+            .await
+    }
+
+    /// [`Self::guard`] for a wake that may join the same wake open (see
+    /// [`joins`]) instead of being refused. Once the joined wake lands
+    /// (`started`, nothing open, no hold), the joiner answers with
+    /// `joined()` and doesn't run `operation`: the sandbox is already where
+    /// the operation would take it, and replaying it would redo its node
+    /// calls (a second restore, a second route reservation) for nothing.
+    pub async fn guard_joining<T, F, J>(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        kind: Option<OperationKind>,
+        operation: F,
+        joined: J,
+    ) -> Result<T, ControllerError>
+    where
+        F: Future<Output = Result<T, ControllerError>>,
+        J: FnOnce() -> T,
+    {
+        self.run(db, sandbox_id, kind, operation, Some(joined))
+            .await
+    }
+
+    async fn run<T, F, J>(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        kind: Option<OperationKind>,
+        operation: F,
+        mut joined: Option<J>,
+    ) -> Result<T, ControllerError>
+    where
+        F: Future<Output = Result<T, ControllerError>>,
+        J: FnOnce() -> T,
+    {
+        let Some(kind) = kind else {
             return operation.await;
         };
+        if !opens_lease(kind) {
+            return match admit_unfenced(db, sandbox_id).await {
+                Ok(None) => operation.await,
+                Ok(Some(refusal)) => {
+                    tracing::info!(
+                        %sandbox_id, op = kind.as_str(), refusal = %refusal,
+                        "golden lifecycle: lease refused"
+                    );
+                    Err(ControllerError::conflict(refusal))
+                }
+                Err(error) => {
+                    tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
+                    Err(ControllerError::service_unavailable(
+                        "lifecycle lease unavailable",
+                    ))
+                }
+            };
+        }
         let key = pplx_space_fencing_token::claimant();
         let join_until = tokio::time::Instant::now() + self.config.op_deadline;
         let mut contended = 0;
@@ -259,17 +320,19 @@ impl Gate {
                 }
                 // The operation reports its own not-found.
                 Ok(Acquired::NotFound) => return operation.await,
-                Ok(Acquired::Busy { kind: open, epoch }) if joins(kind, open) => {
+                Ok(Acquired::Busy { kind: open, epoch })
+                    if joined.is_some() && joins(kind, open) =>
+                {
                     match join(db, sandbox_id, epoch, join_until).await {
-                        // Fenced at the epoch the joined wake closed under: if
-                        // another operation opens before this one's writes,
-                        // they match nothing.
-                        Ok(Joined::Started(at)) => {
+                        Ok(Joined::Started) => {
                             tracing::info!(
                                 %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
                                 "golden lifecycle: joined the open wake"
                             );
-                            return lease::fenced(sandbox_id, at, operation).await;
+                            if let Some(answer) = joined.take() {
+                                return Ok(answer());
+                            }
+                            continue;
                         }
                         Ok(Joined::Retry) if tokio::time::Instant::now() < join_until => continue,
                         Ok(Joined::Gone) => return operation.await,
@@ -317,9 +380,34 @@ impl Gate {
     }
 }
 
+/// Whether a pause or a resume may make its node call: no operation is open
+/// and no hold is set. One lock-free primary-key read; its final write
+/// rechecks the same thing under the lease row's lock. `Some`: the refusal.
+/// A missing lease row (the sandbox is gone) admits, and the operation
+/// reports its own not-found.
+async fn admit_unfenced(
+    db: &Db,
+    sandbox_id: SandboxId,
+) -> Result<Option<String>, lease::LeaseError> {
+    Ok(match lease::read(db, sandbox_id).await? {
+        Some(view) => match (view.open, view.hold) {
+            (Some(open), _) => Some(format!(
+                "sandbox {sandbox_id} has a {} operation open at epoch {}",
+                open.kind, open.epoch
+            )),
+            (None, Some(reason)) => Some(format!(
+                "sandbox {sandbox_id} is held for an operator: {reason}"
+            )),
+            (None, None) => None,
+        },
+        None => None,
+    })
+}
+
 /// Whether `kind` opens the lease. A pause and a resume don't: each is one
-/// node call and one write, and the write itself only lands while no
-/// operation is open.
+/// node call and one write. The gate admits the call only while no operation
+/// is open and no hold is set ([`admit_unfenced`]), and the write itself only
+/// lands while that still holds.
 pub fn opens_lease(kind: OperationKind) -> bool {
     !matches!(kind, OperationKind::Pause | OperationKind::Resume)
 }
@@ -343,8 +431,8 @@ fn joins(kind: OperationKind, open: OperationKind) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Joined {
     /// The row reached `started` with no operation open and no hold: the
-    /// wake has nothing left to do. It runs fenced at this epoch.
-    Started(Epoch),
+    /// wake has nothing left to do, and answers without running.
+    Started,
     /// The joined operation closed short of `started` (it failed or was
     /// rolled back), another one opened, or a hold landed: the wake tries
     /// for the lease again, and the lease decides.
@@ -397,7 +485,7 @@ async fn join(
             StoredFact::Live(SandboxLifecycle::Started)
                 if view.open.is_none() && view.hold.is_none() =>
             {
-                Joined::Started(view.epoch)
+                Joined::Started
             }
             StoredFact::Tombstone => Joined::Gone,
             StoredFact::Live(_) | StoredFact::Unknown(_) => Joined::Retry,

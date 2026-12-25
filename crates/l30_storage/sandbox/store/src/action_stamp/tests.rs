@@ -16,8 +16,8 @@ use super::{
 };
 use crate::lifecycle_lease::{self, Acquired};
 
-/// The lifecycles another writer owns, which no stamp outside an operation
-/// writes over.
+/// The lifecycles another writer owns, which a stamp writes over only when
+/// they're among its own states.
 const CROSS_INTENT: [&str; 9] = [
     "deleting",
     "stopping",
@@ -30,8 +30,12 @@ const CROSS_INTENT: [&str; 9] = [
     "deleted",
 ];
 
-/// Each stamp with the lifecycles it writes over outside an operation, among
-/// [`CROSS_INTENT`] and the running ones.
+/// Each stamp with the lifecycles it writes over outside an operation,
+/// among [`CROSS_INTENT`] and the running ones. Inside its operation a start
+/// writes over `suspended` only when the operation opened from it and the
+/// row hasn't changed since (see
+/// [`inside_its_operation_a_start_writes_over_the_suspended_row_it_opened_from`]);
+/// every other set is the same inside.
 const OWN_STATES: [(ActionStamp, &[&str]); 5] = [
     (
         ActionStamp::Start,
@@ -41,13 +45,29 @@ const OWN_STATES: [(ActionStamp, &[&str]); 5] = [
     (ActionStamp::Pause, &["started", "paused"]),
     (
         ActionStamp::Stop,
-        &["started", "paused", "stopped", "suspended", "restoring"],
+        &["started", "paused", "stopped", "restoring"],
     ),
-    (
-        ActionStamp::Suspend,
-        &["started", "paused", "stopped", "suspended", "restoring"],
-    ),
+    (ActionStamp::Suspend, &["started", "paused", "suspended"]),
 ];
+
+fn kind_of(stamp: ActionStamp) -> OperationKind {
+    match stamp {
+        ActionStamp::Start => OperationKind::Start,
+        ActionStamp::Resume => OperationKind::Resume,
+        ActionStamp::Pause => OperationKind::Pause,
+        ActionStamp::Stop => OperationKind::Stop,
+        ActionStamp::Suspend => OperationKind::Suspend,
+    }
+}
+
+async fn set_lifecycle(pool: &PgPool, id: SandboxId, lifecycle: &str) -> TestResult {
+    sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
+        .bind(id)
+        .bind(lifecycle)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
 
 async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
     let id = SandboxId::new();
@@ -271,36 +291,30 @@ async fn inside_its_operation_a_stamp_writes_and_closes_the_lease() -> TestResul
     Ok(())
 }
 
-/// Inside its operation a stamp still refuses every value only a writer
-/// outside the lease (a sweeper, a quarantine, a drain, an idle delete)
-/// leaves, and a stop also refuses `suspended`. The refused stamp keeps the
-/// operation open, for the reconciler to repair.
+/// Inside its operation a stamp still refuses every lifecycle outside its
+/// own states, as a writer outside the lease (a sweeper, a quarantine, a
+/// drain, an idle delete) leaves it, including a `suspended` a start's
+/// operation didn't open from. The refused stamp keeps the operation open,
+/// for the reconciler to repair.
 #[tokio::test(flavor = "current_thread")]
 async fn inside_its_operation_a_stamp_refuses_a_writer_outside_the_lease() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let pool = &db.pool;
-    let cases = [
-        (ActionStamp::Stop, OperationKind::Stop, true),
-        (ActionStamp::Suspend, OperationKind::Suspend, false),
-        (ActionStamp::Start, OperationKind::Start, false),
-    ];
     let mut mismatches = Vec::new();
-    for (stamp, kind, refuses_suspended) in cases {
-        let mut refused = super::OUTSIDE_THE_LEASE.to_vec();
-        if refuses_suspended {
-            refused.push("suspended");
+    for (stamp, own) in OWN_STATES {
+        if matches!(stamp, ActionStamp::Pause | ActionStamp::Resume) {
+            continue; // Neither opens an operation.
         }
+        let refused = CROSS_INTENT
+            .into_iter()
+            .filter(|l| !own.contains(l) || (stamp == ActionStamp::Start && *l == "suspended"));
         for left in refused {
             let id = insert_sandbox(pool, "started").await?;
-            let epoch = open(pool, id, kind).await?;
+            let epoch = open(pool, id, kind_of(stamp)).await?;
             // The background writer lands outside the lease.
-            sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-                .bind(id)
-                .bind(left)
-                .execute(pool)
-                .await?;
+            set_lifecycle(pool, id, left).await?;
             let (written, closed) =
                 lifecycle_lease::fenced_closing(id, epoch, stamp_action_lifecycle(pool, id, stamp))
                     .await;
@@ -312,23 +326,62 @@ async fn inside_its_operation_a_stamp_refuses_a_writer_outside_the_lease() -> Te
             if written? || closed || !open_after || read_row(pool, id).await?.0 != left {
                 mismatches.push(format!("{stamp:?} over {left}"));
             }
-        }
-    }
-    for left in super::OUTSIDE_THE_LEASE {
-        let id = insert_sandbox(pool, "stopped").await?;
-        let epoch = open(pool, id, OperationKind::Start).await?;
-        sqlx::query(sql!("UPDATE sandboxes SET lifecycle = $2 WHERE id = $1"))
-            .bind(id)
-            .bind(left)
-            .execute(pool)
-            .await?;
-        let (written, _) =
-            lifecycle_lease::fenced_closing(id, epoch, stamp_started_after_start(pool, id)).await;
-        if written? {
-            mismatches.push(format!("started-after-start over {left}"));
+            if stamp == ActionStamp::Start {
+                let (written, _) =
+                    lifecycle_lease::fenced_closing(id, epoch, stamp_started_after_start(pool, id))
+                        .await;
+                if written? {
+                    mismatches.push(format!("started-after-start over {left}"));
+                }
+            }
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
+    Ok(())
+}
+
+/// A Direct start cold-boots a `suspended` row without claiming
+/// `restoring`, so inside its operation a start writes over the `suspended`
+/// row it opened from. Once the row has moved since (a drain's evacuation
+/// went `suspending` and back to `suspended`), that `suspended` is newer
+/// than the start and keeps the row. Outside an operation a start writes
+/// over `suspended`.
+#[tokio::test(flavor = "current_thread")]
+async fn inside_its_operation_a_start_writes_over_the_suspended_row_it_opened_from() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for placed in [false, true] {
+        let stamp = |id| async move {
+            if placed {
+                stamp_started_after_start(pool, id).await
+            } else {
+                stamp_action_lifecycle(pool, id, ActionStamp::Start).await
+            }
+        };
+        let id = insert_sandbox(pool, "suspended").await?;
+        let epoch = open(pool, id, OperationKind::Start).await?;
+        let (written, closed) = lifecycle_lease::fenced_closing(id, epoch, stamp(id)).await;
+        assert!(
+            written? && closed,
+            "placed {placed}: the start's own origin"
+        );
+        assert_eq!(read_row(pool, id).await?.0, "started");
+
+        let id = insert_sandbox(pool, "suspended").await?;
+        let epoch = open(pool, id, OperationKind::Start).await?;
+        set_lifecycle(pool, id, "suspending").await?;
+        set_lifecycle(pool, id, "suspended").await?;
+        let (written, closed) = lifecycle_lease::fenced_closing(id, epoch, stamp(id)).await;
+        assert!(!written? && !closed, "placed {placed}: a newer suspend");
+        assert_eq!(read_row(pool, id).await?.0, "suspended");
+
+        // Outside an operation there's no origin to tell, so a start writes
+        // over `suspended` as main's Direct start did.
+        let id = insert_sandbox(pool, "suspended").await?;
+        assert!(stamp(id).await?, "placed {placed}: outside an operation");
+    }
     Ok(())
 }
 

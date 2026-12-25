@@ -163,6 +163,55 @@ async fn a_pause_or_a_resume_leaves_the_lease_alone() -> TestResult {
     Ok(())
 }
 
+/// A pause or a resume doesn't make its node call while another operation
+/// is open or a hold is set: the gate refuses it with `409` before it runs.
+#[tokio::test]
+async fn a_pause_or_a_resume_is_refused_before_it_runs_while_an_operation_is_open_or_held()
+-> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let gate = gate(Duration::from_secs(60));
+    let open = insert_sandbox(pool, "started").await?;
+    assert!(matches!(
+        lease::acquire(
+            &db,
+            open,
+            OperationKind::Suspend,
+            "other",
+            None,
+            Duration::from_secs(60)
+        )
+        .await?,
+        Acquired::Opened { .. }
+    ));
+    let held = insert_sandbox(pool, "started").await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_lifecycle_leases SET hold_reason = 'operator' WHERE sandbox_id = $1"
+    ))
+    .bind(held)
+    .execute(pool)
+    .await?;
+    for id in [open, held] {
+        for kind in [OperationKind::Pause, OperationKind::Resume] {
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = ran.clone();
+            let refused = gate
+                .guard(&db, id, Some(kind), async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .expect_err("refused");
+            assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
+            assert!(!ran.load(Ordering::SeqCst), "{kind:?} never ran");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_gate_refuses_a_concurrent_operation_before_it_runs() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -297,7 +346,8 @@ async fn open_wake(
     (release, first)
 }
 
-/// A gated wake of `kind` that records that it ran, spawned.
+/// A gated wake of `kind` that records that it ran, spawned. Joining a
+/// landed wake, it answers without running.
 fn joiner(
     gate: &Gate,
     db: &Db,
@@ -310,10 +360,16 @@ fn joiner(
     let ran = Arc::new(AtomicBool::new(false));
     let (gate, db, flag) = (gate.clone(), db.clone(), ran.clone());
     let task = tokio::spawn(async move {
-        gate.guard(&db, id, Some(kind), async move {
-            flag.store(true, Ordering::SeqCst);
-            Ok(())
-        })
+        gate.guard_joining(
+            &db,
+            id,
+            Some(kind),
+            async move {
+                flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || (),
+        )
         .await
     });
     (ran, task)
@@ -331,8 +387,8 @@ async fn until_joining(id: SandboxId) {
 }
 
 /// Concurrent connects converge on one wake with every caller answered: a
-/// second wake of the same kind waits for
-/// the open one instead of failing with `409`, answers once it lands, and
+/// second wake of the same kind waits for the open one instead of failing
+/// with `409`, answers once it lands without running the wake again, and
 /// opens no epoch of its own. For each wake kind, from its origin.
 #[tokio::test]
 async fn a_wake_joins_the_same_wake_open_and_answers_when_it_lands() -> TestResult {
@@ -356,8 +412,8 @@ async fn a_wake_joins_the_same_wake_open_and_answers_when_it_lands() -> TestResu
         within("the first wake", first).await??;
         within("the joiner", second).await??;
         assert!(
-            second_ran.load(Ordering::SeqCst),
-            "{kind:?}: the joiner answered"
+            !second_ran.load(Ordering::SeqCst),
+            "{kind:?}: the joiner answered without running the wake again"
         );
         assert_eq!(
             lease_row(&test_db.pool, id).await?,
@@ -475,7 +531,7 @@ async fn a_join_gives_up_at_the_deadline_and_other_kinds_never_join() -> TestRes
 
     let started = tokio::time::Instant::now();
     let refused = gate
-        .guard(&db, id, Some(OperationKind::Start), async { Ok(()) })
+        .guard_joining(&db, id, Some(OperationKind::Start), async { Ok(()) }, || ())
         .await
         .expect_err("the join gives up");
     assert_eq!(refused.status(), StatusCode::CONFLICT);

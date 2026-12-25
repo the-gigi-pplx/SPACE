@@ -102,7 +102,9 @@ impl SandboxController {
             activating_client,
         );
         self.golden_lifecycle
-            .guard(db, id, kind, Box::pin(run))
+            .guard_joining(db, id, kind, Box::pin(run), move || {
+                joined_wake_body(id, action)
+            })
             .await
     }
 
@@ -127,11 +129,12 @@ impl SandboxController {
         let run = |action| {
             let tracked =
                 lifecycle.tracked_action(db, sandbox, identity, action, args, Some(started));
-            gate.guard(
+            gate.guard_joining(
                 db,
                 sandbox.id,
                 operation_for(action, stored),
                 Box::pin(tracked),
+                move || joined_wake_body(sandbox.id, action),
             )
         };
         let now = std::time::SystemTime::now();
@@ -321,4 +324,11 @@ impl SandboxController {
         }
         removed
     }
+}
+
+/// The answer of a wake that joined the same wake open and found it landed
+/// ([`crate::golden_lifecycle::Gate::guard_joining`]): the body the action answers with
+/// once it succeeds.
+fn joined_wake_body(id: SandboxId, action: SandboxAction) -> serde_json::Value {
+    serde_json::json!({"ok": true, "action": action.as_str(), "sandbox_id": id.to_string()})
 }

@@ -52,10 +52,29 @@ release inserts the row, and the migration backfills the existing ones. Its
   deadline isn't indexed; the reconciler's scan for expired operations reads
   the table.
 
-Pause and resume don't open a lease. They're a single optimistic stamp
-outside an operation, as on main, which keeps them at one statement; the
-stamp still refuses while another operation is open. E2B's "pause" is a
-suspend in SPACE, which does open one.
+Pause and resume don't open a lease. Before the node call, the gate reads
+the lease row once, without a lock, and refuses with `409` while another
+operation is open or a hold is set. Then comes a single optimistic stamp
+outside an operation, as on main, which rechecks the same thing under the
+lease row's lock. E2B's "pause" is a suspend in SPACE, which does open one.
+
+Every stamp writes only over the lifecycles its action can be in flight
+over (main's per-stamp sets: the running ones, plus `stopped` and
+`restoring` for a start or a stop, and `suspended` for a suspend), in or out
+of its operation, because the background writers below don't take the lease
+yet. The one addition: inside its operation, a start also writes over a
+`suspended` row its operation opened from, as long as the row's lifecycle
+hasn't changed since the operation opened (`lifecycle_changed_at <=
+op_opened_at`). That's the Direct cold boot of a suspended sandbox, which
+claims no `restoring`. A drain that evacuates the sandbox during the start's
+node call and finalizes `suspended` changes the row after the operation
+opened, so the start keeps its hands off it, as on main.
+
+A wake that finds the same wake open (concurrent connects) joins it instead
+of failing. Once the joined wake lands, the joiner answers the same success
+body without running the operation again (`Gate::guard_joining`), so it
+makes no second node call or route reservation. Every other operation is
+refused while one is open.
 
 ## What's here
 
@@ -106,11 +125,11 @@ in a statement costs nothing extra. Main's counts come from a survey of
 
 | Verb | Main | This branch | Change |
 |---|---:|---:|---|
-| Pause, resident resume | 1 | 1 | parity (no lease) |
+| Pause, resident resume | 1 | 2 | +1: a lock-free primary-key read of the lease before the node call |
 | Stop | 4 | 2 | acquire + closing stamp |
 | Start, result phase | 4 | 2 | acquire + closing stamp |
-| Direct suspend | stamp 1 + route clear + artifact write | +1 | acquire; the stamp closes |
-| Kubernetes suspend | claim + 2 transactions with 2 prelocks | +1 | acquire; finalize closes |
+| Direct suspend | stamp 1 + route clear + artifact write | +3 | acquire; the stamp closes; a fence assert in the route clear's and the artifact write's transactions |
+| Kubernetes suspend | claim + 2 transactions with 2 prelocks | +2 | acquire; finalize closes; a fence assert in the artifact write's transaction |
 | Restore and wake outer completion | 4 | 1 | closing write, no prelock |
 | Restore, whole path | claim, owner completion, outer completion and dispatch | about -2 | +1 acquire, -3 on the outer completion |
 | Delete | intent + finalize transactions | +1 | acquire; asserts inline, cascade closes |
@@ -120,7 +139,9 @@ The additive prototype added two autocommits (open and close) to every
 operation. The replacement removes the close everywhere, and removes more
 than it adds on stop, start and restore. What a lease open adds beyond a
 plain update is the generation floor (two indexed `MAX` reads), which runs
-inside the same statement.
+inside the same statement. The fence asserts on suspend are one `SELECT`
+each, inside transactions that already lock the sandbox row; they could fold
+into the row lock's statement, at the cost of a second lock helper.
 
 ## Golden states and the reconciler
 
@@ -150,6 +171,10 @@ same public operation reuses its epoch while its last attempt closed
 `failed` and nothing else opened since (`op_key`, `op_key_epoch`). A wake
 that finds the same wake open (concurrent connects to one suspended sandbox)
 waits for it and answers with it, up to the deadline, instead of failing.
+A wake whose request is cancelled mid-flight hands its completion to a
+bounded redrive that runs fenced at the wake's epoch; the redrive's
+completion closes the operation in the same statement, and a redrive that
+finds the row already `started` closes it with `close_at`.
 
 One clock: inside an operation, a new execution's generation is the
 operation's epoch, or the next free one for a second execution in the same
@@ -167,9 +192,13 @@ Expand, in one migration that can ship before the code:
 
 1. Create `sandbox_lifecycle_leases`, the insert trigger, the fence and floor
    functions.
-2. Backfill one row per existing sandbox (`ON CONFLICT DO NOTHING`). A real
-   rollout batches it; the trigger already covers new sandboxes, so the
-   order is safe.
+2. Backfill one row per existing sandbox (`ON CONFLICT DO NOTHING`). Here
+   it runs in the migration's own transaction, which holds the trigger's
+   `CREATE TRIGGER` lock on `sandboxes` for the whole backfill. That's fine
+   for a prototype's table sizes. A real rollout batches it in a separate
+   step, after the trigger commits (the trigger already covers new
+   sandboxes, so the order is safe), and the code that reads the lease ships
+   only once the backfill is done.
 
 An older binary against the expanded schema:
 
@@ -222,14 +251,36 @@ floor migrations, now folded into one.
   now `outside_an_operation_each_stamp_writes_its_own_states_and_refuses_another_intents`,
   without the substrate split. New tests cover a stamp inside its operation
   (`inside_its_operation_a_stamp_writes_and_closes_the_lease`,
-  `inside_its_operation_a_stamp_refuses_a_writer_outside_the_lease`) and a
-  stale or unfenced one.
+  `inside_its_operation_a_stamp_refuses_a_writer_outside_the_lease`,
+  `inside_its_operation_a_start_writes_over_the_suspended_row_it_opened_from`)
+  and a stale or unfenced one. The stamps keep main's per-stamp admitted
+  sets, so the lifecycle characterization tests (`case_6_suspend`,
+  `case_2_start_after_wake_ack`, `post_action_stamps_write_only_over_an_in_flight_lifecycle`)
+  pass unchanged.
 - The runtime-upgrade guard tests' producer now opens the lease first (W0)
   in every mode. Their lease-checked writers (`complete_wake`, the start and
   stop stamps, `stamp_started_after_start`) refuse the producer's open
   operation. In the settle race, `complete_wake` now refuses at once instead
   of queueing on the settle's row lock, since it's one statement whose
   snapshot sees the dispatch unsettled.
+- `owned_restore_does_not_resurrect_concurrent_delete` (Kubernetes): a
+  delete outside any operation is now refused with `LF001` while the
+  restore's operation is open, instead of queueing on the restore's row
+  lock. The test checks that refusal, then has the delete take over the
+  restore's expired operation, as the reconciler would, and tear down under
+  the new epoch; the original assertions (the delete waits for the
+  in-flight pod create, and the restore loses its finalization) hold
+  unchanged.
+- `seed_leased_restore_with_completer`, the Kubernetes fixture behind the
+  joining-follower tests, now runs its out-of-band restore owner under its
+  own restore operation and closes it, as the gate does, so a gated
+  follower joins it instead of opening an operation that refuses the
+  owner's completion.
+- The gate's joining test checks that a joiner answers without running the
+  wake again. A new test checks that a pause or a resume is refused before
+  it runs while an operation is open or a hold is set, and another that a
+  start writes over the `suspended` row its operation opened from, but not
+  over one that changed after it opened.
 - `concurrent_acquirers_have_exactly_one_winner_per_round` counts `Contended`
   as a refusal, since a racer whose snapshot saw the lease free no longer
   reports `Busy`.
@@ -255,12 +306,8 @@ covers the user lifecycle operations end to end; these are the next slice.
   transient-lifecycle sweeper and its compensations, node ingest and its
   published-state convergence, pod tracking, the orphan and lost-started
   loops, the repair, memory-drop and quarantine writers, and idle delete.
-  They keep their lifecycle CAS. That's why the in-operation stamps keep the
-  refuse list above, and it leaves one case main refuses and this branch
-  doesn't: on Kubernetes, a drain that evacuates a sandbox during a start's
-  node call and finalizes `suspended` before the start's stamp. A start's
-  stamp writes over `suspended`, because a Direct start cold-boots a
-  `suspended` row without claiming `restoring`.
+  They keep their lifecycle CAS. That's why every stamp keeps main's
+  per-stamp admitted sets above, in or out of its operation.
 - The public-operation advisory keys (admission order, joining, queued
   before create), the fork-source and orphan-observation advisory locks, and
   `row_locks::lock_id` with the row locks that keep foreign keys and
@@ -285,17 +332,26 @@ SCORECARD_PLACEHOLDER
 ## Limitations
 
 - Pause and resume are optimistic: they open no lease, so they can't be
-  taken over or repaired by the reconciler. Their stamp refuses while any
-  other operation is open.
+  taken over or repaired by the reconciler. The gate refuses them before the
+  node call while another operation is open or a hold is set, and their
+  stamp refuses the same way. An operation that opens between that read and
+  the node call can still meet a VM the pause or resume just changed; its
+  own node call and final write sort that out, as on main.
 - The worker floor is an admission check with an in-memory floor, not a
   fence at the node's mutation point. A sandbox-manager restart forgets it,
   and a call already admitted runs to completion. The database fence still
   refuses that call's writes.
 - An operation whose request is cancelled mid-flight leaves its lease open
-  until the deadline, when the reconciler repairs it.
-- Every API replica runs a reconciler. That's safe (a takeover is a
-  conditional write), but the replicas repeat the same scans. A real version
-  belongs in the cluster controller.
+  until the deadline, when the reconciler repairs it, unless it's a wake,
+  whose redrive closes it.
+- Every API replica runs a reconciler, always on. The repo's rule is that a
+  new background behavior ships behind a default-off flag. The maintainer
+  asked for this replacement to have no flag and no off mode, so that's a
+  deliberate exception here; the reconciler is the lease's repair path, and
+  turning it off would leave expired operations open until an operator
+  steps in. Running it on every replica is safe (a takeover is a conditional
+  write), but the replicas repeat the same scans. A real version belongs in
+  the cluster controller, rolled out behind a flag.
 - The migration and the code that uses it land on one branch, where the
   repo's own rules want separate PRs. That's fine for a fork prototype, not
   for a real rollout.

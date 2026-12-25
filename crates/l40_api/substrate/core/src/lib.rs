@@ -401,6 +401,13 @@ pub async fn persist_optional_current_local_artifact(
             .db_context("failed to close missing-sandbox artifact transaction")?;
         return Ok(());
     }
+    // Inside a lifecycle operation (a suspend), the marker lands only while
+    // the lease is still at the operation's epoch.
+    if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
+        pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut tx, sandbox_id)
+            .await
+            .db_context("current local artifact refused by the lifecycle lease")?;
+    }
     if let Some(artifact) = published_artifact {
         reject_deleting_current_local_artifact(&mut tx, sandbox_id, artifact).await?;
     }

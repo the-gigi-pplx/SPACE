@@ -23,6 +23,7 @@ test-support = [
     "dep:prost",
     "dep:tower",
     "pplx-space-postgres-pool/test-support",
+    "pplx-space-sandbox-store/test-support",
 ]
 
 [dependencies]

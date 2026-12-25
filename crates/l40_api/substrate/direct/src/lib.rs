@@ -1998,6 +1998,13 @@ impl DirectSubstrate {
             .begin()
             .await
             .db_context("failed to begin direct route identity clear")?;
+        // Inside a lifecycle operation (a suspend, a stop), the clear lands
+        // only while the lease is still at the operation's epoch.
+        if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
+            pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut transaction, sandbox_id)
+                .await
+                .db_context("direct route identity clear refused by the lifecycle lease")?;
+        }
         if let Some(max_gen) = max_generation {
             if pplx_space_sandbox_store::row_locks::lock_lifecycle(&mut transaction, sandbox_id)
                 .await

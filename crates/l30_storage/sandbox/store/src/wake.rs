@@ -100,45 +100,74 @@ pub async fn complete_wake(
 /// will run its own completion. The cancelled attempt's *own* lease also
 /// blocks the CAS until it expires (the lease TTL is the node-RPC timeout),
 /// which is why the redrive's budget must exceed that TTL.
+///
+/// The redrive runs fenced at the cancelled wake's epoch, whose gate was
+/// dropped with the request, so the CAS is a closing write (the
+/// `closing_write!` shape, spelled out because the routability fragment is
+/// built at runtime): it lands only while the lease is at that epoch, and
+/// closes the wake's operation in the same statement. Outside an operation
+/// it lands only while none is open, and closes nothing.
 fn fenced_completion_cas() -> String {
     let routable = routable_execution_or_non_k8s("sandboxes", "$2");
     format!(
-        "UPDATE sandboxes
-            SET lifecycle = 'started', placement = 'on_node'
-          WHERE id = $1
-            AND lifecycle = 'restoring'
-            AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
-            AND {routable}
-            AND (
-                SELECT 1
-                  FROM sandbox_runtime_upgrade_dispatches d
-                 WHERE d.sandbox_id = sandboxes.id
-                   AND d.settled_at IS NULL
-            ) IS NULL
-            AND {allows}",
-        allows = crate::lease_allows!("$1", "$3"),
+        "WITH written AS (
+            UPDATE sandboxes
+               SET lifecycle = 'started', placement = 'on_node'
+             WHERE id = $1
+               AND lifecycle = 'restoring'
+               AND (restore_lease_expires_at IS NULL OR restore_lease_expires_at <= NOW())
+               AND {routable}
+               AND (
+                   SELECT 1
+                     FROM sandbox_runtime_upgrade_dispatches d
+                    WHERE d.sandbox_id = sandboxes.id
+                      AND d.settled_at IS NULL
+               ) IS NULL
+               AND EXISTS (
+                   SELECT 1
+                     FROM sandbox_lifecycle_leases gl
+                    WHERE gl.sandbox_id = $1
+                      AND CASE WHEN $3::BIGINT IS NULL
+                               THEN gl.op_kind IS NULL AND gl.hold_reason IS NULL
+                               ELSE gl.epoch = $3
+                          END
+                      FOR NO KEY UPDATE)
+            RETURNING id),
+         lease_closed AS (
+            UPDATE sandbox_lifecycle_leases l
+               SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                   op_opened_at = NULL, op_deadline = NULL,
+                   last_outcome = 'completed', last_outcome_at = now()
+              FROM written
+             WHERE l.sandbox_id = written.id
+               AND l.epoch = $3
+               AND l.op_kind IS NOT NULL)
+         SELECT count(*) FROM written"
     )
 }
 
 /// Complete a wake whose request was cancelled mid-flight, once the redrive
 /// found its execution routable (`fenced_completion_cas`). Returns whether
 /// the row flipped; `false` means the row moved on, a restore lease is still
-/// live, or the execution was replaced after the redrive checked it.
+/// live, the lease moved past the wake's epoch, or the execution was
+/// replaced after the redrive checked it.
 ///
 /// Writes an **operation step**: it ends the wake the cancelled request left
-/// in `restoring`. Every precondition is re-checked in the `WHERE`; the caller
-/// holds no lock.
+/// in `restoring`, and closes the wake's operation. Every precondition is
+/// re-checked in the `WHERE`; the caller holds no lock.
 pub async fn complete_redriven_wake(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<bool, DbError> {
-    let claimed = sqlx::query(sqlx::AssertSqlSafe(sql!(fenced_completion_cas())))
+    let claimed = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql!(fenced_completion_cas())))
         .bind(sandbox_id)
         .bind(SubstrateKind::Kubernetes)
         .bind(lifecycle_lease::fence_epoch(sandbox_id))
-        .execute(executor.into_sqlx())
-        .await?;
-    Ok(claimed.rows_affected() > 0)
+        .fetch_one(executor.into_sqlx())
+        .await?
+        > 0;
+    lifecycle_lease::note_closed(sandbox_id, claimed);
+    Ok(claimed)
 }
 
 /// CAS-clear the `command_ready_pending` marker once an access has confirmed

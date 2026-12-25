@@ -390,10 +390,12 @@ where
                 // The converging actor (published-state convergence, a client
                 // retry that itself was cancelled, the sweeper) does not
                 // re-enqueue exposures; if the row landed on `started`, own
-                // that follow-up here.
+                // that follow-up here, and close the cancelled wake's
+                // operation, which its dropped gate never closed.
                 if let Ok(Some(record)) = sandbox_store::get(db, sandbox_id).await
                     && record.lifecycle == SandboxLifecycle::Started.as_str()
                 {
+                    close_resolved_wake(db, sandbox_id).await;
                     enqueue_open_port_exposure_reconcile(db, sandbox_id).await;
                 }
             }
@@ -412,6 +414,36 @@ where
             );
             WakeCompletionRedriveOutcome::Abandoned
         }
+    }
+}
+
+/// Closes the cancelled wake's operation (the redrive runs fenced at its
+/// epoch) as completed, only while the row is `started` and the lease is
+/// still at that epoch. Otherwise the operation stays open for the
+/// reconciler, which repairs it past its deadline.
+async fn close_resolved_wake(db: &Db, sandbox_id: SandboxId) {
+    use sandbox_store::lifecycle_lease;
+    let Some(epoch) = lifecycle_lease::fence_epoch(sandbox_id) else {
+        return;
+    };
+    let epoch = pplx_space_golden_lifecycle::lease::Epoch::new(epoch);
+    match lifecycle_lease::close_at(
+        db,
+        sandbox_id,
+        epoch,
+        pplx_space_golden_lifecycle::lease::Outcome::Completed,
+        SandboxLifecycle::Started,
+    )
+    .await
+    {
+        Ok(closed) => tracing::debug!(
+            %sandbox_id, epoch = epoch.get(), closed,
+            "shielded wake completion closed the resolved wake's operation"
+        ),
+        Err(error) => tracing::warn!(
+            %sandbox_id, epoch = epoch.get(), %error,
+            "shielded wake completion could not close the resolved wake's operation"
+        ),
     }
 }
 

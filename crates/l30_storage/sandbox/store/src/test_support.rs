@@ -201,6 +201,7 @@ pub fn known_defects<W, const N: usize>(matrix: &[(&str, [(W, Expect); N])]) -> 
 }
 
 pub mod admin_occupancy;
+pub mod lifecycle_operation;
 pub mod reads;
 pub mod sweeper;
 

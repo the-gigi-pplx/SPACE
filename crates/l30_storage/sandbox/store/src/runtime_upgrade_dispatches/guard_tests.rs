@@ -541,7 +541,9 @@ where
     } else {
         t1.rollback().await?;
     }
-    tokio::time::timeout(LOCK_WAIT, h).await??
+    tokio::time::timeout(LOCK_WAIT, h)
+        .await
+        .map_err(|_| format!("{label}: the reader didn't finish"))??
 }
 
 /// 2-connection READ COMMITTED EPQ races covering:
@@ -989,8 +991,15 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
     // 3e. CAS preservation (no admission widening): an ineligible committed `suspended`
     //     row with an uncommitted concurrent `suspended -> restoring` claim must make
     //     stale writers return `false` immediately without blocking on or
-    //     overwriting the newer claim.
+    //     overwriting the newer claim. The claim runs inside a restore whose
+    //     lease the gate opened and committed first, so a writer outside that
+    //     operation refuses on the open operation before the row lock.
     let cas_id = seed_sbx(pool, Sub::Kubernetes, "suspended", Some(node)).await?;
+    assert!(
+        crate::test_support::lifecycle_operation::open_restore(pool, cas_id, LOCK_WAIT * 60)
+            .await?
+            .is_some()
+    );
     let claim_tok = Uuid::now_v7();
     let mut t_claim = pool.begin().await?;
     sqlx::query(sql!(
