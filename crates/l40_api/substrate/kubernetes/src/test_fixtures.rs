@@ -1270,6 +1270,7 @@ pub fn test_sandbox_with_lifecycle(lifecycle: &str) -> Sandbox {
         created_at: time::OffsetDateTime::UNIX_EPOCH,
         updated_at: time::OffsetDateTime::UNIX_EPOCH,
         activating_client_id: None,
+        lease: None,
     }
 }
 

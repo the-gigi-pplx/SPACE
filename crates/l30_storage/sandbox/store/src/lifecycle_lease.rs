@@ -689,7 +689,7 @@ pub async fn take_over(
     owner: &str,
     deadline: Duration,
 ) -> Result<Option<Epoch>, LeaseError> {
-    let epoch: Option<i64> = sqlx::query_scalar(sql!(concat!(
+    let epoch: Option<i64> = sqlx::query_scalar(crate::lease_sql!(
         "UPDATE sandboxes
             SET lifecycle_epoch = ",
         crate::epoch_floor!("sandboxes"),
@@ -703,7 +703,7 @@ pub async fn take_over(
             AND op_kind IS NOT NULL
             AND op_deadline < now()
          RETURNING lifecycle_epoch"
-    )))
+    ))
     .bind(sandbox_id)
     .bind(expected.get())
     .bind(owner)
@@ -1170,10 +1170,10 @@ pub async fn closed_join(
     sandbox_id: SandboxId,
 ) -> Result<Option<(Epoch, Option<String>)>, LeaseError> {
     let row: Option<(i64, Option<String>)> = sqlx::query_as(sql!(
-        "SELECT epoch, op_join
-           FROM sandbox_lifecycle_leases
-          WHERE sandbox_id = $1 AND op_kind IS NULL AND hold_reason IS NULL
-            AND op_key_epoch = epoch"
+        "SELECT lifecycle_epoch, op_join
+           FROM sandboxes
+          WHERE id = $1 AND op_kind IS NULL AND hold_reason IS NULL
+            AND op_key_epoch = lifecycle_epoch"
     ))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())

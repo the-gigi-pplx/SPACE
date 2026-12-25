@@ -1794,6 +1794,7 @@ mod response_tests {
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             activating_client_id: None,
+            lease: None,
         }
     }
 

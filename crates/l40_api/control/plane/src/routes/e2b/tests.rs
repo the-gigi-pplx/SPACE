@@ -917,6 +917,7 @@ fn test_sandbox() -> Sandbox {
         created_at: time::OffsetDateTime::now_utc(),
         updated_at: time::OffsetDateTime::now_utc(),
         activating_client_id: None,
+        lease: None,
     }
 }
 

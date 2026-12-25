@@ -1218,7 +1218,7 @@ async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult
     // place (an older release's background write): the closed winner no
     // longer answers.
     sqlx::query(sql!(
-        "UPDATE sandbox_lifecycle_leases SET epoch = epoch + 1 WHERE sandbox_id = $1"
+        "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1 WHERE id = $1"
     ))
     .bind(id)
     .execute(&test_db.pool)
