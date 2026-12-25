@@ -461,11 +461,11 @@ pub fn sandbox_to_response(sandbox: &Sandbox, live: Option<&SandboxInfo>) -> San
 }
 
 /// Marks a pooled sandbox as started/on-node after its wake completes and
-/// returns the freshly-joined response row. The store verb's lifecycle guard
-/// ([`sandbox_store::lifecycle_lease::settle_pooled_wake`]) refuses a row
-/// another writer moved while the wake was in flight: this helper must
-/// surface the CAS miss rather than resurrecting a failed row as started or
-/// overwriting a delete or suspend that began. The read shares the write's
+/// returns the freshly-joined response row. The store verb
+/// ([`sandbox_store::lifecycle_lease::settle_pooled_wake`]) is the closing
+/// write of the create's operation, so it refuses a row whose lease another
+/// writer took (the reconciler past the deadline) or that went terminal:
+/// this helper must surface the miss rather than report the sandbox started. The read shares the write's
 /// transaction, so the row lock keeps the response showing this write.
 pub async fn update_and_fetch_post_wake_sandbox(
     db: &Db,

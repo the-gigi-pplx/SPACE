@@ -1005,6 +1005,20 @@ async fn pooled_slot_and_sandbox_state(
     Ok((slot.state.as_str().to_owned(), lifecycle))
 }
 
+/// The pooled create's lifecycle operation as its lease records it: the open
+/// kind (`None` once closed) and the last outcome.
+async fn pooled_create_lease(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<(Option<String>, Option<String>)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT op_kind, last_outcome FROM sandbox_lifecycle_leases WHERE sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?)
+}
+
 /// The pool slot reserving `sandbox_id`, read under the slot's row lock in a
 /// transaction of its own that ends with the read.
 async fn reserved_slot(
@@ -3005,6 +3019,11 @@ async fn postgres_pooled_create_retries_prepare_in_place_before_reclaiming() -> 
         substrate.seeded_slot_ids().first().copied(),
         "the first execution's route activation is the claimed slot's id"
     );
+    assert_eq!(
+        pooled_create_lease(&db.pool, sandbox_id).await?,
+        (None, Some("completed".to_owned())),
+        "a create that doesn't wait for the wake closes its operation once prepared"
+    );
 
     Ok(())
 }
@@ -3068,6 +3087,11 @@ async fn postgres_terminal_pooled_prepare_failure_transfers_claim_to_cleanup() -
         execution_generations(&db.pool, sandbox_id).await?,
         vec![(1, true)],
         "the persist step wrote the claimed pod's first generation"
+    );
+    assert_eq!(
+        pooled_create_lease(&db.pool, sandbox_id).await?,
+        (None, Some("failed".to_owned())),
+        "a failed prepare closes the pooled create's operation failed"
     );
     Ok(())
 }
@@ -3374,6 +3398,11 @@ async fn postgres_admitted_pool_claim_adopts_the_claimed_slot_under_its_id() -> 
         route_activation_id,
         Some(admitted.pool_slot_id),
         "the adopted execution records the admission's slot"
+    );
+    assert_eq!(
+        pooled_create_lease(&fixture.db.pool, fixture.sandbox_id).await?,
+        (None, Some("completed".to_owned())),
+        "the wake's settle closes the pooled create's operation"
     );
 
     Ok(())

@@ -183,7 +183,7 @@ fn secs(duration: Duration) -> f64 {
 /// target quarantines, so a trailing origin can only make a repair more
 /// cautious.
 pub async fn acquire(
-    executor: impl Executor<'_> + Copy,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     kind: OperationKind,
     owner: &str,
@@ -200,7 +200,7 @@ pub async fn acquire(
 /// selects one), so a joiner only joins an operation with its own identity.
 /// A takeover clears it: nothing joins the reconciler's repair.
 pub async fn acquire_joinable(
-    executor: impl Executor<'_> + Copy,
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     kind: OperationKind,
     owner: &str,
@@ -1337,50 +1337,113 @@ pub async fn settle(
     Ok(written)
 }
 
-/// The lifecycles a pooled create's wake may find its row in: the claim
-/// inserts it `paused`, the wake resumes it, and a Kubernetes activation
-/// receipt can project `started` first.
-const POOLED_WAKE_FROM: [&str; 8] = [
-    "created",
-    "creating",
-    "starting",
-    "started",
-    "pausing",
-    "paused",
-    "resuming",
-    "checkpointing",
-];
+/// The `SET` and filter of [`settle_pooled_wake`]'s write: `$1` the
+/// sandbox, `$2` the node it woke on. The same terminal and runtime-upgrade
+/// guard as [`settle`].
+macro_rules! pooled_wake_update {
+    () => {
+        "UPDATE sandboxes
+            SET lifecycle = 'started',
+                placement = 'on_node',
+                active_node_id = $2,
+                placement_changed_at = NOW()
+          WHERE id = $1
+            AND LOWER(TRIM(lifecycle)) IN (
+                'created', 'creating', 'starting', 'started', 'restoring',
+                'pausing', 'paused', 'resuming', 'suspending', 'suspended',
+                'stopping', 'stopped', 'checkpointing'
+            )
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
+    };
+}
+
+/// [`settle_pooled_wake`] outside an operation ([`idle_write`]).
+static POOLED_WAKE_IDLE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    idle_write(
+        &sql!(concat!(pooled_wake_update!(), "\n RETURNING id")),
+        "sandboxes",
+    )
+});
 
 /// **Operation step.** Write a pooled create's completed wake, `started`
-/// and `on_node` on `active_node_id`. A pooled create opens no operation, so
-/// it lands only while none is open and no hold is set, over a row still in
-/// a lifecycle its wake leaves ([`POOLED_WAKE_FROM`]). Returns whether the
-/// row was written; `false` means the row is gone or another writer moved
-/// it while the wake was in flight, and the caller surfaces that rather than
-/// report the sandbox started.
+/// and `on_node` on `active_node_id`: [`settle`] for the `resume` operation
+/// the pooled claim opens in its commit. Inside that operation ([`fenced`])
+/// it's the closing write; outside one it's an idle write. Returns whether
+/// the row was written; `false` means the row is gone, another writer took
+/// the lease, or the row is terminal, and the caller surfaces that rather
+/// than report the sandbox started.
 pub async fn settle_pooled_wake(
     executor: impl Executor<'_>,
     id: SandboxId,
     active_node_id: Option<pplx_space_accounts::NodeId>,
 ) -> Result<bool, DbError> {
-    let result = sqlx::query(crate::lease_sql!(
-        "UPDATE sandboxes
-            SET lifecycle = 'started',
-                placement = 'on_node',
-                active_node_id = $1,
-                placement_changed_at = NOW()
-          WHERE id = $2
-            AND LOWER(TRIM(lifecycle)) = ANY($3::TEXT[])
-            AND ",
-        crate::lease_allows!("$2", "$4")
-    ))
-    .bind(active_node_id)
-    .bind(id)
-    .bind(POOLED_WAKE_FROM.as_slice())
-    .bind(fence_epoch(id))
-    .execute(executor.into_sqlx())
-    .await?;
-    Ok(result.rows_affected() > 0)
+    let written = match fence_epoch(id) {
+        Some(epoch) => {
+            sqlx::query_scalar::<_, i64>(crate::lease_sql!(crate::closing_write!(
+                "$1",
+                "$3",
+                pooled_wake_update!()
+            )))
+            .bind(id)
+            .bind(active_node_id)
+            .bind(epoch)
+            .fetch_one(executor.into_sqlx())
+            .await?
+                > 0
+        }
+        None => {
+            sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(POOLED_WAKE_IDLE_SQL.as_str()))
+                .bind(id)
+                .bind(active_node_id)
+                .fetch_optional(executor.into_sqlx())
+                .await?
+                .is_some()
+        }
+    };
+    note_closed(id, written);
+    Ok(written)
+}
+
+/// The deadline of the `resume` operation a pooled create opens
+/// ([`open_pooled_create`]): its prepare's in-place retries and the wake.
+/// Past it the reconciler takes the operation over and repairs the row.
+pub const POOLED_CREATE_DEADLINE: Duration = Duration::from_secs(300);
+
+/// Opens a pooled create's `resume` operation on the `paused` row its claim
+/// just inserted, in the claim's own transaction, after the claim's
+/// executions are written (so the epoch clears their generations). The
+/// create runs its prepare, rollback and wake under the returned epoch
+/// ([`fenced`]), and [`settle_pooled_wake`] closes it. `owner` names the
+/// claim. Anything but [`Acquired::Opened`] means another writer reached a
+/// row this transaction inserted, which is a bug; it comes back as
+/// [`LeaseError::Unreadable`] naming what the lease held.
+pub async fn open_pooled_create(
+    executor: impl Executor<'_>,
+    id: SandboxId,
+    owner: &str,
+) -> Result<Epoch, LeaseError> {
+    match acquire(
+        executor,
+        id,
+        OperationKind::Resume,
+        owner,
+        None,
+        POOLED_CREATE_DEADLINE,
+    )
+    .await?
+    {
+        Acquired::Opened { epoch, .. } => Ok(epoch),
+        other => Err(LeaseError::Unreadable {
+            sandbox_id: id,
+            column: "op_kind",
+            value: format!("{other:?}"),
+        }),
+    }
 }
 
 /// The SQLSTATE `sandbox_lifecycle_fence_assert` raises for a refused write.

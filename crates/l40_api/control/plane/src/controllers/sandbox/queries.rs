@@ -43,10 +43,12 @@ use pplx_space_events::{
     SandboxEventType,
 };
 use pplx_space_execution_spec::{DiskIoLimits, RuntimeKind};
+use pplx_space_golden_lifecycle::lease::{Epoch, Outcome};
 use pplx_space_guest_process::{EnvMap, EnvSanitizationIssue};
 use pplx_space_net_common::{NetworkPolicyV1, TlsInterception};
 use pplx_space_postgres_pool::{Db, DbError, Tx};
 use pplx_space_public_api::OperationId;
+use pplx_space_sandbox_store::lifecycle_lease;
 use pplx_space_sandbox_store::{self as sandbox_store, delete::delete_with_dependents};
 use pplx_space_sbx_mgr_client::operations as spaced_ops;
 use pplx_space_sbx_mgr_client::proto::{SpacedEnableFileChangesRequest, SpacedWaitReadyRequest};
@@ -2574,7 +2576,7 @@ impl SandboxController {
                 }
             }
 
-            let sandbox_uuid = match commit_pooled_sandbox_claim(
+            let (sandbox_uuid, epoch) = match commit_pooled_sandbox_claim(
                 input.db,
                 substrate,
                 &input,
@@ -2585,7 +2587,7 @@ impl SandboxController {
             )
             .await
             {
-                Ok(sandbox_uuid) => sandbox_uuid,
+                Ok(committed) => committed,
                 Err(error) => {
                     if let Err(rollback_error) =
                         substrate.rollback_pooled_execution_claim(&claim).await
@@ -2633,14 +2635,18 @@ impl SandboxController {
                 pool_slot_claimed_event_details(&claim, &create_event_context),
             );
 
-            let prepared = Self::prepare_pooled_execution_with_retries(
-                substrate,
-                input.metric_identity,
-                &claim_request,
-                &claim,
-                input.db,
-                input.req.wait_until_ready,
-                prepare_attempt,
+            let prepared = lifecycle_lease::fenced(
+                sandbox_uuid,
+                epoch,
+                Self::prepare_pooled_execution_with_retries(
+                    substrate,
+                    input.metric_identity,
+                    &claim_request,
+                    &claim,
+                    input.db,
+                    input.req.wait_until_ready,
+                    prepare_attempt,
+                ),
             )
             .await;
             let (in_place_prepare_attempts, effective_shape) = match prepared {
@@ -2675,10 +2681,15 @@ impl SandboxController {
                             .error(error.to_string())
                             .logged_by_caller(),
                     );
-                    let rollback_result = Self::rollback_failed_pooled_create_with_substrate(
-                        substrate, input.db, &claim,
+                    let rollback_result = lifecycle_lease::fenced(
+                        sandbox_uuid,
+                        epoch,
+                        Self::rollback_failed_pooled_create_with_substrate(
+                            substrate, input.db, &claim,
+                        ),
                     )
                     .await;
+                    close_pooled_create(input.db, sandbox_uuid, epoch, Outcome::Failed).await;
                     match (
                         pooled_prepare_failure_action(input.boot_mode, &error, prepare_attempt),
                         rollback_result,
@@ -2800,9 +2811,11 @@ impl SandboxController {
             }
 
             let sandbox = if input.req.wait_until_ready {
-                update_and_fetch_post_wake_sandbox(input.db, sandbox_uuid, claim.active_node_id)
-                    .await?
+                settle_pooled_create(input.db, sandbox_uuid, epoch, claim.active_node_id).await?
             } else {
+                // The wake finishes after this request; its report settles
+                // the row once the operation is closed.
+                close_pooled_create(input.db, sandbox_uuid, epoch, Outcome::Completed).await;
                 fetch_sandbox(input.db, sandbox_uuid)
                     .await
                     .map_err(CreatedSandboxFetchError::from)
@@ -3007,7 +3020,7 @@ impl SandboxController {
             }
         }
 
-        let sandbox_uuid = match commit_pooled_sandbox_claim(
+        let (sandbox_uuid, epoch) = match commit_pooled_sandbox_claim(
             input.db,
             substrate,
             &input,
@@ -3018,7 +3031,7 @@ impl SandboxController {
         )
         .await
         {
-            Ok(sandbox_uuid) => sandbox_uuid,
+            Ok(committed) => committed,
             Err(error) => {
                 // The sandbox row did not commit, so nothing references the
                 // slot. Take it out of the inventory; the retry waits for the
@@ -3064,14 +3077,18 @@ impl SandboxController {
             pool_slot_claimed_event_details(&claim, &create_event_context),
         );
 
-        let prepared = Self::prepare_pooled_execution_with_retries(
-            substrate,
-            input.metric_identity,
-            &claim_request,
-            &claim,
-            input.db,
-            true,
-            1,
+        let prepared = lifecycle_lease::fenced(
+            sandbox_uuid,
+            epoch,
+            Self::prepare_pooled_execution_with_retries(
+                substrate,
+                input.metric_identity,
+                &claim_request,
+                &claim,
+                input.db,
+                true,
+                1,
+            ),
         )
         .await;
         let (in_place_prepare_attempts, effective_shape) = match prepared {
@@ -3094,9 +3111,13 @@ impl SandboxController {
                         .error(error.to_string())
                         .logged_by_caller(),
                 );
-                let rollback =
-                    Self::rollback_failed_pooled_create_with_substrate(substrate, input.db, &claim)
-                        .await;
+                let rollback = lifecycle_lease::fenced(
+                    sandbox_uuid,
+                    epoch,
+                    Self::rollback_failed_pooled_create_with_substrate(substrate, input.db, &claim),
+                )
+                .await;
+                close_pooled_create(input.db, sandbox_uuid, epoch, Outcome::Failed).await;
                 tracing::warn!(
                     sandbox_id = %claim.sandbox_id,
                     claim_id = %claim.claim_id,
@@ -3117,8 +3138,7 @@ impl SandboxController {
         };
 
         let sandbox =
-            update_and_fetch_post_wake_sandbox(input.db, sandbox_uuid, claim.active_node_id)
-                .await?;
+            settle_pooled_create(input.db, sandbox_uuid, epoch, claim.active_node_id).await?;
         let completed_details = completed_create_details(
             create_event_details()
                 .lifecycle_state(&sandbox.lifecycle)
@@ -3611,7 +3631,7 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
     claim_request: &PooledExecutionClaimRequest<'_>,
     claim: &PooledExecutionClaim,
     managed_by: &str,
-) -> Result<SandboxId, ControllerError> {
+) -> Result<(SandboxId, Epoch), ControllerError> {
     let mut tx = db
         .begin()
         .await
@@ -3632,10 +3652,58 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
     .map_err(|err| {
         db_contention_error("failed to enqueue pooled network policy reconcile", &err)
     })?;
+    // The create's `resume` operation opens with the row, last, so its epoch
+    // clears the generations the claim just wrote.
+    let epoch = sandbox_store::lifecycle_lease::open_pooled_create(
+        &mut tx,
+        sandbox_uuid,
+        &format!("create:{}", claim.claim_id),
+    )
+    .await
+    .map_err(|err| {
+        internal_error(
+            "failed to open the pooled create's lifecycle operation",
+            err,
+        )
+    })?;
     tx.commit()
         .await
         .map_err(|err| db_contention_error("failed to commit pool claim", &err))?;
-    Ok(sandbox_uuid)
+    Ok((sandbox_uuid, epoch))
+}
+
+/// Closes a pooled create's operation ([`commit_pooled_sandbox_claim`]) on a
+/// path that ends without its settle: a failed prepare, a lost settle, or a
+/// create that doesn't wait for the wake. A close that fails leaves the
+/// operation to the reconciler at its deadline.
+async fn close_pooled_create(db: &Db, id: SandboxId, epoch: Epoch, outcome: Outcome) {
+    if let Err(error) = sandbox_store::lifecycle_lease::close(db, id, epoch, outcome).await {
+        tracing::warn!(
+            sandbox_id = %id,
+            %error,
+            "failed to close the pooled create's lifecycle operation; the reconciler repairs it"
+        );
+    }
+}
+
+/// A pooled create's wake settle, the closing write of its operation; a
+/// settle that loses closes the operation failed.
+async fn settle_pooled_create(
+    db: &Db,
+    id: SandboxId,
+    epoch: Epoch,
+    active_node_id: Option<NodeId>,
+) -> Result<Sandbox, ControllerError> {
+    let settled = lifecycle_lease::fenced(
+        id,
+        epoch,
+        update_and_fetch_post_wake_sandbox(db, id, active_node_id),
+    )
+    .await;
+    if settled.is_err() {
+        close_pooled_create(db, id, epoch, Outcome::Failed).await;
+    }
+    settled
 }
 
 async fn upsert_pooled_federated_service_grant(

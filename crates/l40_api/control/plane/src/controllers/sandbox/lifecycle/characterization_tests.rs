@@ -984,12 +984,8 @@ async fn a_start_keeps_a_rewrite_that_landed_after_its_stamp() -> TestResult {
 /// over any live lifecycle, since nothing else writes while the lease is idle
 /// that it must not overwrite, and never brings back a terminal row
 /// (`failed`, `quarantined`, `deleting`, `deleted`) or an unknown value. The pooled
-/// post-wake update still checks the lifecycle, because a pooled create
-/// opens no operation: it writes only from the lifecycles its wake leaves (the
-/// pooled claim inserts the row `paused`, and a Kubernetes activation receipt
-/// can project `started` first), so it refuses `stopped`, a stop that
-/// completed while the wake was in flight, `restoring`, another owner's
-/// restore claim, and every terminal, cross-intent or unknown value. Columns:
+/// post-wake update is the same kind of write (the closing write of the
+/// `resume` operation a pooled create opens), with the same guard. Columns:
 /// `stamp` is a pause's result `paused`; `state_stamp` is a start's
 /// ([`Settle::StartedOnNode`]), `started`/`on_node`; `post_wake` is
 /// `update_and_fetch_post_wake_sandbox`. Whether a row is written is read
@@ -1004,21 +1000,21 @@ async fn results_outside_an_operation_write_over_any_live_lifecycle() -> TestRes
         "creating          A        A           A",
         "starting          A        A           A",
         "started           A        A           A",
-        "restoring         A        A           .",
+        "restoring         A        A           A",
         "pausing           A        A           A",
         "paused            A        A           A",
         "resuming          A        A           A",
-        "suspending        A        A           .",
-        "suspended         A        A           .",
-        "stopping          A        A           .",
-        "stopped           A        A           .",
+        "suspending        A        A           A",
+        "suspended         A        A           A",
+        "stopping          A        A           A",
+        "stopped           A        A           A",
         "deleting          .        .           .",
         "checkpointing     A        A           A",
         "quarantined       .        .           .",
         "failed            .        .           .",
         "deleted           .        .           .",
         "bogus             .        .           .",
-        "_Suspended_       A        A           .",
+        "_Suspended_       A        A           A",
     ];
     const KNOWN_DEFECTS: usize = 0;
 
