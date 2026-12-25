@@ -1272,7 +1272,7 @@ impl super::lifecycle_controller::LifecycleController {
             metric_identity,
             action,
             options,
-            Duration::ZERO,
+            std::time::Duration::ZERO,
         )
         .await
     }
@@ -1289,7 +1289,7 @@ impl super::lifecycle_controller::LifecycleController {
         metric_identity: SandboxApiMetricIdentity,
         action: SandboxAction,
         (activation, activating_client): (Option<SandboxActivationRequest>, ActivationClient),
-        spent: Duration,
+        spent: std::time::Duration,
     ) -> Result<serde_json::Value, ControllerError> {
         let Some(sandbox) = sandbox else {
             admit_user_lifecycle(id, UserLifecycleRequest::Action(action));
@@ -1312,7 +1312,7 @@ impl super::lifecycle_controller::LifecycleController {
         action: SandboxAction,
         (activation, activating_client): (Option<SandboxActivationRequest>, ActivationClient),
         connect_start: Option<std::time::Instant>,
-        spent: Duration,
+        spent: std::time::Duration,
     ) -> Result<serde_json::Value, ControllerError> {
         let id = sandbox.id;
         admit_user_lifecycle(id, UserLifecycleRequest::Action(action));

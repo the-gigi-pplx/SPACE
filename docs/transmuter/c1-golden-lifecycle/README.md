@@ -128,7 +128,7 @@ rather than reporting a success the reconciler may be undoing.
 | Layer | Path | What it does |
 |---|---|---|
 | Domain (pure) | `crates/l20_domain/golden/lifecycle` | Golden states, each operation as a graph of sub-operations (`graph`), the lease vocabulary and a reference model (`lease`), and the classifier with its repair table (`classify`). No I/O. |
-| Schema | `db/postgres/20261224014306_sandbox_lifecycle_leases.*.sql` | The lease table, the insert trigger, `sandbox_lifecycle_fence_assert`, and `sandbox_lifecycle_generation_floor`; then `20261224014307_sandbox_lifecycle_leases_backfill.*.sql`, the batched backfill. |
+| Schema | `db/postgres/20261224014306_sandbox_lifecycle_leases.*.sql` | The lease table, the insert trigger, `sandbox_lifecycle_fence_assert`, and `sandbox_lifecycle_generation_floor`; and `sandbox_lifecycle_lease_backfill`; then `20261224014307_sandbox_lifecycle_leases_backfill.*.sql`, which calls it. |
 | Store | `crates/l30_storage/sandbox/store/src/lifecycle_lease.rs` | `acquire`, `close`, `close_at`, `quarantine`, `take_over`, `clear_hold`, the reconciler's `census` and `expired` scans, and the check macros (`lease_allows!`, `closing_write!`). |
 | Hot-path writes | `action_stamp.rs`, `wake.rs`, `suspend.rs`, `restore_lease.rs`, `direct.rs` (the restore lease and the live adoption), `delete.rs`, `k8s_executions/claim.rs` in the same crate, the Kubernetes store's unsent-restore takeover and user restore dispatch confirm, and the Direct substrate's route reservation, receipts and route clear | Each lifecycle write of the gated operations checks the lease in its own statement, or asserts the fence in its transaction. The stamps and the wake completion are closing writes. |
 | API gate | `crates/l40_api/control/plane/src/golden_lifecycle.rs` | The action to operation mapping and `Gate::guard`, which opens the lease and runs the operation inside its fencing token. Always on. |
@@ -257,11 +257,11 @@ expand and contract.
 Expand, in two migrations that can ship before the code:
 
 1. Create `sandbox_lifecycle_leases`, the insert trigger, the fence and floor
-   functions, in one short transaction.
+   functions and the backfill procedure, in one short transaction.
 2. Backfill one row per existing sandbox, after the trigger commits (it
    already covers new sandboxes, so the order is safe). This one runs
-   outside a transaction, as one `DO` block that commits every 1000
-   sandboxes, so it holds no lock on `sandboxes` beyond each batch's
+   outside a transaction, as one `CALL` of the procedure, which commits
+   every 1000 sandboxes, so it holds no lock on `sandboxes` beyond each batch's
    key-share row locks. It's rerunnable (`ON CONFLICT DO NOTHING`) and
    fails unless every sandbox ends with a lease, so the code that reads the
    lease ships only once the backfill is whole. A production table may still
