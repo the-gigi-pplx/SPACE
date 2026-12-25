@@ -441,6 +441,29 @@ floor migrations, now folded into one.
   own and hands an opened operation back in a guard that closes it as
   failed unless the caller takes it, so a caller that goes away mid-acquire
   (not just one whose deadline passed) leaves nothing open.
+- After the eighteenth review: the Kubernetes restore's detached cleanup
+  and compensation tasks re-enter the caller's fencing token, as the wake
+  leader does, so the owner's own revert isn't refused.
+
+Still open after the last review round (each is a design change, not a
+patch, so they're listed rather than fixed):
+
+- Mixed-version repair: an operation a new replica left open, which an
+  old replica then moved past, is quarantined after roll-forward (see the
+  migration story). It needs a rollout-aware repair and mixed-version
+  tests.
+- Pause and resume take no lease. Their final stamp is refused while
+  another operation is open, so a pause that succeeds on the node while a
+  delete holds the lease (and then fails without changing the sandbox)
+  is acknowledged but not stamped. Giving them a lease of their own costs
+  two round trips on the fastest paths.
+- A wake that reacquires after a failed join reruns with the sandbox row
+  it loaded before it waited, not a fresh one.
+- A Direct restore cancelled before it dispatches leaves its lifecycle
+  operation open until the deadline.
+- The census reads a fixed page of the most recently changed sandboxes,
+  and the reconciler runs on every API replica rather than in the cluster
+  controller.
 - New: `adopt_live_execution_lands_only_under_the_lifecycle_lease` (Direct
   live adoption) and
   `a_superseded_actor_cannot_take_over_an_unsent_restore` (the Kubernetes

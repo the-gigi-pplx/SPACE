@@ -883,28 +883,34 @@ impl KubernetesSubstrate {
         let restore_waiters = self.restore_waiters.clone();
         let shutdown_token = self.shutdown_token.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.task_tracker.spawn(async move {
-            let (error, committed_drop) = run_restore_memory_drop_task(
-                &store,
-                memory_drop.as_ref(),
-                &shutdown_token,
-                sandbox_id,
-                restore_lease_token,
-                to_default,
-            )
-            .await;
-            if !committed_drop {
-                park_or_release_after_restore_drop_failure(
+        // Detached cleanup and compensation re-enter the caller's lifecycle
+        // fencing token, like the wake leader, so the operation that owns
+        // the lease can still write.
+        self.task_tracker.spawn(pplx_space_fencing_token::scope(
+            pplx_space_fencing_token::current(),
+            async move {
+                let (error, committed_drop) = run_restore_memory_drop_task(
                     &store,
+                    memory_drop.as_ref(),
+                    &shutdown_token,
                     sandbox_id,
-                    restore_claim,
                     restore_lease_token,
+                    to_default,
                 )
                 .await;
-            }
-            restore_waiters.notify_poller();
-            let _ = tx.send(error);
-        });
+                if !committed_drop {
+                    park_or_release_after_restore_drop_failure(
+                        &store,
+                        sandbox_id,
+                        restore_claim,
+                        restore_lease_token,
+                    )
+                    .await;
+                }
+                restore_waiters.notify_poller();
+                let _ = tx.send(error);
+            },
+        ));
         owned_by_task.store(true, std::sync::atomic::Ordering::Release);
         match tokio::time::timeout_at(phase_deadline, rx).await {
             Ok(Ok(error)) => Err(error),
@@ -1021,16 +1027,19 @@ impl KubernetesSubstrate {
         {
             let store = self.store.clone();
             let waiters = self.restore_waiters.clone();
-            let task = self.task_tracker.spawn(async move {
-                park_or_release_after_restore_drop_failure(
-                    &store,
-                    sandbox_id,
-                    restore_claim,
-                    token,
-                )
-                .await;
-                waiters.notify_poller();
-            });
+            let task = self.task_tracker.spawn(pplx_space_fencing_token::scope(
+                pplx_space_fencing_token::current(),
+                async move {
+                    park_or_release_after_restore_drop_failure(
+                        &store,
+                        sandbox_id,
+                        restore_claim,
+                        token,
+                    )
+                    .await;
+                    waiters.notify_poller();
+                },
+            ));
             let _ = tokio::time::timeout(FINAL_RESTORE_OBSERVATION_MAX_RESERVE, task).await;
             return;
         }
@@ -1050,7 +1059,9 @@ impl KubernetesSubstrate {
         let check_redrive_execution =
             !confirmed_refusal && matches!(restore_claim, RestoreClaim::RedroveRestoring { .. });
         let substrate = self.clone();
-        let task = self.task_tracker.spawn(async move {
+        let task = self.task_tracker.spawn(pplx_space_fencing_token::scope(
+            pplx_space_fencing_token::current(),
+            async move {
             run_bounded_cleanup(sandbox_id, async {
                 if should_revert {
                     substrate
@@ -1076,7 +1087,7 @@ impl KubernetesSubstrate {
             })
             .await;
             substrate.restore_waiters.notify_poller();
-        });
+        }));
         let _ = tokio::time::timeout(FINAL_RESTORE_OBSERVATION_MAX_RESERVE, task).await;
     }
 }
