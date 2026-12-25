@@ -24,7 +24,7 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{Db, DbError, Executor};
 use pplx_space_sql_locator::sql;
 
 use crate::lifecycle_lease;
@@ -97,6 +97,66 @@ pub async fn claim(
     .bind(generation.get())
     .bind(pod_uid.as_str())
     .bind(previous.as_str())
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(claimed.rows_affected() == 1)
+}
+
+/// **Operation step.** [`claim`] from whichever of `previous` the row holds,
+/// in one statement. A deferred suspend
+/// ([`lifecycle_lease::open_must_run`]) opens in the same transaction, so
+/// the open and the claim share one commit; otherwise the claim is the one
+/// statement. Returns whether the row flipped.
+pub async fn claim_from(
+    db: &Db,
+    sandbox_id: SandboxId,
+    generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+    previous: &[SandboxLifecycle],
+) -> Result<bool, DbError> {
+    let previous: Vec<String> = previous.iter().map(|l| l.as_str().to_owned()).collect();
+    // A refused or cancelled scope takes the open path too, which raises
+    // the refusal: its claim mustn't land unfenced.
+    if !lifecycle_lease::open_must_run(sandbox_id) {
+        return claim_any(db, sandbox_id, generation, pod_uid, &previous).await;
+    }
+    let mut tx = db.begin().await?;
+    // The open also takes a row already `suspending`: a retried suspend
+    // continues that claim (the caller's `Existing`) under a real epoch.
+    let mut from: Vec<&str> = previous.iter().map(String::as_str).collect();
+    from.push(SandboxLifecycle::Suspending.as_str());
+    lifecycle_lease::open_pending_from(&mut tx, sandbox_id, &from).await?;
+    let claimed = claim_any(&mut tx, sandbox_id, generation, pod_uid, &previous).await?;
+    tx.commit().await?;
+    Ok(claimed)
+}
+
+async fn claim_any(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    generation: ExecutionGeneration,
+    pod_uid: &PodUid,
+    previous: &[String],
+) -> Result<bool, DbError> {
+    let claimed = sqlx::query(crate::lease_sql!(
+        "UPDATE sandboxes s
+                    SET lifecycle = 'suspending'
+                   FROM sandbox_k8s_executions e
+                  WHERE s.id = $1
+                    AND s.lifecycle = ANY($4)
+                    AND e.sandbox_id = s.id
+                    AND e.generation = $2
+                    AND e.active
+                    AND e.pod_uid = $3
+                    AND e.state = 'running'
+                    AND ",
+        crate::lease_allows!("$1", "$5")
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(generation.get())
+    .bind(pod_uid.as_str())
+    .bind(previous)
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(executor.into_sqlx())
     .await?;

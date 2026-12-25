@@ -881,8 +881,8 @@ impl KubernetesSubstrate {
         // Detached cleanup and compensation re-enter the caller's lifecycle
         // fencing token, like the wake leader, so the operation that owns
         // the lease can still write.
-        self.task_tracker.spawn(pplx_space_fencing_token::scope(
-            pplx_space_fencing_token::current(),
+        self.task_tracker.spawn(pplx_space_fencing_token::enter(
+            pplx_space_fencing_token::handle(),
             async move {
                 let (error, committed_drop) = run_restore_memory_drop_task(
                     &store,
@@ -1022,8 +1022,8 @@ impl KubernetesSubstrate {
         {
             let store = self.store.clone();
             let waiters = self.restore_waiters.clone();
-            let task = self.task_tracker.spawn(pplx_space_fencing_token::scope(
-                pplx_space_fencing_token::current(),
+            let task = self.task_tracker.spawn(pplx_space_fencing_token::enter(
+                pplx_space_fencing_token::handle(),
                 async move {
                     park_after_restore_drop_failure(
                         &store,
@@ -1051,8 +1051,8 @@ impl KubernetesSubstrate {
             return;
         };
         let substrate = self.clone();
-        let task = self.task_tracker.spawn(pplx_space_fencing_token::scope(
-            pplx_space_fencing_token::current(),
+        let task = self.task_tracker.spawn(pplx_space_fencing_token::enter(
+            pplx_space_fencing_token::handle(),
             async move {
                 run_bounded_cleanup(
                     sandbox_id,

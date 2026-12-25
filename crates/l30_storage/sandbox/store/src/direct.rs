@@ -87,6 +87,10 @@ pub async fn claim_restore_lease_checked(
     sandbox_id: SandboxId,
 ) -> Result<Option<ClaimedRestoreLease>, RestoreClaimError> {
     let mut tx = executor.begin_claim().await?;
+    // A deferred restore opens here, in the claim's own commit, from the
+    // lifecycles the claim takes.
+    tx.open_pending_from(sandbox_id, &["suspended", "restoring"])
+        .await?;
     let claimed = sqlx::query_as::<_, (i64, bool)>(crate::lease_sql!(
         "WITH candidate AS (
                  SELECT id,

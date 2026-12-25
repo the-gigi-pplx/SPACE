@@ -1144,7 +1144,7 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("pod_tracking::recover_markerless"; 1.0; &format!("'{u_pod}'"); tx => { pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, pod).await?; true });
     let del_id = seed_sbx(pool, Sub::Kubernetes, "deleting", Some(node)).await?;
     let u_del = del_id.as_uuid();
-    check!("wake::complete_wake"; 1.0; &format!("'{u_p2}', TRUE, NULL"); tx => wake::complete_wake(&mut *tx, p2, true).await?);
+    check!("wake::complete_wake"; 1.0; &format!("'{u_p2}', TRUE, NULL, NULL"); tx => wake::complete_wake(&mut *tx, p2, true).await?);
     check!("wake::complete_redriven_wake"; 1.0; &format!("'{u_p2}', '{K8S}', NULL"); tx => wake::complete_redriven_wake(&mut *tx, p2).await?);
     check!("delete::restore_lifecycle_from_deleting"; 1.0; &format!("'{u_del}', 'restoring', NULL"); tx => delete::restore_lifecycle_from_deleting(&mut *tx, del_id, Life::Restoring).await?);
     Ok(())

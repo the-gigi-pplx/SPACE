@@ -57,6 +57,23 @@ pub(crate) mod claim_handle {
                 Self::Sqlx(tx) => Executor::into_sqlx(&mut **tx),
             }
         }
+        /// [`crate::lifecycle_lease::open_pending_from`] inside this
+        /// transaction.
+        pub async fn open_pending_from(
+            &mut self,
+            sandbox_id: pplx_space_sandbox_model::SandboxId,
+            lifecycles: &[&str],
+        ) -> Result<(), DbError> {
+            match self {
+                Self::Pool(tx) => {
+                    crate::lifecycle_lease::open_pending_from(tx, sandbox_id, lifecycles).await
+                }
+                Self::Sqlx(tx) => {
+                    crate::lifecycle_lease::open_pending_from(&mut **tx, sandbox_id, lifecycles)
+                        .await
+                }
+            }
+        }
         pub async fn end(self, ok: bool) -> Result<(), DbError> {
             match (self, ok) {
                 (Self::Pool(tx), true) => tx.commit().await,
@@ -384,6 +401,10 @@ pub async fn claim_user_restore_checked_with_policy(
         tx.end(false).await?;
         return Err(err);
     }
+    // A deferred restore opens here, in the claim's own commit, from the
+    // lifecycles the claim takes.
+    tx.open_pending_from(sandbox_id, &["suspended", "restoring"])
+        .await?;
     let claimed = sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
@@ -532,6 +553,9 @@ pub async fn claim_markerless_restoring_lease_with_policy(
         tx.end(false).await?;
         return Err(err);
     }
+    // A deferred wake opens here, before the claim reads the epoch it
+    // returns, so a later open in the same operation can't move it.
+    tx.open_pending_from(sandbox_id, &["restoring"]).await?;
     let claimed = claim_markerless_restoring_lease_sqlx(
         tx.as_sqlx(),
         sandbox_id,

@@ -5539,7 +5539,9 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     let c1 = sub
         .reserve_direct_activation_route_identity(sbx_c, node_id)
         .await;
-    let c2 = sub.advance_direct_activation_route_generation(sbx_c).await;
+    let c2 = sub
+        .advance_direct_activation_route_generation(sbx_c, None)
+        .await;
     let prov =
         pplx_space_direct_store::route_provenance::last_execution_generation(pool, sbx_c).await?;
     assert!(matches!(c1, Err(SubstrateError::Conflict { .. })));

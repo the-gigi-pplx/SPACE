@@ -60,6 +60,8 @@ pub async fn mark_deleting<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), D
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    // A deferred delete opens here, in its intent's own commit.
+    lifecycle_lease::open_pending(&mut *tx, sandbox_id).await?;
     sqlx::query(sql!(
         "UPDATE sandboxes
          SET lifecycle = 'deleting',

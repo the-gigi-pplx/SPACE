@@ -1478,10 +1478,10 @@ impl KubernetesSubstrate {
                     // deferral and lifecycle fencing token explicitly, as it
                     // does the wake trace.
                     let retry_deferral = pplx_space_substrate::retry_deferral::current();
-                    let fencing_token = pplx_space_fencing_token::current();
+                    let fencing_token = pplx_space_fencing_token::handle();
                     pplx_space_substrate::wake_trace::scope(
                         wake_trace,
-                        pplx_space_fencing_token::scope(
+                        pplx_space_fencing_token::enter(
                             fencing_token,
                             pplx_space_substrate::retry_deferral::scope(
                                 retry_deferral,
@@ -1809,8 +1809,8 @@ impl KubernetesSubstrate {
         let wake_trace = pplx_space_substrate::wake_trace::current();
         // The leader is detached: it re-enters the caller's lifecycle fencing
         // token, so its completion writes and node calls stay fenced.
-        let fencing_token = pplx_space_fencing_token::current();
-        let leader = self.task_tracker.spawn(pplx_space_fencing_token::scope(
+        let fencing_token = pplx_space_fencing_token::handle();
+        let leader = self.task_tracker.spawn(pplx_space_fencing_token::enter(
             fencing_token,
             pplx_space_substrate::wake_trace::scope(wake_trace, async move {
                 // Boxed: `drive_prepared_wake` is the largest future on this

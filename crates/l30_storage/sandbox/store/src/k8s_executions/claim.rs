@@ -69,6 +69,9 @@ pub async fn mint_generation<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<i
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    // A deferred start or restore opens here, under the caller's row lock,
+    // in the claim's own commit.
+    crate::lifecycle_lease::open_pending(&mut *conn, sandbox_id).await?;
     let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
     if epoch.is_some() {
         crate::lifecycle_lease::assert_fence(&mut *conn, sandbox_id).await?;

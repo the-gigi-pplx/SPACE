@@ -27,14 +27,14 @@ pub(super) struct UndispatchedRestoreLease {
     /// under. The release runs on a task of its own after the restore is
     /// gone, so it re-enters this scope: a release that outlives a lease
     /// takeover can't revert the row.
-    fence: Option<pplx_space_fencing_token::Token>,
+    fence: Option<pplx_space_fencing_token::Handle>,
 }
 
 impl UndispatchedRestoreLease {
     pub(super) fn held(pool: Db, sandbox_id: SandboxId, lease: DirectRestoreLease) -> Self {
         Self {
             held: Some((pool, sandbox_id, lease)),
-            fence: pplx_space_fencing_token::current(),
+            fence: pplx_space_fencing_token::handle(),
         }
     }
 
@@ -63,8 +63,8 @@ impl Drop for UndispatchedRestoreLease {
             );
             return;
         };
-        let fence = self.fence;
-        runtime.spawn(pplx_space_fencing_token::scope(fence, async move {
+        let fence = self.fence.take();
+        runtime.spawn(pplx_space_fencing_token::enter(fence, async move {
             let released = sandbox_direct::release_undispatched_restore_lease(
                 &pool,
                 sandbox_id,

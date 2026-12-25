@@ -638,10 +638,13 @@ impl<'a> WorkerApiInternalClient<'a> {
 
 /// Carry the fencing token the caller runs under (a golden-lifecycle lease
 /// epoch, see `pplx_space_fencing_token`) so the node can refuse a call from a
-/// superseded operation. Outside a fenced scope nothing is added, and a node
+/// superseded operation. Outside a fenced scope, or fenced at
+/// [`pplx_space_fencing_token::UNHELD`], nothing is added, and a node
 /// that doesn't know the key ignores it.
 fn insert_fencing_token(metadata: &mut tonic::metadata::MetadataMap) {
-    let Some(token) = pplx_space_fencing_token::current() else {
+    let Some(token) = pplx_space_fencing_token::current()
+        .filter(|token| token.value != pplx_space_fencing_token::UNHELD)
+    else {
         return;
     };
     if let Ok(value) = tonic::metadata::MetadataValue::try_from(token.to_string()) {

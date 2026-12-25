@@ -86,3 +86,26 @@ pub async fn provenance_source_node(
     .fetch_optional(executor.into_sqlx())
     .await?)
 }
+
+/// Whether the row's `active_node_id` still names `node_id`: the placement
+/// an activation picked before it opened its operation still holds. A
+/// cleared placement (a suspend released it) doesn't: the caller picks its
+/// path again. Run under the sandbox row lock, or the operation's epoch, it
+/// can't move before the caller acts on it. A gone row answers `true`; the
+/// caller's own write reports it.
+pub async fn active_node_still(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT COALESCE(active_node_id = $2, FALSE)
+             FROM sandboxes
+             WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(node_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?
+    .unwrap_or(true))
+}

@@ -845,9 +845,21 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
         let refused_up_front = landing == Landing::BeforeAction
             && (matches!(action, SandboxAction::Start | SandboxAction::Suspend)
                 || (action, landed) == (SandboxAction::Pause, Some("restoring")));
+        // Except a resting lifecycle it contradicts, which is another
+        // operation's finished result (`Settle::one_write_refuses`).
+        let kept = landing == Landing::BeforeAction
+            && matches!(
+                (action, landed),
+                (
+                    SandboxAction::Resume | SandboxAction::Pause,
+                    Some("stopped" | "suspended" | "restoring")
+                )
+            );
         let expected = match (landed, landing) {
             (None, _) => Row::new(completed, completed_placement),
-            (Some(_), _) if live && !refused_up_front => Row::new(completed, completed_placement),
+            (Some(_), _) if live && !refused_up_front && !kept => {
+                Row::new(completed, completed_placement)
+            }
             (Some(lifecycle), Landing::AfterWakeAck) => Row::new(lifecycle, "on_node"),
             (Some(lifecycle), _) => Row::new(lifecycle, "unplaced"),
         };
@@ -1024,7 +1036,8 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
     let pool = &db.pool;
     let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
     let materialization_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT s\.lifecycle, n\.drain_engine, n\.drain_phase, n\.drain_mode, n\.id\s+FROM sandboxes s\s+LEFT JOIN nodes n ON n\.id = s\.active_node_id\s+WHERE s\.id = \$1\s+FOR UPDATE OF s$";
-    let id_lock = r"^/\*pplx_space_sandbox_store::row_locks:[0-9]+\*/ SELECT id FROM sandboxes WHERE id = \$1 FOR UPDATE$";
+    // A suspend's claim opens its lease, and the open locks the row first.
+    let open_lock = r"^/\*pplx_space_sandbox_store::lifecycle_lease:[0-9]+\*/ SELECT 1\s+FROM sandboxes\s+WHERE id = \$1\s+AND \(\$2::TEXT\[\] IS NULL OR LOWER\(TRIM\(lifecycle\)\) = ANY\(\$2\)\)\s+FOR UPDATE$";
 
     for (action, prior, resident, completed, pod_seed, waits_on) in [
         (
@@ -1097,7 +1110,7 @@ async fn activations_and_suspend_wait_for_a_key_share_lock() -> TestResult {
             "running",
             "suspended",
             SandboxPod::Cached,
-            Some(id_lock),
+            Some(open_lock),
         ),
     ] {
         let case = format!("{action:?} with the pod {pod_seed:?}");

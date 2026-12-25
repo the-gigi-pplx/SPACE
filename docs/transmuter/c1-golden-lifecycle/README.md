@@ -33,7 +33,8 @@ Every sandbox has exactly one lease row, `sandbox_lifecycle_leases`. An
 release inserts the row, and a second migration backfills the existing ones.
 Its `epoch` starts at 0.
 
-- Opening an operation is one statement: a conditional `UPDATE` of the lease
+- Opening an operation is one statement, run inside the operation's first
+  write (see "Opening at the first write"): a conditional `UPDATE` of the lease
   row that only matches while no operation is open and no hold is set, bumps
   the epoch past every execution generation the sandbox has, and records the
   kind, owner, origin and deadline. A refusal (another operation open, a
@@ -57,7 +58,8 @@ Its `epoch` starts at 0.
   (`closing_write!`). The guarded `UPDATE` runs as a data-modifying `WITH`,
   and the close reads the written rows, so it only runs when the write
   landed. A delete's final statement removes the row, and the lease cascades
-  with it. A successful operation costs its acquire and nothing else.
+  with it. A successful operation adds no commit of its own: it opens in
+  its first write's transaction and closes in its last write's statement.
 - Settle doesn't check the lifecycle it finds against a per-action list.
   Nothing else writes while the operation is open, so it only refuses to
   bring back a terminal row (`failed`, `quarantined`, `deleting`, `deleted`,
@@ -83,6 +85,181 @@ A wake opens an operation from every lifecycle: a `restoring` or
 lifecycle's a start. If an operation's body succeeds but its epoch was
 taken over before the closing write, the gate answers `409` rather than
 report a success the reconciler may be undoing.
+
+## Opening at the first write
+
+The gate doesn't open the operation in a commit of its own. It reads the
+lease first (`lifecycle_lease::peek`, a plain read on the statement's
+snapshot, no lock and no WAL flush), refuses or joins exactly as before
+when an operation is open or a hold is set, and otherwise runs the
+operation with the open pending (`lifecycle_lease::deferred`). The
+operation's first lease-fenced write opens it inside that write's own
+transaction (`open_pending`), and the open and the write land in one
+commit. If the open finds another operation got there first, it raises
+`LF001`, the transaction rolls back, and the gate answers `409` as it did
+for a refused acquire. Where each operation opens:
+
+| Operation | Its first write, which opens |
+|---|---|
+| Start, Kubernetes | the execution claim's transaction (`mint_generation`) |
+| Start, Direct | the route generation reservation, under its row lock |
+| Restore, and a wake that redrives a `restoring` row | the restore claim's transaction, before it reads the epoch it returns |
+| Suspend, Kubernetes | the suspend claim (`suspend::claim_from`), from `started`, `paused` or a `suspending` row a retry continues |
+| Suspend, Direct | its own commit before it picks the worker and calls it (`open_pending_now`): a refusal after the node published an artifact would leave it unrecorded, and the placement it reads is the one its epoch owns |
+| Wake of a live resident, or one that adopts a live record, Direct | its own commit before the node call or the adoption (`open_pending_now`): the wake reserves nothing first, and a suspend that ran and finished during an unfenced call would be stamped over |
+| Stop, Direct | the route identity clear's transaction |
+| Delete | the delete intent's transaction (`mark_deleting`) |
+| Stop, Kubernetes; pause; resume | the result write itself, which opens and closes in one statement |
+
+A claim only opens from the lifecycles it takes (`open_pending_from`): on
+a row in any other lifecycle it opens nothing and doesn't wait for the row
+lock, the way the claim skips the row, and the operation stays pending.
+The row can still move into one of those lifecycles before the claim's
+own statement runs, so a miss (including a row lock that matched nothing,
+which mustn't fall through to the acquire with the sandbox row unlocked)
+fences the scope at an epoch no lease holds:
+the claim then matches nothing instead of landing outside an operation,
+and a later opening write lifts the fence. That epoch stays local to the
+database writes: a node call made under it carries no token, and the
+worker reads one at that value as none, so it can't raise a floor that
+every real epoch would then fall under.
+An operation that never writes opens nothing, and the gate returns its
+result.
+
+Lock order. Every open locks the sandbox row before the lease row. Most
+opens already run under the caller's row lock (a delete's intent, a
+Kubernetes generation mint, a Direct route reservation); the others (the
+restore and suspend claims, a Direct stop's route clear) take it first
+(`open_pending_from`, `open_pending_locked`), so two opening transactions
+can't deadlock. A claim's open only locks a row in a lifecycle it takes,
+for the reason above. The one-write result of a pause or a resume opens
+too, so it takes the sandbox row first in the same `FOR NO KEY UPDATE OF`
+clause as the lease row. Closing writes, other writes outside an
+operation and a fenced write's check (`sandbox_lifecycle_fence_assert`, a
+share lock on the lease row) lock the lease row first, as on main: none of
+them opens, and making a wake's completion queue behind a result write's
+row lock would stall it. Against an open, that order can deadlock;
+PostgreSQL breaks it by failing one side with a retryable error, in a race
+the open loses anyway.
+
+Pause and resume skip the read too. Their only write is the result, and
+it's one statement (`SETTLE_ONE_WRITE_SQL`) that lands only while no
+operation is open and no hold is set, bumps the epoch, and records the
+outcome: open and close in one. That's one round trip, like main's
+guarded stamp. Nothing was open during the node call, so another
+operation may have run and finished meanwhile; the one-write result keeps
+main's stamp rule for that and doesn't land on what such an operation
+leaves (a pause or a resume not on `stopped`, `restoring` or `suspended`,
+a stop not on `suspended`: `Settle::one_write_refuses`). Like main's
+stamp, it can't tell a stop and a start that both finished during the
+node call from no operation at all.
+
+Every operation whose node call comes before its first write (pause,
+resume, a Kubernetes or Direct stop) has the same window: two of them can
+both pass the read and both call the node, and the second's first write
+is refused. Main has that window too; its stamps run after the node call.
+A Direct suspend opens before its node call instead, since what it leaves
+behind (a published artifact) needs its write.
+
+Pause and resume, refused. Main's pause calls the node, then stamps
+`paused` under its in-flight guard; when another writer owns the row the
+stamp is refused, logged, and the pause still answers `200`. This branch
+does the same node call first and refuses the result write in the same
+cases, plus while an operation is open or a hold is set. It answers `409`
+only for those two, naming the open operation or the hold; any other
+refusal (the row moved on, or the sandbox is gone) is logged and answers
+`200`, as on main. Either way a
+refused pause leaves the VM paused on the node and the row as the other
+writer left it, usually still `started`. Who repairs it:
+
+- When an operation is open, that operation owns the sandbox. A suspend
+  claims from `started` or `paused` alike, and a stop or a delete tears
+  the VM down whichever state it's in; their own result writes set the
+  row.
+- When nothing follows (a hold, or the open operation fails), the row says
+  `started` while the node reports `paused`. The reconciler's census
+  classifies that as `Diverged { stored: started, observed: paused }` once
+  the lag bound passes, with the repair `operator_hold`: no automatic
+  action, the same as main, where nothing repairs a refused stamp either.
+  A retried pause lands and stamps `paused`.
+
+A refused resume is the mirror case: the VM runs and the row says
+`paused`.
+
+Two pauses or resumes whose node calls overlap can also land out of
+order: a pause stalls between its node call and its write, a resume runs
+and stamps `started`, then the pause stamps `paused` over it while the VM
+runs. Neither holds a lease during its node call, so nothing orders them.
+Main has the same window, since its stamps run after the node call with no
+lease either. The census flags the mismatch as above once the lag passes.
+
+When the result write fails rather than being refused (both of
+`settle_best_effort`'s attempts error, say during a database blip), a
+pause, a resume or a Kubernetes stop hasn't opened anything yet. It opens
+then, in a commit of its own (`open_pending_now`), and leaves that lease
+for the reconciler like any operation whose result didn't land, so the
+expired-operation repair still finds it. If that open fails too, nothing
+records the operation, and the census case above applies. Main has no
+recovery at all for a lost stamp.
+
+A result write fenced at an open whose transaction rolled back (the
+claim's transaction failed or gave up its work, and a later step still
+ran) is refused, since that epoch never landed. On that refusal only,
+`reopen_after_rollback` checks the open's transaction, opens again in a
+commit of its own and writes the result once more at the new epoch; the
+wake completion does the same. It replays only when nothing moved the
+lease since (its epoch is still below the freed one, checked under the
+lease row's lock): if another operation or a write outside one landed
+meanwhile, the result is older than the row and stays refused. A refusal for any other reason costs at
+most that one status read. A later opener can be handed the epoch the
+rollback freed, so every closing write also checks, in its own statement,
+that the transaction that opened at its epoch is its own or committed
+(`fence_xact`): a stale result neither lands on nor closes the new
+owner's operation.
+
+Rollback safety. An open's epoch is only real once its transaction
+commits. The open records the transaction that ran it
+(`pg_current_xact_id_if_assigned`); if that transaction rolled back, the
+lease never moved, and a later opener can be handed the same epoch. So a
+later opening write in the same operation checks `pg_xact_status` and
+opens again, and the gate closes nothing at an epoch whose open didn't
+commit (`open_landed`). A transaction that's still in progress on another
+connection doesn't count as landed, since a dropped one's rollback can
+still be on its way; only the open's own transaction does. The
+operation's shared open state survives a cancelled open: a dropped or
+failed open puts back what it found. Once the gate returns, work that
+outlives it (a detached wake) keeps what opened, so its later writes still
+check the opening transaction, but it can't open, or replay a rolled-back
+open, with no gate left to close it, whether the gate returned or was
+dropped mid-operation, including an open that was waiting on a lock when
+the gate went away: it's refused when it resolves, which aborts its
+transaction. A caller's own deadline (a wake's ready timeout) carries into
+the deferred open the same way: an open that lands past it is refused
+before the operation dispatches work, as the old up-front acquire was
+bounded by it, and the call answers 503 as an elapsed deadline did,
+not 409. The open stamps the lease's deadline from the wall clock when
+it runs (`clock_timestamp()`), not the transaction's start, so a claim
+that waited on the sandbox row doesn't open with its budget already spent.
+
+Placement checks. A Direct start or resident wake picks its worker before
+its first write opens the operation, so a restore can move the sandbox in
+between. When the route reservation (or, for a live resident, the wake's
+own open) is the open, it reads `active_node_id` again under the row lock
+or the new epoch. A sandbox no longer placed on the picked worker (moved
+by a restore, or released by a suspend) fails the call with a conflict
+instead of dispatching to the old worker. A Direct suspend
+opens before it picks its worker, so it needs no such check. A write that would otherwise skip the open (a
+Kubernetes suspend claim, a Direct open before its node call) runs it when
+the scope's open was refused, so the refusal raises instead of the write
+landing unfenced. Tests cover each case: an open that lands after the
+read refuses the first write, an open whose transaction rolled back opens
+nothing, a claim's open skips a row the claim wouldn't take and fences the
+claim after a miss, an open waiting on the sandbox row holds nothing on
+the lease row, a one-write result doesn't overwrite an operation
+that finished meanwhile, a result write after a rolled-back open
+spares the operation that took the freed epoch, and detached work after
+the gate, returned or cancelled, can't open, and an open past the
+caller's deadline is refused.
 
 ## Restore ownership
 
@@ -186,23 +363,28 @@ is an autocommit statement; a transaction counts `BEGIN`, its statements and
 
 | Verb | Main | This branch | Change |
 |---|---:|---:|---|
-| Pause, resident resume | 1 | 2 | +1: acquire; the settle closes |
-| Stop | 4 | 2 | acquire + closing settle |
-| Start, result phase | 4 | 2 | acquire + closing settle |
-| Wake or start of a sandbox already `started` or `paused` | the wake's own writes | +1 or +2 | acquire, and the gate's close when no final write closed it |
+| Pause, resident resume | 1 | 1 | the result write opens and closes; no read first |
+| Stop | 4 | 2 | the read + the result write, which opens and closes (a Direct stop opens in its route clear's transaction, one more statement) |
+| Start, result phase | 4 | 3 | the read, the open inside the execution claim's transaction, closing settle (a Direct start re-reads its placement in the reservation's transaction, one more statement) |
+| Wake or start of a sandbox already `started` or `paused` | the wake's own writes | +1 to +3 | the read; when a write opened, the open's statement and the gate's close when no final write closed it; on Direct, the open is a commit of its own before the node call, plus one placement re-read |
 | Restore and wake outer completion | 4 | 1 | closing write, no prelock |
-| Kubernetes restore, whole path | claim, dispatch fence, owner completion, outer completion | about −6 | +1 acquire, −3 on the outer completion, the dispatch fence's transaction gone |
-| Direct restore, whole path | claim, renewal, reservation, receipt, owner completion, outer completion | about −2 | +1 acquire, −3 on the outer completion |
-| Direct suspend | stamp + route clear + artifact write | +3 | acquire; the settle closes; a fence assert in the route clear's and the artifact write's transactions |
-| Kubernetes suspend | claim + 2 transactions with 2 prelocks | +2 | acquire; finalize closes; a fence assert in the artifact write's transaction |
-| Delete | intent + finalize transactions | +1 | acquire; asserts inline, cascade closes |
+| Kubernetes restore, whole path | claim, dispatch fence, owner completion, outer completion | about −5 | +1 read, +1 open in the claim's transaction, −3 on the outer completion, the dispatch fence's transaction gone |
+| Direct restore, whole path | claim, renewal, reservation, receipt, owner completion, outer completion | about −1 | +1 read, +1 open in the claim's transaction, −3 on the outer completion |
+| Direct suspend | stamp + route clear + artifact write | +4 | the read; the open before the node call, a commit of its own; the settle closes; a fence assert in the route clear's and the artifact write's transactions |
+| Kubernetes suspend | claim + 2 transactions with 2 prelocks | +5 | the read; the claim, one statement on main, becomes a transaction with the open; finalize closes; a fence assert in the artifact write's transaction |
+| Delete | intent + finalize transactions | +2 | the read; the open in the intent's transaction; asserts inline, cascade closes |
 | Plain create | unchanged | unchanged | the trigger inserts the lease row inside the create's own `INSERT` |
 | Restoring create | unchanged | unchanged | the operation opens in the insert; the finalize closes it |
 | Pooled create | claim transaction + post-wake update | +1 statement | the open, inside the claim's transaction; the post-wake update closes; a create that doesn't wait closes in one more autocommit |
 | Background write | 1 | 1 | the lease check and the epoch bump run inside the statement |
 
-What an acquire adds beyond a plain update is the generation floor (two
-indexed `MAX` reads) inside the same statement. A background write now also
+The lease adds round trips but no commit: the read is a plain snapshot
+read, and every open runs inside a transaction the operation already
+commits, except a Direct suspend's and a Direct wake of a live resident's,
+which open in a commit of their own before the node call. Round trips on a local connection cost far less than a durable
+flush, which is what the earlier, separate acquire cost. What an open adds
+beyond a plain update is the generation floor (two indexed `MAX` reads)
+inside the same statement. A background write now also
 updates the lease row (the bump), inside its own statement; that's a second
 row write per background statement, all HOT.
 
@@ -450,7 +632,11 @@ Gates at the final head, on a Linux/KVM Kind bench:
   `cargo fmt --check`: clean apart from one file this branch doesn't touch.
 - Migration version checks and squawk (PostgreSQL 17) on the three up
   migrations: no issues.
-- Latency against main: pending (the benchmark runs on this head).
+- Latency and throughput against main: a regression, past the kill line
+  (p99 +5%, throughput −5%). Synthetic load at the database level
+  (PostgreSQL 16, synchronous commit on, fdatasync about 0.9 ms), medians of
+  three interleaved runs, this branch at `72f3d6b628` against main at
+  `a229e69e8f`. Details are in the perf section below.
 - Kind end-to-end and incident replays, at `72f3d6b628` on a fresh Kind
   stack, all pass:
   - `generation_is_epoch`: generations 1, 3, 6 over two suspend and restore
@@ -473,6 +659,80 @@ Gates at the final head, on a Linux/KVM Kind bench:
     of a cross-node restore leaves a retry that lands on the destination
     with the payload intact.
 
+## Performance against main
+
+Throughput (successful ops per second):
+
+| Load | Main | This branch | Change |
+|---|---:|---:|---:|
+| Disjoint sandboxes, 64 workers | 5742 | 4804 | −16.3% |
+| Disjoint sandboxes, 1 worker | 171 | 138 | −19.1% |
+| 600 s sustained, 64 workers | | | −16.5% |
+| Hot sandboxes (overlapping ops) | | | −18% to −25% |
+| Create only, 64 and 256 workers | | | −1.0%, −3.3% |
+
+Part of the hot-sandbox drop is the gate refusing overlapping operations
+with a 409, which main lets through.
+
+Latency in ms (p50 / p99), open loop at 2500 ops/s, where neither side
+queues:
+
+| Verb | Main | This branch |
+|---|---:|---:|
+| Create | 12.92 / 14.91 | 13.54 / 16.23 |
+| Stop | 4.31 / 5.71 | 6.58 / 7.87 |
+| Start | 8.95 / 10.53 | 11.09 / 13.11 |
+| Pause | 2.37 / 3.14 | 4.44 / 5.81 |
+| Resume | 2.37 / 3.17 | 4.44 / 5.78 |
+| Suspend | 8.56 / 9.89 | 11.00 / 13.65 |
+| Restore | 13.87 / 16.07 | 16.51 / 18.75 |
+| Delete | 6.66 / 9.37 | 9.20 / 12.08 |
+
+Closed-loop p99 at 64 workers: stop +28%, start +21%, pause and resume
++84%, suspend +29%, restore +11%, delete +27%, create +0.7%.
+
+Measured round trips per op, one worker (main → this branch): stop 5 → 3,
+start 12 → 11, restore 18 → 16, pause and resume 1 → 2, suspend 14 → 15,
+delete 14 → 15, create 11 → 11.
+
+Those numbers are for the branch before the open moved into the first
+write. Why it regressed: every gated operation paid a flat 1.0 to 1.3 ms
+at p50, even where round trips fell. Statement time on the server added
+only 0.1 to 0.2 ms; the rest was the acquire's own synchronous commit, a
+durable flush main doesn't have before the operation's first write. The
+cost wasn't the extra checks but the separate commit that opened the
+operation.
+
+The fix is "Opening at the first write": the gate reads the lease instead
+of opening it, and the open lands in the operation's first write's
+transaction. Commits per successful operation, from the code:
+
+| Verb | Main | Before the fix | Now |
+|---|---:|---:|---:|
+| Pause, resume | 1 | 2 | 1 |
+| Direct suspend | main's | main's + 1 | main's + 1 (opens before its node call) |
+| Direct wake of a live resident, or one that adopts a live record | main's | main's + 1 | main's + 1 (opens before its node call or the adoption) |
+| Every other gated verb | main's | main's + 1 | main's |
+
+No commit runs with `synchronous_commit = off`; the epoch stays durable.
+The read the gate runs first costs a round trip but no flush, and an open
+inside a transaction is one more statement there. The Kubernetes suspend
+claim, one autocommit statement on main, becomes a transaction of two
+statements when it opens. A rerun against main is pending.
+
+The reconciler ran clean under load: 0 errors and 0 repairs over 61 ticks
+per 600 s run, tick p50 34 ms. Its census flagged 245 problem rows per run,
+the same in every run. They come from the benchmark's seeding, not a
+classifier gap. The harness never writes a node report
+(`sandbox_observed_states`), and its seeded mix is 20% `started` and 5%
+`paused`. The first tick runs as the run starts, and its census window
+(the 1000 most recently changed rows, `scan_limit`) is still seeded rows,
+whose last change is older than the lag bound. A `started` or `paused`
+row the node doesn't report is `Diverged` with `operator_hold`, which is
+the right answer for a running sandbox no node knows about: about a
+quarter of 1000, the same rows every run. Later ticks see rows the load
+just changed, which are inside the lag bound (`converging`).
+
 ## Simplification scorecard
 
 | Measure | Main at `a229e69e8f` | This branch |
@@ -483,12 +743,25 @@ Gates at the final head, on a Linux/KVM Kind bench:
 | Lifecycle tables and columns | 4 columns, 2 constraints on `sandboxes` and `sandbox_k8s_executions` | 1 table (13 columns) |
 | Production files deleted | | 5 |
 | Functions deleted (production, tests) | | 41, 59 |
-| Stop, start round trips | 4, 4 | 2, 2 |
+| Stop, start round trips | 4, 4 | 2, 3 |
 | Restore and wake outer completion round trips | 4 | 1 |
-| Pause, resident resume round trips | 1 | 2 |
+| Pause, resident resume round trips | 1 | 1 |
+| Commits the lease adds to an operation | | 0 (1 for a Direct suspend or a Direct wake of a live resident) |
 | Flags or modes | | 0 |
 
 ## Limitations
+
+- A caller's deadline refuses an open that lands late, but doesn't cut
+  short the wait for it: an open queued behind another transaction's lock
+  on the sandbox or lease row waits for that transaction, as a write on
+  main does. Opening transactions don't make node calls, so that wait is a
+  transaction's length, not an operation's. The old up-front acquire
+  returned at the deadline instead.
+- A refused pause or resume reads the lease after its write matched
+  nothing to decide between 409 and 200, in a statement of its own. An
+  operation that closes in between turns a refusal into a 200 (main's
+  answer for every refused stamp); one that opens in between turns a
+  lifecycle refusal into a 409.
 
 - The worker floor is an admission check with an in-memory floor, not a
   fence at the node's mutation point. A floor lives 15 minutes past its
@@ -496,7 +769,15 @@ Gates at the final head, on a Linux/KVM Kind bench:
   database fence still refuses a late call's writes.
 - An operation whose request is cancelled mid-flight leaves its lease open
   until the deadline, when the reconciler repairs it, unless it's a wake,
-  whose redrive closes it. With the request-time takeover gone, a crashed
+  whose redrive closes it. The redrive waits, within its budget, for an
+  open still committing on another connection (a detached wake's claim),
+  or still resolving on another task, rather than taking it for rolled
+  back; one budget bounds that wait and the completion after it. A cancelled operation that hasn't opened yet
+  can't open later: its detached work (a Kubernetes wake's coalesced
+  owner) is refused at its first write and the sandbox stays where it was.
+  One whose detached open is already in flight when the request is
+  cancelled lands it, and that lease stays open until the deadline, when
+  the reconciler converges it. With the request-time takeover gone, a crashed
   restore owner blocks its sandbox for up to the deadline plus a reconcile
   interval.
 - Every API replica runs a reconciler, always on. The repo's rule is that a

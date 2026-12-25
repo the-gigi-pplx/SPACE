@@ -869,7 +869,18 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             let ok = serde_json::json!({ "ok": true, "action": action.as_str(), "sandbox_id": sandbox_id.to_string() });
             assert_eq!(result?, ok);
         }
+        // A one-write result lands over a live lifecycle, except a resting
+        // one it contradicts: that's another operation's finished result
+        // (`Settle::one_write_refuses`), which it keeps.
+        let kept = matches!(
+            (action, landed),
+            (
+                SandboxAction::Resume | SandboxAction::Pause,
+                Some("stopped" | "suspended" | "restoring")
+            ) | (SandboxAction::Stop | SandboxAction::Kill, Some("suspended"))
+        );
         let expected = match landed {
+            Some(lifecycle) if kept => Row::new(lifecycle, "unplaced"),
             None | Some("stopping" | "stopped" | "suspended" | "restoring") => {
                 Row::new(completed, completed_placement)
             }

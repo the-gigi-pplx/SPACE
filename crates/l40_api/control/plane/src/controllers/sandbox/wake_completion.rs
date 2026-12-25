@@ -148,8 +148,8 @@ impl WakeCompletionGuard {
     /// keeps the golden-lifecycle fencing token the caller armed it under:
     /// a redrive that outlives a lease takeover can't complete the wake.
     pub(super) fn arm(&mut self, completion: BoxFuture<'static, ()>) {
-        let fence = pplx_space_fencing_token::current();
-        self.completion = Some(Box::pin(pplx_space_fencing_token::scope(fence, completion)));
+        let fence = pplx_space_fencing_token::handle();
+        self.completion = Some(Box::pin(pplx_space_fencing_token::enter(fence, completion)));
     }
 
     /// Disarm on an explicit exit (substrate error, completion CAS done):
@@ -240,6 +240,52 @@ pub(super) fn wake_completion_redrive(
     budget: Duration,
 ) -> BoxFuture<'static, ()> {
     Box::pin(async move {
+        // A request cancelled before its claim committed rolled its lease
+        // open back, and its epoch may be another operation's by now: there's
+        // no wake of its own to complete. A claim still committing on another
+        // connection (a detached wake's) is waited for. One budget bounds
+        // the wait, its status queries and the completion after it.
+        let started = tokio::time::Instant::now();
+        let open_landed = async {
+            use pplx_space_sandbox_store::lifecycle_lease::{ScopeOpen, scope_open_status};
+            loop {
+                match scope_open_status(&db, sandbox_id).await? {
+                    ScopeOpen::InProgress => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                    status => {
+                        return Ok::<_, pplx_space_postgres_pool::DbError>(
+                            status == ScopeOpen::Landed,
+                        );
+                    }
+                }
+            }
+        };
+        match tokio::time::timeout(budget, open_landed).await {
+            Err(_) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    "shielded wake completion skipped: the lease open was still unresolved at the budget"
+                );
+                return;
+            }
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => {
+                tracing::info!(
+                    sandbox_id = %sandbox_id,
+                    "shielded wake completion skipped: the cancelled request's lease open didn't commit"
+                );
+                return;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    %error,
+                    "shielded wake completion skipped: the lease open's commit is unreadable"
+                );
+                return;
+            }
+        }
         let hydrate = || async {
             match substrate
                 .ensure_routable_execution(sandbox_id, REDRIVE_HYDRATE_BUDGET)
@@ -253,7 +299,7 @@ pub(super) fn wake_completion_redrive(
             &db,
             sandbox_id,
             action,
-            budget,
+            budget.saturating_sub(started.elapsed()),
             REDRIVE_POLL_INTERVAL,
             REDRIVE_HYDRATE_BUDGET,
             hydrate,

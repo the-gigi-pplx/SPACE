@@ -193,30 +193,20 @@ pub async fn acquire(
     acquire_joinable(executor, sandbox_id, kind, owner, key, deadline, None).await
 }
 
-/// [`acquire`] for an operation others may join: `join` names what it does
-/// (the opening action), and a refused opener sees it in
-/// [`Acquired::Busy`]. Two wakes of the same kind can still differ (a Direct
-/// start of a suspended sandbox boots it without a snapshot, a restore
-/// selects one), so a joiner only joins an operation with its own identity.
-/// A takeover clears it: nothing joins the reconciler's repair.
-pub async fn acquire_joinable(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    kind: OperationKind,
-    owner: &str,
-    key: Option<&str>,
-    deadline: Duration,
-    join: Option<&str>,
-) -> Result<Acquired, LeaseError> {
-    // The open only counts `prior`'s lifecycle as its origin while the
-    // epoch and last close it read still stand: the row lock may come after
-    // another operation opened, moved the row and closed.
-    let row: Option<AcquireRow> = sqlx::query_as(sql!(
-        "WITH prior AS (
+/// [`acquire_joinable`]'s statement, also [`open_pending`]'s inside an
+/// operation's first transaction. Its `prior` read locks nothing, so the
+/// only row it locks is the lease row, the first row every fenced or idle
+/// write's own statement locks too. `$8`, when set, limits `prior` to a row
+/// in one of those lifecycles ([`open_pending_from`]).
+macro_rules! acquire_sql {
+    () => {
+        concat!(
+            "WITH prior AS (
              SELECT l.epoch, l.op_kind, l.op_join, l.hold_reason, l.last_outcome_at, s.lifecycle
                FROM sandbox_lifecycle_leases l
                JOIN sandboxes s ON s.id = l.sandbox_id
               WHERE l.sandbox_id = $1
+                AND ($8::TEXT[] IS NULL OR LOWER(TRIM(s.lifecycle)) = ANY($8))
          ),
          opened AS (
              UPDATE sandbox_lifecycle_leases l
@@ -237,8 +227,8 @@ pub async fn acquire_joinable(
                     op_kind = $2,
                     op_owner = $3,
                     op_origin = prior.lifecycle,
-                    op_opened_at = now(),
-                    op_deadline = now() + make_interval(secs => $4),
+                    op_opened_at = clock_timestamp(),
+                    op_deadline = clock_timestamp() + make_interval(secs => $4),
                     op_key = $6,
                     op_join = $7
                FROM prior
@@ -252,19 +242,94 @@ pub async fn acquire_joinable(
          )
          SELECT opened.epoch AS opened_epoch, opened.reused,
                 prior.epoch AS prior_epoch, prior.op_kind AS prior_kind,
-                prior.op_join AS prior_join, prior.hold_reason AS prior_hold, prior.lifecycle AS prior_lifecycle
+                prior.op_join AS prior_join, prior.hold_reason AS prior_hold, prior.lifecycle AS prior_lifecycle,
+                pg_current_xact_id_if_assigned()::text AS xact
            FROM prior
            LEFT JOIN opened ON true"
-    ))
-    .bind(sandbox_id)
-    .bind(kind.as_str())
-    .bind(owner)
-    .bind(secs(deadline))
-    .bind(known_lifecycles())
-    .bind(key)
-    .bind(join)
-    .fetch_optional(executor.into_sqlx())
-    .await?;
+        )
+    };
+}
+
+/// [`acquire`] for an operation others may join: `join` names what it does
+/// (the opening action), and a refused opener sees it in
+/// [`Acquired::Busy`]. Two wakes of the same kind can still differ (a Direct
+/// start of a suspended sandbox boots it without a snapshot, a restore
+/// selects one), so a joiner only joins an operation with its own identity.
+/// A takeover clears it: nothing joins the reconciler's repair.
+pub async fn acquire_joinable(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+    owner: &str,
+    key: Option<&str>,
+    deadline: Duration,
+    join: Option<&str>,
+) -> Result<Acquired, LeaseError> {
+    acquire_with(
+        executor.into_sqlx(),
+        crate::lease_sql!(acquire_sql!()),
+        Open {
+            sandbox_id,
+            kind,
+            owner,
+            key,
+            deadline,
+            join,
+            only_from: None,
+        },
+    )
+    .await
+}
+
+/// What an acquire opens.
+#[derive(Debug, Clone, Copy)]
+struct Open<'a> {
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+    owner: &'a str,
+    key: Option<&'a str>,
+    deadline: Duration,
+    join: Option<&'a str>,
+    /// The lifecycles the open may start from ([`open_pending_from`]).
+    only_from: Option<&'a [&'a str]>,
+}
+
+/// Runs `statement` ([`acquire_sql!`]) for `open` and says what it did.
+async fn acquire_with(
+    executor: impl sqlx::PgExecutor<'_>,
+    statement: &'static str,
+    open: Open<'_>,
+) -> Result<Acquired, LeaseError> {
+    let sandbox_id = open.sandbox_id;
+    acquired_from(sandbox_id, acquire_row(executor, statement, open).await?)
+}
+
+/// Runs `statement` ([`acquire_sql!`]) for `open`.
+async fn acquire_row(
+    executor: impl sqlx::PgExecutor<'_>,
+    statement: &'static str,
+    open: Open<'_>,
+) -> Result<Option<AcquireRow>, LeaseError> {
+    let sandbox_id = open.sandbox_id;
+    // The open only counts `prior`'s lifecycle as its origin while the
+    // epoch and last close it read still stand: the row lock may come after
+    // another operation opened, moved the row and closed.
+    let row: Option<AcquireRow> = sqlx::query_as(statement)
+        .bind(sandbox_id)
+        .bind(open.kind.as_str())
+        .bind(open.owner)
+        .bind(secs(open.deadline))
+        .bind(known_lifecycles())
+        .bind(open.key)
+        .bind(open.join)
+        .bind(open.only_from)
+        .fetch_optional(executor)
+        .await?;
+    Ok(row)
+}
+
+/// What an [`acquire_sql!`] statement's `row` says it did.
+fn acquired_from(sandbox_id: SandboxId, row: Option<AcquireRow>) -> Result<Acquired, LeaseError> {
     let Some(row) = row else {
         return Ok(Acquired::NotFound);
     };
@@ -282,10 +347,10 @@ pub async fn acquire_joinable(
     if let Some(reason) = row.prior_hold {
         return Ok(Acquired::Held { reason });
     }
-    if let Some(open) = row.prior_kind {
-        let kind = open
+    if let Some(open_kind) = row.prior_kind {
+        let kind = open_kind
             .parse()
-            .map_err(|_| unreadable(sandbox_id, "op_kind", &open))?;
+            .map_err(|_| unreadable(sandbox_id, "op_kind", &open_kind))?;
         return Ok(Acquired::Busy {
             kind,
             epoch: Epoch::new(row.prior_epoch),
@@ -312,6 +377,10 @@ struct AcquireRow {
     prior_join: Option<String>,
     prior_hold: Option<String>,
     prior_lifecycle: String,
+    /// The transaction the statement ran in, once it wrote: an open inside
+    /// a caller's transaction ([`open_pending`]) checks later that it
+    /// committed.
+    xact: Option<String>,
 }
 
 /// Closes the open operation with `outcome`, only under `epoch`. `false`:
@@ -811,6 +880,16 @@ fn background_write(statement: &str, row: &str, reclaim_before: Option<&str>) ->
                 .to_owned(),
         ),
     };
+    write_when_idle(statement, row, &idle, &close, false)
+}
+
+/// `statement` landing only while `idle` holds of its lease row (`bgl`) and
+/// no hold is set, bumping the epoch of each row it writes and setting
+/// `close` (`, column = value, ...` of `bl`) with it. With `row_first`, the
+/// check locks the sandbox row before the lease row, the order every open
+/// takes them in; otherwise only the lease row, so a row the update's own
+/// filter skips isn't waited on.
+fn write_when_idle(statement: &str, row: &str, idle: &str, close: &str, row_first: bool) -> String {
     // Keep `sql!`'s locator comment in front, where it leads the statement.
     let statement = statement.trim_start();
     let (locator, statement) = match statement
@@ -848,10 +927,19 @@ fn background_write(statement: &str, row: &str, reclaim_before: Option<&str>) ->
         .and_then(|at| update.split_at_checked(at))
         .expect("a background lifecycle write filters its rows");
     let update = format!("{set}WHERE ({}\n)", filter.trim_start_matches("WHERE"));
+    let (from, join, of) = if row_first {
+        (
+            "sandboxes bgs, sandbox_lifecycle_leases bgl",
+            format!("bgs.id = {row}.id AND "),
+            " OF bgs, bgl",
+        )
+    } else {
+        ("sandbox_lifecycle_leases bgl", String::new(), "")
+    };
     format!(
-        "{locator}WITH {entries} bg_written AS ({update}\n AND EXISTS (SELECT 1 FROM sandbox_lifecycle_leases bgl \
-         WHERE bgl.sandbox_id = {row}.id AND {idle} AND bgl.hold_reason IS NULL \
-         FOR NO KEY UPDATE) RETURNING {returning}), \
+        "{locator}WITH {entries} bg_written AS ({update}\n AND EXISTS (SELECT 1 FROM {from} \
+         WHERE {join}bgl.sandbox_id = {row}.id AND {idle} AND bgl.hold_reason IS NULL \
+         FOR NO KEY UPDATE{of}) RETURNING {returning}), \
          bg_bumped AS (UPDATE sandbox_lifecycle_leases bl \
          SET epoch = GREATEST(bl.epoch + 1, public.sandbox_lifecycle_generation_floor(bl.sandbox_id)){close} \
          FROM bg_written WHERE bl.sandbox_id = bg_written.bg_lease_sandbox_id) \
@@ -1214,6 +1302,682 @@ pub async fn fenced_closing<T>(
     pplx_space_fencing_token::scope_releasing(token, operation).await
 }
 
+/// What a gate's read of the lease ([`peek`]) found before a [`deferred`]
+/// operation runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Peeked {
+    /// No operation open and no hold set: the operation may run, and its
+    /// first write opens it, or refuses if that changed meanwhile.
+    Free,
+    /// What [`acquire`] would have refused with: [`Acquired::Busy`],
+    /// [`Acquired::Held`], or [`Acquired::NotFound`] for a sandbox (or
+    /// lease) that isn't there.
+    Refused(Acquired),
+}
+
+/// [`peek`]'s row: epoch, open kind, join, hold, lifecycle.
+type PeekRow = (i64, Option<String>, Option<String>, Option<String>, String);
+
+/// Reads `sandbox_id`'s lease, writing nothing: whether an operation could
+/// open now, as [`acquire`] would answer it. One indexed read, no lock.
+pub async fn peek(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Peeked, LeaseError> {
+    let row: Option<PeekRow> = sqlx::query_as(sql!(
+        "SELECT l.epoch, l.op_kind, l.op_join, l.hold_reason, s.lifecycle
+               FROM sandbox_lifecycle_leases l
+               JOIN sandboxes s ON s.id = l.sandbox_id
+              WHERE l.sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    let Some((epoch, open_kind, join, hold, lifecycle)) = row else {
+        return Ok(Peeked::Refused(Acquired::NotFound));
+    };
+    if let Some(reason) = hold {
+        return Ok(Peeked::Refused(Acquired::Held { reason }));
+    }
+    if let Some(open_kind) = open_kind {
+        let kind = open_kind
+            .parse()
+            .map_err(|_| unreadable(sandbox_id, "op_kind", &open_kind))?;
+        return Ok(Peeked::Refused(Acquired::Busy {
+            kind,
+            epoch: Epoch::new(epoch),
+            join,
+        }));
+    }
+    if is_tombstone(&lifecycle) {
+        return Ok(Peeked::Refused(Acquired::NotFound));
+    }
+    if lifecycle.parse::<SandboxLifecycle>().is_err() {
+        return Err(unreadable(sandbox_id, "lifecycle", &lifecycle));
+    }
+    Ok(Peeked::Free)
+}
+
+/// An operation whose open its gate defers to the operation's own first
+/// write ([`deferred`]): what [`acquire_joinable`] would open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOpen {
+    pub kind: OperationKind,
+    pub owner: String,
+    pub key: Option<String>,
+    pub deadline: Duration,
+    pub join: Option<String>,
+    /// The caller's own deadline (a wake's ready timeout): an open that
+    /// lands past it is refused before the operation dispatches work.
+    pub open_by: Option<std::time::Instant>,
+}
+
+/// How a [`deferred`] operation's open went.
+#[derive(Debug)]
+pub enum DeferredEnd {
+    /// Nothing opened: the operation made no first write that opens
+    /// ([`open_pending`], [`settle`]), or the sandbox was gone.
+    Unopened,
+    /// The first write opened the operation at `epoch`. `closed`: its final
+    /// write closed it, or it left it open for the reconciler, so the gate
+    /// has nothing left to close (as [`fenced_closing`] reports it).
+    /// `opened_in`: the transaction the open ran in. It may have rolled
+    /// back after the open (the operation failed in it), and then a later
+    /// opener can hold `epoch`: the gate checks [`open_landed`] before it
+    /// closes anything at `epoch`.
+    Opened {
+        epoch: Epoch,
+        closed: bool,
+        opened_in: Option<String>,
+    },
+    /// The open was refused (another operation open, a hold, a racing
+    /// opener) or failed; the first write raised and nothing landed.
+    Refused(Result<Acquired, LeaseError>),
+    /// The operation's only write was its result ([`settle`]), which opened
+    /// and closed it in one statement.
+    Settled,
+    /// That one result write was refused: an operation is open, a hold is
+    /// set, or the row moved on.
+    SettleRefused,
+    /// The first write's open landed past the caller's deadline
+    /// ([`PendingOpen::open_by`]) and was refused, so nothing opened.
+    Late,
+}
+
+#[derive(Debug)]
+enum DeferredState {
+    Pending(PendingOpen),
+    Opening,
+    Opened {
+        epoch: Epoch,
+        opened_in: Option<String>,
+        open: PendingOpen,
+    },
+    NotFound,
+    Refused(Option<Result<Acquired, LeaseError>>),
+    Settled,
+    SettleRefused,
+}
+
+/// The open a [`deferred`] scope carries, shared by every task in it.
+#[derive(Debug)]
+struct Deferral {
+    sandbox_id: SandboxId,
+    state: std::sync::Mutex<DeferredState>,
+    /// Set once the gate has returned: no gate is left to close an open,
+    /// so work that outlives it (a detached wake) can't open again.
+    ended: std::sync::atomic::AtomicBool,
+    /// Set when the open landed past the caller's deadline
+    /// ([`PendingOpen::open_by`]) and was refused for it.
+    late: std::sync::atomic::AtomicBool,
+}
+
+impl Deferral {
+    fn state(&self) -> std::sync::MutexGuard<'_, DeferredState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The deferral in scope for `sandbox_id`, if any.
+fn deferral(sandbox_id: SandboxId) -> Option<std::sync::Arc<Deferral>> {
+    pplx_space_fencing_token::attachment()
+        .and_then(|attached| attached.downcast::<Deferral>().ok())
+        .filter(|deferral| deferral.sandbox_id == sandbox_id)
+}
+
+/// Runs `operation` with its open deferred to its first write: the gate
+/// commits nothing of its own. The first transaction that opens
+/// ([`open_pending`]) opens `open` inside itself and fences the operation
+/// at the epoch from there on, for every task in the scope; a refusal
+/// raises there, so that transaction lands nothing. An operation whose only
+/// write is its result ([`settle`]) opens and closes in that one statement.
+/// Writes before the first open run as writes outside any operation: they
+/// land only while no operation is open and no hold is set.
+pub async fn deferred<T>(
+    sandbox_id: SandboxId,
+    open: PendingOpen,
+    operation: impl std::future::Future<Output = T>,
+) -> (T, DeferredEnd) {
+    let deferral = std::sync::Arc::new(Deferral {
+        sandbox_id,
+        state: std::sync::Mutex::new(DeferredState::Pending(open)),
+        ended: std::sync::atomic::AtomicBool::new(false),
+        late: std::sync::atomic::AtomicBool::new(false),
+    });
+    // Dropped before the end below (the request was cancelled), the scope
+    // still refuses a pending open: detached work mustn't open without a
+    // gate to close it.
+    let _cancelled = RefusePendingOnDrop(&deferral);
+    let (output, closed) =
+        pplx_space_fencing_token::scope_releasing_attached(deferral.clone(), operation).await;
+    let end = {
+        let mut state = deferral.state();
+        // Work the scope left running (a detached wake) may still reach a
+        // first write after the gate is gone. It mustn't open without a gate
+        // to close it: a pending open is refused, and so is a reopen after a
+        // rolled-back open ([`open_with`]). What did open stays in place, so
+        // its later writes still check the transaction that opened it
+        // ([`fence_xact`], [`scope_open_status`]).
+        deferral
+            .ended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        match &mut *state {
+            DeferredState::Pending(_) => {
+                *state = DeferredState::Refused(None);
+                DeferredEnd::Unopened
+            }
+            DeferredState::Opened {
+                epoch, opened_in, ..
+            } => DeferredEnd::Opened {
+                epoch: *epoch,
+                closed,
+                opened_in: opened_in.clone(),
+            },
+            DeferredState::Refused(_)
+                if deferral.late.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                DeferredEnd::Late
+            }
+            DeferredState::Refused(refusal) => {
+                DeferredEnd::Refused(refusal.take().unwrap_or(Ok(Acquired::Contended)))
+            }
+            DeferredState::Settled => DeferredEnd::Settled,
+            DeferredState::SettleRefused => DeferredEnd::SettleRefused,
+            DeferredState::Opening | DeferredState::NotFound => DeferredEnd::Unopened,
+        }
+    };
+    (output, end)
+}
+
+/// Refuses a [`deferred`] scope's pending open when dropped.
+struct RefusePendingOnDrop<'a>(&'a Deferral);
+
+impl Drop for RefusePendingOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0
+            .ended
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut state = self.0.state();
+        if matches!(*state, DeferredState::Pending(_)) {
+            *state = DeferredState::Refused(None);
+        }
+    }
+}
+
+/// How many times an open inside a transaction retries a racing opener's
+/// win before it refuses: a later statement reads the winner, so the retry
+/// becomes a `Busy` the gate can join.
+const OPEN_CONTENDED_RETRIES: u32 = 3;
+
+/// **Operation step.** Opens the operation a [`deferred`] scope carries for
+/// `sandbox_id`, inside the caller's transaction: its first write, which
+/// lands with the open in one commit. It locks only the lease row, like a
+/// standalone acquire. Once it opens,
+/// the scope is fenced at the epoch ([`fence_epoch`]) and the rest of the
+/// transaction writes under it. A refusal raises the lease's own refusal
+/// (`LF001`), so nothing the transaction wrote lands, and the gate answers
+/// for the refusal. Nothing to open (no deferred scope, or it already
+/// opened) does nothing, and a gone sandbox opens nothing: the operation
+/// reports its own not-found.
+pub async fn open_pending<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    open_with(conn, sandbox_id, None, false).await
+}
+
+/// [`open_pending`] for a first write that doesn't run under the sandbox's
+/// row lock: it takes that lock first. Opens lock the sandbox row before the
+/// lease row, the order of the writes that open under the caller's row lock
+/// ([`crate::delete::mark_deleting`], a K8s generation mint, a Direct route
+/// reservation), so two opening transactions can't deadlock.
+pub async fn open_pending_locked<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    open_with(conn, sandbox_id, None, true).await
+}
+
+/// [`open_pending`] for a first write that only lands from `lifecycles`
+/// (lowercase), such as a claim. A row in another lifecycle opens nothing
+/// and isn't waited on: the operation stays pending, its claim matches
+/// nothing, and a later opening write tries again. That keeps the open from
+/// queueing behind a row lock the claim itself would have skipped. Like
+/// [`open_pending_locked`], it locks the sandbox row (in one of
+/// `lifecycles`) before the lease row.
+pub async fn open_pending_from<C>(
+    conn: &mut C,
+    sandbox_id: SandboxId,
+    lifecycles: &[&str],
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    open_with(conn, sandbox_id, Some(lifecycles), true).await
+}
+
+async fn open_with<C>(
+    conn: &mut C,
+    sandbox_id: SandboxId,
+    lifecycles: Option<&[&str]>,
+    lock_row: bool,
+) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let Some(deferral) = deferral(sandbox_id) else {
+        return Ok(());
+    };
+    // Bound first: the guard mustn't outlive the statement. From here the
+    // state is `Opening` until this open resolves; `restore` puts back what
+    // it held if this future is dropped or fails before then.
+    let prior = std::mem::replace(&mut *deferral.state(), DeferredState::Opening);
+    let mut restore = RestoreOnDrop {
+        deferral: &deferral,
+        state: None,
+    };
+    let ended = deferral.ended.load(std::sync::atomic::Ordering::SeqCst);
+    let open = match prior {
+        // The gate is gone (a cancelled op's detached work): nothing is left
+        // to close an open, so it's refused.
+        DeferredState::Pending(_) if ended => {
+            restore.state = Some(DeferredState::Refused(None));
+            drop(restore);
+            return refuse(&mut *conn, sandbox_id).await;
+        }
+        DeferredState::Pending(open) => open,
+        DeferredState::Opened {
+            epoch,
+            opened_in,
+            open,
+        } => {
+            // A later opening write, or the first one retried: if the
+            // transaction that opened rolled back, the open never landed and
+            // a later opener can hold `epoch`, so it opens again here.
+            let Some(xact) = opened_in.clone() else {
+                restore.state = Some(DeferredState::Opened {
+                    epoch,
+                    opened_in,
+                    open,
+                });
+                return Ok(());
+            };
+            restore.state = Some(DeferredState::Opened {
+                epoch,
+                opened_in,
+                open,
+            });
+            if !open_landed(&mut *conn, &xact).await? {
+                if ended {
+                    drop(restore);
+                    return refuse(&mut *conn, sandbox_id).await;
+                }
+                let Some(DeferredState::Opened { open, .. }) = restore.state.take() else {
+                    unreachable!("the open being verified is held until it resolves");
+                };
+                open
+            } else {
+                return Ok(());
+            }
+        }
+        DeferredState::Refused(refusal) => {
+            restore.state = Some(DeferredState::Refused(refusal));
+            drop(restore);
+            return refuse(&mut *conn, sandbox_id).await;
+        }
+        other => {
+            restore.state = Some(other);
+            return Ok(());
+        }
+    };
+    // Dropped or failed from here, nothing opened: the open is pending again.
+    restore.state = Some(DeferredState::Pending(open));
+    let Some(DeferredState::Pending(open)) = restore.state.as_ref() else {
+        unreachable!("the pending open is held until it resolves");
+    };
+    if lock_row {
+        let locked = sqlx::query(sql!(
+            "SELECT 1
+               FROM sandboxes
+              WHERE id = $1
+                AND ($2::TEXT[] IS NULL OR LOWER(TRIM(lifecycle)) = ANY($2))
+                FOR UPDATE"
+        ))
+        .bind(sandbox_id)
+        .bind(lifecycles)
+        .execute((&mut *conn).into_sqlx())
+        .await?
+        .rows_affected()
+            == 1;
+        // A claim's row lock that matched nothing is a missed open: the row
+        // could move into a lifecycle the claim takes before the acquire
+        // reads it, which would open without the sandbox row locked first.
+        if !locked && lifecycles.is_some() {
+            fence_unheld(sandbox_id);
+            return Ok(());
+        }
+    }
+    let mut tries = 0;
+    let (acquired, opened_in) = loop {
+        let row = acquire_row(
+            (&mut *conn).into_sqlx(),
+            crate::lease_sql!(acquire_sql!()),
+            Open {
+                sandbox_id,
+                kind: open.kind,
+                owner: &open.owner,
+                key: open.key.as_deref(),
+                deadline: open.deadline,
+                join: open.join.as_deref(),
+                only_from: lifecycles,
+            },
+        )
+        .await;
+        let (acquired, opened_in) = match row {
+            Ok(row) => {
+                let opened_in = row.as_ref().and_then(|row| row.xact.clone());
+                (acquired_from(sandbox_id, row), opened_in)
+            }
+            Err(error) => (Err(error), None),
+        };
+        match acquired {
+            Ok(Acquired::Contended) if tries < OPEN_CONTENDED_RETRIES => tries += 1,
+            // The transaction failed, not the open: the operation fails with
+            // it, and nothing opened.
+            Err(LeaseError::Db(error)) => return Err(error),
+            acquired => break (acquired, opened_in),
+        }
+    };
+    match acquired {
+        Ok(Acquired::Opened { .. })
+            if deferral.ended.load(std::sync::atomic::Ordering::SeqCst)
+                || open
+                    .open_by
+                    .is_some_and(|by| std::time::Instant::now() >= by) =>
+        {
+            // The gate went away while this open waited (the request was
+            // cancelled), or the caller's deadline passed: nothing would
+            // close it, or the work it opens for is too late. The refusal
+            // aborts the transaction, so the open doesn't land.
+            if !deferral.ended.load(std::sync::atomic::Ordering::SeqCst) {
+                deferral
+                    .late
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            restore.state = Some(DeferredState::Refused(None));
+            drop(restore);
+            refuse(&mut *conn, sandbox_id).await
+        }
+        Ok(Acquired::Opened { epoch, .. }) => {
+            let token = u64::try_from(epoch.get())
+                .ok()
+                .map(|value| pplx_space_fencing_token::Token::new(sandbox_id.as_uuid(), value));
+            if let Some(token) = token {
+                pplx_space_fencing_token::set(token);
+            }
+            let Some(DeferredState::Pending(open)) = restore.state.take() else {
+                unreachable!("the pending open is held until it resolves");
+            };
+            restore.state = Some(DeferredState::Opened {
+                epoch,
+                opened_in,
+                open,
+            });
+            Ok(())
+        }
+        Ok(Acquired::NotFound) if lifecycles.is_some() => {
+            // Not in a lifecycle the write lands from, or gone. The write
+            // runs next, and the row can move into one of those lifecycles
+            // before it does, so the scope is fenced at an epoch no lease
+            // holds: the write matches nothing rather than landing outside
+            // an operation. A later opening write opens and lifts it.
+            fence_unheld(sandbox_id);
+            Ok(())
+        }
+        Ok(Acquired::NotFound) => {
+            restore.state = Some(DeferredState::NotFound);
+            Ok(())
+        }
+        refusal => {
+            restore.state = Some(DeferredState::Refused(Some(refusal)));
+            drop(restore);
+            refuse(&mut *conn, sandbox_id).await
+        }
+    }
+}
+
+/// Fences the scope at an epoch no lease holds, after a claim's open
+/// missed: the claim then matches nothing.
+fn fence_unheld(sandbox_id: SandboxId) {
+    pplx_space_fencing_token::set(pplx_space_fencing_token::Token::new(
+        sandbox_id.as_uuid(),
+        pplx_space_fencing_token::UNHELD,
+    ));
+}
+
+/// Puts `state` back into a deferral when dropped: the state an open in
+/// flight resolves to, or held while it's in flight so that a cancelled or
+/// failed open leaves the deferral as it found it.
+struct RestoreOnDrop<'a> {
+    deferral: &'a Deferral,
+    state: Option<DeferredState>,
+}
+
+impl Drop for RestoreOnDrop<'_> {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            *self.deferral.state() = state;
+        }
+    }
+}
+
+/// Whether the open in transaction `xact` ([`DeferredEnd::Opened`]) holds
+/// its epoch: `xact` committed (or is too old to tell), or it's the
+/// transaction `executor` is running. A transaction still in progress
+/// elsewhere doesn't count, since a dropped one's rollback can still be on
+/// its way and free the epoch for another opener.
+pub async fn open_landed(executor: impl Executor<'_>, xact: &str) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT COALESCE($1::xid8 = pg_current_xact_id_if_assigned(), FALSE)
+             OR COALESCE(pg_xact_status($1::xid8), 'committed') = 'committed'"
+    ))
+    .bind(xact)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
+/// Whether the open of the [`deferred`] scope this task runs in, if it
+/// opened, committed ([`open_landed`]). Work that outlives its request (a
+/// cancelled wake's redrive) checks it before it writes at the scope's
+/// epoch: a cancelled open rolled back, and another operation can hold
+/// that epoch now. Outside a scope, or with nothing opened, it's `true`.
+pub async fn scope_open_landed(db: &Db, sandbox_id: SandboxId) -> Result<bool, DbError> {
+    let Some(deferral) = deferral(sandbox_id) else {
+        return Ok(true);
+    };
+    let xact = match &*deferral.state() {
+        DeferredState::Opened {
+            opened_in: Some(xact),
+            ..
+        } => xact.clone(),
+        DeferredState::Refused(_) => return Ok(false),
+        _ => return Ok(true),
+    };
+    open_landed(db, &xact).await
+}
+
+/// Opens again, in a transaction of its own, a [`deferred`] scope whose open
+/// rolled back with the transaction it ran in (one that failed, or gave up
+/// its work), and answers whether it did. A result write the lease refused
+/// was fenced at that open's epoch, which never landed; the caller writes it
+/// again at the epoch this open lands. `false` when the open landed,
+/// nothing opened, or anything moved the lease since (another operation, or
+/// a write outside one, landed at or past the freed epoch): the result is
+/// then older than what the row holds, and the refusal stands. Only a
+/// refused write pays for this.
+pub async fn reopen_after_rollback(db: &Db, sandbox_id: SandboxId) -> Result<bool, DbError> {
+    let Some(deferral) = deferral(sandbox_id) else {
+        return Ok(false);
+    };
+    let Some(freed) = fence_epoch(sandbox_id) else {
+        return Ok(false);
+    };
+    if !matches!(*deferral.state(), DeferredState::Opened { .. })
+        || scope_open_landed(db, sandbox_id).await?
+    {
+        return Ok(false);
+    }
+    let mut tx = db.begin().await?;
+    // Locked through the open, so nothing lands between the check and it.
+    let epoch: Option<i64> = sqlx::query_scalar(sql!(
+        "SELECT epoch FROM sandbox_lifecycle_leases WHERE sandbox_id = $1 FOR NO KEY UPDATE"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional((&mut tx).into_sqlx())
+    .await?;
+    if epoch.is_none_or(|epoch| epoch >= freed) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    open_pending(&mut tx, sandbox_id).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Where the open of the [`deferred`] scope this task runs in stands
+/// ([`scope_open_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeOpen {
+    /// It committed, or nothing opened, or there's no scope.
+    Landed,
+    /// It rolled back, or the scope's open was refused.
+    NotLanded,
+    /// Its transaction is still in progress on another connection (a
+    /// detached wake's claim): it can still go either way.
+    InProgress,
+}
+
+/// [`scope_open_landed`], telling an open whose transaction is still in
+/// progress elsewhere apart from one that rolled back, for work that can
+/// wait for the outcome (a cancelled wake's redrive).
+pub async fn scope_open_status(db: &Db, sandbox_id: SandboxId) -> Result<ScopeOpen, DbError> {
+    let Some(deferral) = deferral(sandbox_id) else {
+        return Ok(ScopeOpen::Landed);
+    };
+    let xact = match &*deferral.state() {
+        DeferredState::Opened {
+            opened_in: Some(xact),
+            ..
+        } => xact.clone(),
+        DeferredState::Refused(_) => return Ok(ScopeOpen::NotLanded),
+        // An open is resolving on another task: it can still go either way.
+        DeferredState::Opening => return Ok(ScopeOpen::InProgress),
+        _ => return Ok(ScopeOpen::Landed),
+    };
+    let status: Option<String> = sqlx::query_scalar(sql!("SELECT pg_xact_status($1::xid8)"))
+        .bind(&xact)
+        .fetch_one(db.into_sqlx())
+        .await?;
+    Ok(match status.as_deref() {
+        Some("in progress") => ScopeOpen::InProgress,
+        Some("aborted") => ScopeOpen::NotLanded,
+        _ => ScopeOpen::Landed,
+    })
+}
+
+/// Raises the lease's refusal (`LF001`) for `sandbox_id`: an epoch no lease
+/// holds.
+async fn refuse<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!("SELECT sandbox_lifecycle_fence_assert($1, $2)"))
+        .bind(sandbox_id)
+        .bind(i64::MAX)
+        .execute(conn.into_sqlx())
+        .await?;
+    Ok(())
+}
+
+/// [`open_pending`] in a transaction of its own: for an operation that
+/// must hold the lease before work it can't write first, such as a node
+/// call it can't take back. Nothing pending commits nothing.
+pub async fn open_pending_now(db: &Db, sandbox_id: SandboxId) -> Result<(), DbError> {
+    if !open_must_run(sandbox_id) {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    open_pending(&mut tx, sandbox_id).await?;
+    tx.commit().await
+}
+
+/// Whether a write to `sandbox_id` must run [`open_pending`] first: the
+/// [`deferred`] scope's open is still pending, or it was refused (a refused
+/// or cancelled operation), which that open raises again rather than let
+/// the write land unfenced.
+pub fn open_must_run(sandbox_id: SandboxId) -> bool {
+    deferral(sandbox_id).is_some_and(|deferral| {
+        matches!(
+            *deferral.state(),
+            DeferredState::Pending(_) | DeferredState::Refused(_)
+        )
+    })
+}
+
+/// Whether a [`deferred`] scope for `sandbox_id` still has its open
+/// pending: its first write is still to come.
+pub fn open_is_pending(sandbox_id: SandboxId) -> bool {
+    deferral(sandbox_id)
+        .is_some_and(|deferral| matches!(*deferral.state(), DeferredState::Pending(_)))
+}
+
+/// Takes a pending open for the operation's one result write ([`settle`]),
+/// which then opens and closes it.
+fn take_pending_for_settle(
+    sandbox_id: SandboxId,
+) -> Option<(std::sync::Arc<Deferral>, PendingOpen)> {
+    let deferral = deferral(sandbox_id)?;
+    let taken = {
+        let mut state = deferral.state();
+        match std::mem::replace(&mut *state, DeferredState::Opening) {
+            DeferredState::Pending(_)
+                if deferral.ended.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                *state = DeferredState::Refused(None);
+                None
+            }
+            DeferredState::Pending(open) => Some(open),
+            other => {
+                *state = other;
+                None
+            }
+        }
+    };
+    taken.map(|open| (deferral, open))
+}
+
 /// Leaves the operation in scope open for the reconciler: the gate running
 /// it in [`fenced_closing`] then closes nothing. For an operation whose node
 /// work succeeded but whose result write failed, which neither outcome
@@ -1253,6 +2017,20 @@ pub enum Settle {
 }
 
 impl Settle {
+    /// The lifecycles this result refuses to overwrite when it's its
+    /// operation's only write ([`deferred`]): what another operation that
+    /// finished during this one's node call leaves, by the same rule main's
+    /// stamps keep (a pause, a resume or a suspend doesn't land on a
+    /// `stopped`, `restoring` or `suspended` row, a stop not on `suspended`).
+    pub const fn one_write_refuses(self) -> &'static [&'static str] {
+        match self {
+            Self::Started | Self::Paused => &["restoring", "suspended", "stopped"],
+            Self::Suspended => &["restoring", "stopped"],
+            Self::Stopped => &["suspended"],
+            Self::StartedOnNode => &[],
+        }
+    }
+
     /// The lifecycle this result writes.
     pub const fn lifecycle(self) -> SandboxLifecycle {
         match self {
@@ -1307,6 +2085,26 @@ static SETTLE_IDLE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|
     )
 });
 
+/// [`settle`] as a whole operation ([`deferred`]): the idle write, which
+/// also records the operation it opened and closed as completed. Nothing
+/// was open while its node call ran, so another operation may have
+/// finished in between; `$4` lists the lifecycles such an operation leaves
+/// that this result mustn't overwrite ([`Settle::one_write_refuses`]).
+static SETTLE_ONE_WRITE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    write_when_idle(
+        &sql!(concat!(
+            settle_update!(),
+            "\n AND LOWER(TRIM(lifecycle)) <> ALL($4::TEXT[])",
+            "\n RETURNING id"
+        )),
+        "sandboxes",
+        "bgl.op_kind IS NULL",
+        ", last_outcome = 'completed', last_outcome_at = now()",
+        // An open holds the sandbox row while it waits for the lease row.
+        true,
+    )
+});
+
 /// **Operation step.** Write `result` onto the row: the final write of the
 /// operation in scope ([`fenced`]), which lands only while the lease is
 /// still at its epoch and closes it in the same statement. No other check
@@ -1328,23 +2126,50 @@ pub async fn settle(
             sqlx::query_scalar::<_, i64>(crate::lease_sql!(crate::closing_write!(
                 "$1",
                 "$4",
+                "$5",
                 settle_update!()
             )))
             .bind(id)
             .bind(result.lifecycle().as_str())
             .bind(start)
             .bind(epoch)
+            .bind(fence_xact(id))
             .fetch_one(executor.into_sqlx())
             .await?
                 > 0
         }
-        None => sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(SETTLE_IDLE_SQL.as_str()))
-            .bind(id)
-            .bind(result.lifecycle().as_str())
-            .bind(start)
-            .fetch_optional(executor.into_sqlx())
-            .await?
-            .is_some(),
+        None => {
+            // A deferred operation whose result is its first write opens and
+            // closes in this one statement: it lands only while no operation
+            // is open and no hold is set, like any write outside one, bumps
+            // the epoch, and records the operation as completed.
+            let pending = take_pending_for_settle(id);
+            let statement = if pending.is_some() {
+                SETTLE_ONE_WRITE_SQL.as_str()
+            } else {
+                SETTLE_IDLE_SQL.as_str()
+            };
+            let query = sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(statement))
+                .bind(id)
+                .bind(result.lifecycle().as_str())
+                .bind(start);
+            let query = if pending.is_some() {
+                query.bind(result.one_write_refuses())
+            } else {
+                query
+            };
+            let written = query.fetch_optional(executor.into_sqlx()).await;
+            if let Some((deferral, open)) = pending {
+                *deferral.state() = match &written {
+                    Ok(Some(_)) => DeferredState::Settled,
+                    Ok(None) => DeferredState::SettleRefused,
+                    // Nothing landed, so the open is still to come: a retry
+                    // of the write opens it.
+                    Err(_) => DeferredState::Pending(open),
+                };
+            }
+            written?.is_some()
+        }
     };
     note_closed(id, written);
     Ok(written)
@@ -1400,11 +2225,13 @@ pub async fn settle_pooled_wake(
             sqlx::query_scalar::<_, i64>(crate::lease_sql!(crate::closing_write!(
                 "$1",
                 "$3",
+                "$4",
                 pooled_wake_update!()
             )))
             .bind(id)
             .bind(active_node_id)
             .bind(epoch)
+            .bind(fence_xact(id))
             .fetch_one(executor.into_sqlx())
             .await?
                 > 0
@@ -1491,6 +2318,17 @@ pub async fn assert_fence(
 pub fn fence_epoch(sandbox_id: SandboxId) -> Option<i64> {
     pplx_space_fencing_token::current_for(sandbox_id.as_uuid())
         .map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+/// The transaction that opened the [`deferred`] scope's operation at its
+/// [`fence_epoch`], if the scope opened one: a closing write checks it
+/// landed ([`closing_write!`]). `None` outside a scope or before its open.
+pub fn fence_xact(sandbox_id: SandboxId) -> Option<String> {
+    let deferral = deferral(sandbox_id)?;
+    match &*deferral.state() {
+        DeferredState::Opened { opened_in, .. } => opened_in.clone(),
+        _ => None,
+    }
 }
 
 /// A lifecycle statement assembled from literal parts, with the same
@@ -1677,10 +2515,13 @@ macro_rules! idle_bump {
 }
 
 /// An operation's final write, which closes its lease in the same
-/// statement: `closing_write!("$1", "$2", "UPDATE sandboxes SET ... WHERE id = $1 AND ...")`
+/// statement: `closing_write!("$1", "$2", "$3", "UPDATE sandboxes SET ... WHERE id = $1 AND ...")`
 /// appends the lease check to the update's `WHERE` (sandbox `$1`'s lease at
 /// epoch `$2`, the caller's [`fence_epoch`], or for `$2` NULL no operation
-/// open and no hold set), returns the written row, and only when the write
+/// open and no hold set), and, for `$3` the transaction that opened at `$2`
+/// ([`fence_xact`]), that it's this one or committed: an epoch whose open
+/// rolled back can be a later opener's, which this write mustn't land on or
+/// close. It returns the written row, and only when the write
 /// landed closes the open operation at epoch `$2` as `completed`. A
 /// data-modifying `WITH` entry always runs, so the close reads the write's
 /// rows rather than guarding it. The check locks the lease row
@@ -1691,13 +2532,13 @@ macro_rules! idle_bump {
 /// [`note_closed`].
 #[macro_export]
 macro_rules! closing_write {
-    ($id:literal, $epoch:literal, $update:ident!() $(,)?) => {
-        $crate::closing_write!(@ $id, $epoch, $update!())
+    ($id:literal, $epoch:literal, $xact:literal, $update:ident!() $(,)?) => {
+        $crate::closing_write!(@ $id, $epoch, $xact, $update!())
     };
-    ($id:literal, $epoch:literal, $($update:literal),+ $(,)?) => {
-        $crate::closing_write!(@ $id, $epoch, $($update),+)
+    ($id:literal, $epoch:literal, $xact:literal, $($update:literal),+ $(,)?) => {
+        $crate::closing_write!(@ $id, $epoch, $xact, $($update),+)
     };
-    (@ $id:literal, $epoch:literal, $($update:expr),+) => {
+    (@ $id:literal, $epoch:literal, $xact:literal, $($update:expr),+) => {
         concat!(
             "WITH written AS (",
             $($update,)+
@@ -1707,7 +2548,13 @@ macro_rules! closing_write {
             $epoch,
             "::BIGINT IS NULL THEN gl.op_kind IS NULL AND gl.hold_reason IS NULL ELSE gl.epoch = ",
             $epoch,
-            " END FOR NO KEY UPDATE) RETURNING id), ",
+            " END AND (",
+            $xact,
+            "::TEXT IS NULL OR COALESCE(",
+            $xact,
+            "::xid8 = pg_current_xact_id_if_assigned(), FALSE) OR COALESCE(pg_xact_status(",
+            $xact,
+            "::xid8), 'committed') = 'committed') FOR NO KEY UPDATE) RETURNING id), ",
             "lease_closed AS (UPDATE sandbox_lifecycle_leases l SET ",
             "op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL, op_deadline = NULL, ",
             "last_outcome = 'completed', last_outcome_at = now() ",

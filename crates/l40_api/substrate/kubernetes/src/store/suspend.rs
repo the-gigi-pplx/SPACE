@@ -210,19 +210,17 @@ impl K8sStore {
         generation: ExecutionGeneration,
         expected_pod_uid: &PodUid,
     ) -> Result<SuspendExecutionClaim, SubstrateError> {
-        for previous in [SandboxLifecycle::Started, SandboxLifecycle::Paused] {
-            let claimed = pplx_space_sandbox_store::suspend::claim(
-                &self.pool,
-                sandbox_id,
-                generation,
-                expected_pod_uid,
-                previous,
-            )
-            .await
-            .db_context("failed to claim Kubernetes suspend execution")?;
-            if claimed {
-                return Ok(SuspendExecutionClaim::Claimed);
-            }
+        let claimed = pplx_space_sandbox_store::suspend::claim_from(
+            &self.pool,
+            sandbox_id,
+            generation,
+            expected_pod_uid,
+            &[SandboxLifecycle::Started, SandboxLifecycle::Paused],
+        )
+        .await
+        .db_context("failed to claim Kubernetes suspend execution")?;
+        if claimed {
+            return Ok(SuspendExecutionClaim::Claimed);
         }
 
         let existing = pplx_space_sandbox_store::suspend_reads::claim_held(

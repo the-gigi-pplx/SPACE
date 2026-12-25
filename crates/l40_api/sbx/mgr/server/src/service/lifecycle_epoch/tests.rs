@@ -195,3 +195,18 @@ fn an_overlapping_refused_caller_never_lowers_an_authorized_floor() {
         .admit("Wake", OTHER, &at(OTHER, 1))
         .expect("two refused callers leave no floor behind");
 }
+
+#[test]
+fn an_unheld_epoch_is_admitted_as_unfenced_and_raises_no_floor() {
+    let floors = EpochFloors::default();
+    floors
+        .admit(
+            "Suspend",
+            SANDBOX,
+            &at(SANDBOX, pplx_space_fencing_token::UNHELD),
+        )
+        .expect("no claim named");
+    floors
+        .admit("Wake", SANDBOX, &at(SANDBOX, 1))
+        .expect("a real epoch after it");
+}

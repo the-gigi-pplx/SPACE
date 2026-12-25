@@ -557,6 +557,44 @@ fn direct_route_generation_reservation_error(error: DbError) -> SubstrateError {
     substrate_db_error("failed to reserve Direct route identity", &error)
 }
 
+/// Opens a deferred wake's lease in a commit of its own, before work that
+/// isn't a lease-fenced write: a node call, or a write that doesn't open.
+/// `placed_on`: the worker the wake picked before it opened. When this is
+/// the open, the placement is read again under the epoch, since a restore
+/// can have moved the sandbox between the pick and the open; a moved one
+/// fails the wake, and its gate closes the operation.
+async fn open_direct_wake(
+    pool: &pplx_space_postgres_pool::Db,
+    sandbox_id: SandboxId,
+    placed_on: Option<NodeId>,
+) -> Result<(), SubstrateError> {
+    let opens_here = pplx_space_sandbox_store::lifecycle_lease::open_is_pending(sandbox_id);
+    pplx_space_sandbox_store::lifecycle_lease::open_pending_now(pool, sandbox_id)
+        .await
+        .map_err(|error| {
+            if pplx_space_sandbox_store::lifecycle_lease::is_fence_refusal(&error) {
+                SubstrateError::Conflict {
+                    message: format!("the lifecycle lease refuses the Direct wake: {error}"),
+                }
+            } else {
+                substrate_db_error("failed to open the Direct wake's lease", &error)
+            }
+        })?;
+    if let Some(node_id) = placed_on
+        && opens_here
+        && !sandbox_direct::node_endpoints::active_node_still(pool, sandbox_id, node_id)
+            .await
+            .map_err(|error| substrate_db_error("failed to re-read the wake's placement", &error))?
+    {
+        return Err(SubstrateError::Conflict {
+            message: format!(
+                "sandbox {sandbox_id} moved off worker {node_id} before its wake opened"
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn restore_status_error(status: &tonic::Status) -> SubstrateError {
     if pplx_space_sbx_mgr_client::status_is_restore_source_unordered(status) {
         return SubstrateError::RestoreContextUnavailable {
@@ -1647,9 +1685,36 @@ impl DirectSubstrate {
         sandbox_id: SandboxId,
         target_node_id: NodeId,
     ) -> Result<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity, SubstrateError> {
+        self.reserve_direct_activation_route_identity_placed(sandbox_id, target_node_id, false)
+            .await
+    }
+
+    /// [`Self::reserve_direct_activation_route_identity`] for an activation
+    /// on the worker the row was placed on when it was picked (a start, a
+    /// resident wake): when the reservation opens the operation, the
+    /// placement is checked again under the row lock, since a restore can
+    /// have moved the sandbox between the pick and the open.
+    async fn reserve_placed_activation_route_identity(
+        &self,
+        sandbox_id: SandboxId,
+        node_id: NodeId,
+    ) -> Result<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity, SubstrateError> {
+        self.reserve_direct_activation_route_identity_placed(sandbox_id, node_id, true)
+            .await
+    }
+
+    async fn reserve_direct_activation_route_identity_placed(
+        &self,
+        sandbox_id: SandboxId,
+        target_node_id: NodeId,
+        placed: bool,
+    ) -> Result<pplx_space_sbx_mgr_client::proto::SpaceApiRouteIdentity, SubstrateError> {
         self.recover_direct_route_provenance(sandbox_id).await?;
         let reserved = self
-            .advance_direct_activation_route_generation(sandbox_id)
+            .advance_direct_activation_route_generation(
+                sandbox_id,
+                placed.then_some(target_node_id),
+            )
             .await?;
         let (route_generation, execution_generation) =
             reserved.ok_or_else(|| SubstrateError::Failed {
@@ -1763,10 +1828,32 @@ impl DirectSubstrate {
     async fn advance_direct_activation_route_generation(
         &self,
         sandbox_id: SandboxId,
+        placed_on: Option<NodeId>,
     ) -> Result<Option<(i64, i64)>, SubstrateError> {
         let err = direct_route_generation_reservation_error;
         let mut tx = self.pool.begin().await.map_err(err)?;
         Self::ensure_not_deleting_for_route_reservation(&mut tx, sandbox_id).await?;
+        // A deferred start or restore opens here, under the row lock the
+        // check above took, in the reservation's own commit.
+        let opens_here = pplx_space_sandbox_store::lifecycle_lease::open_is_pending(sandbox_id);
+        pplx_space_sandbox_store::lifecycle_lease::open_pending(&mut tx, sandbox_id)
+            .await
+            .map_err(err)?;
+        // The worker was picked before this open: a restore that ran and
+        // finished in between can have moved the sandbox. Dropped here, the
+        // transaction rolls the open back.
+        if let Some(node_id) = placed_on
+            && opens_here
+            && !sandbox_direct::node_endpoints::active_node_still(&mut tx, sandbox_id, node_id)
+                .await
+                .map_err(err)?
+        {
+            return Err(SubstrateError::Conflict {
+                message: format!(
+                    "sandbox {sandbox_id} moved off worker {node_id} before its activation opened"
+                ),
+            });
+        }
         // Inside a lifecycle operation the generation is the lease epoch the
         // activation runs under, and an epoch the lease has moved past
         // reserves nothing. Outside one (an implicit wake from runtime access,
@@ -2027,6 +2114,14 @@ impl DirectSubstrate {
             .begin()
             .await
             .db_context("failed to begin direct route identity clear")?;
+        // A deferred suspend or stop opens here, in the clear's own commit,
+        // locking the sandbox row first like every open.
+        pplx_space_sandbox_store::lifecycle_lease::open_pending_locked(
+            &mut transaction,
+            sandbox_id,
+        )
+        .await
+        .db_context("direct route identity clear refused by the lifecycle lease")?;
         // Inside a lifecycle operation (a suspend, a stop), the clear lands
         // only while the lease is still at the operation's epoch.
         if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
@@ -4983,7 +5078,7 @@ impl SubstrateAdapter for DirectSubstrate {
         charge.charge_restore_claim().await?;
         let (node, endpoint, mut client) = self.worker_client_for_sandbox(sandbox_id).await?;
         let route_identity = self
-            .reserve_direct_activation_route_identity(sandbox_id, node.id)
+            .reserve_placed_activation_route_identity(sandbox_id, node.id)
             .await?;
         client
             .require_activation_policy_support(options.ready_timeout)
@@ -5057,6 +5152,14 @@ impl SubstrateAdapter for DirectSubstrate {
         &self,
         sandbox_id: SandboxId,
     ) -> Result<Option<pplx_space_substrate::PublishedLocalArtifact>, SubstrateError> {
+        // A deferred suspend opens before the node call, in a commit of its
+        // own: once the node has suspended and published an artifact, a
+        // refused write after it would leave that artifact unrecorded. It
+        // opens before it picks the worker, too, so the placement it reads
+        // is the one its epoch owns.
+        pplx_space_sandbox_store::lifecycle_lease::open_pending_now(&self.pool, sandbox_id)
+            .await
+            .db_context("direct suspend refused by the lifecycle lease")?;
         let (_, _, mut client) = self.worker_client_for_sandbox(sandbox_id).await?;
         let response = client
             .suspend_sandbox(SuspendRequest {
@@ -5135,6 +5238,10 @@ impl SubstrateAdapter for DirectSubstrate {
                             charge = charge.after_charge();
                             deadline += admission_started.elapsed();
                         }
+                        // The catch-up can call the node and the adoption
+                        // writes placement, neither under an open: a
+                        // deferred wake opens first, in a commit of its own.
+                        open_direct_wake(&self.pool, sandbox_id, None).await?;
                         let budget =
                             deadline.saturating_duration_since(tokio::time::Instant::now());
                         match self
@@ -5228,10 +5335,15 @@ impl SubstrateAdapter for DirectSubstrate {
         // in between.
         let initial_identity = if resident.as_ref().is_some_and(resident_is_dormant) {
             Some(
-                self.reserve_direct_activation_route_identity(sandbox_id, node.id)
+                self.reserve_placed_activation_route_identity(sandbox_id, node.id)
                     .await?,
             )
         } else {
+            // A live resident's wake reserves nothing, so a deferred wake
+            // opens here, in a commit of its own, before the node call: with
+            // nothing open during the call, a suspend could run and finish
+            // in it, and the completion would stamp `started` over it.
+            open_direct_wake(&self.pool, sandbox_id, Some(node.id)).await?;
             None
         };
         let initial_wake = client
@@ -5254,7 +5366,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 if pplx_space_sbx_mgr_client::is_authoritative_route_identity_required(&status) =>
             {
                 let route_identity = self
-                    .reserve_direct_activation_route_identity(sandbox_id, node.id)
+                    .reserve_placed_activation_route_identity(sandbox_id, node.id)
                     .await?;
                 client
                     .wake_sandbox(
@@ -5274,7 +5386,7 @@ impl SubstrateAdapter for DirectSubstrate {
                 // returning it to callers or persisting its receipt.
                 activated_earlier = true;
                 let route_identity = self
-                    .reserve_direct_activation_route_identity(sandbox_id, node.id)
+                    .reserve_placed_activation_route_identity(sandbox_id, node.id)
                     .await?;
                 client
                     .wake_sandbox(

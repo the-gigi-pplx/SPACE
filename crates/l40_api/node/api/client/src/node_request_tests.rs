@@ -112,3 +112,13 @@ async fn a_fenced_caller_carries_its_token_and_an_unfenced_one_carries_none() {
         .and_then(Token::parse);
     assert_eq!(carried, Some(token));
 }
+
+#[tokio::test]
+async fn a_caller_fenced_at_no_claim_carries_no_token() {
+    use pplx_space_fencing_token::{GRPC_METADATA_KEY, Token, UNHELD, scope};
+    let token =
+        Token::parse(&format!("00000000-0000-0000-0000-000000000007:{UNHELD}")).expect("token");
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    scope(Some(token), async { insert_fencing_token(&mut metadata) }).await;
+    assert!(metadata.get(GRPC_METADATA_KEY).is_none());
+}

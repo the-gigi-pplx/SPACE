@@ -232,11 +232,12 @@ fn refused_before_acting(code: Code) -> bool {
     )
 }
 
-/// The token `metadata` carries for `sandbox_id`, if any.
+/// The token `metadata` carries for `sandbox_id`, if any. One at
+/// [`pplx_space_fencing_token::UNHELD`] reads as none: it names no claim.
 fn token_for(sandbox_id: &str, metadata: &MetadataMap) -> Option<Token> {
     let token = Token::parse(metadata.get(GRPC_METADATA_KEY)?.to_str().ok()?)?;
     let key = Uuid::parse_str(sandbox_id.trim()).ok()?;
-    (token.key == key).then_some(token)
+    (token.key == key && token.value != pplx_space_fencing_token::UNHELD).then_some(token)
 }
 
 #[cfg(test)]

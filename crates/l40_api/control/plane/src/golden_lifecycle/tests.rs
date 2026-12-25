@@ -9,7 +9,7 @@ use pplx_space_golden_lifecycle::lease::Epoch;
 use pplx_space_postgres_pool::Db;
 use pplx_space_sandbox_lifecycle::action::SandboxAction;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
-use pplx_space_sandbox_store::lifecycle_lease::{self as lease, Acquired};
+use pplx_space_sandbox_store::lifecycle_lease::{self as lease, Acquired, Settle, settle};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
@@ -174,31 +174,60 @@ fn gate(op_deadline: Duration) -> Gate {
     })
 }
 
-/// An operation that stays in flight until `release` fires.
+/// An operation's first write, which opens its deferred lease.
+async fn opens(db: &Db, id: SandboxId) -> Result<(), ControllerError> {
+    lease::open_pending_now(db, id)
+        .await
+        .map_err(|error| ControllerError::internal(error.to_string()))
+}
+
+/// An operation that opens and stays in flight until `release` fires.
 async fn held_open(
+    db: Db,
+    id: SandboxId,
     ran: Arc<AtomicBool>,
     release: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), ControllerError> {
+    opens(&db, id).await?;
     ran.store(true, Ordering::SeqCst);
     let _ = release.await;
     Ok(())
 }
 
-/// A pause or a resume opens the lease like every other operation and
-/// closes it when it completes: each one advances the epoch.
+fn internal(error: impl std::fmt::Display) -> ControllerError {
+    ControllerError::internal(error.to_string())
+}
+
+/// A pause or a resume opens and closes the lease in its one result write,
+/// with nothing committed before it: each one advances the epoch and
+/// records itself completed.
 #[tokio::test]
-async fn a_pause_or_a_resume_opens_and_closes_the_lease() -> TestResult {
+async fn a_pause_or_a_resume_opens_and_closes_the_lease_in_its_result_write() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
         return Ok(());
     };
-    let db = Db::from(test_db.pool.clone());
-    let id = insert_sandbox(&test_db.pool, "started").await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
     let gate = gate(Duration::from_secs(60));
-    for kind in [OperationKind::Pause, OperationKind::Resume] {
-        gate.guard(&db, id, Some(kind), async { Ok(()) }).await?;
+    for (before, kind, result, lifecycle) in [
+        (0, OperationKind::Pause, Settle::Paused, "paused"),
+        (1, OperationKind::Resume, Settle::Started, "started"),
+    ] {
+        let (db_op, pool_op) = (db.clone(), pool.clone());
+        gate.guard(&db, id, Some(kind), async move {
+            let (epoch, _, _) = lease_row(&pool_op, id).await.map_err(internal)?;
+            assert_eq!(epoch, before, "nothing committed before the result write");
+            assert!(settle(&db_op, id, result).await.map_err(internal)?);
+            Ok(())
+        })
+        .await?;
+        assert_eq!(lifecycle_of(pool, id).await?, lifecycle);
     }
-    let (epoch, _, hold) = lease_row(&test_db.pool, id).await?;
-    assert_eq!((epoch, hold), (2, None));
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (2, Some("completed".into()), None)
+    );
     assert!(
         lease::read(&db, id)
             .await?
@@ -207,11 +236,12 @@ async fn a_pause_or_a_resume_opens_and_closes_the_lease() -> TestResult {
     Ok(())
 }
 
-/// A pause or a resume doesn't make its node call while another operation
-/// is open or a hold is set: the gate refuses it before it runs.
+/// A pause or a resume reads nothing first, as on main: it makes its node
+/// call, and its result write is refused while another operation is open
+/// or a hold is set, which answers as a refused open does and lands
+/// nothing.
 #[tokio::test]
-async fn a_pause_or_a_resume_is_refused_before_it_runs_while_an_operation_is_open_or_held()
--> TestResult {
+async fn a_pause_or_a_resume_result_is_refused_while_an_operation_is_open_or_held() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -239,12 +269,16 @@ async fn a_pause_or_a_resume_is_refused_before_it_runs_while_an_operation_is_ope
     .execute(pool)
     .await?;
     for id in [open, held] {
-        for kind in [OperationKind::Pause, OperationKind::Resume] {
-            let ran = Arc::new(AtomicBool::new(false));
-            let flag = ran.clone();
+        let before = lease_row(pool, id).await?;
+        for (kind, result) in [
+            (OperationKind::Pause, Settle::Paused),
+            (OperationKind::Resume, Settle::Started),
+        ] {
+            let db_op = db.clone();
             let refused = gate
                 .guard(&db, id, Some(kind), async move {
-                    flag.store(true, Ordering::SeqCst);
+                    let written = settle(&db_op, id, result).await.map_err(internal)?;
+                    assert!(!written, "{kind:?}: refused");
                     Ok(())
                 })
                 .await
@@ -256,9 +290,514 @@ async fn a_pause_or_a_resume_is_refused_before_it_runs_while_an_operation_is_ope
                 StatusCode::CONFLICT
             };
             assert_eq!(refused.status(), expected, "{kind:?}");
-            assert!(!ran.load(Ordering::SeqCst), "{kind:?} never ran");
         }
+        assert_eq!(lifecycle_of(pool, id).await?, "started", "nothing landed");
+        assert_eq!(lease_row(pool, id).await?, before, "nothing committed");
     }
+    Ok(())
+}
+
+/// An operation that opened between the gate's read and an operation's
+/// first write refuses it there: the write raises, nothing in its
+/// transaction lands, and the call answers as a refused open does.
+#[tokio::test]
+async fn an_open_that_lands_after_the_read_refuses_the_first_write() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    let (db_op, pool_op) = (db.clone(), pool.clone());
+    let refused = gate
+        .guard(&db, id, Some(OperationKind::Stop), async move {
+            // Another operation opens after the gate's read.
+            let other = lease::acquire(
+                &pool_op,
+                id,
+                OperationKind::Suspend,
+                "other",
+                None,
+                Duration::from_secs(60),
+            )
+            .await
+            .map_err(internal)?;
+            assert!(matches!(other, Acquired::Opened { .. }), "{other:?}");
+            let mut tx = db_op.begin().await.map_err(internal)?;
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET lifecycle = 'stopping' WHERE id = $1"
+            ))
+            .bind(id)
+            .execute(pplx_space_postgres_pool::Executor::into_sqlx(&mut tx))
+            .await
+            .map_err(internal)?;
+            let opened = lease::open_pending(&mut tx, id).await;
+            assert!(
+                opened.as_ref().is_err_and(lease::is_fence_refusal),
+                "{opened:?}"
+            );
+            Err::<(), _>(ControllerError::internal("the first write was refused"))
+        })
+        .await
+        .expect_err("refused");
+    assert_eq!(refused.status(), StatusCode::CONFLICT);
+    assert_eq!(lifecycle_of(pool, id).await?, "started", "nothing landed");
+    let (epoch, outcome, _) = lease_row(pool, id).await?;
+    assert_eq!(
+        (epoch, outcome),
+        (1, None),
+        "only the other operation opened"
+    );
+    Ok(())
+}
+
+/// A transaction that opened and then rolled back opened nothing: a later
+/// opening write in the same operation opens again, and an operation that
+/// fails after such a rollback closes nothing at the epoch, which a later
+/// opener may hold.
+#[tokio::test]
+async fn an_open_whose_transaction_rolled_back_opens_nothing() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    let db_op = db.clone();
+    gate.guard(&db, id, Some(OperationKind::Suspend), async move {
+        let mut tx = db_op.begin().await.map_err(internal)?;
+        lease::open_pending(&mut tx, id).await.map_err(internal)?;
+        assert_eq!(lease::fence_epoch(id), Some(1));
+        tx.rollback().await.map_err(internal)?;
+        // The retried write opens again, at the epoch the rollback freed.
+        let mut tx = db_op.begin().await.map_err(internal)?;
+        lease::open_pending(&mut tx, id).await.map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        assert_eq!(lease::fence_epoch(id), Some(1));
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (1, Some("completed".into()), None)
+    );
+
+    let (db_op, pool_op) = (db.clone(), pool.clone());
+    gate.guard(&db, id, Some(OperationKind::Suspend), async move {
+        let mut tx = db_op.begin().await.map_err(internal)?;
+        lease::open_pending(&mut tx, id).await.map_err(internal)?;
+        tx.rollback().await.map_err(internal)?;
+        let other = lease::acquire(
+            &pool_op,
+            id,
+            OperationKind::Stop,
+            "other",
+            None,
+            Duration::from_secs(60),
+        )
+        .await
+        .map_err(internal)?;
+        assert!(matches!(other, Acquired::Opened { .. }), "{other:?}");
+        Err::<(), _>(ControllerError::internal("failed after the rollback"))
+    })
+    .await
+    .expect_err("failed");
+    assert!(
+        lease::read(&db, id)
+            .await?
+            .is_some_and(|lease| lease.open.is_some() && lease.epoch == Epoch::new(2)),
+        "the gate didn't close the other opener's operation"
+    );
+    Ok(())
+}
+
+/// A result write fenced at an open whose transaction rolled back doesn't
+/// land on, or close, a later opener's operation at the recycled epoch.
+#[tokio::test]
+async fn a_result_write_after_a_rolled_back_open_spares_the_epochs_new_owner() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    let (db_op, pool_op) = (db.clone(), pool.clone());
+    gate.guard(&db, id, Some(OperationKind::Suspend), async move {
+        let mut tx = db_op.begin().await.map_err(internal)?;
+        lease::open_pending(&mut tx, id).await.map_err(internal)?;
+        let epoch = lease::fence_epoch(id);
+        tx.rollback().await.map_err(internal)?;
+        let other = lease::acquire(
+            &pool_op,
+            id,
+            OperationKind::Stop,
+            "other",
+            None,
+            Duration::from_secs(60),
+        )
+        .await
+        .map_err(internal)?;
+        assert!(
+            matches!(other, Acquired::Opened { epoch: opened, .. } if Some(opened.get()) == epoch),
+            "{other:?}"
+        );
+        let written = settle(&pool_op, id, Settle::Suspended)
+            .await
+            .map_err(internal)?;
+        assert!(!written, "the result landed at another operation's epoch");
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        lifecycle_of(pool, id).await?,
+        "started",
+        "the refused result left the row alone"
+    );
+    assert!(
+        lease::read(&db, id)
+            .await?
+            .is_some_and(|lease| lease.open.is_some()),
+        "the other opener's operation is still open"
+    );
+    Ok(())
+}
+
+/// Work that outlives its gate (a cancelled request's detached wake) can't
+/// open after the gate is gone, even to replay an open whose transaction
+/// rolled back, and still sees that the open didn't land.
+#[tokio::test]
+async fn detached_work_after_the_gate_cannot_reopen_a_rolled_back_open() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    let db_op = db.clone();
+    let scope = gate
+        .guard(&db, id, Some(OperationKind::Suspend), async move {
+            let mut tx = db_op.begin().await.map_err(internal)?;
+            lease::open_pending(&mut tx, id).await.map_err(internal)?;
+            tx.rollback().await.map_err(internal)?;
+            Ok(pplx_space_fencing_token::handle())
+        })
+        .await?;
+    let db_late = db.clone();
+    let (reopened, status, xact) = pplx_space_fencing_token::enter(scope, async move {
+        let status = lease::scope_open_status(&db_late, id).await;
+        let mut tx = db_late.begin().await?;
+        let reopened = lease::open_pending(&mut tx, id).await;
+        tx.rollback().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>((reopened, status, lease::fence_xact(id)))
+    })
+    .await?;
+    assert!(
+        reopened.as_ref().is_err_and(lease::is_fence_refusal),
+        "{reopened:?}"
+    );
+    assert_eq!(status?, lease::ScopeOpen::NotLanded);
+    assert!(xact.is_some(), "the opening transaction is still checked");
+    assert!(
+        lease::read(&db, id)
+            .await?
+            .is_none_or(|lease| lease.open.is_none()),
+        "nothing opened"
+    );
+    Ok(())
+}
+
+/// A gate dropped mid-operation (the request was cancelled) ends its scope
+/// too: its detached work can't replay an open whose transaction rolled
+/// back, and a write that would otherwise skip the open raises the refusal.
+#[tokio::test]
+async fn detached_work_after_a_cancelled_gate_cannot_open() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    let db_op = db.clone();
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let kept = slot.clone();
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(2),
+        gate.guard(&db, id, Some(OperationKind::Suspend), async move {
+            let mut tx = db_op.begin().await.map_err(internal)?;
+            lease::open_pending(&mut tx, id).await.map_err(internal)?;
+            tx.rollback().await.map_err(internal)?;
+            *kept.lock().expect("slot") = Some(pplx_space_fencing_token::handle());
+            std::future::pending::<Result<(), ControllerError>>().await
+        }),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the gate was dropped mid-operation");
+    let scope = slot.lock().expect("slot").take().flatten();
+    let db_late = db.clone();
+    let reopened = pplx_space_fencing_token::enter(scope, async move {
+        let mut tx = db_late.begin().await?;
+        let reopened = lease::open_pending(&mut tx, id).await;
+        tx.rollback().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(reopened)
+    })
+    .await?;
+    assert!(
+        reopened.as_ref().is_err_and(lease::is_fence_refusal),
+        "{reopened:?}"
+    );
+    assert!(
+        lease::read(&db, id)
+            .await?
+            .is_none_or(|lease| lease.open.is_none()),
+        "nothing opened"
+    );
+
+    // Cancelled before anything opened: the claim path raises the refusal
+    // instead of landing unfenced.
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let kept = slot.clone();
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        gate.guard(&db, id, Some(OperationKind::Suspend), async move {
+            *kept.lock().expect("slot") = Some(pplx_space_fencing_token::handle());
+            std::future::pending::<Result<(), ControllerError>>().await
+        }),
+    )
+    .await;
+    let scope = slot.lock().expect("slot").take().flatten();
+    assert!(
+        pplx_space_fencing_token::enter(scope, async move { lease::open_must_run(id) }).await,
+        "a cancelled scope's write runs the open, which refuses"
+    );
+    Ok(())
+}
+
+/// An open that lands past the caller's own deadline (a wake's ready
+/// timeout) is refused, so the operation doesn't dispatch late work, and
+/// nothing opens.
+#[tokio::test]
+async fn an_open_past_the_callers_deadline_is_refused() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let open = lease::PendingOpen {
+        kind: OperationKind::Start,
+        owner: "late".into(),
+        key: None,
+        deadline: Duration::from_secs(60),
+        join: None,
+        open_by: Some(std::time::Instant::now()),
+    };
+    let db_op = db.clone();
+    let (opened, end) = lease::deferred(id, open, async move {
+        let mut tx = db_op.begin().await?;
+        let opened = lease::open_pending(&mut tx, id).await;
+        tx.rollback().await?;
+        Ok::<_, pplx_space_postgres_pool::DbError>(opened)
+    })
+    .await;
+    let opened = opened?;
+    assert!(
+        opened.as_ref().is_err_and(lease::is_fence_refusal),
+        "{opened:?}"
+    );
+    assert!(matches!(end, lease::DeferredEnd::Late), "{end:?}");
+    assert!(
+        lease::read(&db, id)
+            .await?
+            .is_none_or(|lease| lease.open.is_none()),
+        "nothing opened"
+    );
+    Ok(())
+}
+
+/// A claim's open ([`lease::open_pending_from`]) on a row in a lifecycle the
+/// claim doesn't take opens nothing and doesn't wait for the row's lock,
+/// like the claim itself: a restore that finds the row already `started`
+/// mustn't queue behind a concurrent delete holding the row.
+#[tokio::test]
+async fn a_claim_open_skips_a_row_the_claim_would_not_take() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let before = lease_row(pool, id).await?;
+    let mut holder = pool.begin().await?;
+    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(id)
+        .execute(&mut *holder)
+        .await?;
+    let gate = gate(Duration::from_secs(60));
+    let db_op = db.clone();
+    gate.guard(&db, id, Some(OperationKind::Restore), async move {
+        let mut tx = db_op.begin().await.map_err(internal)?;
+        let open = lease::open_pending_from(&mut tx, id, &["suspended", "restoring"]);
+        tokio::time::timeout(Duration::from_secs(5), open)
+            .await
+            .map_err(|_| ControllerError::internal("the open waited for the row lock"))?
+            .map_err(internal)?;
+        // Nothing opened; the claim that follows is fenced off instead.
+        assert_eq!(lease::fence_epoch(id), Some(i64::MAX));
+        tx.commit().await.map_err(internal)?;
+        Ok(())
+    })
+    .await?;
+    holder.rollback().await?;
+    assert_eq!(lease_row(pool, id).await?, before);
+    Ok(())
+}
+
+/// An open that isn't under the caller's row lock takes the sandbox row
+/// before the lease row, the order of the opens that run under one (a
+/// delete's intent), so a claim and a delete can't deadlock: while the open
+/// waits for the sandbox row it holds nothing on the lease row.
+#[tokio::test]
+async fn an_open_locks_the_sandbox_row_before_the_lease_row() -> TestResult {
+    // The holder, the operation and the probes each hold a connection.
+    let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(5).await?
+    else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "suspended").await?;
+    let mut holder = pool.begin().await?;
+    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(id)
+        .execute(&mut *holder)
+        .await?;
+    let gate = gate(Duration::from_secs(60));
+    let db_op = db.clone();
+    let operation = gate.guard(&db, id, Some(OperationKind::Restore), async move {
+        let mut tx = db_op.begin().await.map_err(internal)?;
+        lease::open_pending_from(&mut tx, id, &["suspended", "restoring"])
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(())
+    });
+    let check = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting = sqlx::query_scalar::<_, bool>(sql!(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM pg_stat_activity
+                          WHERE datname = current_database()
+                            AND wait_event_type = 'Lock'
+                            AND query LIKE '%FROM sandboxes%FOR UPDATE%'
+                     )"
+                ))
+                .fetch_one(pool)
+                .await?;
+                if waiting {
+                    return Ok::<_, sqlx::Error>(());
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| "the open never waited for the sandbox row")??;
+        let mut probe = pool.begin().await?;
+        let lease_free = sqlx::query(sql!(
+            "SELECT 1 FROM sandbox_lifecycle_leases WHERE sandbox_id = $1 FOR UPDATE NOWAIT"
+        ))
+        .bind(id)
+        .execute(&mut *probe)
+        .await
+        .is_ok();
+        probe.rollback().await?;
+        holder.rollback().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(lease_free)
+    };
+    let (result, lease_free) = tokio::join!(operation, check);
+    result?;
+    assert!(lease_free?, "the waiting open held the lease row");
+    assert_eq!(
+        lease_row(pool, id).await?.0,
+        1,
+        "the open landed after the wait"
+    );
+    Ok(())
+}
+
+/// A pause or a resume whose node call overlapped another operation that
+/// finished (a stop, here) doesn't overwrite that operation's result, by the
+/// rule main's stamps keep; like main's refused stamp, the call still
+/// answers for its node call.
+#[tokio::test]
+async fn a_one_write_result_doesnt_overwrite_an_operation_that_finished_meanwhile() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let gate = gate(Duration::from_secs(60));
+    for (from, kind, result) in [
+        ("stopped", OperationKind::Pause, Settle::Paused),
+        ("suspended", OperationKind::Resume, Settle::Started),
+        ("suspended", OperationKind::Stop, Settle::Stopped),
+    ] {
+        let id = insert_sandbox(pool, from).await?;
+        let db_op = db.clone();
+        gate.guard(&db, id, Some(kind), async move {
+            let written = settle(&db_op, id, result).await.map_err(internal)?;
+            assert!(!written, "{kind:?} from {from}: refused");
+            Ok(())
+        })
+        .await?;
+        assert_eq!(lifecycle_of(pool, id).await?, from, "nothing landed");
+        assert!(
+            lease::read(&db, id)
+                .await?
+                .is_some_and(|lease| lease.open.is_none()),
+            "{kind:?} from {from}: nothing left open"
+        );
+    }
+    Ok(())
+}
+
+/// A claim's open that misses its lifecycles fences the claim that follows
+/// at an epoch no lease holds, so a row that moved into one of them in
+/// between isn't claimed outside an operation.
+#[tokio::test]
+async fn a_claim_open_that_misses_fences_the_claim_that_follows() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    let gate = gate(Duration::from_secs(60));
+    let db_op = db.clone();
+    gate.guard(&db, id, Some(OperationKind::Restore), async move {
+        let mut tx = db_op.begin().await.map_err(internal)?;
+        lease::open_pending_from(&mut tx, id, &["suspended", "restoring"])
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        assert_eq!(lease::fence_epoch(id), Some(i64::MAX));
+        // A later opening write still opens.
+        lease::open_pending_now(&db_op, id)
+            .await
+            .map_err(internal)?;
+        assert_eq!(lease::fence_epoch(id), Some(1));
+        Ok(())
+    })
+    .await?;
+    assert_eq!(
+        lease_row(pool, id).await?,
+        (1, Some("completed".into()), None)
+    );
     Ok(())
 }
 
@@ -276,8 +815,13 @@ async fn the_gate_refuses_a_concurrent_operation_before_it_runs() -> TestResult 
     let first = {
         let (gate, db, ran) = (gate.clone(), db.clone(), first_ran.clone());
         tokio::spawn(async move {
-            gate.guard(&db, id, Some(OperationKind::Suspend), held_open(ran, hold))
-                .await
+            gate.guard(
+                &db,
+                id,
+                Some(OperationKind::Suspend),
+                held_open(db.clone(), id, ran, hold),
+            )
+            .await
         })
     };
     while !first_ran.load(Ordering::SeqCst) {
@@ -396,7 +940,7 @@ async fn open_wake_as(
     let first = tokio::spawn(async move {
         let db = Db::from(pool.clone());
         let operation = async move {
-            held_open(flag, hold).await?;
+            held_open(Db::from(pool.clone()), id, flag, hold).await?;
             if lands {
                 set_lifecycle(&pool, id, "started").await
             } else {
@@ -451,6 +995,7 @@ fn joiner_as(
 ) {
     let ran = Arc::new(AtomicBool::new(false));
     let (gate, db, flag) = (gate.clone(), db.clone(), ran.clone());
+    let db_op = db.clone();
     let task = tokio::spawn(async move {
         gate.guard_joining(
             &db,
@@ -459,7 +1004,7 @@ fn joiner_as(
             key,
             move |_| async move {
                 flag.store(true, Ordering::SeqCst);
-                Ok(())
+                opens(&db_op, id).await
             },
             Duration::from_secs(60),
             || (),
@@ -622,8 +1167,10 @@ async fn an_operation_taken_over_before_it_completes_is_a_conflict() -> TestResu
     let id = insert_sandbox(&test_db.pool, "started").await?;
     let gate = gate(Duration::from_secs(60));
     let pool = test_db.pool.clone();
+    let db_op = db.clone();
     let refused = gate
         .guard(&db, id, Some(OperationKind::Stop), async move {
+            opens(&db_op, id).await?;
             sqlx::query(sql!(
                 "UPDATE sandbox_lifecycle_leases
                     SET epoch = epoch + 1, op_owner = 'reconciler'
@@ -656,6 +1203,7 @@ async fn an_operation_left_for_the_reconciler_stays_open_when_it_fails() -> Test
     let id = insert_sandbox(&test_db.pool, "started").await?;
     let gate = gate(Duration::from_secs(60));
     gate.guard(&db, id, Some(OperationKind::Stop), async {
+        opens(&db, id).await?;
         lease::leave_open_for_reconciler();
         Err::<(), _>(ControllerError::internal("the result write failed"))
     })
@@ -815,8 +1363,13 @@ async fn the_reconciler_fences_a_late_api_completion() -> TestResult {
     let api = {
         let (gate, db, ran) = (gate.clone(), db.clone(), ran.clone());
         tokio::spawn(async move {
-            gate.guard(&db, id, Some(OperationKind::Suspend), held_open(ran, hold))
-                .await
+            gate.guard(
+                &db,
+                id,
+                Some(OperationKind::Suspend),
+                held_open(db.clone(), id, ran, hold),
+            )
+            .await
         })
     };
     while !ran.load(Ordering::SeqCst) {
@@ -894,8 +1447,13 @@ async fn a_report_from_a_previous_placement_doesnt_repair() -> TestResult {
     let api = {
         let (gate, db, ran) = (gate.clone(), db.clone(), ran.clone());
         tokio::spawn(async move {
-            gate.guard(&db, id, Some(OperationKind::Suspend), held_open(ran, hold))
-                .await
+            gate.guard(
+                &db,
+                id,
+                Some(OperationKind::Suspend),
+                held_open(db.clone(), id, ran, hold),
+            )
+            .await
         })
     };
     while !ran.load(Ordering::SeqCst) {
@@ -1060,12 +1618,11 @@ async fn held_then_stamped(
     ran: Arc<AtomicBool>,
     release: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<bool, ControllerError> {
-    held_open(ran, release).await?;
+    held_open(db.clone(), id, ran, release).await?;
     stamp_start(&db, id).await
 }
 
 async fn stamp_start(db: &Db, id: SandboxId) -> Result<bool, ControllerError> {
-    use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     settle(db, id, Settle::Started)
         .await
         .map_err(|error| ControllerError::internal(error.to_string()))
@@ -1148,12 +1705,10 @@ async fn the_owner_writes_and_an_idle_write_waits_for_the_close() -> TestResult 
 
     let owned = insert_sandbox(pool, "stopped").await?;
     let stamped = gate(Duration::from_secs(60))
-        .guard(
-            &db,
-            owned,
-            Some(OperationKind::Start),
-            stamp_start(&db, owned),
-        )
+        .guard(&db, owned, Some(OperationKind::Start), async {
+            opens(&db, owned).await?;
+            stamp_start(&db, owned).await
+        })
         .await?;
     assert!(stamped, "the lease holder's write lands");
     assert_eq!(lifecycle_of(pool, owned).await?, "started");
@@ -1210,7 +1765,9 @@ async fn a_retry_of_a_failed_operation_keeps_its_epoch() -> TestResult {
     let attempt = |key: &'static str, ok: bool| {
         let (gate, db) = (gate.clone(), db.clone());
         pplx_space_fencing_token::claimant_scope(Some(key.to_owned()), async move {
+            let db_op = db.clone();
             gate.guard(&db, id, Some(OperationKind::Suspend), async move {
+                opens(&db_op, id).await?;
                 if ok {
                     Ok(())
                 } else {

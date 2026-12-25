@@ -1627,7 +1627,21 @@ impl super::lifecycle_controller::LifecycleController {
                     // newer suspend wins while substrate work is in flight.
                     let published_suspend_fence =
                         PublishedSuspendFence::for_capabilities(self.substrate.capabilities());
-                    let cas_result = complete_wake_lifecycle(db, id, published_suspend_fence).await;
+                    let mut cas_result =
+                        complete_wake_lifecycle(db, id, published_suspend_fence).await;
+                    // Fenced at an open whose transaction rolled back: open
+                    // again and complete at the epoch that lands.
+                    if matches!(cas_result, Ok(WakeLifecycleCompletion::Lost)) {
+                        match lifecycle_lease::reopen_after_rollback(db, id).await {
+                            Ok(true) => {
+                                cas_result =
+                                    complete_wake_lifecycle(db, id, published_suspend_fence).await;
+                            }
+                            Ok(false) => {}
+                            Err(err) if lifecycle_lease::is_fence_refusal(&err) => {}
+                            Err(err) => cas_result = Err(err),
+                        }
+                    }
                     // Explicit exit either way from here (Ok, cas-lost, or DB
                     // error surfaced to the caller): the handler is alive to
                     // decide, so cancellation recovery must not fire.
@@ -2407,6 +2421,17 @@ pub(crate) async fn settle_best_effort(
         );
         attempt = lifecycle_lease::settle(db, id, result).await;
     }
+    if let Ok(false) = attempt {
+        // Fenced at an open whose transaction rolled back: open again and
+        // write it at the epoch that lands.
+        match lifecycle_lease::reopen_after_rollback(db, id).await {
+            Ok(true) => attempt = lifecycle_lease::settle(db, id, result).await,
+            Ok(false) => {}
+            // Another operation opened meanwhile: it owns the row.
+            Err(err) if lifecycle_lease::is_fence_refusal(&err) => {}
+            Err(err) => attempt = Err(err),
+        }
+    }
     match attempt {
         Ok(true) => Ok(()),
         Ok(false) => {
@@ -2418,6 +2443,19 @@ pub(crate) async fn settle_best_effort(
             Ok(())
         }
         Err(err) => {
+            // A deferred operation whose result was to be its one write
+            // hasn't opened yet: open it now, on its own, so the lease left
+            // for the reconciler records the operation it repairs.
+            if lifecycle_lease::open_is_pending(id)
+                && let Err(error) = lifecycle_lease::open_pending_now(db, id).await
+            {
+                tracing::warn!(
+                    sandbox_id = %id,
+                    lifecycle = %result.lifecycle(),
+                    %error,
+                    "sandbox lifecycle result write failed and its lease didn't open"
+                );
+            }
             lifecycle_lease::leave_open_for_reconciler();
             Err(internal_error(
                 "sandbox lifecycle result write failed; the reconciler repairs the operation",

@@ -52,6 +52,7 @@ pub async fn complete_wake(
     let completed = sqlx::query_scalar::<_, i64>(crate::lease_sql!(crate::closing_write!(
         "$1",
         "$3",
+        "$4",
         "UPDATE sandboxes
             SET lifecycle = 'started', placement = 'on_node'
           WHERE id = $1
@@ -78,6 +79,7 @@ pub async fn complete_wake(
     .bind(sandbox_id)
     .bind(enforce_published_suspend_fence)
     .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    .bind(lifecycle_lease::fence_xact(sandbox_id))
     .fetch_one(executor.into_sqlx())
     .await?
         > 0;

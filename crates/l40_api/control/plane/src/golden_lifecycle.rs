@@ -3,18 +3,30 @@
 //! classifies sandboxes and repairs expired operations.
 //!
 //! The lease is the only lifecycle serialization. Every lifecycle operation
-//! (start, stop, pause, resume, suspend, restore and wake, delete) opens the
-//! lease first: a refusal (another operation open, an operator hold) fails
-//! the request with `409 Conflict` before the operation starts, except that
-//! a wake that finds the same wake open joins it instead (see [`joins`]), and
-//! answers once it lands without running again ([`Gate::guard_joining`]).
-//! The operation then runs fenced at its epoch: once a takeover or a newer
-//! operation bumps the epoch, its lifecycle writes match nothing
-//! (`lifecycle_lease::fenced`), and the node RPCs it makes carry the epoch
-//! for the worker to refuse. Its final write closes the lease in the same
-//! statement (`lifecycle_lease::settle`), so a successful operation costs its
-//! acquire and nothing else, and the gate only closes an operation that
-//! failed or that ended without such a write.
+//! (start, stop, pause, resume, suspend, restore and wake, delete) runs
+//! under it, but the gate commits nothing of its own: it reads the lease,
+//! and an operation open or a hold set fails the request with `409
+//! Conflict` before the operation starts, except that a wake that finds the
+//! same wake open joins it instead (see [`joins`]), and answers once it
+//! lands without running again ([`Gate::guard_joining`]). Otherwise the
+//! operation runs with its open deferred to its first write
+//! (`lifecycle_lease::deferred`): the transaction of a claim, an execution
+//! claim, a route reservation or a delete intent opens it in its own
+//! commit, and refuses (raising, so nothing in it lands) if another
+//! operation or a hold got there first. From that write on the operation is
+//! fenced at its epoch: once a takeover or a newer operation bumps the
+//! epoch, its lifecycle writes match nothing, and the node RPCs it makes
+//! carry the epoch for the worker to refuse. Its final write closes the
+//! lease in the same statement (`lifecycle_lease::settle`), so a successful
+//! operation commits no more than its writes, and the gate only closes an
+//! operation that failed or that ended without such a write.
+//!
+//! An operation whose only write is its result (a pause or a resume, or a
+//! stop or a Direct suspend that writes nothing before its node call) opens
+//! and closes in that one write, which lands only while no operation is
+//! open and no hold is set: between the gate's read and that write it's
+//! excluded as main excludes it, by its guarded write alone. A pause or a
+//! resume skips the read too, so it costs one statement.
 //!
 //! An engine retry of a public operation whose attempt failed reopens the
 //! lease at the same epoch: the operation ID is the lease's key.
@@ -250,18 +262,18 @@ impl Gate {
     }
 
     /// Runs `operation` under the lease for `kind`. With `kind` `None` (not a
-    /// lifecycle operation) it runs unfenced. A pause or a resume (see the
-    /// module docs) also runs unfenced, but only once a read of the lease
-    /// finds no operation open and no hold set, and its lifecycle write lands
-    /// only while that still holds.
+    /// lifecycle operation) it runs unfenced.
     ///
-    /// The lease opens with one conditional write that bumps the epoch (or,
-    /// for a retry of the public operation whose attempt failed, keeps it).
-    /// The operation's final write closes it under that epoch; if the
-    /// operation failed, or ended without one, the gate closes it. If the
-    /// reconciler took the operation over meanwhile, every write the
-    /// operation makes, its close included, matches nothing, and the
-    /// reconciler's repair stands.
+    /// The gate reads the lease first (a pause or a resume doesn't) and
+    /// refuses an operation open or a hold set. The operation's first write
+    /// then opens the lease inside its own transaction, bumping the epoch
+    /// (or, for a retry of the public operation whose attempt failed,
+    /// keeping it), and refuses if that changed since the read. The
+    /// operation's final write closes it under that epoch; if the operation
+    /// failed, or ended without one, the gate closes it. If the reconciler
+    /// took the operation over meanwhile, every write the operation makes,
+    /// its close included, matches nothing, and the reconciler's repair
+    /// stands.
     pub async fn guard<T, F>(
         &self,
         db: &Db,
@@ -332,64 +344,6 @@ impl Gate {
         .await
     }
 
-    /// Acquires `kind`'s lease, or gives up at `until` (`None`). An
-    /// acquisition is one autocommit statement, which dropping its future
-    /// doesn't cancel: a statement blocked on the lease row can still open
-    /// the operation after its caller gave up or went away. So the statement
-    /// runs in a task of its own, and an opened operation travels back in an
-    /// [`Abandonable`], which closes it as failed unless the caller takes it
-    /// in time: past `until`, or once the caller's future is dropped, it
-    /// lands nowhere and is closed.
-    async fn acquire_within(
-        &self,
-        db: &Db,
-        sandbox_id: SandboxId,
-        kind: OperationKind,
-        key: Option<String>,
-        join_key: Option<String>,
-        until: Option<tokio::time::Instant>,
-    ) -> Option<Result<Acquired, lease::LeaseError>> {
-        let db = db.clone();
-        let owner = self.owner.clone();
-        let deadline = self.config.deadline_for(kind);
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let acquired = lease::acquire_joinable(
-                &db,
-                sandbox_id,
-                kind,
-                &owner,
-                key.as_deref(),
-                deadline,
-                join_key.as_deref().filter(|_| is_wake(kind)),
-            )
-            .await;
-            // A refused send drops the acquisition, which closes it.
-            let _ = sender.send(Abandonable {
-                db,
-                sandbox_id,
-                kind,
-                acquired: Some(acquired),
-            });
-        });
-        let received = match until {
-            Some(until) => tokio::time::timeout_at(until, receiver).await.ok()?,
-            None => receiver.await,
-        };
-        let Ok(acquisition) = received else {
-            // The task panicked before it sent anything: answer as
-            // unavailable, as a lost acquisition would.
-            tracing::warn!(%sandbox_id, op = kind.as_str(), "golden lifecycle: acquisition task failed");
-            return None;
-        };
-        // Done, but past the deadline (both were ready): answer as if the
-        // deadline won, and the drop closes what opened.
-        if until.is_some_and(|until| tokio::time::Instant::now() >= until) {
-            return None;
-        }
-        Some(acquisition.take())
-    }
-
     async fn run<T, O, F, J>(
         &self,
         db: &Db,
@@ -423,105 +377,92 @@ impl Gate {
         let join_until = now + within.min(self.config.op_deadline);
         // The caller's own deadline, whatever the lease's deadline is. A
         // caller that brings one (a wake with a ready timeout) is bounded by
-        // it in the gate's own waits: every acquisition, a failed join's
-        // reacquisition included. The operation itself keeps its
+        // it in the gate's own reads. The operation itself keeps its
         // substrate's timeouts and cancellation handling (a Direct restore
         // converges or rolls back under its own budget), so the gate never
         // cuts it off.
-        let caller_until = now + within;
-        let caller_bounded = join_key.is_some();
+        let caller_until = join_key.is_some().then_some(now + within);
+        let mut operation = Some(operation);
         let mut contended = 0;
         let elapsed =
             || ControllerError::service_unavailable("the caller's lifecycle deadline elapsed");
+        // The operation can run once: a refusal its first write met comes
+        // back here after it ran, and anything that would run it again
+        // answers with that refusal instead.
+        let again = |refusal: &str| ControllerError::conflict(refusal.to_owned());
         let refusal = loop {
-            let acquired = match self
-                .acquire_within(
-                    db,
-                    sandbox_id,
-                    kind,
-                    key.clone(),
-                    join_key.clone(),
-                    caller_bounded.then_some(caller_until),
-                )
-                .await
-            {
-                Some(acquired) => acquired,
-                None => return Err(elapsed()),
+            // A pause or a resume is one node call and one result write, as
+            // on main: the write opens and closes in one statement, so it
+            // reads nothing first.
+            let peeked = if matches!(kind, OperationKind::Pause | OperationKind::Resume) {
+                Ok(lease::Peeked::Free)
+            } else {
+                match caller_until {
+                    Some(until) => {
+                        match tokio::time::timeout_at(until, lease::peek(db, sandbox_id)).await {
+                            Ok(peeked) => peeked,
+                            Err(_) => return Err(elapsed()),
+                        }
+                    }
+                    None => lease::peek(db, sandbox_id).await,
+                }
+            };
+            let acquired = match peeked {
+                Ok(lease::Peeked::Free) => {
+                    let Some(operation) = operation.take() else {
+                        return Err(again(&format!(
+                            "sandbox {sandbox_id}: lease contended, retry"
+                        )));
+                    };
+                    let open = lease::PendingOpen {
+                        kind,
+                        owner: self.owner.clone(),
+                        key: key.clone(),
+                        deadline: self.config.deadline_for(kind),
+                        join: join_key.clone().filter(|_| is_wake(kind)),
+                        open_by: caller_until.map(tokio::time::Instant::into_std),
+                    };
+                    let (result, end) = lease::deferred(sandbox_id, open, operation(left())).await;
+                    match end {
+                        // Nothing opened (the sandbox is gone, or the
+                        // operation wrote nothing that opens), or its one
+                        // result write opened and closed it.
+                        lease::DeferredEnd::Unopened | lease::DeferredEnd::Settled => {
+                            return result;
+                        }
+                        lease::DeferredEnd::SettleRefused => {
+                            return self.settle_refused(db, sandbox_id, kind, result).await;
+                        }
+                        // The open waited past the caller's own deadline.
+                        lease::DeferredEnd::Late => return Err(elapsed()),
+                        lease::DeferredEnd::Opened {
+                            epoch,
+                            closed,
+                            opened_in,
+                        } => {
+                            return self
+                                .finish(db, sandbox_id, kind, epoch, closed, opened_in, result)
+                                .await;
+                        }
+                        // The first write met another operation, a hold or
+                        // a racing opener and landed nothing.
+                        lease::DeferredEnd::Refused(acquired) => acquired,
+                    }
+                }
+                Ok(lease::Peeked::Refused(acquired)) => Ok(acquired),
+                Err(error) => Err(error),
             };
             break match acquired {
-                Ok(Acquired::Opened {
-                    epoch,
-                    origin,
-                    reused,
-                }) => {
-                    tracing::debug!(
-                        %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %origin, reused,
-                        "golden lifecycle: lease opened"
-                    );
-                    let (result, closed) =
-                        lease::fenced_closing(sandbox_id, epoch, operation(left())).await;
-                    // A closing write closed the lease, or the operation
-                    // left it open for the reconciler (its node work landed
-                    // but its result write didn't): either way the gate
-                    // closes nothing.
-                    if closed {
-                        return result;
-                    }
-                    let outcome = if result.is_ok() {
-                        Outcome::Completed
-                    } else {
-                        Outcome::Failed
+                // An open that ran is answered in the arm above.
+                Ok(Acquired::Opened { .. }) | Ok(Acquired::NotFound) => {
+                    let Some(operation) = operation.take() else {
+                        return Err(again(&format!(
+                            "sandbox {sandbox_id}: lease contended, retry"
+                        )));
                     };
-                    match lease::close(db, sandbox_id, epoch, outcome).await {
-                        Ok(true) => tracing::debug!(
-                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-                            outcome = outcome.as_str(), "golden lifecycle: lease closed"
-                        ),
-                        // The final write closed it, or a delete removed the
-                        // row and its lease with it.
-                        Ok(false)
-                            if closed || (kind == OperationKind::Delete && result.is_ok()) => {}
-                        // The reconciler took the operation over: its writes,
-                        // the stamps' included, matched nothing (a refused
-                        // stamp doesn't fail its call), and the repair
-                        // decides where the row ends up. The call doesn't
-                        // report a success it can't vouch for.
-                        Ok(false) if result.is_ok() => {
-                            tracing::warn!(
-                                %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-                                "golden lifecycle: taken over before it completed"
-                            );
-                            return Err(ControllerError::conflict(format!(
-                                "sandbox {sandbox_id}: the {kind} operation at epoch {epoch} \
-                                 was taken over before it completed"
-                            )));
-                        }
-                        Ok(false) => tracing::warn!(
-                            %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-                            outcome = outcome.as_str(),
-                            "golden lifecycle: stale epoch, completion rejected"
-                        ),
-                        Err(error) => {
-                            tracing::warn!(
-                                %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
-                                "golden lifecycle: lease close failed"
-                            );
-                            // Nothing established that the epoch still owned
-                            // the row or that the operation closed, so a
-                            // success isn't vouched for: the caller retries,
-                            // and the reconciler closes what's left open.
-                            if result.is_ok() {
-                                return Err(ControllerError::service_unavailable(format!(
-                                    "sandbox {sandbox_id}: the {kind} operation at epoch {epoch} \
-                                     ran but its lease didn't close; retry"
-                                )));
-                            }
-                        }
-                    }
-                    return result;
+                    // The operation reports its own not-found.
+                    return operation(left()).await;
                 }
-                // The operation reports its own not-found.
-                Ok(Acquired::NotFound) => return operation(left()).await,
                 Ok(Acquired::Busy {
                     kind: open,
                     epoch,
@@ -540,9 +481,16 @@ impl Gate {
                             }
                             continue;
                         }
-                        // The caller's deadline bounds the reacquisition.
+                        // The caller's deadline bounds the next read.
                         Ok(Joined::Retry) if tokio::time::Instant::now() < join_until => continue,
-                        Ok(Joined::Gone) => return operation(left()).await,
+                        Ok(Joined::Gone) => {
+                            let Some(operation) = operation.take() else {
+                                return Err(again(&format!(
+                                    "sandbox {sandbox_id} has a {open} operation open at epoch {epoch}"
+                                )));
+                            };
+                            return operation(left()).await;
+                        }
                         Ok(Joined::Retry | Joined::TimedOut) if budget_bound => {
                             tracing::info!(
                                 %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
@@ -569,12 +517,7 @@ impl Gate {
                     kind: OperationKind::Suspend,
                     ..
                 }) if is_wake(kind) => {
-                    return Err(
-                        crate::controllers::substrate::SubstrateError::suspend_in_flight(
-                            sandbox_id,
-                        )
-                        .into(),
-                    );
+                    return Err(suspend_in_flight(sandbox_id));
                 }
                 Ok(Acquired::Busy {
                     kind: open, epoch, ..
@@ -585,9 +528,10 @@ impl Gate {
                     format!("sandbox {sandbox_id} is held for an operator: {reason}")
                 }
                 // A wake racing others retries a few times: the winner may
-                // already have closed.
+                // already have closed. Only one that hasn't run yet can.
                 Ok(Acquired::Contended)
                     if is_wake(kind)
+                        && operation.is_some()
                         && contended < CONTENDED_RETRIES
                         && tokio::time::Instant::now() < join_until =>
                 {
@@ -609,47 +553,157 @@ impl Gate {
         );
         Err(ControllerError::conflict(refusal))
     }
-}
 
-/// An acquisition on its way to the caller that asked for it. Dropped
-/// before [`Abandonable::take`], with an operation opened, it closes that
-/// operation as failed: nothing ran under it.
-struct Abandonable {
-    db: Db,
-    sandbox_id: SandboxId,
-    kind: OperationKind,
-    acquired: Option<Result<Acquired, lease::LeaseError>>,
-}
-
-impl Abandonable {
-    fn take(mut self) -> Result<Acquired, lease::LeaseError> {
-        self.acquired
-            .take()
-            .expect("an acquisition is taken at most once")
+    /// Answers an operation whose one result write ([`lease::settle`]) was
+    /// refused. When the lease shows an open operation or a hold, the result
+    /// didn't land because of it, and the call answers `409`, as a refused
+    /// open does, naming it. Otherwise (the row's lifecycle refused it, or
+    /// the sandbox is gone) it answers as the operation did, like main's
+    /// refused stamp.
+    async fn settle_refused<T>(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        kind: OperationKind,
+        result: Result<T, ControllerError>,
+    ) -> Result<T, ControllerError> {
+        let result = result?;
+        match lease::peek(db, sandbox_id).await {
+            // As a wake the gate refuses for an open suspend answers.
+            Ok(lease::Peeked::Refused(Acquired::Busy {
+                kind: OperationKind::Suspend,
+                ..
+            })) if is_wake(kind) => Err(suspend_in_flight(sandbox_id)),
+            Ok(lease::Peeked::Refused(Acquired::Busy {
+                kind: open, epoch, ..
+            })) => {
+                tracing::info!(
+                    %sandbox_id, op = kind.as_str(), %open, epoch = epoch.get(),
+                    "golden lifecycle: result write refused by an open operation"
+                );
+                Err(ControllerError::conflict(format!(
+                    "sandbox {sandbox_id} has a {open} operation open at epoch {epoch}"
+                )))
+            }
+            Ok(lease::Peeked::Refused(Acquired::Held { reason })) => {
+                Err(ControllerError::conflict(format!(
+                    "sandbox {sandbox_id} is held for an operator: {reason}"
+                )))
+            }
+            Ok(lease::Peeked::Refused(Acquired::NotFound)) => Ok(result),
+            // Nothing open and no hold: the row's lifecycle refused the
+            // result (a terminal row, or one another operation finished
+            // with during the node call). Main's stamp answers that as the
+            // node call's success, and so does this.
+            Ok(_) => {
+                tracing::info!(
+                    %sandbox_id, op = kind.as_str(),
+                    "golden lifecycle: result write refused, the sandbox moved on"
+                );
+                Ok(result)
+            }
+            Err(error) => {
+                tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
+                Err(ControllerError::service_unavailable(
+                    "lifecycle lease unavailable",
+                ))
+            }
+        }
     }
-}
 
-impl Drop for Abandonable {
-    fn drop(&mut self) {
-        let Some(Ok(Acquired::Opened { epoch, .. })) = self.acquired.take() else {
-            return;
+    /// Closes an operation that opened at `epoch`, unless its final write
+    /// closed it (`closed`), and answers for it.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "what the deferred open reported, passed through as it came"
+    )]
+    async fn finish<T>(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        kind: OperationKind,
+        epoch: Epoch,
+        closed: bool,
+        opened_in: Option<String>,
+        result: Result<T, ControllerError>,
+    ) -> Result<T, ControllerError> {
+        // A closing write closed the lease, or the operation left it open
+        // for the reconciler (its node work landed but its result write
+        // didn't): either way the gate closes nothing.
+        if closed {
+            return result;
+        }
+        // The transaction that opened may have rolled back (the operation
+        // failed in it): then nothing opened, and `epoch` may be a later
+        // opener's, which the gate mustn't close.
+        if let Some(xact) = &opened_in {
+            match lease::open_landed(db, xact).await {
+                Ok(true) => {}
+                Ok(false) => return result,
+                Err(error) => {
+                    tracing::warn!(
+                        %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
+                        "golden lifecycle: open's commit unreadable"
+                    );
+                    return match result {
+                        Ok(_) => Err(ControllerError::service_unavailable(format!(
+                            "sandbox {sandbox_id}: the {kind} operation at epoch {epoch} \
+                             ran but its lease didn't close; retry"
+                        ))),
+                        Err(error) => Err(error),
+                    };
+                }
+            }
+        }
+        let outcome = if result.is_ok() {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
         };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let (db, sandbox_id, kind) = (self.db.clone(), self.sandbox_id, self.kind);
-        runtime.spawn(async move {
-            tracing::info!(
+        match lease::close(db, sandbox_id, epoch, outcome).await {
+            Ok(true) => tracing::debug!(
                 %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
-                "golden lifecycle: closing an operation its caller gave up on"
-            );
-            if let Err(error) = lease::close(&db, sandbox_id, epoch, Outcome::Failed).await {
+                outcome = outcome.as_str(), "golden lifecycle: lease closed"
+            ),
+            // A delete removed the row and its lease with it.
+            Ok(false) if kind == OperationKind::Delete && result.is_ok() => {}
+            // The reconciler took the operation over: its writes, the
+            // stamps' included, matched nothing (a refused stamp doesn't
+            // fail its call), and the repair decides where the row ends up.
+            // The call doesn't report a success it can't vouch for.
+            Ok(false) if result.is_ok() => {
+                tracing::warn!(
+                    %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                    "golden lifecycle: taken over before it completed"
+                );
+                return Err(ControllerError::conflict(format!(
+                    "sandbox {sandbox_id}: the {kind} operation at epoch {epoch} \
+                     was taken over before it completed"
+                )));
+            }
+            Ok(false) => tracing::warn!(
+                %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
+                outcome = outcome.as_str(),
+                "golden lifecycle: stale epoch, completion rejected"
+            ),
+            Err(error) => {
                 tracing::warn!(
                     %sandbox_id, op = kind.as_str(), epoch = epoch.get(), %error,
                     "golden lifecycle: lease close failed"
                 );
+                // Nothing established that the epoch still owned the row or
+                // that the operation closed, so a success isn't vouched for:
+                // the caller retries, and the reconciler closes what's left
+                // open.
+                if result.is_ok() {
+                    return Err(ControllerError::service_unavailable(format!(
+                        "sandbox {sandbox_id}: the {kind} operation at epoch {epoch} \
+                         ran but its lease didn't close; retry"
+                    )));
+                }
             }
-        });
+        }
+        result
     }
 }
 
@@ -764,6 +818,12 @@ async fn join(
             StoredFact::Live(_) | StoredFact::Unknown(_) => Joined::Retry,
         });
     }
+}
+
+/// What a wake the lease refuses for an open suspend answers: the `503` a
+/// wake that found the suspend finalizing always has, so it retries shortly.
+fn suspend_in_flight(sandbox_id: SandboxId) -> ControllerError {
+    crate::controllers::substrate::SubstrateError::suspend_in_flight(sandbox_id).into()
 }
 
 #[cfg(test)]

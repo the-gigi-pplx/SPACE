@@ -732,11 +732,20 @@ impl K8sStore {
         // its epoch before either branch below changes execution ownership:
         // reusing the active execution reassigns its activation attempt as
         // surely as minting one does. The lease row stays locked until the
-        // commit.
-        if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
-            match pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut *tx, sandbox_id)
-                .await
-            {
+        // commit. A deferred start or restore opens here, under the caller's
+        // row lock, before either branch, so reusing an execution is fenced
+        // as surely as minting one.
+        {
+            let fenced = async {
+                pplx_space_sandbox_store::lifecycle_lease::open_pending(&mut *tx, sandbox_id)
+                    .await?;
+                if pplx_space_sandbox_store::lifecycle_lease::fence_epoch(sandbox_id).is_some() {
+                    pplx_space_sandbox_store::lifecycle_lease::assert_fence(&mut *tx, sandbox_id)
+                        .await?;
+                }
+                Ok::<(), pplx_space_postgres_pool::DbError>(())
+            };
+            match fenced.await {
                 Ok(()) => {}
                 Err(error)
                     if pplx_space_sandbox_store::lifecycle_lease::is_fence_refusal(&error) =>

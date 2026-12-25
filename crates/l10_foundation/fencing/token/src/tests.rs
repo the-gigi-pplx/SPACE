@@ -90,3 +90,49 @@ async fn a_claimant_is_scoped_and_independent_of_the_token() {
     .await;
     assert_eq!(claimant(), None);
 }
+
+#[tokio::test]
+async fn a_token_set_later_fences_every_task_that_re_entered_the_scope() {
+    let token = Token::new(key(1), 5);
+    let attachment: Arc<dyn Any + Send + Sync> = Arc::new(7_u32);
+    scope_attached(attachment, async {
+        assert_eq!(current(), None);
+        let found = attachment_value();
+        assert_eq!(found, Some(7));
+        let (ready, wait) = tokio::sync::oneshot::channel::<()>();
+        let detached = tokio::spawn(enter(handle(), async move {
+            wait.await.unwrap();
+            current()
+        }));
+        assert!(set(token));
+        ready.send(()).unwrap();
+        assert_eq!(detached.await.unwrap(), Some(token));
+        assert_eq!(current(), Some(token));
+        let copied = tokio::spawn(scope(None, async { current() }))
+            .await
+            .unwrap();
+        assert_eq!(copied, None);
+    })
+    .await;
+    assert!(!set(token));
+    assert_eq!(current(), None);
+}
+
+fn attachment_value() -> Option<u32> {
+    attachment().and_then(|value| value.downcast_ref::<u32>().copied())
+}
+
+#[tokio::test]
+async fn entering_no_handle_runs_unfenced() {
+    let token = Token::new(key(1), 2);
+    scope(Some(token), async {
+        assert_eq!(enter(None, async { current() }).await, None);
+        let (inside, released) = enter_releasing(handle(), async {
+            mark_released();
+            current()
+        })
+        .await;
+        assert_eq!((inside, released), (Some(token), true));
+    })
+    .await;
+}

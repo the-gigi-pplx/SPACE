@@ -18,9 +18,9 @@ where
     // locals don't cross a spawn, so the waiter carries that close back to
     // its caller's scope: the gate then knows the lease is closed and
     // doesn't try to close it again.
-    let fence = pplx_space_fencing_token::current();
+    let fence = pplx_space_fencing_token::handle();
     let (output, released) = task_tracker
-        .spawn(pplx_space_fencing_token::scope_releasing(fence, continuation).in_current_span())
+        .spawn(pplx_space_fencing_token::enter_releasing(fence, continuation).in_current_span())
         .await
         .map_err(|error| SubstrateError::Failed {
             message: format!("sandbox suspend task stopped unexpectedly: {error}"),
