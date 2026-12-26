@@ -275,41 +275,6 @@ async fn node_hold_cells_insert_each_cell_on_its_node_columns() -> TestResult {
     Ok(())
 }
 
-async fn started_row(pool: &sqlx::PgPool) -> TestResult<SandboxId> {
-    Ok(seed_sandbox(
-        pool,
-        SandboxSeed {
-            lifecycle: SandboxLifecycle::Started.into(),
-            lifecycle_changed_at: DbTime::Ago(Duration::from_secs(2 * 60 * 60)),
-            ..SandboxSeed::default()
-        },
-    )
-    .await?)
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn lifecycle_stamp_put_back_restores_only_the_stamp() -> TestResult {
-    let db = pg_test_db().await?;
-    let sandbox_id = started_row(&db.pool).await?;
-    let changed_at = get(&db.pool, sandbox_id)
-        .await?
-        .ok_or("missing")?
-        .lifecycle_changed_at;
-    matrix::stored_lifecycle(&db.pool, sandbox_id, "suspended").await?;
-
-    matrix::lifecycle_stamp_put_back(&db.pool, sandbox_id, changed_at).await?;
-    assert_not_found(
-        matrix::lifecycle_stamp_put_back(&db.pool, SandboxId::new(), changed_at).await,
-    );
-
-    let row = get(&db.pool, sandbox_id).await?.ok_or("missing")?;
-    assert_eq!(
-        (row.lifecycle.as_str(), row.lifecycle_changed_at),
-        ("suspended", changed_at)
-    );
-    Ok(())
-}
-
 #[tokio::test(flavor = "current_thread")]
 async fn writer_sweep_row_inserts_every_matrix_value_in_each_shape() -> TestResult {
     let db = pg_test_db().await?;

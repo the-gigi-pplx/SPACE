@@ -612,7 +612,7 @@ impl SweepSink for SubstrateSweepSink {
             sandbox_id,
             managed_by,
             lifecycle,
-            &reverted.write_token,
+            reverted.write_token,
             preserve_local_artifact,
             reverted.prior_placement_changed_at,
         )
@@ -688,7 +688,7 @@ impl SweepSink for SubstrateSweepSink {
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
         guard: FailGuard,
-    ) -> Result<Option<String>, DbError> {
+    ) -> Result<Option<i64>, DbError> {
         let managed_by = self.substrate.managed_by();
         if !is_activation_owned(lifecycle) {
             return sweeper::fail_aged_candidate(
@@ -708,7 +708,7 @@ impl SweepSink for SubstrateSweepSink {
         &self,
         sandbox_id: SandboxId,
         lifecycle: SandboxLifecycle,
-        write_token: &str,
+        write_token: i64,
     ) -> Result<bool, DbError> {
         let managed_by = self.substrate.managed_by();
         sweeper::undo_fail_aged_candidate(
@@ -922,7 +922,7 @@ impl SweepSink for SubstrateSweepSink {
     async fn reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<Option<String>, DbError> {
+    ) -> Result<Option<i64>, DbError> {
         let managed_by = self.substrate.managed_by();
         sweeper::reap_command_ready_pending(&self.pool, sandbox_id, managed_by).await
     }
@@ -930,7 +930,7 @@ impl SweepSink for SubstrateSweepSink {
     async fn undo_reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-        write_token: &str,
+        write_token: i64,
     ) -> Result<bool, DbError> {
         let managed_by = self.substrate.managed_by();
         sweeper::undo_reap_command_ready_pending(&self.pool, sandbox_id, managed_by, write_token)

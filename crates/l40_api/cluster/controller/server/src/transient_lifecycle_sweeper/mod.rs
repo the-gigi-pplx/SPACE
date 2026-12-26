@@ -1018,8 +1018,8 @@ fn env_lifecycle_age(env: &dyn pplx_space_env_vars::Environment, var: &str) -> L
 /// A revert to `suspended` the CAS claimed, with what undoing it needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevertedToSuspended {
-    /// Names the exact lifecycle write the revert made.
-    pub write_token: String,
+    /// The epoch the revert bumped the row to, naming that exact write.
+    pub write_token: i64,
     /// The row's `placement_changed_at` before the revert cleared it.
     pub prior_placement_changed_at: Option<time::OffsetDateTime>,
 }
@@ -1211,7 +1211,7 @@ pub trait SweepSink: Send + Sync + 'static {
         lifecycle: SandboxLifecycle,
         age: PositiveDuration,
         guard: FailGuard,
-    ) -> impl std::future::Future<Output = Result<Option<String>, DbError>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<i64>, DbError>> + Send;
 
     /// Undo a fail this sweep just made, when the retire it was supposed to
     /// enable turned out to be refused.
@@ -1226,7 +1226,7 @@ pub trait SweepSink: Send + Sync + 'static {
         &self,
         sandbox_id: SandboxId,
         lifecycle: SandboxLifecycle,
-        write_token: &str,
+        write_token: i64,
     ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// List markerless `restoring` rows the restore planner provably cannot
@@ -1330,7 +1330,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn undo_reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-        write_token: &str,
+        write_token: i64,
     ) -> impl std::future::Future<Output = Result<bool, DbError>> + Send;
 
     /// Whether a [`Self::cleanup_after_sweep`] carrying this fence would be
@@ -1425,7 +1425,7 @@ pub trait SweepSink: Send + Sync + 'static {
     fn reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-    ) -> impl std::future::Future<Output = Result<Option<String>, DbError>> + Send;
+    ) -> impl std::future::Future<Output = Result<Option<i64>, DbError>> + Send;
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2253,7 +2253,7 @@ impl<S: SweepSink> Reconciler<S> {
                 }
                 match self
                     .sink
-                    .undo_fail_aged_candidate(sandbox_id, candidate.lifecycle, &write_token)
+                    .undo_fail_aged_candidate(sandbox_id, candidate.lifecycle, write_token)
                     .await
                 {
                     Ok(true) => {
@@ -2607,7 +2607,7 @@ impl<S: SweepSink> Reconciler<S> {
             .age_secs(pending_age.as_secs())
             .warn();
         report.command_ready_reaped += 1;
-        self.cleanup_after_reap(sandbox_id, pending_age, pod_fence, &write_token, report)
+        self.cleanup_after_reap(sandbox_id, pending_age, pod_fence, write_token, report)
             .await;
     }
 
@@ -2620,7 +2620,7 @@ impl<S: SweepSink> Reconciler<S> {
         sandbox_id: SandboxId,
         pending_age: Duration,
         pod_fence: RetireFence,
-        write_token: &str,
+        write_token: i64,
         report: &mut TickReport,
     ) {
         emit_command_ready_pending_event(

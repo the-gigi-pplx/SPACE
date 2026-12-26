@@ -207,7 +207,7 @@ impl SandboxSeed {
 
 /// Fail a Direct sandbox as the reaper fails a started create whose command
 /// readiness never came. Returns the reap's write token.
-async fn reap_wedged_create(pool: &PgPool, id: SandboxId) -> TestDbResult<String> {
+async fn reap_wedged_create(pool: &PgPool, id: SandboxId) -> TestDbResult<i64> {
     Ok(
         pplx_space_sandbox_store::sweeper::reap_command_ready_pending(pool, id, "space")
             .await?
@@ -2061,10 +2061,7 @@ async fn sandbox_reads_expose_only_the_current_failure_episode() -> TestDbResult
 
     // The reap is undone: the sandbox is started again.
     pplx_space_sandbox_store::sweeper::undo_reap_command_ready_pending(
-        &db.pool,
-        direct_id,
-        "space",
-        &reap_token,
+        &db.pool, direct_id, "space", reap_token,
     )
     .await?
     .then_some(())

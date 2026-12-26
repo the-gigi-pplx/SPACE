@@ -18,9 +18,10 @@
 //! [`lock_placement_changed_at`] takes it, since its lock has to outlive the
 //! statement.
 //!
-//! A sweep write that returns a write token (`RETURNING`
-//! `LIFECYCLE_WRITE_TOKEN`) is undone only by the compensation bound to that
-//! token, so an undo never reaches past its own transition.
+//! A sweep write that returns its write token (`RETURNING lifecycle_epoch`,
+//! the epoch its landing bumped the row to) is undone only by the
+//! compensation bound to that epoch, so an undo never reaches past its own
+//! transition: any later write moves the epoch past it.
 //!
 //! One guard fragment, `unrestorable_restoring_guards`, is interpolated by
 //! two statements: the unrestorable-`restoring` candidate select
@@ -63,21 +64,6 @@ use pplx_space_sql_locator::{sql, sql_concat};
 use time::OffsetDateTime;
 
 use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
-
-/// SQL expression naming the lifecycle write a sweep just made.
-///
-/// A trigger bumps `lifecycle_changed_at` on every lifecycle change, so the
-/// value a CAS returns identifies *that* write. A compensating CAS binds it,
-/// which is what stops an undo from reaching past its own transition and
-/// reverting a later, legitimate one that happens to have landed on the same
-/// lifecycle. Formatted as text, at the microsecond precision the column
-/// holds, so callers carry it as an opaque token.
-const LIFECYCLE_WRITE_TOKEN: &str = "to_char(lifecycle_changed_at, 'YYYY-MM-DD HH24:MI:SS.US')";
-
-/// [`LIFECYCLE_WRITE_TOKEN`] of the written row `sandboxes_w`, for an update
-/// that reads the execution through [`LOCKED_SANDBOX_BY_PARAM`].
-const LIFECYCLE_WRITE_TOKEN_W: &str =
-    "to_char(sandboxes_w.lifecycle_changed_at, 'YYYY-MM-DD HH24:MI:SS.US')";
 
 /// The sandbox row and its execution for the `UPDATE sandboxes sandboxes_w
 /// ... FROM {LOCKED}` shape: `{param}` names the sandbox id. The sandbox row
@@ -738,10 +724,8 @@ pub async fn heal_command_ready_pending(
 }
 
 /// Reap CAS: flip a wedged `started` + marker row to `failed`. Bind order:
-/// `$1` = sandbox id, `$2` = `managed_by`. It returns the reap's write token:
-/// the `LIFECYCLE_WRITE_TOKEN` expression, spelled out because a `sql!`
-/// literal cannot interpolate it. Keep the two identical, or the reap's undo
-/// never matches. No row means a concurrent heal or transition dropped it out
+/// `$1` = sandbox id, `$2` = `managed_by`. It returns the reap's write token,
+/// the epoch its landing bumped the row to. No row means a concurrent heal or transition dropped it out
 /// of the predicate. The `sandboxes_lifecycle_changed_at` and
 /// `sandboxes_clear_command_ready_pending` triggers fire on the resulting
 /// `started` -> `failed` change, so no follow-up write is needed.
@@ -755,7 +739,7 @@ pub(crate) static REAP_COMMAND_READY_PENDING_SQL: std::sync::LazyLock<String> =
        AND managed_by = $2
        AND lifecycle = 'started'
        AND command_ready_pending = true
-     RETURNING to_char(lifecycle_changed_at, 'YYYY-MM-DD HH24:MI:SS.US')"
+     RETURNING lifecycle_epoch"
             ),
             "sandboxes",
         )
@@ -764,7 +748,7 @@ pub(crate) static REAP_COMMAND_READY_PENDING_SQL: std::sync::LazyLock<String> =
 /// Fail a `started` row whose `command_ready_pending` marker outlived the
 /// reaper's age and whose guest probe found it wedged
 /// (`REAP_COMMAND_READY_PENDING_SQL`). Returns the reap's write token
-/// (`LIFECYCLE_WRITE_TOKEN`), or `None` when a heal or another transition
+/// (its epoch), or `None` when a heal or another transition
 /// got there first.
 ///
 /// Writes an **inference**: the sweeper concluding the preserved create will
@@ -774,14 +758,14 @@ pub async fn reap_command_ready_pending(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     managed_by: &str,
-) -> Result<Option<String>, DbError> {
-    Ok(sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(
-        REAP_COMMAND_READY_PENDING_SQL.as_str(),
-    ))
-    .bind(sandbox_id)
-    .bind(managed_by)
-    .fetch_optional(executor.into_sqlx())
-    .await?)
+) -> Result<Option<i64>, DbError> {
+    Ok(
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(REAP_COMMAND_READY_PENDING_SQL.as_str()))
+            .bind(sandbox_id)
+            .bind(managed_by)
+            .fetch_optional(executor.into_sqlx())
+            .await?,
+    )
 }
 
 /// Put a reaped row back, bound to the reap's own write. Restores the marker
@@ -789,16 +773,14 @@ pub async fn reap_command_ready_pending(
 /// it back, and without it the row leaves the reaper for good.
 fn undo_reap_command_ready_pending_query() -> String {
     crate::lifecycle_lease::idle_write(
-        &format!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
             SET lifecycle = 'started',
                 command_ready_pending = TRUE
           WHERE id = $1
             AND managed_by = $2
             AND lifecycle = 'failed'
-            AND {LIFECYCLE_WRITE_TOKEN} = $3
-          RETURNING id"
-        ),
+            AND lifecycle_epoch = $3
+          RETURNING id",
         "sandboxes",
     )
 }
@@ -814,7 +796,7 @@ pub async fn undo_reap_command_ready_pending(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     managed_by: &str,
-    write_token: &str,
+    write_token: i64,
 ) -> Result<bool, DbError> {
     let restored = sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(sql!(
         undo_reap_command_ready_pending_query()
@@ -850,7 +832,7 @@ pub enum FailGuard {
 /// Build the per-row fail CAS for `lifecycle`. Bind order: `$1` =
 /// `managed_by`, `$2` = lifecycle string, `$3` = age threshold seconds
 /// (`BIGINT`), `$4` = sandbox id. The returned write token
-/// (`LIFECYCLE_WRITE_TOKEN`) reports whether this call claimed the row; the
+/// (the epoch the write bumped the row to) reports whether this call claimed the row; the
 /// predicate repeats every guard the candidate select applied (see
 /// `evacuation_guards`) plus the age window, so a row that exited the
 /// transient lifecycle between select and act is left alone.
@@ -889,7 +871,7 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
             AND sandboxes.managed_by = $1
             AND sandboxes.lifecycle = $2
             {guards}{routable_guard}
-          RETURNING {LIFECYCLE_WRITE_TOKEN_W}"
+          RETURNING sandboxes_w.lifecycle_epoch"
         ),
         "sandboxes",
         "NOW() - make_interval(secs => $3::BIGINT)",
@@ -898,7 +880,7 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
 
 /// Fail an aged `lifecycle` row the sweeper's decision gave up on
 /// (`fail_candidate_query`). Returns the fail's write token
-/// (`LIFECYCLE_WRITE_TOKEN`), or `None` when the row left the predicate
+/// (its epoch), or `None` when the row left the predicate
 /// between the select and this CAS.
 ///
 /// Writes an **inference**: the sweeper's age limit concluding that the
@@ -914,10 +896,10 @@ pub async fn fail_aged_candidate(
     lifecycle: SandboxLifecycle,
     age: PositiveDuration,
     guard: FailGuard,
-) -> Result<Option<String>, DbError> {
+) -> Result<Option<i64>, DbError> {
     let query = fail_candidate_query(lifecycle, guard);
     Ok(
-        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql!(query.as_str())))
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql!(query.as_str())))
             .bind(managed_by)
             .bind(lifecycle.to_string())
             .bind(secs_bind(age))
@@ -930,15 +912,13 @@ pub async fn fail_aged_candidate(
 /// Put an aged-out row back, bound to the fail CAS's own write.
 fn undo_fail_aged_candidate_query() -> String {
     crate::lifecycle_lease::idle_write(
-        &format!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
             SET lifecycle = $3
           WHERE id = $1
             AND managed_by = $2
             AND lifecycle = 'failed'
-            AND {LIFECYCLE_WRITE_TOKEN} = $4
-          RETURNING id"
-        ),
+            AND lifecycle_epoch = $4
+          RETURNING id",
         "sandboxes",
     )
 }
@@ -962,7 +942,7 @@ pub async fn undo_fail_aged_candidate(
     sandbox_id: SandboxId,
     managed_by: &str,
     lifecycle: SandboxLifecycle,
-    write_token: &str,
+    write_token: i64,
 ) -> Result<bool, DbError> {
     let restored = sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(sql!(
         undo_fail_aged_candidate_query()
@@ -1120,7 +1100,7 @@ pub(crate) fn revert_to_suspended_query(retire_execution: bool) -> String {
             AND (($1 <> $6 AND ({ready_snapshot} OR {pinnable_revert_snapshot}))
                  OR ($1 = $6 AND {k8s_agreed})){ownership_guards}
             AND id = $4
-          RETURNING {LIFECYCLE_WRITE_TOKEN}"
+          RETURNING lifecycle_epoch"
         )
     } else {
         format!(
@@ -1133,7 +1113,7 @@ pub(crate) fn revert_to_suspended_query(retire_execution: bool) -> String {
             AND (($1 <> $6 AND ({ready_snapshot} OR {pinnable_revert_snapshot}))
                  OR ($1 = $6 AND {k8s_agreed})){ownership_guards}
             AND id = $4
-          RETURNING {LIFECYCLE_WRITE_TOKEN}"
+          RETURNING lifecycle_epoch"
         )
     };
     crate::lifecycle_lease::idle_write_reclaiming(
@@ -1149,7 +1129,7 @@ pub(crate) fn revert_to_suspended_query(retire_execution: bool) -> String {
 /// restore's execution in the same transaction; without it only the
 /// lifecycle moves, and the caller leaves the execution for its cleanup to
 /// retire under the candidate's fence. Returns the revert's write token
-/// (`LIFECYCLE_WRITE_TOKEN`), or `None` when the row no longer qualifies.
+/// (its epoch), or `None` when the row no longer qualifies.
 ///
 /// Writes an **inference**: the sweeper concluding the restore is abandoned
 /// and its pre-restore snapshot is what the row should rest on.
@@ -1172,12 +1152,12 @@ pub async fn revert_to_suspended<C>(
     age: PositiveDuration,
     restoring_episode_deadline: Option<PositiveDuration>,
     retire_execution: bool,
-) -> Result<Option<String>, DbError>
+) -> Result<Option<i64>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(
-        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql!(revert_to_suspended_query(
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql!(revert_to_suspended_query(
             retire_execution
         ))))
         .bind(managed_by)
@@ -1227,17 +1207,15 @@ where
 /// contract could discard the local artifact it was supposed to keep.
 pub(crate) fn undo_revert_to_suspended_query() -> String {
     crate::lifecycle_lease::idle_write(
-        &format!(
-            "UPDATE sandboxes
+        "UPDATE sandboxes
             SET lifecycle = $3,
                 preserve_local_artifact_on_restore_failure = $5,
                 placement_changed_at = COALESCE(placement_changed_at, $6)
           WHERE id = $1
             AND managed_by = $2
             AND lifecycle = 'suspended'
-            AND {LIFECYCLE_WRITE_TOKEN} = $4
-          RETURNING id"
-        ),
+            AND lifecycle_epoch = $4
+          RETURNING id",
         "sandboxes",
     )
 }
@@ -1256,7 +1234,7 @@ pub async fn undo_revert_to_suspended(
     sandbox_id: SandboxId,
     managed_by: &str,
     lifecycle: SandboxLifecycle,
-    write_token: &str,
+    write_token: i64,
     preserve_local_artifact: bool,
     prior_placement_changed_at: Option<OffsetDateTime>,
 ) -> Result<bool, DbError> {

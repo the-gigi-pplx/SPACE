@@ -60,7 +60,7 @@ use pplx_space_sandbox_store::restore_lease::{
 use pplx_space_sandbox_store::sweeper::unplace_reverted_restore;
 use pplx_space_sandbox_store::test_support::stored_lifecycle_matrix;
 use pplx_space_sandbox_store::wake::record_pod_node_placement;
-use pplx_space_sandbox_test_fixtures::{aged, matrix, other_release};
+use pplx_space_sandbox_test_fixtures::{aged, other_release};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -359,37 +359,6 @@ async fn set_lifecycle(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) ->
     }
 }
 
-/// Move a row that holds an undo's write token to `stored`, then put
-/// `lifecycle_changed_at` back, so the token still names the row's last write
-/// and only the undo's lifecycle guard can refuse it. A writer reaches that
-/// state in a race: `sandboxes_touch_lifecycle_changed_at` stamps `NOW()`, the
-/// transaction's start time, so a lifecycle writer whose transaction began at
-/// the same instant as the undo's write, and moved the row once that write
-/// committed, leaves the token in place. The later-write cases below, and
-/// `tests.rs`'s `the_revert_undo_only_matches_its_own_write` for the revert
-/// undo, check the token guard alone.
-async fn relabel_keeping_write_token(
-    pool: &PgPool,
-    sandbox_id: SandboxId,
-    stored: &str,
-) -> TestResult {
-    let token = pplx_space_sandbox_store::get(pool, sandbox_id)
-        .await?
-        .ok_or("sandbox row")?
-        .lifecycle_changed_at;
-    set_lifecycle(pool, sandbox_id, stored).await?;
-    matrix::lifecycle_stamp_put_back(pool, sandbox_id, token).await?;
-    Ok(())
-}
-
-/// Land a later write on the same lifecycle: away and back, so the row's
-/// last write is no longer the one a token names.
-async fn rewrite_lifecycle(pool: &PgPool, sandbox_id: SandboxId, via: &str) -> TestResult {
-    let lifecycle = row(pool, sandbox_id).await?.lifecycle;
-    set_lifecycle(pool, sandbox_id, via).await?;
-    set_lifecycle(pool, sandbox_id, &lifecycle).await
-}
-
 /// The row's lifecycle and placement, and the `active` and `state` of its one
 /// execution.
 async fn lifecycle_placement_and_execution(
@@ -522,18 +491,18 @@ async fn fail_cas_clears_the_moved_columns_and_spares_a_published_evacuation() -
     Ok(())
 }
 
-/// The age-out undo moves a row back only out of `failed`, and only while its
-/// last lifecycle write is the one the fail returned. It restores the
-/// lifecycle it is handed.
+/// The age-out undo moves a row back only while the fail's write is the
+/// row's last: any later write moves the epoch past the one the fail
+/// returned, whatever lifecycle it stores, `failed` included. It restores
+/// the lifecycle it is handed.
 #[tokio::test(flavor = "current_thread")]
 async fn fail_undo_reverts_only_its_own_failed_write() -> TestResult {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sink = direct_sink(pool);
 
-    let mut mismatches = Vec::new();
-    for stored in StoredSandboxLifecycle::all_as_str() {
-        let sandbox_id = SandboxId::new();
+    let sink = &sink;
+    let fail = |sandbox_id| async move {
         insert_row(pool, sandbox_id, &Row::bare("pausing")).await?;
         let token = sink
             .fail_aged_candidate(
@@ -543,43 +512,36 @@ async fn fail_undo_reverts_only_its_own_failed_write() -> TestResult {
                 FailGuard::Aged,
             )
             .await?
-            .expect("the accepting fail CAS claims");
-        relabel_keeping_write_token(pool, sandbox_id, stored).await?;
+            .ok_or("the accepting fail CAS claims")?;
+        TestResult::Ok(token)
+    };
+
+    let sandbox_id = SandboxId::new();
+    let token = fail(sandbox_id).await?;
+    assert!(
+        sink.undo_fail_aged_candidate(sandbox_id, SandboxLifecycle::Pausing, token)
+            .await?
+    );
+    assert_eq!(row(pool, sandbox_id).await?, Row::bare("pausing"));
+
+    let mut mismatches = Vec::new();
+    for stored in StoredSandboxLifecycle::all_as_str() {
+        let sandbox_id = SandboxId::new();
+        let token = fail(sandbox_id).await?;
+        set_lifecycle(pool, sandbox_id, stored).await?;
 
         let restored = sink
-            .undo_fail_aged_candidate(sandbox_id, SandboxLifecycle::Pausing, &token)
+            .undo_fail_aged_candidate(sandbox_id, SandboxLifecycle::Pausing, token)
             .await?;
 
-        let accepts = stored == "failed";
-        let expected = Row::bare(if accepts { "pausing" } else { stored });
         let actual = row(pool, sandbox_id).await?;
-        if restored != accepts || actual != expected {
+        if restored || actual != Row::bare(stored) {
             mismatches.push(format!(
                 "stored {stored}: restored {restored}, row {actual:?}"
             ));
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-
-    // A later write that lands on `failed` again carries another token.
-    let sandbox_id = SandboxId::new();
-    insert_row(pool, sandbox_id, &Row::bare("pausing")).await?;
-    let token = sink
-        .fail_aged_candidate(
-            sandbox_id,
-            SandboxLifecycle::Pausing,
-            age(),
-            FailGuard::Aged,
-        )
-        .await?
-        .expect("the accepting fail CAS claims");
-    rewrite_lifecycle(pool, sandbox_id, "started").await?;
-    assert!(
-        !sink
-            .undo_fail_aged_candidate(sandbox_id, SandboxLifecycle::Pausing, &token)
-            .await?
-    );
-    assert_eq!(row(pool, sandbox_id).await?, Row::bare("failed"));
     Ok(())
 }
 
@@ -1140,18 +1102,18 @@ async fn revert_undo_restores_the_placement_clock() -> TestResult {
     Ok(())
 }
 
-/// The revert undo moves a row back only out of `suspended` and only while
-/// the revert's write is the row's last, restoring the lifecycle and the
-/// fork-preservation flag it is handed but not the lease.
+/// The revert undo moves a row back only while the revert's write is the
+/// row's last (any later write moves the epoch past it, `suspended`
+/// included), restoring the lifecycle and the fork-preservation flag it is
+/// handed but not the lease.
 #[tokio::test(flavor = "current_thread")]
 async fn revert_undo_reverts_only_its_own_suspended_write() -> TestResult {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sink = direct_sink(pool);
 
-    let mut mismatches = Vec::new();
-    for stored in StoredSandboxLifecycle::all_as_str() {
-        let sandbox_id = SandboxId::new();
+    let sink = &sink;
+    let revert = |sandbox_id| async move {
         insert_row(
             pool,
             sandbox_id,
@@ -1167,21 +1129,33 @@ async fn revert_undo_reverts_only_its_own_suspended_write() -> TestResult {
                 &RetireFence::NoExecution,
             )
             .await?
-            .expect("the accepting revert CAS claims");
-        relabel_keeping_write_token(pool, sandbox_id, stored).await?;
+            .ok_or("the accepting revert CAS claims")?;
+        TestResult::Ok(token)
+    };
+
+    let sandbox_id = SandboxId::new();
+    let token = revert(sandbox_id).await?;
+    assert!(
+        sink.undo_revert_to_suspended(sandbox_id, SandboxLifecycle::Restoring, &token, true)
+            .await?
+    );
+    assert_eq!(
+        row(pool, sandbox_id).await?,
+        Row::bare("restoring").preserving()
+    );
+
+    let mut mismatches = Vec::new();
+    for stored in StoredSandboxLifecycle::all_as_str() {
+        let sandbox_id = SandboxId::new();
+        let token = revert(sandbox_id).await?;
+        set_lifecycle(pool, sandbox_id, stored).await?;
 
         let restored = sink
             .undo_revert_to_suspended(sandbox_id, SandboxLifecycle::Restoring, &token, true)
             .await?;
 
-        let accepts = stored == "suspended";
-        let expected = if accepts {
-            Row::bare("restoring").preserving()
-        } else {
-            Row::bare(stored)
-        };
         let actual = row(pool, sandbox_id).await?;
-        if restored != accepts || actual != expected {
+        if restored || actual != Row::bare(stored) {
             mismatches.push(format!(
                 "stored {stored}: restored {restored}, row {actual:?}"
             ));
@@ -1313,57 +1287,51 @@ async fn reap_moves_only_marked_started_rows_and_heal_never_moves_a_lifecycle() 
     Ok(())
 }
 
-/// The reap undo moves a row back to `started` only out of `failed` and only
-/// while the reap's write is the row's last, and puts the marker back.
+/// The reap undo moves a row back to `started` only while the reap's write is
+/// the row's last (any later write moves the epoch past it, `failed`
+/// included), and puts the marker back.
 #[tokio::test(flavor = "current_thread")]
 async fn reap_undo_reverts_only_its_own_failed_write() -> TestResult {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sink = direct_sink(pool);
 
-    let mut mismatches = Vec::new();
-    for stored in StoredSandboxLifecycle::all_as_str() {
-        let sandbox_id = SandboxId::new();
+    let sink = &sink;
+    let reap = |sandbox_id| async move {
         insert_row(pool, sandbox_id, &Row::bare("started").pending()).await?;
         let token = sink
             .reap_command_ready_pending(sandbox_id)
             .await?
-            .expect("the accepting reap claims");
-        relabel_keeping_write_token(pool, sandbox_id, stored).await?;
+            .ok_or("the accepting reap claims")?;
+        TestResult::Ok(token)
+    };
+
+    let sandbox_id = SandboxId::new();
+    let token = reap(sandbox_id).await?;
+    assert!(
+        sink.undo_reap_command_ready_pending(sandbox_id, token)
+            .await?
+    );
+    assert_eq!(row(pool, sandbox_id).await?, Row::bare("started").pending());
+
+    let mut mismatches = Vec::new();
+    for stored in StoredSandboxLifecycle::all_as_str() {
+        let sandbox_id = SandboxId::new();
+        let token = reap(sandbox_id).await?;
+        set_lifecycle(pool, sandbox_id, stored).await?;
 
         let restored = sink
-            .undo_reap_command_ready_pending(sandbox_id, &token)
+            .undo_reap_command_ready_pending(sandbox_id, token)
             .await?;
 
-        let accepts = stored == "failed";
-        let expected = if accepts {
-            Row::bare("started").pending()
-        } else {
-            Row::bare(stored)
-        };
         let actual = row(pool, sandbox_id).await?;
-        if restored != accepts || actual != expected {
+        if restored || actual != Row::bare(stored) {
             mismatches.push(format!(
                 "stored {stored}: restored {restored}, row {actual:?}"
             ));
         }
     }
     assert!(mismatches.is_empty(), "{mismatches:#?}");
-
-    // A later write that lands on `failed` again carries another token.
-    let sandbox_id = SandboxId::new();
-    insert_row(pool, sandbox_id, &Row::bare("started").pending()).await?;
-    let token = sink
-        .reap_command_ready_pending(sandbox_id)
-        .await?
-        .expect("the accepting reap claims");
-    rewrite_lifecycle(pool, sandbox_id, "started").await?;
-    assert!(
-        !sink
-            .undo_reap_command_ready_pending(sandbox_id, &token)
-            .await?
-    );
-    assert_eq!(row(pool, sandbox_id).await?, Row::bare("failed"));
     Ok(())
 }
 

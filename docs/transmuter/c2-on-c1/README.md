@@ -1121,10 +1121,11 @@ and arch clean, KinD 7 of 7 with a clean teardown.
 What stayed, and why:
 
 - G3 (the sweeper's `lifecycle_changed_at` write token becoming the epoch)
-  was tried and reverted. The epoch is only a stricter witness if every
-  write that moves lifecycle bumps it, and plain create doesn't: its insert,
-  finalize and multi-transaction rollback run outside any operation. G9
-  closed the other gap; create is the one left.
+  was tried and reverted in G. The epoch is only a stricter witness if every
+  write that moves lifecycle bumps it, and plain create didn't: its insert,
+  finalize and multi-transaction rollback ran outside any operation. G9
+  closed the other gap, and H made create an operation, so G3 landed in H3
+  (see [The sweeper's write token (H3)](#the-sweepers-write-token-h3)).
 - G5 (the epoch-less evacuation claim) was skipped. Making the drain open a
   restore operation adds an operation and a statement per evacuated
   sandbox, which is new lifecycle surface rather than a deletion.
@@ -1134,9 +1135,10 @@ What stayed, and why:
   policy that rolls back to `Absent`, a reconciler takeover and an
   `op_kind` migration. That's its own slice; it would delete the create
   rollback's `xid8`/`xmin` witnesses and then unblock G3.
-- G8 (sweeper arms the reconciler covers) has nothing to cut while G5 and
-  G6 are out: the arms they'd free (`creating` rows and evacuation claims
-  with no operation) have no other repair.
+- G8 (sweeper arms the reconciler covers) has nothing to cut while G5 is
+  out: the arms it'd free (`creating` rows and evacuation claims with no
+  operation) have no other repair. H didn't free the `creating` arm either
+  (see [The sweeper's write token (H3)](#the-sweepers-write-token-h3)).
 
 Lines by cut, from `git diff --numstat` of each commit (the categories of
 [Lines of code](#lines-of-code); build files are Cargo and Bazel):
@@ -1317,12 +1319,42 @@ reconciler:
 2. The sweeper's writes are idle writes, refused while any operation is
    open. Its reclaiming form takes over only a `restore` or `suspend`
    operation past its deadline, so a restore-shaped create, whose operation
-   is a `restore`, keeps the reclaim it had before H. H3 deletes the
-   `creating` arm.
+   is a `restore`, keeps the reclaim it had before H. The `creating` arm
+   stays (see below).
 3. The orphan reconciler defers `AbandonedCreate` with
    `lifecycle_operation_open` while the create is open.
 4. The drain doesn't fail a `creating` row; it holds the drain open, as
    before.
+
+### The sweeper's write token (H3)
+
+The transient lifecycle sweeper's fail, revert and reap each return a write
+token, and the undo of each lands only while the row still carries it, so an
+undo never reverts a write another writer made after it. The token was
+`lifecycle_changed_at`, rendered to microseconds. It's now the row's
+`lifecycle_epoch`, which every write that moves lifecycle bumps once create
+is an operation:
+
+- The writes return `lifecycle_epoch`, and the undos match `lifecycle_epoch
+  = $N`, a `BIGINT` instead of a text rendering of a timestamp.
+- A timestamp token could repeat: two writes in transactions that started at
+  the same `now()` stamp the same value, so an undo could match a write that
+  wasn't its own. Epochs don't repeat on a row.
+- Deleted with it: the `to_char` token expressions, the
+  `lifecycle_stamp_put_back` fixture and the tests that rebuilt a stamp to
+  fake a stale token. The three undo tests now relabel the row to every
+  stored lifecycle after the write, which bumps the epoch, and check that
+  the undo refuses and leaves the row as the relabel left it.
+
+The sweeper's `creating` arm stays. Under H every production `creating` row
+is inserted with its create open, and the idle fence keeps the sweeper off
+it while it's open. But a quarantine closes the operation and sets a hold
+without moving lifecycle, and the reconciler's takeover can quarantine a
+create whose row is still `creating`: a takeover that comes later than the
+delete retry window after the create opened quarantines instead of
+discarding. Once an operator lifts that hold, the row is `creating` with no
+operation open, and the arm, which fails it past `creating_age`, is the only
+thing that repairs it.
 
 ### Behavior changes from H
 
@@ -1389,8 +1421,8 @@ generations, which the row no longer names, are found by the
 
 ## Results
 
-Gates on the build devbox at the H2 commit (create as an operation), with
-the same package set as the earlier passes: 29 workspace packages, with the
+Gates on the build devbox at the H3 commit (the sweeper's write token is
+the epoch), with the same package set as the earlier passes: 29 workspace packages, with the
 `kubernetes` and `test-support` features:
 
 | Gate | Result |
@@ -1398,13 +1430,14 @@ the same package set as the earlier passes: 29 workspace packages, with the
 | `cargo fmt --check` | Clean |
 | `cargo clippy --all-targets -D warnings` | 0 warnings |
 | `cargo arch` | 0 required findings |
-| `cargo nextest run` | 9,154 passed, 3 skipped |
+| `cargo nextest run` | 9,153 passed, 3 skipped (H2 had 9,154; H3 deleted the stamp fixture's test) |
+| Bazel build of the sandbox store's `lib` and `unit_test` targets | Clean |
 | Migration version check | Clean |
 | Python (`space_smoke` unit tests the KinD runner selects: concurrent restore, cross-node restore, drain v2 faults, ECW retry and cleanup) | 98 passed |
 
 KinD (`local.*` on the ECW surface, two API replicas, the golden lifecycle
 on with its defaults, the manual scenarios with a shortened deadline and
-reconcile interval), at the H2 code:
+reconcile interval), at the H3 code:
 
 | Scenario | Result |
 |---|---|
@@ -1417,7 +1450,15 @@ reconcile interval), at the H2 code:
 | `concurrent_restore_converges_to_one_execution` | PASS |
 | `golden_lifecycle_killed_create_is_discarded` (new in H2) | PASS |
 
-The killed-create scenario's run: the first attempt's API container was
+Up to H2 the sandbox store's `BUILD.bazel` didn't list six of its sources
+(`lifecycle_lease/first_write.rs`, `lifecycle_lease/refusal.rs` and
+`test_support/lifecycle_operation.rs` in the library, and three test files
+in `unit_test`), so a Bazel build of the H1 and H2 commits failed. The KinD
+runner above builds its images with cargo, which doesn't read that file.
+H3 adds them, and every other crate this branch added sources to lists
+them.
+
+The killed-create scenario's run at H2: the first attempt's API container was
 killed (SIGKILL on its main process, then a forced pod delete) while its
 create was open at epoch `9437184` (incarnation 9), with the create's pod
 running. The client saw the connection drop. Past the create's deadline the
@@ -1428,7 +1469,7 @@ listed no sandbox, since the discard left nothing to delete. After the run,
 the row census showed no row with an execution generation above its epoch,
 no open operation and no hold, and teardown was clean.
 
-Create performance at H2, on the same harness and PostgreSQL as the
+Create performance at H2 (H3 doesn't touch the create path), on the same harness and PostgreSQL as the
 earlier passes (50,000 sandboxes, 25 s cells, medians of 3 runs each,
 `main` and this branch interleaved):
 
@@ -1570,11 +1611,12 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
 - The retry bound is off by default (see above). With it on, the fused
   opens of a start or restore fall back to a standalone open, so turning it
   on costs a statement on those paths until the fused statements bind it.
-- The transient lifecycle sweeper's `creating` arm stays for one release.
-  Under H the idle fence refuses it on any row whose create is open, so it
-  only reaches a `creating` row from before the migration, with no create
-  open. A fresh KinD database never has one; H3 deletes the arm. A rollout
-  over a live database would keep it until no such row is left.
+- The transient lifecycle sweeper's `creating` arm stays. Under H the idle
+  fence refuses it on any row whose create is open, so it only reaches a
+  `creating` row with no create open: one from before the migration, or a
+  quarantined create whose hold an operator lifted. A fresh KinD database
+  never has the first; the second is why the arm stays (see
+  [The sweeper's write token (H3)](#the-sweepers-write-token-h3)).
 - A reconciler takeover of a Direct create that died before the substrate
   recorded a node can't find a node to tear down, so it quarantines the row
   instead of deleting it. An operator lifts the hold.

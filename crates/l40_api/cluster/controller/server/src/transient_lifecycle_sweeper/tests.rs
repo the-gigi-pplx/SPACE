@@ -590,8 +590,8 @@ impl SweepSink for FakeSink {
         let mut state = self.0.lock().unwrap();
         state.revert_calls.push(sandbox_id);
         Ok(
-            (!state.cas_unclaimed.contains(&sandbox_id)).then(|| RevertedToSuspended {
-                write_token: "revert-write".to_string(),
+            (!state.cas_unclaimed.contains(&sandbox_id)).then_some(RevertedToSuspended {
+                write_token: 1,
                 prior_placement_changed_at: None,
             }),
         )
@@ -603,18 +603,18 @@ impl SweepSink for FakeSink {
         _lifecycle: SandboxLifecycle,
         _age: PositiveDuration,
         guard: FailGuard,
-    ) -> Result<Option<String>, DbError> {
+    ) -> Result<Option<i64>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.fail_calls.push(sandbox_id);
         state.fail_guards.push(guard);
-        Ok((!state.cas_unclaimed.contains(&sandbox_id)).then(|| "fail-write".to_string()))
+        Ok((!state.cas_unclaimed.contains(&sandbox_id)).then_some(2))
     }
 
     async fn undo_fail_aged_candidate(
         &self,
         sandbox_id: SandboxId,
         _lifecycle: SandboxLifecycle,
-        _write_token: &str,
+        _write_token: i64,
     ) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.undo_fail_calls.push(sandbox_id);
@@ -815,16 +815,16 @@ impl SweepSink for FakeSink {
     async fn reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-    ) -> Result<Option<String>, DbError> {
+    ) -> Result<Option<i64>, DbError> {
         let mut state = self.0.lock().unwrap();
         state.reap_calls.push(sandbox_id);
-        Ok((!state.reap_unclaimed.contains(&sandbox_id)).then(|| "reap-write".to_string()))
+        Ok((!state.reap_unclaimed.contains(&sandbox_id)).then_some(3))
     }
 
     async fn undo_reap_command_ready_pending(
         &self,
         sandbox_id: SandboxId,
-        _write_token: &str,
+        _write_token: i64,
     ) -> Result<bool, DbError> {
         let mut state = self.0.lock().unwrap();
         state.undo_reap_calls.push(sandbox_id);
@@ -4518,7 +4518,7 @@ mod postgres_backed {
         pool: &PgPool,
         sandbox_id: SandboxId,
         lifecycle: SandboxLifecycle,
-    ) -> TestResult<Option<String>> {
+    ) -> TestResult<Option<i64>> {
         Ok(revert_to_suspended(
             &mut *pool.acquire().await?,
             sandbox_id,
@@ -4555,13 +4555,13 @@ mod postgres_backed {
             .expect("the revert must claim");
         assert_eq!(lifecycle_of(pool, sandbox_id).await?, "suspended");
 
-        let undo = |token: String| async move {
+        let undo = |token: i64| async move {
             undo_revert_to_suspended(
                 pool,
                 sandbox_id,
                 "space",
                 SandboxLifecycle::Restoring,
-                &token,
+                token,
                 false,
                 None,
             )
@@ -4621,7 +4621,7 @@ mod postgres_backed {
             sandbox_id,
             "space",
             SandboxLifecycle::Restoring,
-            &write_token,
+            write_token,
             true,
             None,
         )

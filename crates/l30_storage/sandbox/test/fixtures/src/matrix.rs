@@ -299,32 +299,6 @@ pub async fn node_hold_cells(
     wrote_a_row(inserted)
 }
 
-/// Put `sandbox_id`'s `lifecycle_changed_at` back to `changed_at`, the
-/// stamp the row held before a lifecycle writer moved it, leaving every
-/// other column as it is. Fails with `DbErrorKind::NotFound` when the row
-/// doesn't exist.
-///
-/// Stands in for a lifecycle writer whose transaction began at the same
-/// instant as the write a token names, so the lifecycle trigger's `NOW()`
-/// stamps the same time and the token still names the row's last write. A
-/// sweep stores every value of the vocabulary that way; no verb chooses its
-/// transaction's start time.
-pub async fn lifecycle_stamp_put_back(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    changed_at: OffsetDateTime,
-) -> Result<(), DbError> {
-    wrote_a_row(
-        sqlx::query(sql!(
-            "UPDATE sandboxes SET lifecycle_changed_at = $2 WHERE id = $1"
-        ))
-        .bind(sandbox_id)
-        .bind(changed_at)
-        .execute(executor.into_sqlx())
-        .await?,
-    )
-}
-
 /// The row [`writer_sweep_row`] inserts.
 #[derive(Clone, Copy, Debug)]
 pub struct WriterSweepRow<'a> {
