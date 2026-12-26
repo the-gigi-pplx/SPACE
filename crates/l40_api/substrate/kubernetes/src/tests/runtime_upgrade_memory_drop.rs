@@ -707,7 +707,7 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
         .with_recovery_join_backoff(Duration::from_millis(10), Duration::from_millis(50));
     let seal_tok = Uuid::now_v7();
     let mut tx = db.pool.begin().await?;
-    let cand = store_drop::seal(&mut *tx, id2, seal_tok, Duration::from_secs(30))
+    let (cand, seal_epoch) = store_drop::seal(&mut *tx, id2, seal_tok, Duration::from_secs(30))
         .await?
         .expect("seal");
     tx.commit().await?;
@@ -725,7 +725,7 @@ async fn detached_drop_campaign_seal_policy_refresh_and_drain_refusal() -> Resul
     assert!(crate::store::is_memory_drop_in_progress(&sealed_err));
     let disk_art = LocalArtifactId::from_uuid(Uuid::now_v7());
     insert_disk_snapshot(&db.pool, id2, disk_art).await?;
-    assert!(store_drop::commit(&db.pool, id2, seal_tok, &cand, disk_art).await?);
+    assert!(store_drop::commit(&db.pool, id2, seal_epoch, &cand, disk_art).await?);
     assert_memory_dropped(&wait_fut.await);
     let join_err = sub_fast
         .join_restore_before_dial(

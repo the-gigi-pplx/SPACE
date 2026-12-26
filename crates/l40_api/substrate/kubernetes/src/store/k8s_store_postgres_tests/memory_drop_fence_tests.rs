@@ -116,9 +116,10 @@ async fn seal_then_claim_and_dropped_then_claim_refuse_without_inserting_executi
 
     let token = Uuid::now_v7();
     let mut seal_tx = pool.begin().await?;
-    let candidate = memory_drop::seal(&mut *seal_tx, sandbox_id, token, Duration::from_secs(60))
-        .await?
-        .expect("droppable suspended row must seal");
+    let (candidate, epoch) =
+        memory_drop::seal(&mut *seal_tx, sandbox_id, token, Duration::from_secs(60))
+            .await?
+            .expect("droppable suspended row must seal");
     seal_tx.commit().await?;
 
     // 1. Committed seal -> claim refuses with `memory_drop_in_progress()` and
@@ -148,7 +149,7 @@ async fn seal_then_claim_and_dropped_then_claim_refuse_without_inserting_executi
     //    refuses on both `Suspended` and `Restoring`.
     let disk_artifact = LocalArtifactId::from_uuid(Uuid::now_v7());
     assert!(
-        memory_drop::commit(pool, sandbox_id, token, &candidate, disk_artifact).await?,
+        memory_drop::commit(pool, sandbox_id, epoch, &candidate, disk_artifact).await?,
         "sealed row must commit disk pin"
     );
     let dropped_err = fixture

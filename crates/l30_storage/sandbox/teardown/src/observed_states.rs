@@ -190,6 +190,39 @@ pub async fn delete(executor: impl Executor<'_>, sandbox_id: SandboxId) -> Resul
     Ok(())
 }
 
+/// Drop the sandbox's observed state only when the node that published it
+/// has no `node_k8s` mapping (an operation step): a gone node's last report,
+/// which it can't refresh and the stale-suspended sweep would drop later. A
+/// memory drop's seal runs this so an expired seal reads as resting at
+/// `suspended` rather than as stale evidence. A mapped node's report is kept.
+pub async fn delete_from_unmapped_node(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    sqlx::query(sql!(
+        "WITH deleted AS (
+             DELETE FROM sandbox_observed_states sos
+              WHERE sos.sandbox_id = $1
+                AND NOT EXISTS (SELECT 1 FROM node_k8s nk WHERE nk.node_id = sos.node_id)
+             RETURNING sos.node_id, sos.sandbox_id::TEXT AS element
+         )
+         UPDATE node_facet_observed_status nfos
+            SET observed_payload = nfos.observed_payload - $3::TEXT,
+                updated_at = NOW()
+           FROM deleted
+          WHERE nfos.node_id = deleted.node_id
+            AND nfos.facet = $2
+            AND nfos.element = deleted.element
+            AND nfos.observed_payload ? $3::TEXT"
+    ))
+    .bind(sandbox_id)
+    .bind(FACET_SANDBOX_INVENTORY)
+    .bind(SANDBOX_GUEST_EXECUTION_KEY)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(())
+}
+
 /// Drop the sandbox's observed state only while it is a `failed`, pid-less
 /// record (an operation step), so a record that turned live survives. Run
 /// in the transaction whose own guarded statement already moved the row

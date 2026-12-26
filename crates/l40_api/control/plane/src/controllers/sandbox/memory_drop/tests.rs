@@ -890,7 +890,7 @@ async fn the_commit_refuses_a_disk_retention_claimed_after_the_drop_read_it() ->
     };
     repoint_to_full(&db.pool, &fixture).await?;
     let token = Uuid::now_v7();
-    let Sealed::Candidate(candidate) = drop
+    let Sealed::Candidate(candidate, epoch) = drop
         .seal(&Db::from(db.pool.clone()), fixture.sandbox_id, token)
         .await?
     else {
@@ -908,7 +908,7 @@ async fn the_commit_refuses_a_disk_retention_claimed_after_the_drop_read_it() ->
         drop.commit(
             &Db::from(db.pool.clone()),
             fixture.sandbox_id,
-            token,
+            epoch,
             &candidate,
             &plan,
             CommitDisk::Reused
@@ -946,7 +946,7 @@ async fn the_commit_refuses_a_reused_disk_retention_deleted_after_the_drop_read_
     };
     repoint_to_full(&db.pool, &fixture).await?;
     let token = Uuid::now_v7();
-    let Sealed::Candidate(candidate) = drop
+    let Sealed::Candidate(candidate, epoch) = drop
         .seal(&Db::from(db.pool.clone()), fixture.sandbox_id, token)
         .await?
     else {
@@ -968,7 +968,7 @@ async fn the_commit_refuses_a_reused_disk_retention_deleted_after_the_drop_read_
         drop.commit(
             &Db::from(db.pool.clone()),
             fixture.sandbox_id,
-            token,
+            epoch,
             &candidate,
             &plan,
             CommitDisk::Reused
@@ -1007,7 +1007,7 @@ async fn the_commit_refuses_a_copied_prefix_handed_to_the_sweeper() -> TestResul
     let fixture = Fixture::insert(&db.pool, &objects).await?;
     let drop = MemoryDrop::new(objects.clone());
     let token = Uuid::now_v7();
-    let Sealed::Candidate(candidate) = drop
+    let Sealed::Candidate(candidate, epoch) = drop
         .seal(&Db::from(db.pool.clone()), fixture.sandbox_id, token)
         .await?
     else {
@@ -1035,7 +1035,7 @@ async fn the_commit_refuses_a_copied_prefix_handed_to_the_sweeper() -> TestResul
         drop.commit(
             &Db::from(db.pool.clone()),
             fixture.sandbox_id,
-            token,
+            epoch,
             &candidate,
             &plan,
             CommitDisk::Copied {
@@ -1742,9 +1742,9 @@ async fn a_copy_whose_seal_was_taken_stops_at_the_next_renewal() -> TestResult {
         return Ok(());
     };
     let slot: Arc<Mutex<Option<SandboxId>>> = Arc::default();
-    // Another holder replaced the token mid-copy, as a retry does once a seal
+    // The reconciler took the seal over mid-copy, as it does once a seal
     // lapses. The metadata write never finishes on its own, so the drop
-    // returns only if a renewal finds the token gone and cancels the copy.
+    // returns only if a renewal finds the epoch moved and cancels the copy.
     let objects = slow_objects(db.pool.clone(), slot.clone(), |pool, sandbox_id| {
         async move {
             pplx_space_sandbox_test_fixtures::aged::restore_lease_taken_over(
@@ -1802,6 +1802,77 @@ async fn a_copy_whose_seal_was_taken_stops_at_the_next_renewal() -> TestResult {
     .fetch_optional(&db.pool)
     .await?;
     assert_eq!(staged, Some((None, false)));
+    Ok(())
+}
+
+/// A drop that died mid-copy leaves its seal to expire. The gone node's
+/// last report of the row stays behind; the seal drops it, so the reconciler
+/// reads the row as resting at `suspended` and closes the seal there instead
+/// of quarantining it as stale evidence, and a retry then drops the memory.
+#[tokio::test]
+async fn a_seal_whose_drop_died_is_closed_by_the_reconciler_and_retried() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let objects = Arc::new(MapObjects::default());
+    let fixture = Fixture::insert(&db.pool, &objects).await?;
+    // The gone node's row in `nodes` outlives its `node_k8s` mapping, and so
+    // does its last report of the sandbox.
+    let gone = pplx_space_accounts::NodeId::new();
+    pplx_space_db_test_fixtures::insert_ready_worker_node(&db.pool, gone).await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_observed_states (sandbox_id, node_id, status)
+         VALUES ($1, $2, 'running')"
+    ))
+    .bind(fixture.sandbox_id)
+    .bind(gone)
+    .execute(&db.pool)
+    .await?;
+
+    let mut tx = db.pool.begin().await?;
+    memory_drop::seal(
+        &mut *tx,
+        fixture.sandbox_id,
+        Uuid::now_v7(),
+        std::time::Duration::ZERO,
+    )
+    .await?
+    .expect("sealed");
+    tx.commit().await?;
+
+    let db_handle = Db::from(db.pool.clone());
+    let config = crate::golden_lifecycle::Config {
+        op_deadline: std::time::Duration::from_secs(60),
+        ..crate::golden_lifecycle::Config::default()
+    };
+    let no_delete_retry = crate::golden_lifecycle::reconciler::DeleteRetry::new(
+        None,
+        Arc::new(|id| Box::pin(async move { Err(format!("no delete retry expected for {id}")) })),
+    );
+    let report = crate::golden_lifecycle::reconciler::tick(
+        &db_handle,
+        &config,
+        "reconciler",
+        &no_delete_retry,
+    )
+    .await?;
+    assert_eq!(report.repairs.get("converge"), Some(&1), "{report:?}");
+    let (outcome, hold): (Option<String>, Option<String>) = sqlx::query_as(sql!(
+        "SELECT last_outcome, hold_reason FROM sandboxes WHERE id = $1"
+    ))
+    .bind(fixture.sandbox_id)
+    .fetch_one(&db.pool)
+    .await?;
+    assert_eq!(hold, None, "not quarantined");
+    assert_eq!(outcome.as_deref(), Some("converged"));
+
+    let retried = MemoryDrop::new(objects.clone())
+        .drop_memory(&db_handle, fixture.sandbox_id)
+        .await?;
+    assert!(
+        matches!(retried, MemoryDropOutcome::Dropped(_)),
+        "{retried:?}"
+    );
     Ok(())
 }
 

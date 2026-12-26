@@ -315,7 +315,7 @@ async fn an_already_dropped_sandbox_is_accepted() -> TestResult {
     // artifact.
     let sandbox_id = SandboxId::from_uuid(sandbox.as_uuid());
     let token = Uuid::now_v7();
-    let candidate = pplx_space_sandbox_store::memory_drop::seal(
+    let (candidate, epoch) = pplx_space_sandbox_store::memory_drop::seal(
         &mut *harness.db.pool.acquire().await?,
         sandbox_id,
         token,
@@ -326,7 +326,7 @@ async fn an_already_dropped_sandbox_is_accepted() -> TestResult {
     if !pplx_space_sandbox_store::memory_drop::commit(
         &harness.db.pool,
         sandbox_id,
-        token,
+        epoch,
         &candidate,
         LocalArtifactId::new(),
     )

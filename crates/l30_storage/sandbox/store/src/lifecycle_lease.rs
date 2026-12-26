@@ -521,27 +521,6 @@ pub fn seal_owner(token: uuid::Uuid) -> String {
 
 const SEAL_OWNER_PREFIX: &str = "memory-drop:";
 
-/// While sandbox row `$row`'s lease would let a memory drop seal it, as SQL
-/// over the row: no hold, and no operation open other than an expired seal,
-/// which a retry of the drop replaces. On the database wall clock
-/// (`clock_timestamp()`).
-#[macro_export]
-macro_rules! seal_free {
-    ($row:literal) => {
-        concat!(
-            "NOT (",
-            $row,
-            ".hold_reason IS NOT NULL OR (",
-            $row,
-            ".op_kind IS NOT NULL AND NOT (",
-            $row,
-            ".op_owner LIKE 'memory-drop:%' AND ",
-            $row,
-            ".op_deadline <= clock_timestamp())))"
-        )
-    };
-}
-
 /// While a memory drop holds sandbox row `$row` sealed, as SQL over the row:
 /// it has a live seal open (a suspend from `suspended` opened by
 /// [`seal_owner`]), on the database wall clock.
@@ -562,13 +541,16 @@ macro_rules! sealed_by_drop {
 
 /// The statement that opens a memory drop's seal: a suspend operation from
 /// `suspended` on sandbox `$1`, owned by `$2` ([`seal_owner`]), with its
-/// deadline `$3` milliseconds past `clock_timestamp()`, only while
-/// [`seal_free!`](crate::seal_free) and `row_guard` (over `sandboxes s`)
-/// hold. Both tests are on the `UPDATE`'s target row, so a seal that waited
-/// on an acquire's update rechecks the row the acquire wrote and refuses the
-/// operation it opened. It bumps the epoch, so a background write or an operation that
-/// closed before it is stale, and it moves no lifecycle: the row stays
-/// `suspended`. Returns the epoch it opened.
+/// deadline `$3` milliseconds past `clock_timestamp()`, only while the row is
+/// idle ([`idle_fence!`](crate::idle_fence): no operation open, no hold) and
+/// `row_guard` (over `sandboxes s`) holds. An expired seal is an open
+/// operation like any other: the reconciler takes it over and closes it
+/// before a retry can seal. Both tests are on the `UPDATE`'s target row, so a
+/// seal that waited on an acquire's update rechecks the row the acquire wrote
+/// and refuses the operation it opened. It bumps the epoch, so a background
+/// write or an operation that closed before it is stale, and it moves no
+/// lifecycle: the row stays `suspended`. Returns the epoch it opened, which
+/// the drop renews ([`renew`]), commits and releases ([`close_at`]) under.
 pub(crate) fn seal_open_statement(row_guard: &str) -> String {
     format!(
         "UPDATE sandboxes s_w
@@ -582,98 +564,21 @@ pub(crate) fn seal_open_statement(row_guard: &str) -> String {
             AND {free}
             AND {row_guard}
          RETURNING s_w.lifecycle_epoch",
-        free = crate::seal_free!("s"),
+        free = crate::idle_fence!("s"),
         floor = crate::epoch_floor!("s"),
         locked = crate::locked_sandbox!("$1"),
     )
 }
 
-/// The statement that ends a memory drop's seal owned by `$owner`: an
-/// `UPDATE sandboxes s SET {set} ... WHERE {filter}` that lands only while
-/// the seal is still open under that owner (an expired one nothing replaced
-/// included), and closes it as `completed` in the same `SET`. Selects the
-/// number of rows written.
-pub(crate) fn seal_closing_statement(set: &str, filter: &str, owner: &str) -> String {
-    format!(
-        "WITH written AS (UPDATE sandboxes s_w
-            SET {set},
-                op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL,
-                op_deadline = NULL, last_outcome = 'completed', last_outcome_at = now()
-           FROM {locked} s
-          WHERE s_w.id = s.id
-            AND ({filter})
-            AND s.op_kind = 'suspend' AND s.op_owner = {owner}
-          RETURNING s.id)
-         SELECT count(*) FROM written",
-        locked = crate::locked_sandbox!("$1"),
-    )
-}
-
-/// Pushes a memory drop's seal deadline to `ttl` past `clock_timestamp()`,
-/// while `owner` still holds it on a `suspended` row (an expired seal that
-/// nothing replaced is still the drop's). `false`: the seal is gone (a
-/// takeover or a newer seal replaced it) and the drop must not commit.
-/// Locks the row `FOR UPDATE` before it reads the clock (the subquery runs
-/// once, ahead of the scan that computes the new deadline), so a renewal that
-/// waited on the row lock lasts `ttl` from when the wait ended: an `UPDATE`
-/// that waits on a lock-only holder keeps the values it computed before the
-/// wait.
-pub async fn renew_seal(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    owner: &str,
-    ttl: Duration,
-) -> Result<bool, LeaseError> {
-    let renewed = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET op_deadline = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond')
-          WHERE id = (
-                    SELECT id FROM sandboxes
-                     WHERE id = $1 AND lifecycle = 'suspended'
-                       FOR UPDATE
-                )
-            AND lifecycle = 'suspended'
-            AND op_kind = 'suspend'
-            AND op_owner = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(owner)
-    .bind(i64::try_from(ttl.as_millis()).unwrap_or(i64::MAX))
-    .execute(executor.into_sqlx())
-    .await?;
-    Ok(renewed.rows_affected() == 1)
-}
-
-/// Lifts a memory drop's seal without writing the row, while `owner` still
-/// holds it: the drop refused after sealing, or its copy failed. Closes the
-/// operation as `failed`. `false`: the seal was already gone.
-pub async fn release_seal(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    owner: &str,
-) -> Result<bool, LeaseError> {
-    let released = sqlx::query(crate::lease_sql!(
-        "UPDATE sandboxes
-            SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
-                op_opened_at = NULL, op_deadline = NULL,
-                last_outcome = 'failed', last_outcome_at = now(), ",
-        crate::failing_run_set!("sandboxes", "'failed'"),
-        "
-          WHERE id = $1
-            AND op_kind = 'suspend'
-            AND op_owner = $2"
-    ))
-    .bind(sandbox_id)
-    .bind(owner)
-    .execute(executor.into_sqlx())
-    .await?;
-    Ok(released.rows_affected() == 1)
-}
-
-/// Extends the open operation's deadline to at least `now() + deadline`,
-/// only under `epoch`: what a long step (a memory drop's copy, a Direct
-/// restore's wait) renews while it runs. `false`: the epoch is stale or
-/// nothing is open.
+/// Extends the open operation's deadline to at least `deadline` past the
+/// clock at the write, only under `epoch`: what a long step (a memory drop's
+/// copy, a Direct restore's wait) renews while it runs. `false`: the epoch is
+/// stale or nothing is open. Locks the row in a subquery (which runs once,
+/// ahead of the scan that computes the new deadline) before it reads
+/// `clock_timestamp()`, so a renewal that waited on the row lock lasts
+/// `deadline` from when the wait ended: an `UPDATE` that waits on a
+/// lock-only holder keeps the values it computed before the wait, and
+/// `now()` is the statement's start.
 pub async fn renew(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -682,8 +587,8 @@ pub async fn renew(
 ) -> Result<bool, LeaseError> {
     let renewed = sqlx::query(sql!(
         "UPDATE sandboxes
-            SET op_deadline = GREATEST(op_deadline, now() + make_interval(secs => $3))
-          WHERE id = $1
+            SET op_deadline = GREATEST(op_deadline, clock_timestamp() + make_interval(secs => $3))
+          WHERE id = (SELECT id FROM sandboxes WHERE id = $1 FOR NO KEY UPDATE)
             AND lifecycle_epoch = $2
             AND op_kind IS NOT NULL"
     ))

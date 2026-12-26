@@ -12,15 +12,15 @@
 //! were, so an operator can point the row back at them
 //! (`pplx_space_sandbox_store::memory_drop` says why retention keeps them).
 //!
-//! The seal is the row's restore lease, taken in a transaction that holds the
-//! fork-source lock a delete takes and the row's `FOR UPDATE` lock, and
-//! refused while a fork of the sandbox is queued or running: the fork would
-//! copy the full artifact's memory into a new sandbox. The copy runs after
-//! that transaction commits, so no row lock is held across object-store
-//! calls; the lease is renewed while it runs. A user restore refuses a live
+//! The seal is a suspend operation on the row's lifecycle lease, taken in a
+//! transaction that holds the fork-source lock a delete takes and the row's
+//! `FOR UPDATE` lock, and refused while a fork of the sandbox is queued or
+//! running: the fork would copy the full artifact's memory into a new
+//! sandbox. The copy runs after that transaction commits, so no row lock is
+//! held across object-store calls; the lease is renewed while it runs. A user restore refuses a live
 //! lease, and fork admission, the delete and the drain's restore claim refuse
 //! a sealed row with a retryable error, so nothing else takes the row before
-//! the commit, which requires the seal's token and the pin unchanged.
+//! the commit, which requires the seal's epoch and the pin unchanged.
 //!
 //! The disk ids are derived from the pinned artifact alone, so a retried
 //! attempt copies into the same prefix instead of leaking a new one each
@@ -45,6 +45,7 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use pplx_space_artifact_model::{ExactStorageUri, SnapshotArtifact as SnapshotFile, StorageUri};
 use pplx_space_execution_spec::SnapshotExecutionMetadata;
+use pplx_space_golden_lifecycle::lease::Epoch;
 use pplx_space_postgres_pool::{Db, Tx};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_store::fork_source_lifecycle::{
@@ -395,17 +396,18 @@ impl MemoryDrop {
         db: &Db,
         sandbox_id: SandboxId,
     ) -> Result<MemoryDropOutcome, ControllerError> {
-        // UUIDv7, like the restore claims' tokens: unique per attempt, so a
-        // token-guarded write matches only the seal this attempt took.
+        // UUIDv7, like the restore claims' tokens: unique per attempt, so the
+        // seal's owner names this attempt. Its writes after the seal are
+        // guarded by the epoch the seal opened.
         let token = Uuid::now_v7();
-        let candidate = match self.seal(db, sandbox_id, token).await? {
-            Sealed::Candidate(candidate) => candidate,
+        let (candidate, epoch) = match self.seal(db, sandbox_id, token).await? {
+            Sealed::Candidate(candidate, epoch) => (candidate, epoch),
             Sealed::Outcome(outcome) => return Ok(outcome),
         };
         let plan = match self.plan_checked_copy(sandbox_id, &candidate, "memory drop") {
             Ok(plan) => plan,
             Err(ineligible) => {
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 return Ok(MemoryDropOutcome::NotEligible(ineligible));
             }
         };
@@ -413,14 +415,14 @@ impl MemoryDrop {
             Ok(earlier) => earlier,
             Err(error) => {
                 // Lift the seal so a retry doesn't meet it for a minute.
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 return Err(error);
             }
         };
         let disk = match earlier {
             EarlierDisk::None => {
                 match self
-                    .copy_disk(db, sandbox_id, token, &candidate, &plan)
+                    .copy_disk(db, sandbox_id, epoch, &candidate, &plan)
                     .await?
                 {
                     Copied::Written { rootfs_size, stage } => {
@@ -440,7 +442,7 @@ impl MemoryDrop {
             // there now could lose objects to that delete after it registers.
             // Once the delete finishes its row is gone, and a retry copies.
             EarlierDisk::Retiring => {
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 return Err(ControllerError::service_unavailable(
                     "an earlier drop's disk for this snapshot is still being deleted; retry the memory drop",
                 ));
@@ -449,17 +451,17 @@ impl MemoryDrop {
         let copied_stage = disk.copied_stage();
 
         let committed = match self
-            .commit(db, sandbox_id, token, &candidate, &plan, disk)
+            .commit(db, sandbox_id, epoch, &candidate, &plan, disk)
             .await
         {
             Ok(committed) => committed,
             // Usually the transaction rolled back, so the row is still on its
             // full pin and the copied prefix stays for a retry, which derives
             // the same one. Lift the seal so that retry doesn't meet it. If the
-            // error came after the commit applied, the repin already cleared
-            // the token, so this token-guarded release matches nothing.
+            // error came after the commit applied, the repin already closed
+            // the seal, so this epoch-guarded release matches nothing.
             Err(error) => {
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 return Err(error);
             }
         };
@@ -479,7 +481,7 @@ impl MemoryDrop {
             // sealed row. The copy stays under the disk prefix,
             // as after an object-store failure above.
             CommitOutcome::ForkActive => {
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 return Ok(MemoryDropOutcome::NotEligible(
                     MemoryDropIneligible::ForkActive,
                 ));
@@ -488,7 +490,7 @@ impl MemoryDrop {
             // one, or no ready copy of it is left. The row stays on its full
             // pin, so the copied prefix stays for a retry, as above.
             CommitOutcome::Refused(refusal) => {
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 return Ok(MemoryDropOutcome::NotEligible(MemoryDropIneligible::Row(
                     refusal,
                 )));
@@ -496,11 +498,11 @@ impl MemoryDrop {
             // The seal is gone, or the pin moved under it. In the second case
             // the seal is still this attempt's, so lift it rather than leave
             // the row sealed until it expires.
-            CommitOutcome::Lost => self.release(db, sandbox_id, token).await,
+            CommitOutcome::Lost => self.release(db, sandbox_id, epoch).await,
             // Retention owns the earlier disk's bytes, so leave the prefix to
             // it; once it has deleted the row, a retry registers a fresh one.
             CommitOutcome::DiskRetiring => {
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 return Err(ControllerError::service_unavailable(
                     "an earlier drop's disk for this snapshot is still being deleted; retry the memory drop",
                 ));
@@ -591,7 +593,7 @@ impl MemoryDrop {
         &self,
         db: &Db,
         sandbox_id: SandboxId,
-        token: Uuid,
+        epoch: Epoch,
         candidate: &MemoryDropCandidate,
         plan: &CopyPlan,
     ) -> Result<Copied, ControllerError> {
@@ -612,7 +614,7 @@ impl MemoryDrop {
                     let staged = Arc::clone(&staged_for_renew);
                     let db = db.clone();
                     async move {
-                        let renewed = memory_drop::renew(&db, sandbox_id, token, ttl)
+                        let renewed = memory_drop::renew(&db, sandbox_id, epoch, ttl)
                             .await
                             .map_err(|error| db_error("renew the memory drop seal", &error))?;
                         if !renewed {
@@ -629,7 +631,7 @@ impl MemoryDrop {
             // attempt's, so lift it rather than leave it until it expires;
             // the row stays on its full pin, so the prefix stays for a retry.
             Err(error) => {
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 return Err(error);
             }
         };
@@ -645,7 +647,7 @@ impl MemoryDrop {
                 })
             }
             Some(Ok(Err(why))) => {
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 Ok(Copied::Outcome(MemoryDropOutcome::NotEligible(
                     MemoryDropIneligible::Metadata(why),
                 )))
@@ -661,18 +663,18 @@ impl MemoryDrop {
                     %error,
                     "memory drop failed: writing the disk artifact failed"
                 );
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 Err(ControllerError::service_unavailable(format!(
                     "writing the disk artifact failed; retry: {error}"
                 )))
             }
             // The seal or staged location was lost mid-copy: lift our seal if
-            // we still hold `token` (for example after `renew` succeeded and
+            // we still hold it at `epoch` (for example after `renew` succeeded and
             // `refresh_staged_on_renew` saw the staged row gone), then retire
             // the prefix when the pin moved.
             None => {
                 let stage = *staged_slot.lock().expect("staged slot");
-                self.release(db, sandbox_id, token).await;
+                self.release(db, sandbox_id, epoch).await;
                 self.release_lost_prefix(db, sandbox_id, candidate, plan, stage)
                     .await?;
                 Err(ControllerError::service_unavailable(
@@ -716,7 +718,7 @@ impl MemoryDrop {
         let sealed = memory_drop::seal(&mut tx, sandbox_id, token, self.seal.ttl)
             .await
             .map_err(|error| db_error("seal the sandbox", &error))?;
-        let Some(candidate) = sealed else {
+        let Some((candidate, epoch)) = sealed else {
             drop(tx);
             return match memory_drop::refusal(db, sandbox_id)
                 .await
@@ -742,7 +744,7 @@ impl MemoryDrop {
         tx.commit()
             .await
             .map_err(|error| db_error("commit the memory drop seal", &error))?;
-        Ok(Sealed::Candidate(candidate))
+        Ok(Sealed::Candidate(candidate, epoch))
     }
 
     /// Run `work` on a spawned task while calling `renew(ttl)` every
@@ -801,9 +803,10 @@ impl MemoryDrop {
     }
 
     /// Lift the seal after a refusal or a failed copy. Best effort: a seal
-    /// that can't be lifted expires after its TTL, and a retry takes it over.
-    async fn release(&self, db: &Db, sandbox_id: SandboxId, token: Uuid) {
-        if let Err(error) = memory_drop::release(db, sandbox_id, token).await {
+    /// that can't be lifted expires after its TTL, and the reconciler takes
+    /// it over and closes it.
+    async fn release(&self, db: &Db, sandbox_id: SandboxId, epoch: Epoch) {
+        if let Err(error) = memory_drop::release(db, sandbox_id, epoch).await {
             tracing::warn!(
                 %sandbox_id,
                 %error,
@@ -813,7 +816,8 @@ impl MemoryDrop {
     }
 
     /// Register the disk snapshot, re-pin the row to it and lift the seal, if
-    /// the row still holds the seal's `token` and `candidate`'s pin and no
+    /// the seal opened at `epoch` is still open, the row still holds
+    /// `candidate`'s pin, and no
     /// fork depends on the full artifact. Anything but
     /// [`CommitOutcome::Committed`] rolls everything back.
     ///
@@ -837,7 +841,7 @@ impl MemoryDrop {
         &self,
         db: &Db,
         sandbox_id: SandboxId,
-        token: Uuid,
+        epoch: Epoch,
         candidate: &MemoryDropCandidate,
         plan: &CopyPlan,
         disk: CommitDisk,
@@ -854,20 +858,21 @@ impl MemoryDrop {
                 .map_err(|error| db_error("roll back the memory drop", &error))?;
             return Ok(outcome);
         }
-        self.repin(tx, sandbox_id, token, candidate, plan).await
+        self.repin(tx, sandbox_id, epoch, candidate, plan).await
     }
 
     /// Re-pin the row to the disk and lift the seal in `tx`, then commit it,
-    /// if the row still holds the seal's `token` and `candidate`'s pin.
+    /// if the seal opened at `epoch` is still open and the row still holds
+    /// `candidate`'s pin.
     async fn repin(
         &self,
         mut tx: Tx<'_>,
         sandbox_id: SandboxId,
-        token: Uuid,
+        epoch: Epoch,
         candidate: &MemoryDropCandidate,
         plan: &CopyPlan,
     ) -> Result<CommitOutcome, ControllerError> {
-        if !memory_drop::commit(&mut tx, sandbox_id, token, candidate, plan.disk_artifact_id)
+        if !memory_drop::commit(&mut tx, sandbox_id, epoch, candidate, plan.disk_artifact_id)
             .await
             .map_err(|error| db_error("re-pin the sandbox", &error))?
         {
@@ -1208,8 +1213,8 @@ async fn finish_repin(
 /// What [`MemoryDrop::seal`] decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Sealed {
-    /// The row is sealed; copy this.
-    Candidate(MemoryDropCandidate),
+    /// The row is sealed at this epoch; copy this.
+    Candidate(MemoryDropCandidate, Epoch),
     /// The row wasn't sealed, and this is the drop's answer.
     Outcome(MemoryDropOutcome),
 }

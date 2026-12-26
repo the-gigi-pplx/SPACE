@@ -48,7 +48,7 @@ impl MemoryDrop {
         retiring_environment: Option<EnvironmentReference>,
     ) -> Result<MemoryDropOutcome, ControllerError> {
         let candidate = match self.read_for_restore(db, sandbox_id, restore_epoch).await? {
-            Sealed::Candidate(candidate) => candidate,
+            Sealed::Candidate(candidate, _) => candidate,
             Sealed::Outcome(outcome) => return Ok(outcome),
         };
         let plan = match self.plan_checked_copy(sandbox_id, &candidate, "restore-time memory drop")
@@ -265,7 +265,10 @@ impl MemoryDrop {
         tx.commit()
             .await
             .map_err(|error| db_error("commit the restore-time memory drop check", &error))?;
-        Ok(Sealed::Candidate(candidate))
+        Ok(Sealed::Candidate(
+            candidate,
+            super::Epoch::new(restore_epoch),
+        ))
     }
 
     #[expect(

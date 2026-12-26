@@ -15,8 +15,9 @@
 //! The seal is a suspend operation on the row's lifecycle lease, from
 //! `suspended` and owned by the drop's token
 //! ([`crate::lifecycle_lease::seal_owner`]), opened without moving the
-//! lifecycle ([`seal`]), renewed while the copy runs ([`renew`]) and closed by
-//! [`commit`] or [`release`]. While it's open no other operation opens and no
+//! lifecycle ([`seal`]), and from then on it's guarded by the epoch it
+//! opened, like any operation: renewed while the copy runs ([`renew`]) and
+//! closed by [`commit`] or [`release`]. While it's open no other operation opens and no
 //! background write lands: a user restore or wake gets the retryable
 //! suspend-in-flight refusal, and the reconciler takes over a seal whose drop
 //! died once it expires. A sealed row is one whose lease has a live seal open
@@ -51,9 +52,10 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use pplx_space_accounts::OrgId;
+use pplx_space_golden_lifecycle::lease::{Epoch, Outcome};
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_portability::snapshot_is_current_local_artifact;
 use pplx_space_snapshot_model::{ArtifactOrigin, LocalArtifactId, SnapshotId};
 use pplx_space_sql_locator::sql;
@@ -97,8 +99,9 @@ pub enum MemoryDropRefusal {
     AlreadyDropped,
     /// The row isn't `suspended`.
     NotSuspended,
-    /// Another memory drop holds the row's seal: it's `suspended` with a live
-    /// restore lease. Retry once that drop finishes or its seal expires.
+    /// Another memory drop holds the row's seal, or some other operation is
+    /// open on it. Retry once that drop finishes, or once the reconciler
+    /// closes its expired seal.
     Sealed,
     /// The row is placed, or a restore is about to take it: an active node,
     /// an evacuation claim or an active execution.
@@ -155,10 +158,9 @@ pub(super) const UNENCRYPTED: &str = "NOT COALESCE(s.volume_encryption, FALSE)";
 pub(super) const FULL_SUSPEND_PIN: &str = "s.current_local_artifact_kind = 'full'
             AND s.current_local_artifact_origin = 'suspend'";
 
-/// No operation open on `s` and no hold, other than a seal past its
-/// deadline on the database wall clock (`clock_timestamp()`, matching
-/// [`seal`], [`renew`], and [`sealed`]), which a retry replaces.
-pub(super) const LEASE_EXPIRED: &str = crate::seal_free!("s");
+/// No operation open on `s` and no hold. An expired seal is still open: the
+/// reconciler takes it over and closes it before a retry can seal.
+pub(super) const LEASE_IDLE: &str = crate::idle_fence!("s");
 
 /// The node checks: neither the placement's node nor the node of the newest
 /// execution that names one has a `node_k8s` mapping, and an execution names a
@@ -273,7 +275,7 @@ static CANDIDATE_PLAIN_SQL: LazyLock<String> = LazyLock::new(|| {
           WHERE s.id = $1
             AND s.managed_by = $2
             AND s.lifecycle = 'suspended'
-            AND {LEASE_EXPIRED}
+            AND {LEASE_IDLE}
             AND {UNPLACED}
             AND {UNENCRYPTED}
             AND {FULL_SUSPEND_PIN}
@@ -292,19 +294,25 @@ static SEAL_UPDATE_SQL: LazyLock<String> = LazyLock::new(|| {
 });
 
 static COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
-    sql!(crate::lifecycle_lease::seal_closing_statement(
-        "current_local_artifact_id = $2,
+    sql!(format!(
+        "WITH written AS (UPDATE sandboxes s_w
+            SET current_local_artifact_id = $2,
                 current_local_artifact_kind = 'disk',
-                current_local_artifact_origin = 'stop'",
-        &format!(
-            "s.id = $1
+                current_local_artifact_origin = 'stop',
+                op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL,
+                op_deadline = NULL, last_outcome = 'completed', last_outcome_at = now()
+           FROM {locked} s
+          WHERE s_w.id = s.id
             AND s.lifecycle = 'suspended'
             AND {UNPLACED}
             AND s.current_local_artifact_id = $3
             AND s.current_local_artifact_kind = 'full'
-            AND {NODE_GONE}"
-        ),
-        "$4"
+            AND {NODE_GONE}
+            AND s.op_kind = 'suspend'
+            AND s.lifecycle_epoch = $4
+          RETURNING s.id)
+         SELECT count(*) FROM written",
+        locked = crate::locked_sandbox!("$1"),
     ))
 });
 
@@ -315,7 +323,7 @@ static REFUSAL_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT COALESCE((s.managed_by = $2), FALSE) AS kubernetes,
                 COALESCE((s.lifecycle = 'suspended' AND s.current_local_artifact_kind = 'disk'), FALSE) AS dropped,
                 COALESCE((s.lifecycle = 'suspended'), FALSE) AS suspended,
-                COALESCE(({LEASE_EXPIRED}), FALSE) AS unsealed,
+                COALESCE(({LEASE_IDLE}), FALSE) AS unsealed,
                 COALESCE(({UNPLACED}), FALSE) AS unplaced,
                 COALESCE(({UNENCRYPTED}), FALSE) AS unencrypted,
                 COALESCE(({FULL_SUSPEND_PIN}), FALSE) AS full_suspend_pin,
@@ -440,12 +448,14 @@ pub async fn refusal(
 /// **Guarded transition.** Seal the row for a memory drop: lock `sandboxes`
 /// `FOR UPDATE`, read its [`candidate`] on a fresh `READ COMMITTED` statement
 /// snapshot, and open its seal (a suspend operation on its lifecycle lease
-/// owned by `token`), expiring `ttl` from now, without moving its lifecycle. "Now" is the clock at this write,
+/// owned by `token`), expiring `ttl` from now, without moving its lifecycle.
+/// "Now" is the clock at this write,
 /// `clock_timestamp()`, not the transaction's start, `NOW()`: the transaction
 /// may have waited on the fork-source or sandbox row lock for longer than `ttl`,
 /// and a seal written from its start time would already be expired. Returns the
-/// candidate, or `None` when the row isn't one and nothing was written;
-/// [`refusal`] says why.
+/// candidate and the epoch the seal opened, which [`renew`], [`commit`] and
+/// [`release`] are guarded by, or `None` when the row isn't one; the caller
+/// rolls back then, so nothing this wrote lands. [`refusal`] says why.
 ///
 /// Taking `FOR UPDATE` on `sandboxes` in its own statement before [`candidate`]
 /// runs is load-bearing: in PostgreSQL `READ COMMITTED`, `FOR UPDATE OF s`
@@ -460,15 +470,15 @@ pub async fn refusal(
 /// The caller runs this in an open `READ COMMITTED` transaction that already
 /// holds the fork-source lock (`crate::fork_source_lifecycle`) and found no
 /// active fork, the order a delete takes them in, and commits it before
-/// copying. The candidate allows an expired seal, which this replaces: a drop
-/// that died mid-copy leaves its seal to expire, and a retry takes the row over
-/// with a new token (or the reconciler closes it first).
+/// copying. A drop that died mid-copy leaves its seal to expire, and the
+/// reconciler takes it over and closes it, as any expired operation; until
+/// then a retry is refused as [`MemoryDropRefusal::Sealed`].
 pub async fn seal<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
     token: Uuid,
     ttl: Duration,
-) -> Result<Option<MemoryDropCandidate>, DbError>
+) -> Result<Option<(MemoryDropCandidate, Epoch)>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
@@ -488,50 +498,54 @@ where
     let Some(candidate) = candidate(&mut *tx, sandbox_id, CandidateRead::Plain).await? else {
         return Ok(None);
     };
+    // A gone node's last report would read as stale evidence and get an
+    // expired seal quarantined instead of closed. It goes first, so its row
+    // locks can't eat into the seal's deadline, and a refused seal's
+    // rollback restores it.
+    pplx_space_sandbox_teardown::observed_states::delete_from_unmapped_node(&mut *tx, sandbox_id)
+        .await?;
     let sealed: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(SEAL_UPDATE_SQL.as_str()))
         .bind(sandbox_id)
         .bind(crate::lifecycle_lease::seal_owner(token))
         .bind(millis(ttl))
         .fetch_optional(tx.into_sqlx())
         .await?;
-    Ok(sealed.map(|_| candidate))
+    Ok(sealed.map(|epoch| (candidate, Epoch::new(epoch))))
 }
 
-/// **Guarded transition.** Push the seal's expiry to `ttl` from this write,
-/// if the row is still `suspended` and `token` still holds its seal. Returns
-/// whether it does; `false` means the drop lost its seal (the reconciler took
-/// it over, or a retry replaced it) and must not commit.
+/// **Guarded transition.** Push the seal's expiry to at least `ttl` from
+/// now, while the seal opened at `epoch` is still open
+/// ([`crate::lifecycle_lease::renew`]). Returns whether it is; `false` means
+/// the drop lost its seal (the reconciler took it over) and must not commit.
 ///
-/// An expired seal that nothing replaced is still the drop's, so this renews
-/// it too: the owner, not the expiry, is the guard.
+/// An expired seal the reconciler hasn't taken over is still the drop's, so
+/// this renews it too: the epoch, not the expiry, is the guard.
 pub async fn renew(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    epoch: Epoch,
     ttl: Duration,
 ) -> Result<bool, DbError> {
-    crate::lifecycle_lease::renew_seal(
-        executor,
-        sandbox_id,
-        &crate::lifecycle_lease::seal_owner(token),
-        ttl,
-    )
-    .await
-    .map_err(lease_db_error)
+    crate::lifecycle_lease::renew(executor, sandbox_id, epoch, ttl)
+        .await
+        .map_err(lease_db_error)
 }
 
-/// **Guarded transition.** Lift the seal without dropping anything, if
-/// `token` still holds it: the drop refused after sealing, or its copy
-/// failed. Returns whether it did; `false` means the seal was already gone.
+/// **Guarded transition.** Lift the seal opened at `epoch` without dropping
+/// anything, closing it as `failed` ([`crate::lifecycle_lease::close_at`]):
+/// the drop refused after sealing, or its copy failed. Returns whether it
+/// did; `false` means the seal was already gone.
 pub async fn release(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    epoch: Epoch,
 ) -> Result<bool, DbError> {
-    crate::lifecycle_lease::release_seal(
+    crate::lifecycle_lease::close_at(
         executor,
         sandbox_id,
-        &crate::lifecycle_lease::seal_owner(token),
+        epoch,
+        Outcome::Failed,
+        SandboxLifecycle::Suspended,
     )
     .await
     .map_err(lease_db_error)
@@ -545,14 +559,14 @@ fn lease_db_error(error: crate::lifecycle_lease::LeaseError) -> DbError {
 }
 
 /// **Guarded transition.** Re-pin the row to the `disk` `stop` artifact
-/// `disk_artifact_id` and close the seal, if `token` still holds it and the
-/// row still holds `candidate`'s pin. The lifecycle stays `suspended`, and the lifecycle clock
-/// doesn't move. Returns whether the row was written; `false` is an outcome
+/// `disk_artifact_id` and close the seal as `completed`, if the seal opened
+/// at `epoch` is still open and the row still holds `candidate`'s pin. The
+/// lifecycle stays `suspended`, and the lifecycle clock doesn't move. Returns whether the row was written; `false` is an outcome
 /// (the drop lost its seal, or the pin moved), not an error.
 ///
 /// The seal proves nothing else claimed the row since [`seal`]: no operation
 /// opens and no background write lands while it's open, and a takeover
-/// replaces its owner. Placement and node checks run again, so an
+/// moves its epoch. Placement and node checks run again, so an
 /// active execution or a node registered under the gone node's name during the
 /// copy makes this refuse.
 ///
@@ -561,7 +575,7 @@ fn lease_db_error(error: crate::lifecycle_lease::LeaseError) -> DbError {
 pub async fn commit(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-    token: Uuid,
+    epoch: Epoch,
     candidate: &MemoryDropCandidate,
     disk_artifact_id: LocalArtifactId,
 ) -> Result<bool, DbError> {
@@ -569,7 +583,7 @@ pub async fn commit(
         .bind(sandbox_id)
         .bind(disk_artifact_id)
         .bind(candidate.pinned_artifact_id)
-        .bind(crate::lifecycle_lease::seal_owner(token))
+        .bind(epoch.get())
         .fetch_one(executor.into_sqlx())
         .await?;
     Ok(written == 1)

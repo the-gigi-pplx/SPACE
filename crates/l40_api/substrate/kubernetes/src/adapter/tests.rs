@@ -803,9 +803,10 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
         .fetch_one(&mut *seal_tx)
         .await?;
     let token = uuid::Uuid::now_v7();
-    let candidate = memory_drop::seal(&mut *seal_tx, sandbox_id, token, Duration::from_secs(60))
-        .await?
-        .expect("eligible suspended row must seal");
+    let (candidate, epoch) =
+        memory_drop::seal(&mut *seal_tx, sandbox_id, token, Duration::from_secs(60))
+            .await?
+            .expect("eligible suspended row must seal");
 
     let substrate_for_open = Arc::clone(&substrate);
     let stale_for_open = stale_started.clone();
@@ -890,7 +891,7 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
     // 3. Committed memory drop (`disk` pin) -> `access_runtime_client` with a
     //    stale `started` snapshot refuses with 503 (`memory was dropped`).
     let disk_artifact = LocalArtifactId::new();
-    assert!(memory_drop::commit(pool, sandbox_id, token, &candidate, disk_artifact).await?);
+    assert!(memory_drop::commit(pool, sandbox_id, epoch, &candidate, disk_artifact).await?);
     let dropped_err = match substrate
         .access_runtime_client(
             SandboxApiMetricIdentity::native("runtime_client"),
@@ -928,7 +929,7 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
         seed_suspended_wake_on_access_sandbox(pool).await?;
     let release_token = uuid::Uuid::now_v7();
     let mut release_tx = pool.begin().await?;
-    memory_drop::seal(
+    let (_, release_epoch) = memory_drop::seal(
         &mut *release_tx,
         unsealed_id,
         release_token,
@@ -937,7 +938,7 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
     .await?
     .expect("control row must seal");
     release_tx.commit().await?;
-    assert!(memory_drop::release(pool, unsealed_id, release_token).await?);
+    assert!(memory_drop::release(pool, unsealed_id, release_epoch).await?);
 
     let substrate_for_control = Arc::clone(&substrate);
     let control_charge = uncapped_charge();

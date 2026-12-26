@@ -967,8 +967,8 @@ close of a run of failed or rolled-back starts and restores to the latest
 one. It's kept in two places (`lifecycle_lease::retries`):
 
 - Every close that records an outcome (`close`, `close_at`,
-  `close_at_witnessed`, `release_seal` and the sweeper's reclaiming roll
-  back, through the `failing_run_set!` fragment). A start or restore that
+  `close_at_witnessed` and the sweeper's reclaiming roll back, through the
+  `failing_run_set!` fragment). A start or restore that
   failed or rolled back extends a current run to its own close, or starts
   one there, so one failure alone spans nothing. Any other close leaves the
   column alone.
@@ -1218,6 +1218,14 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
 - The reconciler starts on every API replica with no switch, as in C1, and
   quarantines an expired operation whose facts settle neither origin nor
   target.
+- Since G4 an expired memory-drop seal is closed only by the reconciler; a
+  retry no longer replaces it. The seal drops the gone node's last report of
+  the row first, so the reconciler reads the row as resting at `suspended`
+  and closes the seal there. A seal a replica from before G4 opened didn't
+  drop that report, so if its drop dies, the reconciler reads the report as
+  stale and quarantines the row after the lag window. Before G4 the same
+  quarantine happened whenever the reconciler reached such a seal before a
+  retry did. An operator lifts the hold.
 - The retry bound is off by default (see above). With it on, the fused
   opens of a start or restore fall back to a standalone open, so turning it
   on costs a statement on those paths until the fused statements bind it.

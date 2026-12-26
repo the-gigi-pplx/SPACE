@@ -1,5 +1,6 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
+use pplx_space_golden_lifecycle::lease::Epoch;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::{LocalArtifactId, SnapshotId};
@@ -460,18 +461,28 @@ async fn only_the_newest_execution_node_counts() -> TestResult {
 }
 
 /// Seal the row with `token` the way the drop does: in a transaction that
-/// commits before the copy. Returns the candidate, or `None` when the row
-/// can't be sealed.
+/// commits before the copy. Returns the candidate and the seal's epoch, or
+/// `None` when the row can't be sealed.
 async fn seal_row(
     pool: &PgPool,
     sandbox_id: SandboxId,
     token: Uuid,
     ttl: Duration,
-) -> TestResult<Option<MemoryDropCandidate>> {
+) -> TestResult<Option<(MemoryDropCandidate, Epoch)>> {
     let mut tx = pool.begin().await?;
     let sealed = seal(&mut *tx, sandbox_id, token, ttl).await?;
     tx.commit().await?;
     Ok(sealed)
+}
+
+/// The row's lease epoch.
+async fn current_epoch(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Epoch> {
+    let epoch: i64 =
+        sqlx::query_scalar(sql!("SELECT lifecycle_epoch FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(Epoch::new(epoch))
 }
 
 /// The row's lifecycle and lifecycle clock, and its lease's open operation
@@ -600,8 +611,7 @@ async fn a_renewal_that_waits_on_the_row_lock_expires_ttl_after_the_wait() -> Te
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
-    let token = Uuid::now_v7();
-    seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+    let (_, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
         .await?
         .expect("sealed");
     let mut locker = db.pool.begin().await?;
@@ -614,7 +624,7 @@ async fn a_renewal_that_waits_on_the_row_lock_expires_ttl_after_the_wait() -> Te
 
     let pool = db.pool.clone();
     let sandbox_id = fixture.sandbox_id;
-    let renewal = tokio::spawn(async move { renew(&pool, sandbox_id, token, TTL).await });
+    let renewal = tokio::spawn(async move { renew(&pool, sandbox_id, epoch, TTL).await });
     // The locker's own connection asks, since the renewal holds the test
     // pool's other one. `pg_locks` is read afresh on every call, unlike
     // `pg_stat_activity`, which a transaction snapshots on first read and so
@@ -674,7 +684,7 @@ async fn a_seal_takes_the_restore_lease_and_leaves_the_lifecycle_alone() -> Test
     let sealed = seal_row(&db.pool, fixture.sandbox_id, token, TTL).await?;
 
     assert_eq!(
-        sealed.map(|c| c.full_snapshot_id),
+        sealed.map(|(c, _)| c.full_snapshot_id),
         Some(fixture.snapshot_id)
     );
     let (lifecycle, changed_at, lease, expires) = lease_row(&db.pool, fixture.sandbox_id).await?;
@@ -705,48 +715,78 @@ async fn a_seal_takes_the_restore_lease_and_leaves_the_lifecycle_alone() -> Test
 }
 
 #[tokio::test]
-async fn an_expired_seal_is_taken_over_and_only_the_new_token_renews() -> TestResult {
+async fn an_expired_seal_refuses_a_retry_until_it_is_closed() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
     let dead = Uuid::now_v7();
     // A zero TTL expires at once: a drop that died mid-copy.
-    assert!(
-        seal_row(&db.pool, fixture.sandbox_id, dead, Duration::ZERO)
-            .await?
-            .is_some()
-    );
+    let (read, dead_epoch) = seal_row(&db.pool, fixture.sandbox_id, dead, Duration::ZERO)
+        .await?
+        .expect("sealed");
     assert!(!super::sealed(&db.pool, fixture.sandbox_id).await?);
-    assert_eq!(fixture.refusal(&db.pool).await?, None);
-
-    let retry = Uuid::now_v7();
-    assert!(
-        seal_row(&db.pool, fixture.sandbox_id, retry, TTL)
-            .await?
-            .is_some()
+    // Expired but open: a retry doesn't replace it. The reconciler takes it
+    // over and closes it, as any expired operation.
+    assert_eq!(
+        fixture.refusal(&db.pool).await?,
+        Some(MemoryDropRefusal::Sealed)
     );
-
-    assert!(!renew(&db.pool, fixture.sandbox_id, dead, TTL).await?);
-    assert!(renew(&db.pool, fixture.sandbox_id, retry, TTL).await?);
-    assert!(!release(&db.pool, fixture.sandbox_id, dead).await?);
+    assert_eq!(
+        seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL).await?,
+        None
+    );
     assert_eq!(
         lease_row(&db.pool, fixture.sandbox_id).await?.2,
-        Some(seal_owner(retry))
+        Some(seal_owner(dead))
+    );
+
+    // The reconciler's takeover moves the epoch, so the dead drop's writes
+    // all miss.
+    let taken = crate::lifecycle_lease::take_over(
+        &db.pool,
+        fixture.sandbox_id,
+        dead_epoch,
+        "reconciler",
+        TTL,
+    )
+    .await?
+    .expect("taken over");
+    assert!(!renew(&db.pool, fixture.sandbox_id, dead_epoch, TTL).await?);
+    assert!(!release(&db.pool, fixture.sandbox_id, dead_epoch).await?);
+    let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
+    assert!(!commit(&db.pool, fixture.sandbox_id, dead_epoch, &read, disk).await?);
+
+    // Once it closes, a retry seals.
+    assert!(
+        crate::lifecycle_lease::close_at(
+            &db.pool,
+            fixture.sandbox_id,
+            taken,
+            pplx_space_golden_lifecycle::lease::Outcome::Converged,
+            pplx_space_sandbox_model::SandboxLifecycle::Suspended,
+        )
+        .await?
+    );
+    assert!(
+        seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
+            .await?
+            .is_some()
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn an_expired_seal_nothing_replaced_still_renews() -> TestResult {
+async fn an_expired_seal_nothing_took_over_still_renews() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
-    let token = Uuid::now_v7();
-    seal_row(&db.pool, fixture.sandbox_id, token, Duration::ZERO).await?;
+    let (_, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), Duration::ZERO)
+        .await?
+        .expect("sealed");
 
-    assert!(renew(&db.pool, fixture.sandbox_id, token, TTL).await?);
+    assert!(renew(&db.pool, fixture.sandbox_id, epoch, TTL).await?);
     assert!(super::sealed(&db.pool, fixture.sandbox_id).await?);
     Ok(())
 }
@@ -758,10 +798,11 @@ async fn release_lifts_the_seal_and_leaves_the_row_eligible() -> TestResult {
     };
     let fixture = Fixture::insert(&db.pool).await?;
     let (_, changed_before, _, _) = lease_row(&db.pool, fixture.sandbox_id).await?;
-    let token = Uuid::now_v7();
-    seal_row(&db.pool, fixture.sandbox_id, token, TTL).await?;
+    let (_, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
+        .await?
+        .expect("sealed");
 
-    assert!(release(&db.pool, fixture.sandbox_id, token).await?);
+    assert!(release(&db.pool, fixture.sandbox_id, epoch).await?);
 
     let (lifecycle, changed_at, lease, expires) = lease_row(&db.pool, fixture.sandbox_id).await?;
     assert_eq!(
@@ -769,7 +810,7 @@ async fn release_lifts_the_seal_and_leaves_the_row_eligible() -> TestResult {
         ("suspended", changed_before, None, None)
     );
     assert!(fixture.read(&db.pool).await?.is_some());
-    assert!(!release(&db.pool, fixture.sandbox_id, token).await?);
+    assert!(!release(&db.pool, fixture.sandbox_id, epoch).await?);
     Ok(())
 }
 
@@ -781,13 +822,12 @@ async fn commit_repins_the_row_lifts_the_seal_and_keeps_the_clock() -> TestResul
     let fixture = Fixture::insert(&db.pool).await?;
     assert!(!dropped(&db.pool, fixture.sandbox_id).await?);
     let (_, changed_before, _, _) = lease_row(&db.pool, fixture.sandbox_id).await?;
-    let token = Uuid::now_v7();
-    let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+    let (read, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
         .await?
         .expect("eligible");
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
 
-    assert!(commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
+    assert!(commit(&db.pool, fixture.sandbox_id, epoch, &read, disk).await?);
 
     let row: (String, String, Uuid, String, String) = sqlx::query_as(sql!(
         "SELECT lifecycle, placement, current_local_artifact_id,
@@ -876,19 +916,23 @@ async fn commit_repins_the_row_lifts_the_seal_and_keeps_the_clock() -> TestResul
 }
 
 #[tokio::test]
-async fn commit_requires_the_seal_token() -> TestResult {
+async fn commit_requires_the_seal_epoch() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
     let read = fixture.read(&db.pool).await?.expect("eligible");
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
-    // Unsealed: no token matches.
-    assert!(!commit(&db.pool, fixture.sandbox_id, Uuid::now_v7(), &read, disk).await?);
+    let idle = current_epoch(&db.pool, fixture.sandbox_id).await?;
+    // Unsealed: nothing is open, so the row's own epoch doesn't match.
+    assert!(!commit(&db.pool, fixture.sandbox_id, idle, &read, disk).await?);
 
-    let token = Uuid::now_v7();
-    seal_row(&db.pool, fixture.sandbox_id, token, TTL).await?;
-    assert!(!commit(&db.pool, fixture.sandbox_id, Uuid::now_v7(), &read, disk).await?);
+    let (_, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
+        .await?
+        .expect("sealed");
+    // An epoch from before the seal doesn't match it.
+    assert!(!commit(&db.pool, fixture.sandbox_id, idle, &read, disk).await?);
+    assert_ne!(idle, epoch);
     assert!(!dropped(&db.pool, fixture.sandbox_id).await?);
     assert!(pin_held(&db.pool, fixture.sandbox_id, &read).await?);
     Ok(())
@@ -900,8 +944,7 @@ async fn commit_loses_to_a_wake_that_reverted() -> TestResult {
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
-    let token = Uuid::now_v7();
-    let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+    let (read, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
         .await?
         .expect("eligible");
     // The seal lapsed, a wake's restore took the row over and a failed
@@ -927,8 +970,8 @@ async fn commit_loses_to_a_wake_that_reverted() -> TestResult {
     assert_eq!(lease_row(&db.pool, fixture.sandbox_id).await?.2, None);
 
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
-    assert!(!commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
-    assert!(!renew(&db.pool, fixture.sandbox_id, token, TTL).await?);
+    assert!(!commit(&db.pool, fixture.sandbox_id, epoch, &read, disk).await?);
+    assert!(!renew(&db.pool, fixture.sandbox_id, epoch, TTL).await?);
     // Still pinned to the same artifact, so a retry reuses the prefix.
     assert!(pin_held(&db.pool, fixture.sandbox_id, &read).await?);
     assert!(fixture.read(&db.pool).await?.is_some());
@@ -942,7 +985,9 @@ async fn a_write_that_keeps_the_row_suspended_keeps_the_seal() -> TestResult {
     };
     let fixture = Fixture::insert(&db.pool).await?;
     let token = Uuid::now_v7();
-    seal_row(&db.pool, fixture.sandbox_id, token, TTL).await?;
+    seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+        .await?
+        .expect("sealed");
     sqlx::query(sql!(
         "UPDATE sandboxes SET preserve_local_artifact_on_restore_failure = TRUE
           WHERE id = $1"
@@ -969,12 +1014,11 @@ async fn no_restore_claim_takes_a_dropped_row() -> TestResult {
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
-    let token = Uuid::now_v7();
-    let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+    let (read, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
         .await?
         .expect("eligible");
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
-    assert!(commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
+    assert!(commit(&db.pool, fixture.sandbox_id, epoch, &read, disk).await?);
 
     let user = crate::restore_lease::claim_user_restore(&db.pool, fixture.sandbox_id, 60).await?;
     assert!(user.is_none(), "user claim");
@@ -1010,8 +1054,7 @@ async fn no_restore_claim_takes_a_sealed_row_until_the_seal_expires() -> TestRes
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
-    let token = Uuid::now_v7();
-    let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+    let (read, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
         .await?
         .expect("eligible");
 
@@ -1045,7 +1088,7 @@ async fn no_restore_claim_takes_a_sealed_row_until_the_seal_expires() -> TestRes
     let user = crate::restore_lease::claim_user_restore(&db.pool, fixture.sandbox_id, 60).await?;
     assert!(user.is_some(), "user claim after the seal lapsed");
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
-    assert!(!commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
+    assert!(!commit(&db.pool, fixture.sandbox_id, epoch, &read, disk).await?);
     assert!(!dropped(&db.pool, fixture.sandbox_id).await?);
     Ok(())
 }
@@ -1151,8 +1194,7 @@ async fn commit_refuses_when_an_active_execution_exists() -> TestResult {
         return Ok(());
     };
     let fixture = Fixture::insert(&db.pool).await?;
-    let token = Uuid::now_v7();
-    let read = seal_row(&db.pool, fixture.sandbox_id, token, TTL)
+    let (read, epoch) = seal_row(&db.pool, fixture.sandbox_id, Uuid::now_v7(), TTL)
         .await?
         .expect("eligible");
 
@@ -1171,7 +1213,7 @@ async fn commit_refuses_when_an_active_execution_exists() -> TestResult {
     .await?;
 
     let disk = LocalArtifactId::from_uuid(Uuid::now_v7());
-    assert!(!commit(&db.pool, fixture.sandbox_id, token, &read, disk).await?);
+    assert!(!commit(&db.pool, fixture.sandbox_id, epoch, &read, disk).await?);
     assert!(!dropped(&db.pool, fixture.sandbox_id).await?);
     let kind: Option<String> = sqlx::query_scalar(sql!(
         "SELECT current_local_artifact_kind FROM sandboxes WHERE id = $1"

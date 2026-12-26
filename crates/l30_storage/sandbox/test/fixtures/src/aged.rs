@@ -178,10 +178,9 @@ pub async fn restore_lease_nearly_lapsed(
 /// Stands in for another attempt's takeover of the restore
 /// (`restore_lease::claim_user_restore`, redriving a `restoring` row) once
 /// the first owner's lease and its execution's ownership window have both
-/// expired, or for a memory drop retry's takeover of a seal that lapsed
-/// (`memory_drop::seal`, which replaces an expired lease on a `suspended`
-/// row): each claim refuses while the lease is live, so a test would wait out
-/// its TTL to reach it.
+/// expired, or for the reconciler's takeover of a memory drop's seal that
+/// lapsed (`lifecycle_lease::take_over`): each refuses while the lease is
+/// live, so a test would wait out its TTL to reach it.
 pub async fn restore_lease_taken_over(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,

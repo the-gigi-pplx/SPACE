@@ -203,8 +203,8 @@ async fn coverage_groups_classify_placement_encryption_lifecycle_and_dropped_row
     let drop_row = insert_with_meta(p, &e0).await?;
     let sum = |gs: Vec<Group>| gs.iter().map(|g| g.sandboxes).sum::<u64>();
     let (before, dtok) = (sum(coverage_groups(p, def).await?), Uuid::now_v7());
-    let dcand = seal_row(p, drop_row.sandbox_id, dtok, TTL).await?.unwrap();
-    assert!(commit(p, drop_row.sandbox_id, dtok, &dcand, ArtId::new()).await?);
+    let (dcand, depoch) = seal_row(p, drop_row.sandbox_id, dtok, TTL).await?.unwrap();
+    assert!(commit(p, drop_row.sandbox_id, depoch, &dcand, ArtId::new()).await?);
     assert_eq!(sum(coverage_groups(p, def).await?) + 1, before);
     let (stopped_up, stopped_e0) = (Fixture::insert(p).await?, Fixture::insert(p).await?);
     let (up_disk, stop_node) = (ArtId::new(), NodeId::new());
