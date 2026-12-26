@@ -16,7 +16,13 @@ from space_smoke.adapters import (
     HOLD_LIFECYCLE_LEASE_SQL,
     KindHarness,
 )
-from space_smoke.golden_lifecycle import DEADLINE_ENV, GoldenLifecycle, LifecycleLease, settings_values
+from space_smoke.golden_lifecycle import (
+    DEADLINE_ENV,
+    RETRY_HOLD_ENV,
+    GoldenLifecycle,
+    LifecycleLease,
+    settings_values,
+)
 
 
 class SettingsValuesTest(unittest.TestCase):
@@ -25,6 +31,12 @@ class SettingsValuesTest(unittest.TestCase):
         self.assertEqual(values[f"api:{DEADLINE_ENV}"], "60")
         self.assertEqual(values[f"controller:{DEADLINE_ENV}"], "60")
         self.assertEqual(len(values), 4)
+
+    def test_the_retry_bound_is_switched_on_only_when_asked(self) -> None:
+        self.assertNotIn(f"api:{RETRY_HOLD_ENV}", settings_values(deadline_seconds=60, reconcile_seconds=5))
+        values = settings_values(deadline_seconds=60, reconcile_seconds=5, retry_hold=True)
+        self.assertEqual(values[f"api:{RETRY_HOLD_ENV}"], "1")
+        self.assertEqual(values[f"controller:{RETRY_HOLD_ENV}"], "1")
 
     def test_no_mode_literal_is_written(self) -> None:
         values = settings_values(deadline_seconds=60, reconcile_seconds=5)

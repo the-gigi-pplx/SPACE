@@ -544,6 +544,8 @@ pub async fn converge_published_restoring_to_started(
     static UPDATE_QUERY: LazyLock<String> = LazyLock::new(|| {
         let routable_execution =
             pplx_space_sandbox_routability::routable_execution_or_non_k8s("s", "$4");
+        // A published restore that converges brought the sandbox up.
+        let failing_run_end = crate::failing_run_end!();
         crate::lifecycle_lease::idle_write(
             &sql!(format!(
                 "WITH input AS (
@@ -555,7 +557,7 @@ pub async fn converge_published_restoring_to_started(
                  )
              )
              UPDATE sandboxes s_w
-             SET lifecycle = 'started'
+             SET lifecycle = 'started', {failing_run_end}
              FROM input,
                   (SELECT sp.*, sx.*
                      FROM sandboxes sp

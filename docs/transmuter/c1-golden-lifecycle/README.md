@@ -428,6 +428,27 @@ epoch. An acquire or a takeover jumps the epoch past every generation the
 sandbox has (`sandbox_lifecycle_generation_floor`, which locks the lease row
 before it reads them). A sandbox's first execution is still generation 1.
 
+## Attempt-scoped handles and bounded retries
+
+Two invariants hold on top of this lifecycle on the
+[`c2-on-c1`](../c2-on-c1/README.md#attempt-scoped-handles-and-bounded-operations)
+branch, not on C1 itself:
+
+- Every per-attempt external handle (a cross-node restore's transfer scope,
+  the staging directory and receipts under it) is minted fresh for each
+  attempt that pulls, never taken from the row. An old attempt's cancel or
+  retire can't touch the current attempt's handle (the scope row records the
+  operation's attempt, so a delayed older operation on a route that kept its
+  attempt can't take a newer one's scope over), and the same attempt running
+  again after its scope was cancelled pulls into a fresh scope, as on main.
+- Every open operation has a deadline, and so does a run of them: with the
+  default-off `SPACE_GOLDEN_LIFECYCLE_RETRY_HOLD` switch on, the gate holds
+  a sandbox whose starts or restores have kept failing or rolling back for
+  longer than one operation deadline: the next one's open refuses it, and
+  the gate records the hold (`hold_exhausted_retries` over
+  `sandboxes.failing_run`), so a client that retries Start can't keep the
+  sandbox failing without bound.
+
 ## Migration story
 
 Three migrations, expand then contract:

@@ -3109,6 +3109,7 @@ fn in_place_restage_never_unfences_a_partial_replacement() {
         execution_generation: Some(ExecutionGeneration::new(generation).unwrap()),
         activation_attempt_id: Some(SandboxActivationAttemptId::new()),
         staging_dir: format!("/cache/staging-{generation}"),
+        operation_activation_attempt_id: None,
     };
     let previous = scope(2);
     let next = scope(3);
@@ -6698,6 +6699,7 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
             scope_a,
             generation,
             attempt_b,
+            None,
         )
         .unwrap(),
         "B must supersede A"
@@ -6717,6 +6719,7 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
             scope_a,
             generation,
             attempt_a,
+            None,
         )
         .unwrap(),
         "delayed A must not supersede B"
@@ -6735,6 +6738,7 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
             scope_a,
             generation,
             attempt_b,
+            None,
         )
         .unwrap(),
         "B must be able to resume cleanup after a crash"
@@ -6746,6 +6750,7 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
             scope_a,
             generation,
             attempt_c,
+            None,
         )
         .unwrap(),
         "C must supersede B after B disappears"
@@ -6802,6 +6807,147 @@ fn retryable_restore_scope_handoff_rejects_a_after_b_and_admits_c() {
 /// The swap applies only to the scope, generation and attempt that ran cleanup,
 /// and only while the row is still a runtime-free interrupted restore.
 #[test]
+fn a_kept_route_orders_restore_scope_claims_by_operation_attempt() {
+    let conn = test_conn();
+    let sandbox_id = SandboxId::new();
+    let id = sandbox_id.to_string();
+    insert_test_sandbox(
+        &conn,
+        TestSandboxInsert::new(
+            &id,
+            SandboxRuntimeLabel::from_sandbox_id(sandbox_id).to_string(),
+            SandboxState::Restoring,
+        ),
+    );
+    conn.execute(
+        "UPDATE sandboxes
+            SET restore_origin = 'remote',
+                restore_phase = 'artifact_staging',
+                restore_storage_uri = 's3://test-bucket/suspend/source?region=us-east-1'
+          WHERE id = ?1",
+        params![id],
+    )
+    .unwrap();
+    let attempt = |n: u8| {
+        SandboxActivationAttemptId::from_uuid(
+            Uuid::parse_str(&format!("019c0000-0000-7000-8000-0000000000{n:02}")).unwrap(),
+        )
+    };
+    let generation = ExecutionGeneration::new(7).unwrap();
+    let route = attempt(1);
+    let (older, minted, newer) = (attempt(2), attempt(3), attempt(4));
+    let scope = pplx_space_snapshot_model::TransferScopeId::new();
+    let row = RestoreTransferScopeRow {
+        transfer_scope_id: scope,
+        execution_generation: Some(generation),
+        activation_attempt_id: Some(route),
+        staging_dir: "/space/cache/restore-staging/b".to_owned(),
+        operation_activation_attempt_id: Some(minted),
+    };
+    assert!(insert_restore_transfer_scope_row(&conn, &id, &row).unwrap());
+    assert_eq!(
+        restore_transfer_scope(&conn, &id).unwrap().as_ref(),
+        Some(&row)
+    );
+
+    let same_route = (Some(generation), Some(route));
+    for (operation, admitted) in [
+        (Some(older), false),
+        (None, false),
+        (Some(minted), true),
+        (Some(newer), true),
+    ] {
+        assert_eq!(
+            row.admits_operation(same_route.0, same_route.1, operation),
+            admitted,
+            "operation {operation:?}"
+        );
+    }
+    assert!(
+        row.admits_operation(Some(generation), Some(newer), None),
+        "a newer route attempt orders by route alone"
+    );
+
+    for operation in [Some(older), None] {
+        assert!(
+            !claim_retryable_restore_transfer_scope_if_current_or_newer(
+                &conn, &id, scope, generation, route, operation,
+            )
+            .unwrap(),
+            "a delayed operation {operation:?} must not claim a newer operation's scope"
+        );
+        assert!(
+            !replace_cleaned_restore_transfer_scope(
+                &conn,
+                &id,
+                scope,
+                generation,
+                route,
+                operation,
+                pplx_space_snapshot_model::TransferScopeId::new(),
+                "/space/cache/restore-staging/a",
+            )
+            .unwrap(),
+            "a delayed operation {operation:?} must not retire a newer operation's scope"
+        );
+    }
+    assert_eq!(
+        restore_transfer_scope(&conn, &id).unwrap().as_ref(),
+        Some(&row)
+    );
+
+    assert!(
+        claim_retryable_restore_transfer_scope_if_current_or_newer(
+            &conn,
+            &id,
+            scope,
+            generation,
+            route,
+            Some(newer),
+        )
+        .unwrap()
+    );
+    let claimed = restore_transfer_scope(&conn, &id).unwrap().unwrap();
+    assert_eq!(claimed.operation_activation_attempt_id, Some(newer));
+    assert!(
+        !replace_cleaned_restore_transfer_scope(
+            &conn,
+            &id,
+            scope,
+            generation,
+            route,
+            Some(minted),
+            pplx_space_snapshot_model::TransferScopeId::new(),
+            "/space/cache/restore-staging/a",
+        )
+        .unwrap(),
+        "the superseded operation must not replace the claimed scope"
+    );
+    let replacement = pplx_space_snapshot_model::TransferScopeId::new();
+    assert!(
+        replace_cleaned_restore_transfer_scope(
+            &conn,
+            &id,
+            scope,
+            generation,
+            route,
+            Some(newer),
+            replacement,
+            "/space/cache/restore-staging/c",
+        )
+        .unwrap()
+    );
+    let replaced = restore_transfer_scope(&conn, &id).unwrap().unwrap();
+    assert_eq!(
+        (
+            replaced.transfer_scope_id,
+            replaced.operation_activation_attempt_id
+        ),
+        (replacement, Some(newer))
+    );
+}
+
+#[test]
 fn a_cleaned_restore_scope_is_replaced_only_by_its_owner() {
     const REMOTE: &str = "state = 'restoring', restore_origin = 'remote',
         restore_phase = 'artifact_staging',
@@ -6847,6 +6993,7 @@ fn a_cleaned_restore_scope_is_replaced_only_by_its_owner() {
             scope,
             generation(by_generation),
             attempt(by_attempt),
+            None,
             replacement,
             "/space/cache/restore-staging/new",
         )
@@ -6968,6 +7115,7 @@ fn authoritative_restore_attempt_claims_legacy_unowned_retryable_scope() {
             legacy_scope,
             generation,
             attempt,
+            None,
         )
         .unwrap(),
         "a complete authoritative attempt must supersede an unowned legacy scope"
@@ -6993,6 +7141,7 @@ fn authoritative_restore_attempt_claims_legacy_unowned_retryable_scope() {
             legacy_scope,
             ExecutionGeneration::new(8).unwrap(),
             SandboxActivationAttemptId::new(),
+            None,
         )
         .unwrap(),
         "a partially-owned scope is malformed, not an adoptable legacy scope"

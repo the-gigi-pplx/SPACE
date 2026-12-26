@@ -18,7 +18,9 @@ use super::reconciler::tick;
 use super::{Config, ConfigError, Gate, OP_DEADLINE_ENV, operation_for};
 use crate::controllers::ControllerError;
 
-fn env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+pub(super) fn env(
+    pairs: &'static [(&'static str, &'static str)],
+) -> impl Fn(&str) -> Option<String> {
     move |name| {
         pairs
             .iter()
@@ -605,6 +607,7 @@ async fn an_open_past_the_callers_deadline_is_refused() -> TestResult {
         deadline: Duration::from_secs(60),
         join: None,
         open_by: Some(std::time::Instant::now()),
+        retry_bound: None,
     };
     let db_op = db.clone();
     let (opened, end) = lease::deferred(id, open, async move {
@@ -699,12 +702,14 @@ async fn an_open_waits_for_the_sandbox_row_in_its_own_update() -> TestResult {
     let check = async {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
+                // `pg_stat_activity` keeps only the statement's first
+                // kilobyte, so the probe matches its opening.
                 let waiting = sqlx::query_scalar::<_, bool>(sql!(
                     "SELECT EXISTS (
                          SELECT 1 FROM pg_stat_activity
                           WHERE datname = current_database()
                             AND wait_event_type = 'Lock'
-                            AND query LIKE '%opened AS (%UPDATE sandboxes s%'
+                            AND query LIKE '%lifecycle_lease:%WITH prior AS (%'
                      )"
                 ))
                 .fetch_one(pool)

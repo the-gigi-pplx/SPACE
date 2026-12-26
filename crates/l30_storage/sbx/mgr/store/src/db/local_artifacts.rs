@@ -284,7 +284,11 @@ pub fn begin_in_place_restore(
 ) -> Result<bool> {
     let tx = immediate_transaction(conn)?;
     if previous.is_some_and(|owner| {
-        !owner.admits_attempt(next.execution_generation, next.activation_attempt_id)
+        !owner.admits_operation(
+            next.execution_generation,
+            next.activation_attempt_id,
+            next.operation_activation_attempt_id,
+        )
     }) || !owns_in_place_restore(&tx, before, previous)?
     {
         return Ok(false);
@@ -292,14 +296,7 @@ pub fn begin_in_place_restore(
     if previous.is_some() {
         retire_restore_transfer_scope(&tx, &before.id)?;
     }
-    if !insert_restore_transfer_scope(
-        &tx,
-        &before.id,
-        next.transfer_scope_id,
-        next.execution_generation,
-        next.activation_attempt_id,
-        &next.staging_dir,
-    )? {
+    if !insert_restore_transfer_scope_row(&tx, &before.id, next)? {
         return Ok(false);
     }
     tx.commit()?;

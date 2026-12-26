@@ -609,6 +609,7 @@ fn c4_eligibility_table_covers_encryption_cow_identity_capacity_and_subvolume() 
             )
             .to_string_lossy()
             .into_owned(),
+            operation_activation_attempt_id: None,
         };
         assert!(crate::db::begin_in_place_restore(&conn, &fx.row, None, &owner).unwrap());
         Ok(true)

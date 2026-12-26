@@ -105,6 +105,10 @@ Postgres rows:
   lease an actor leaves when it dies mid-operation, for the
   golden-lifecycle prototype's scenarios. No API leaves an operation open.
   The gate's reconciler repairs it once the deadline passes.
+- Clearing the hold on a scenario-owned sandbox's `sandboxes` row
+  (`clear_retry_hold`), in the cleanup of the scenario that drove it into
+  the retry bound's hold (or, when it failed, another one), so the sandbox
+  can be deleted. No public API clears a hold.
 
 Node database files:
 

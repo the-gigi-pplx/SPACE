@@ -1010,7 +1010,7 @@ pub(crate) fn converge_restoring_query() -> String {
     let owner_guard = activation_owner_guard("$2");
     let lease = crate::lifecycle_lease::no_op_within("sandboxes", "$2");
     let locked = locked_sandbox_by_param("$3");
-    crate::lifecycle_lease::idle_write_reclaiming(
+    crate::lifecycle_lease::idle_landing_reclaiming(
         &format!(
             "UPDATE sandboxes sandboxes_w
         SET lifecycle = $4
@@ -1604,7 +1604,8 @@ pub async fn restoring_unrestorable(
 pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         crate::lifecycle_lease::idle_write(
-            sql_concat!("UPDATE sandboxes s_w SET lifecycle = 'started',
+            sql_concat!("UPDATE sandboxes s_w SET lifecycle = 'started', ",
+         crate::failing_run_end!(), ",
          current_local_artifact_id = CASE
              WHEN s.current_local_artifact_kind = 'disk' THEN NULL
              ELSE s.current_local_artifact_id

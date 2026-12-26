@@ -1983,6 +1983,7 @@ pub(in crate::service) fn received_checkpoint(
     let prepared = crate::service::restore_preparation::Preparation::new(
         sandbox_id,
         TransferScopeId::new(),
+        None,
         &claim,
         row.node_execution_id.unwrap(),
         uri,
@@ -2206,6 +2207,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: None,
                 activation_attempt_id: None,
+                operation_activation_attempt_id: None,
                 first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: None,
@@ -2232,6 +2234,7 @@ async fn cross_node_restore_rejects_malformed_identity_and_source_before_any_wri
                 storage_uri: Some("not a storage uri"),
                 execution_generation: None,
                 activation_attempt_id: None,
+                operation_activation_attempt_id: None,
                 first_materialization: Some(&first_materialization(&service, &valid_id)),
                 recovery: None,
                 restore_artifact_as_new: None,
@@ -2373,6 +2376,7 @@ async fn cross_node_restore_declines_an_existing_row_that_is_not_an_interrupted_
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: Some(generation(7)),
                 activation_attempt_id: Some(attempt(3)),
+                operation_activation_attempt_id: None,
                 first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: None,
@@ -2413,6 +2417,7 @@ async fn foreground_cross_node_restore_refuses_while_staging_is_held() {
             storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
             execution_generation: Some(generation(7)),
             activation_attempt_id: Some(attempt(1)),
+            operation_activation_attempt_id: None,
             first_materialization: Some(&first_materialization(&service, &sandbox_id)),
             recovery: None,
             restore_artifact_as_new: None,
@@ -2482,6 +2487,7 @@ async fn retryable_scope_takeover_requires_a_current_or_newer_attempt() {
                 &observed,
                 generation(incoming_generation),
                 attempt(incoming_attempt),
+                None,
             )
             .await;
 
@@ -2664,6 +2670,14 @@ struct InterruptedRestore {
 
 impl InterruptedRestore {
     fn new(rule: CancelledScope) -> Self {
+        Self::minted_by(rule, None)
+    }
+
+    /// A scope minted on route attempt 1 for `operation`.
+    fn minted_by(
+        rule: CancelledScope,
+        operation: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    ) -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let conn = crate::db::test_conn();
         let (sandbox_id, _) = insert_interrupted_remote_restore(&conn);
@@ -2671,7 +2685,12 @@ impl InterruptedRestore {
         options.volume_manager_socket_path = scratch.path().join("volume-manager.sock");
         let service = SandboxManagerService::new_with_options(conn, options);
         service
-            .create_restore_transfer_scope(&sandbox_id, Some(generation(7)), Some(attempt(1)))
+            .create_restore_transfer_scope(
+                &sandbox_id,
+                Some(generation(7)),
+                Some(attempt(1)),
+                operation,
+            )
             .unwrap();
         Self {
             volume_manager: ScopeVolumeManager::serve(&service.volume_manager_socket_path, rule),
@@ -2706,12 +2725,24 @@ impl InterruptedRestore {
         Option<pplx_space_snapshot_model::TransferScopeId>,
         crate::snapshot_restore::RestoreError,
     > {
+        self.retry_operation(next_attempt, None).await
+    }
+
+    async fn retry_operation(
+        &self,
+        route_attempt: u8,
+        operation: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    ) -> Result<
+        Option<pplx_space_snapshot_model::TransferScopeId>,
+        crate::snapshot_restore::RestoreError,
+    > {
         self.service
             .claim_and_clean_retryable_restore_transfer_scope(
                 &self.sandbox_id,
                 &self.scope(),
                 generation(7),
-                attempt(next_attempt),
+                attempt(route_attempt),
+                operation,
             )
             .await
     }
@@ -2734,7 +2765,7 @@ async fn every_restore_retry_pulls_into_a_scope_volume_manager_admits() {
             .expect("the first attempt is admitted");
 
         // (attempt, what its predecessor left in staging, whether it pulls)
-        let retries: [(u8, &[&str], bool); 5] = [
+        let retries: [(u8, &[&str], bool); 4] = [
             (2, &["snapshot/snapshot.json"], true),
             (
                 3,
@@ -2742,8 +2773,6 @@ async fn every_restore_retry_pulls_into_a_scope_volume_manager_admits() {
                 false,
             ),
             (4, &[], true),
-            // The same attempt can come back after a restart.
-            (4, &["snapshot/snapshot.json"], true),
             (5, &["snapshot/snapshot.json"], true),
         ];
         for (next_attempt, left_behind, pulls) in retries {
@@ -2810,6 +2839,7 @@ async fn delayed_work_on_a_replaced_scope_cannot_reach_its_replacement() {
             &previous,
             generation(7),
             attempt(3),
+            None,
         )
         .await
         .unwrap();
@@ -2830,30 +2860,153 @@ async fn delayed_work_on_a_replaced_scope_cannot_reach_its_replacement() {
 }
 
 /// A row can hold a scope volume-manager already cancelled: the retry stopped
-/// after cleanup and before the swap, or an earlier release never swapped. The
-/// next retry, of the same attempt or a newer one, replaces it.
+/// after cleanup and before the swap, or an earlier release never swapped. A
+/// newer attempt replaces it with a fresh scope.
 #[tokio::test]
-async fn a_retry_replaces_a_scope_that_was_already_cancelled() {
-    for next_attempt in [1, 2] {
-        let mut restore = InterruptedRestore::new(CancelledScope::Refused);
-        let node = deleting_node_manager(|| {});
-        restore.service.node_manager = node.connector();
-        let retained = restore.scope();
+async fn a_newer_attempt_replaces_a_scope_that_was_already_cancelled() {
+    let mut restore = InterruptedRestore::new(CancelledScope::Refused);
+    let node = deleting_node_manager(|| {});
+    restore.service.node_manager = node.connector();
+    let retained = restore.scope();
+    restore
+        .service
+        .cancel_restore_transfer_scope_and_remove_staging(&restore.sandbox_id, &retained)
+        .await
+        .unwrap();
+    assert_eq!(restore.scope(), retained);
+    restore
+        .volume_manager
+        .pull(retained.transfer_scope_id)
+        .await
+        .expect_err("the retained scope is refused");
+
+    let scope = restore.retry(2).await.unwrap().unwrap();
+
+    assert_ne!(scope, retained.transfer_scope_id);
+    assert_eq!(restore.scope().transfer_scope_id, scope);
+    restore.volume_manager.pull(scope).await.unwrap();
+}
+
+/// On a route that kept its attempt, the operation orders the takeover: a
+/// delayed older operation leaves a newer operation's scope and staging
+/// alone, and a newer operation takes the scope over and records itself.
+#[tokio::test]
+async fn a_delayed_operation_cannot_retire_a_newer_operations_scope() {
+    let mut restore = InterruptedRestore::minted_by(CancelledScope::Refused, Some(attempt(5)));
+    let node = deleting_node_manager(|| {});
+    restore.service.node_manager = node.connector();
+    let minted = restore.scope();
+    assert_eq!(minted.operation_activation_attempt_id, Some(attempt(5)));
+    restore.stage(&minted, &["snapshot/snapshot.json"]);
+
+    for delayed in [Some(attempt(4)), None] {
+        let refused = restore.retry_operation(1, delayed).await;
+        assert!(matches!(refused, Ok(None)), "{delayed:?}: {refused:?}");
+        assert_eq!(restore.scope(), minted, "{delayed:?}");
+        assert!(
+            !restore
+                .volume_manager
+                .has_cancelled(minted.transfer_scope_id)
+        );
+        assert!(
+            restore
+                .staging(&minted)
+                .join("snapshot/snapshot.json")
+                .is_file()
+        );
+    }
+
+    // Before the takeover, a delayed operation carrying an older source
+    // must not repoint the newer restore's durable source.
+    let durable_source = || {
+        crate::db::read::sandbox(&restore.service.db.lock().unwrap(), &restore.sandbox_id)
+            .unwrap()
+            .unwrap()
+            .restore_operation
+            .unwrap()
+            .remote_source()
+            .unwrap()
+            .clone()
+    };
+    let source = durable_source();
+    let older_source = format!(
+        "s3://snapshots/suspend/{}/attempt-0?region=us-east-1",
+        restore.sandbox_id
+    );
+    let refused = restore_error(
         restore
             .service
-            .cancel_restore_transfer_scope_and_remove_staging(&restore.sandbox_id, &retained)
-            .await
-            .unwrap();
-        assert_eq!(restore.scope(), retained);
-        restore
-            .volume_manager
-            .pull(retained.transfer_scope_id)
-            .await
-            .expect_err("the retained scope is refused");
+            .run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: None,
+                sandbox_id: &restore.sandbox_id,
+                storage_uri: Some(&older_source),
+                execution_generation: Some(generation(7)),
+                activation_attempt_id: Some(attempt(1)),
+                operation_activation_attempt_id: Some(attempt(4)),
+                first_materialization: None,
+                recovery: None,
+                restore_artifact_as_new: None,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+            })
+            .await,
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("older than the durable scope owner"),
+        "{refused:?}"
+    );
+    assert_eq!(durable_source(), source);
+    assert_eq!(restore.scope(), minted);
 
-        let scope = restore.retry(next_attempt).await.unwrap().unwrap();
+    let scope = restore
+        .retry_operation(1, Some(attempt(6)))
+        .await
+        .unwrap()
+        .expect("a newer operation takes the scope over");
+    assert_ne!(scope, minted.transfer_scope_id);
+    let taken = restore.scope();
+    assert_eq!(
+        (
+            taken.transfer_scope_id,
+            taken.operation_activation_attempt_id
+        ),
+        (scope, Some(attempt(6)))
+    );
+}
 
+/// An attempt whose scope was cancelled never pulls into it again: the same
+/// attempt coming back after a restart, again and again, pulls into a fresh
+/// scope each time, which volume-manager admits, and retires the one before.
+/// The chain doesn't end here; the operation's deadline ends it (the control
+/// plane's `an_expired_restore_that_keeps_retrying_is_quarantined`).
+#[tokio::test]
+async fn the_same_attempt_pulls_into_a_fresh_scope_each_time_its_scope_is_cancelled() {
+    let mut restore = InterruptedRestore::new(CancelledScope::Refused);
+    let node = deleting_node_manager(|| {});
+    restore.service.node_manager = node.connector();
+    let retained = restore.scope();
+    restore.stage(&retained, &["snapshot/snapshot.json"]);
+    let mut chain = vec![retained.transfer_scope_id];
+
+    for _ in 0..3 {
+        let previous = restore.scope();
+        let scope = restore.retry(1).await.unwrap().unwrap();
+
+        assert!(
+            !chain.contains(&scope),
+            "{scope} repeats a scope of the chain"
+        );
+        assert_eq!(restore.scope().transfer_scope_id, scope);
+        assert!(
+            restore
+                .volume_manager
+                .has_cancelled(previous.transfer_scope_id)
+        );
+        assert!(!restore.staging(&previous).exists());
         restore.volume_manager.pull(scope).await.unwrap();
+        chain.push(scope);
     }
 }
 
@@ -2906,6 +3059,7 @@ async fn a_retry_that_loses_the_row_during_cleanup_does_not_replace_the_scope() 
                     scope,
                     generation(7),
                     attempt(9),
+                    None,
                 )
                 .unwrap()
             );
@@ -2995,6 +3149,7 @@ impl WholeRestore {
                 storage_uri: Some(self.source.as_wire()),
                 execution_generation: Some(generation(7)),
                 activation_attempt_id: Some(attempt(attempt_sequence)),
+                operation_activation_attempt_id: None,
                 first_materialization: first,
                 recovery: None,
                 restore_artifact_as_new: None,
@@ -3059,14 +3214,19 @@ async fn a_restore_recovers_after_node_manager_was_down_for_its_first_pull() {
 }
 
 /// Background cleanup can cancel the scope of a restore that has no row yet and
-/// then fail to delete its staging, which keeps the scope. The same attempt must
-/// not pull into it when it comes back.
+/// then fail to delete its staging, which keeps the scope. The same attempt
+/// pulls into a fresh scope when it comes back, never the cancelled one.
 #[tokio::test]
 async fn a_rowless_restore_does_not_reuse_a_scope_that_cleanup_cancelled() {
     let mut restore = WholeRestore::new();
     let interrupted = restore
         .service
-        .create_restore_transfer_scope(&restore.sandbox_id, Some(generation(7)), Some(attempt(1)))
+        .create_restore_transfer_scope(
+            &restore.sandbox_id,
+            Some(generation(7)),
+            Some(attempt(1)),
+            None,
+        )
         .unwrap();
     restore
         .service
@@ -3080,12 +3240,83 @@ async fn a_rowless_restore_does_not_reuse_a_scope_that_cleanup_cancelled() {
     let first = first_materialization(&restore.service, &restore.sandbox_id);
     restore.run(1, Some(&first)).await.unwrap().unwrap();
 
+    assert_ne!(restore.last_scope(), interrupted);
     restore
         .volume_manager
         .pull(restore.last_scope())
         .await
         .expect("the retry pulled into a scope volume-manager admits");
-    restore.assert_restored();
+}
+
+/// When that cleanup finishes, the scope's row is gone, so nothing records it.
+/// The same attempt coming back still pulls into a fresh scope, never the one
+/// volume-manager cancelled.
+#[tokio::test]
+async fn a_rowless_restore_does_not_remint_a_scope_that_cleanup_removed() {
+    let mut restore = WholeRestore::new();
+    let node = deleting_node_manager(|| {});
+    restore.service.node_manager = node.connector();
+    let interrupted = restore
+        .service
+        .create_restore_transfer_scope(
+            &restore.sandbox_id,
+            Some(generation(7)),
+            Some(attempt(1)),
+            None,
+        )
+        .unwrap();
+    restore
+        .service
+        .retire_rowless_restore_transfer_scopes()
+        .await;
+    assert!(restore.volume_manager.has_cancelled(interrupted));
+    assert!(transfer_scope(&restore.service, &restore.sandbox_id).is_none());
+
+    let first = first_materialization(&restore.service, &restore.sandbox_id);
+    restore.run(1, Some(&first)).await.unwrap().unwrap();
+
+    assert_ne!(restore.last_scope(), interrupted);
+    restore
+        .volume_manager
+        .pull(restore.last_scope())
+        .await
+        .expect("the retry pulled into a scope volume-manager admits");
+}
+
+/// A newer activation can leave a scope before it inserts the sandbox row. A
+/// delayed first materialization from an older activation is refused without
+/// retiring that scope, so the newer attempt's transfer survives.
+#[tokio::test]
+async fn an_older_rowless_restore_leaves_a_newer_attempts_scope_alone() {
+    let mut restore = WholeRestore::new();
+    let newer = restore
+        .service
+        .create_restore_transfer_scope(
+            &restore.sandbox_id,
+            Some(generation(7)),
+            Some(attempt(3)),
+            None,
+        )
+        .unwrap();
+    let node = deleting_node_manager(|| {});
+    restore.service.node_manager = node.connector();
+    let first = first_materialization(&restore.service, &restore.sandbox_id);
+
+    let refused = restore.run(2, Some(&first)).await;
+
+    assert!(
+        matches!(
+            refused,
+            Err(crate::snapshot_restore::RestoreError::AdmissionRejected(ref status))
+                if status.code() == tonic::Code::Aborted
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        transfer_scope(&restore.service, &restore.sandbox_id).map(|scope| scope.transfer_scope_id),
+        Some(newer)
+    );
+    assert!(!restore.volume_manager.has_cancelled(newer));
 }
 
 /// The takeover CAS re-checks the row, so a row that gained runtime state after
@@ -3116,6 +3347,7 @@ async fn retryable_scope_takeover_refuses_a_row_that_gained_runtime_state() {
             &observed,
             generation(7),
             attempt(3),
+            None,
         )
         .await
         .unwrap();
@@ -3162,6 +3394,7 @@ async fn rowless_restore_keeps_a_superseded_scope_it_cannot_retire() {
                 storage_uri: Some("s3://snapshots/suspend/x?region=us-east-1"),
                 execution_generation: Some(generation(7)),
                 activation_attempt_id: Some(attempt(3)),
+                operation_activation_attempt_id: None,
                 first_materialization: Some(&first_materialization(&service, &sandbox_id)),
                 recovery: None,
                 restore_artifact_as_new: None,

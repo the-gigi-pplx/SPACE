@@ -265,7 +265,7 @@ async fn joined_restore_does_not_resurrect_concurrent_delete() -> Result<(), Box
                          FROM pg_stat_activity
                          WHERE datname = current_database()
                            AND wait_event_type = 'Lock'
-                           AND query LIKE '%pplx_space_sandbox_store::lifecycle_lease:%opened AS (%'
+                           AND query LIKE '%pplx_space_sandbox_store::lifecycle_lease:%WITH prior AS (%'
                      )",
             )
             .fetch_one(&pool)

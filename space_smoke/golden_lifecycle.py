@@ -10,10 +10,12 @@ enough that a scenario can watch an expired operation get repaired.
 `configured()` captures the standing literals, writes the short ones, and
 puts the standing ones back when the block ends, inside the scenario body so
 the rollout wait doesn't spend the cleanup budget. `lease()` and `census()` read
-the sandbox rows' lifecycle columns through named fixture operations; `hold()` is the
-one direct write (listed in `space_smoke/AGENTS.md`): an open operation for a
-scenario-owned sandbox, standing in for an actor that died with its lease
-open, which no API can leave behind on purpose.
+the sandbox rows' lifecycle columns through named fixture operations. The
+direct writes (listed in `space_smoke/AGENTS.md`) are `hold()`, an open
+operation for a scenario-owned sandbox, standing in for an actor that died
+with its lease open, which no API can leave behind on purpose, and
+`clear_retry_hold_in_cleanup()`, whose cleanup clears the hold the retry
+bound leaves, so the sandbox can be deleted.
 """
 
 from __future__ import annotations
@@ -26,10 +28,16 @@ from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from space_smoke.fixtures import KindAdmin
+    from space_smoke.runtime import ResourceScope
 
 DEADLINE_ENV = "SPACE_GOLDEN_LIFECYCLE_OP_DEADLINE_SECS"
 RECONCILE_ENV = "SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS"
-ENV_KEYS = (DEADLINE_ENV, RECONCILE_ENV)
+# The retry bound's switch (off unless set): the gate holds a sandbox whose
+# starts and restores have kept failing past one deadline.
+RETRY_HOLD_ENV = "SPACE_GOLDEN_LIFECYCLE_RETRY_HOLD"
+# The hold the retry bound sets (`lifecycle_lease::retries`).
+RETRIES_EXHAUSTED = "retries_exhausted"
+ENV_KEYS = (DEADLINE_ENV, RECONCILE_ENV, RETRY_HOLD_ENV)
 # Outcomes the gate and the reconciler write (`pplx-space-golden-lifecycle`'s
 # `lease::Outcome`).
 SETTLED_OUTCOMES = frozenset({"completed", "failed", "converged", "rolled_back"})
@@ -79,30 +87,43 @@ class GoldenLifecycleControl(Protocol):
 
     def lifecycle_lease_census(self) -> LeaseCensus: ...
 
+    def clear_retry_hold(self, sandbox_id: str) -> str | None: ...
+
     def hold_lifecycle_lease(self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int) -> int: ...
 
 
-def settings_values(*, deadline_seconds: int, reconcile_seconds: int) -> dict[str, str | None]:
-    """The `api:` and `controller:` literals for one deadline and interval."""
+def settings_values(
+    *, deadline_seconds: int, reconcile_seconds: int, retry_hold: bool = False
+) -> dict[str, str | None]:
+    """The `api:` and `controller:` literals for one deadline and interval,
+    and the retry bound's switch when it's on."""
 
     literals = {
         DEADLINE_ENV: str(deadline_seconds),
         RECONCILE_ENV: str(reconcile_seconds),
     }
+    if retry_hold:
+        literals[RETRY_HOLD_ENV] = "1"
     return {f"{target}:{key}": value for target in ("api", "controller") for key, value in literals.items()}
 
 
 class GoldenLifecycle:
     """The lease gate's settings for one scenario, and reads of what it wrote."""
 
-    def __init__(self, fixture: KindAdmin, control: GoldenLifecycleControl) -> None:
+    def __init__(
+        self, fixture: KindAdmin, control: GoldenLifecycleControl, scope: ResourceScope | None = None
+    ) -> None:
         self._fixture = fixture
         self._control = control
+        self._scope = scope
         self.deadline_seconds = 60
         self.reconcile_seconds = 5
+        self.retry_hold = False
 
     @contextlib.contextmanager
-    def configured(self, *, deadline_seconds: int = 60, reconcile_seconds: int = 5) -> Iterator[GoldenLifecycle]:
+    def configured(
+        self, *, deadline_seconds: int = 60, reconcile_seconds: int = 5, retry_hold: bool = False
+    ) -> Iterator[GoldenLifecycle]:
         """Run the block with the short settings, then put the standing literals back.
 
         The block runs under the public-API mutation Lease, which the
@@ -118,6 +139,7 @@ class GoldenLifecycle:
             self._fixture.record("golden_lifecycle_env_before", dict(standing))
             self.deadline_seconds = deadline_seconds
             self.reconcile_seconds = reconcile_seconds
+            self.retry_hold = retry_hold
             try:
                 with self._fixture.phase("golden lifecycle: short deadline and reconcile interval"):
                     self.apply()
@@ -133,7 +155,11 @@ class GoldenLifecycle:
 
         started = time.monotonic()
         self._control.set_golden_lifecycle_env(
-            settings_values(deadline_seconds=self.deadline_seconds, reconcile_seconds=self.reconcile_seconds)
+            settings_values(
+                deadline_seconds=self.deadline_seconds,
+                reconcile_seconds=self.reconcile_seconds,
+                retry_hold=self.retry_hold,
+            )
         )
         self._fixture.record("golden_lifecycle_apply_seconds", round(time.monotonic() - started, 1))
 
@@ -142,6 +168,19 @@ class GoldenLifecycle:
 
     def census(self) -> LeaseCensus:
         return self._control.lifecycle_lease_census()
+
+    def clear_retry_hold_in_cleanup(self, sandbox_id: str) -> None:
+        """Arm a cleanup that clears the hold the retry bound may leave on the
+        sandbox (any hold, so a failed run still deletes it); armed after the
+        sandbox, it runs before its delete."""
+
+        if self._scope is None:
+            raise RuntimeError("the golden lifecycle has no cleanup scope")
+
+        def clear() -> None:
+            self._fixture.record("golden_lifecycle_retry_hold_cleared", self._control.clear_retry_hold(sandbox_id))
+
+        self._scope.defer("clear the retry bound's hold", clear, critical=True)
 
     def hold(self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int) -> int:
         """Leave an open `op_kind` operation on the sandbox's lease; its epoch."""

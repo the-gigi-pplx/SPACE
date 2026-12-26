@@ -89,6 +89,11 @@ pub enum Acquired {
     },
     /// An operator hold blocks every operation.
     Held { reason: String },
+    /// Nothing is open or held, but this start or restore would continue a
+    /// run of failures past its retry bound ([`PendingOpen::retry_bound`]),
+    /// so nothing opened. The caller records the hold
+    /// ([`retries::hold_exhausted_retries`]); until it lands, nothing holds.
+    Exhausted,
     /// No live sandbox has the ID.
     NotFound,
     /// The lease was free on the statement's snapshot, but a racing opener
@@ -209,6 +214,9 @@ macro_rules! acquire_sql {
         concat!(
             "WITH prior AS (
              SELECT s.lifecycle_epoch, s.op_kind, s.op_join, s.hold_reason, s.last_outcome_at, s.lifecycle,
+                    ",
+            crate::failing_run_exhausted!("s", "$2", "$9::DOUBLE PRECISION"),
+            " AS exhausted,
                     $6::TEXT IS NOT NULL
                     AND s.op_key IS NOT DISTINCT FROM $6
                     AND s.op_key_epoch IS NOT DISTINCT FROM s.lifecycle_epoch
@@ -231,7 +239,10 @@ macro_rules! acquire_sql {
                     op_opened_at = clock_timestamp(),
                     op_deadline = clock_timestamp() + make_interval(secs => $4),
                     op_key = $6,
-                    op_join = $7
+                    op_join = $7,
+                    ",
+            crate::failing_run_open!("s", "$2", "$4"),
+            "
                FROM prior
               WHERE s.id = $1
                 AND s.op_kind IS NULL
@@ -240,11 +251,15 @@ macro_rules! acquire_sql {
                 AND s.last_outcome_at IS NOT DISTINCT FROM prior.last_outcome_at
                 AND s.lifecycle = ANY($5)
                 AND ($8::TEXT[] IS NULL OR LOWER(TRIM(s.lifecycle)) = ANY($8))
+                AND NOT ",
+            crate::failing_run_exhausted!("s", "$2", "$9::DOUBLE PRECISION"),
+            "
              RETURNING s.lifecycle_epoch, prior.retry, s.op_origin
          )
          SELECT opened.lifecycle_epoch AS opened_epoch, opened.retry, opened.op_origin AS opened_origin,
                 prior.lifecycle_epoch AS prior_epoch, prior.op_kind AS prior_kind,
                 prior.op_join AS prior_join, prior.hold_reason AS prior_hold, prior.lifecycle AS prior_lifecycle,
+                prior.exhausted AS prior_exhausted,
                 pg_current_xact_id_if_assigned()::text AS xact
            FROM prior
            LEFT JOIN opened ON true"
@@ -278,6 +293,7 @@ pub async fn acquire_joinable(
             deadline,
             join,
             only_from: None,
+            retry_bound: None,
         },
     )
     .await
@@ -294,6 +310,8 @@ struct Open<'a> {
     join: Option<&'a str>,
     /// The lifecycles the open may start from ([`open_pending_from`]).
     only_from: Option<&'a [&'a str]>,
+    /// [`PendingOpen::retry_bound`]; `None` for every other open.
+    retry_bound: Option<Duration>,
 }
 
 /// Runs `statement` ([`acquire_sql!`]) for `open` and says what it did.
@@ -324,6 +342,7 @@ async fn acquire_row(
         .bind(open.key)
         .bind(open.join)
         .bind(open.only_from)
+        .bind(open.retry_bound.map(secs))
         .fetch_optional(executor)
         .await?;
     Ok(row)
@@ -365,6 +384,12 @@ fn acquired_from(sandbox_id: SandboxId, row: Option<AcquireRow>) -> Result<Acqui
     if row.prior_lifecycle.parse::<SandboxLifecycle>().is_err() {
         return Err(unreadable(sandbox_id, "lifecycle", &row.prior_lifecycle));
     }
+    // Free, but this attempt would continue a run of failures past the
+    // gate's bound: refused, and the gate then records the hold
+    // ([`retries::hold_exhausted_retries`]).
+    if row.prior_exhausted {
+        return Ok(Acquired::Exhausted);
+    }
     // Free on this statement's snapshot, but a racing opener won the row,
     // or an operation opened and closed before the row lock.
     Ok(Acquired::Contended)
@@ -380,6 +405,9 @@ struct AcquireRow {
     prior_join: Option<String>,
     prior_hold: Option<String>,
     prior_lifecycle: String,
+    /// The open would continue a run of failures past its bound
+    /// ([`failing_run_exhausted!`](crate::failing_run_exhausted)).
+    prior_exhausted: bool,
     /// The transaction the statement ran in, once it wrote: an open inside
     /// a caller's transaction ([`open_pending`]) checks later that it
     /// committed.
@@ -394,11 +422,13 @@ pub async fn close(
     epoch: Epoch,
     outcome: Outcome,
 ) -> Result<bool, LeaseError> {
-    let closed = sqlx::query(sql!(
+    let closed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
             SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
-                last_outcome = $3, last_outcome_at = now()
+                last_outcome = $3, last_outcome_at = now(), ",
+        crate::failing_run_set!("sandboxes", "$3"),
+        "
           WHERE id = $1
             AND lifecycle_epoch = $2
             AND op_kind IS NOT NULL"
@@ -406,6 +436,35 @@ pub async fn close(
     .bind(sandbox_id)
     .bind(epoch.get())
     .bind(outcome.as_str())
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(closed.rows_affected() == 1)
+}
+
+/// Closes the open operation as failed, only under `epoch`, for a refusal to
+/// admit it (a rate limit or a capacity cap): nothing ran, so the failure
+/// doesn't count toward a run of failures, and moving `last_outcome_at` ends
+/// any ([`failing_run_set!`](crate::failing_run_set) with no outcome). A
+/// healthy sandbox that's only rate limited is never held for retrying.
+/// `false`: the epoch is stale (or nothing is open), and nothing changed.
+pub async fn close_refused(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+) -> Result<bool, LeaseError> {
+    let closed = sqlx::query(crate::lease_sql!(
+        "UPDATE sandboxes
+            SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = 'failed', last_outcome_at = now(), ",
+        crate::failing_run_set!("sandboxes", "NULL"),
+        "
+          WHERE id = $1
+            AND lifecycle_epoch = $2
+            AND op_kind IS NOT NULL"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
     .execute(executor.into_sqlx())
     .await?;
     Ok(closed.rows_affected() == 1)
@@ -593,11 +652,13 @@ pub async fn release_seal(
     sandbox_id: SandboxId,
     owner: &str,
 ) -> Result<bool, LeaseError> {
-    let released = sqlx::query(sql!(
+    let released = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
             SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
-                last_outcome = 'failed', last_outcome_at = now()
+                last_outcome = 'failed', last_outcome_at = now(), ",
+        crate::failing_run_set!("sandboxes", "'failed'"),
+        "
           WHERE id = $1
             AND op_kind = 'suspend'
             AND op_owner = $2"
@@ -731,11 +792,13 @@ pub async fn close_at(
     outcome: Outcome,
     lifecycle: SandboxLifecycle,
 ) -> Result<bool, LeaseError> {
-    let closed = sqlx::query(sql!(
+    let closed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
             SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
-                last_outcome = $3, last_outcome_at = now()
+                last_outcome = $3, last_outcome_at = now(), ",
+        crate::failing_run_set!("sandboxes", "$3"),
+        "
           WHERE id = $1
             AND lifecycle_epoch = $2
             AND op_kind IS NOT NULL
@@ -773,11 +836,13 @@ pub async fn close_at_witnessed(
         .execute((&mut tx).into_sqlx())
         .await?;
     crate::orphan::lock_orphan_observation(&mut tx, sandbox_id).await?;
-    let closed = sqlx::query(sql!(
+    let closed = sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
             SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
                 op_opened_at = NULL, op_deadline = NULL,
-                last_outcome = $3, last_outcome_at = now()
+                last_outcome = $3, last_outcome_at = now(), ",
+        crate::failing_run_set!("sandboxes", "$3"),
+        "
           WHERE id = $1
             AND lifecycle_epoch = $2
             AND op_kind IS NOT NULL
@@ -863,13 +928,25 @@ pub fn idle_write(statement: &str, row: &str) -> String {
 /// bump, so its stale owner can't write at its epoch again. Any other open
 /// operation, or a hold, still refuses the write.
 pub fn idle_write_reclaiming(statement: &str, row: &str, cutoff: &str) -> String {
-    background_write(statement, row, Some(cutoff))
+    background_write(statement, row, Some((cutoff, reclaim_failing_run(row))))
 }
 
-fn background_write(statement: &str, row: &str, reclaim_before: Option<&str>) -> String {
+/// [`idle_write_reclaiming`] for a write that lands the sandbox where its
+/// restore was headed (the sweeper converging a restore it found alive): the
+/// write ends the sandbox's failing run, like any other landing, instead of
+/// counting the operation it reclaims against it.
+pub fn idle_landing_reclaiming(statement: &str, row: &str, cutoff: &str) -> String {
+    background_write(
+        statement,
+        row,
+        Some((cutoff, crate::failing_run_end!().to_owned())),
+    )
+}
+
+fn background_write(statement: &str, row: &str, reclaim_before: Option<(&str, String)>) -> String {
     let (idle, close) = match reclaim_before {
         None => (format!("{row}.op_kind IS NULL"), String::new()),
-        Some(cutoff) => (
+        Some((cutoff, failing)) => (
             format!(
                 "({row}.op_kind IS NULL OR ({row}.op_kind IN ('restore', 'suspend') AND {row}.op_deadline < {cutoff}))"
             ),
@@ -877,11 +954,24 @@ fn background_write(statement: &str, row: &str, reclaim_before: Option<&str>) ->
                 ", op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL, \
                  op_deadline = NULL, \
                  last_outcome = CASE WHEN {row}.op_kind IS NULL THEN {row}.last_outcome ELSE 'rolled_back' END, \
-                 last_outcome_at = CASE WHEN {row}.op_kind IS NULL THEN {row}.last_outcome_at ELSE now() END"
+                 last_outcome_at = CASE WHEN {row}.op_kind IS NULL THEN {row}.last_outcome_at ELSE now() END, {failing}"
             ),
         ),
     };
     write_when_idle(statement, row, &idle, &close)
+}
+
+/// The `failing_run` item of a reclaiming write over row `row`: what
+/// [`crate::failing_run_set!`] sets for a roll back of an open operation,
+/// and nothing for an idle row (a `NULL` outcome).
+fn reclaim_failing_run(row: &str) -> String {
+    format!(
+        crate::failing_run_set!(
+            "{row}",
+            "(CASE WHEN {row}.op_kind IS NULL THEN NULL ELSE 'rolled_back' END)"
+        ),
+        row = row
+    )
 }
 
 /// `statement` landing only while `idle` holds of the sandbox row it
@@ -1426,6 +1516,12 @@ pub struct PendingOpen {
     /// The caller's own deadline (a wake's ready timeout): an open that
     /// lands past it is refused before the operation dispatches work.
     pub open_by: Option<std::time::Instant>,
+    /// The gate's retry bound, `None` when it's off: the open of a start or
+    /// restore is refused when it would continue a run of failures that
+    /// has outlasted it ([`retries`]). An open with a bound never fuses
+    /// into a first write ([`first_write::take`]), whose statements don't
+    /// bind it.
+    pub retry_bound: Option<Duration>,
 }
 
 /// How a [`deferred`] operation's open went.
@@ -1780,6 +1876,7 @@ where
                 deadline: open.deadline,
                 join: open.join.as_deref(),
                 only_from: lifecycles,
+                retry_bound: open.retry_bound,
             },
         )
         .await;
@@ -2751,12 +2848,14 @@ pub(crate) use epoch_floor::epoch_floor;
 
 /// The `SET` items that close the open operation of sandbox row `$row` as
 /// `completed`, for a final write that lands under its epoch. A row with no
-/// operation open keeps its last outcome.
+/// operation open keeps its last outcome. Either way the landing ends any
+/// run of failures ([`failing_run_end!`](crate::failing_run_end)).
 #[macro_export]
 macro_rules! close_set {
     ($row:literal) => {
         concat!(
             "op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL, op_deadline = NULL, ",
+            $crate::failing_run_end!(), ", ",
             "last_outcome = CASE WHEN ", $row, ".op_kind IS NULL THEN ", $row, ".last_outcome ELSE 'completed' END, ",
             "last_outcome_at = CASE WHEN ", $row, ".op_kind IS NULL THEN ", $row, ".last_outcome_at ELSE now() END"
         )
@@ -2807,6 +2906,7 @@ macro_rules! closing_write {
 mod epoch_floor;
 pub mod first_write;
 mod refusal;
+pub mod retries;
 pub use refusal::{RefusalFacts, refusal_facts};
 
 #[cfg(test)]

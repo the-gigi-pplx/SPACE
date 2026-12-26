@@ -428,6 +428,15 @@ Open items:
   cycles, and the three `CHECK`s the branch adds aren't implied by others,
   so they stay. The larger remaining excesses are executor startup (+265)
   and `munmap` (+178).
+- After E, the same A/B's closed-w16 stop p99 is 8% above main's (4.5%,
+  0.21 ms, above P7's), and every closed-w64 p99 sits 0.3 to 0.6 ms above
+  P7's, while w64 throughput stays 3.4% above main's and open-loop p99 stays
+  below it. E adds no statement or lock to stop: the control plane's stop
+  path is unchanged, and the epoch floor it writes through lost the
+  provenance read. What E changes on that path is schema: the nullable
+  `execution_node_id` column and a rewritten
+  `sandbox_execution_identity_check` (six clauses, as before), both on
+  every execution write. The cause isn't established.
 
 ## Lock mechanisms
 
@@ -897,6 +906,150 @@ What slice C changed in that table:
 3. The two deadline renewals still write by design, bounded by the
    operation they guard. Whether `op_deadline` covers them is open.
 
+## Attempt-scoped handles and bounded operations
+
+Two invariants keep a retried start or restore from looping.
+
+Every per-attempt external handle belongs to one attempt. A cross-node
+restore's transfer scope is minted fresh for each attempt that pulls, and
+the staging directory and the receipts derive from it, so they're per
+attempt too. An attempt never pulls into a scope it found on the row: a
+newer attempt, or the same attempt running again (sandbox-manager restarted
+mid-download and cancelled its scope, and the operation's retry came back
+on that attempt), mints a new one before it retires the old. So a cancel or
+a retire that names an older scope can't reach the current one, and an
+attempt never pulls into a scope volume-manager cancelled, even when the
+cancelled scope's row is already gone. A Connect that spans a
+sandbox-manager restart still lands, as it does on main
+(`golden_lifecycle_interrupted_cross_node_restore`). An older attempt is
+refused before any cleanup call: a first materialization or an in-place
+restore older than the scope it finds (by execution generation, then
+attempt) is refused without retiring it, so a delayed request can't tear
+down a newer attempt's transfer. On a route that kept its attempt,
+generation and route attempt can't order two operations, so
+sandbox-manager's migration `20261226010000` records the operation's
+attempt on the scope row
+(`sandbox_restore_transfer_scopes.operation_activation_attempt_id`). A
+takeover on the same route attempt (`RestoreTransferScopeRow::admits_operation`,
+and the claim's and the replacement's conditional `UPDATE`s) needs an
+operation no older than the one the scope was minted for, so a delayed
+older operation, or one that sends none, leaves a newer operation's scope
+and staging alone. A newer operation that reuses a completed preparation
+records itself on the row first
+(`advance_restore_transfer_scope_operation`), so a delayed operation
+between the two can't reuse it after the newer one stops. A scope minted
+without an operation orders by route
+alone, as before, and an older sandbox-manager ignores the column, so a
+rollback keeps the route-level ordering. volume-manager keeps its
+retired-scope registry as the fail-closed check.
+
+A chain of fresh scopes within one attempt runs inside its operation, so
+the operation's deadline ends it: the reconciler takes the expired restore
+over and quarantines a row still `restoring`, and the attempt's late
+completion lands nothing
+(`an_expired_restore_that_keeps_retrying_is_quarantined` in the control
+plane, `the_same_attempt_pulls_into_a_fresh_scope_each_time_its_scope_is_cancelled`
+in sandbox-manager).
+
+Every open operation has a deadline, and a run of failed attempts has one
+too. Each attempt is its own operation with its own deadline, so a deadline
+alone bounds an attempt, not a client's loop of them. Migration
+`20261226000304` adds `sandboxes.failing_run`, a `tstzrange` from the first
+close of a run of failed or rolled-back starts and restores to the latest
+one. It's kept in two places (`lifecycle_lease::retries`):
+
+- Every close that records an outcome (`close`, `close_at`,
+  `close_at_witnessed`, `release_seal` and the sweeper's reclaiming roll
+  back, through the `failing_run_set!` fragment). A start or restore that
+  failed or rolled back extends a current run to its own close, or starts
+  one there, so one failure alone spans nothing. Any other close leaves the
+  column alone.
+- The open of a start or restore (`failing_run_open!` in `acquire_sql!`).
+  It drops the run when the last close is older than the operation's own
+  deadline, so a run never spans an idle gap, and sets
+  `failing_run_vetted`.
+
+A run counts only while its upper bound equals `last_outcome_at`. Every
+close moves `last_outcome_at`, so a successful start, a failed suspend or a
+close by a writer that doesn't know the column ends the run without writing
+it. That provenance check is what makes a stale range harmless. A close
+extends a run only when `failing_run_vetted` is set, and clears it: an
+older release's open drops nothing and sets nothing, so when this release
+closes that operation (the reconciler rolling it back after a takeover,
+say) it starts a new run instead of extending one across the gap. The flag
+is written at the open and read at the close, so neither a takeover nor a
+lease extension in between, by either release, can change what it says.
+
+Two things that aren't failures of the sandbox end a run instead of
+extending it. A refusal to admit the attempt (a rate limit, a live cap or
+no free slot, an error carrying an activation rejection) closes it through
+`close_refused`: nothing ran, so the close moves `last_outcome_at` and
+leaves the column, and a healthy sandbox that's only rate limited is never
+held for retrying. And a write that lands the sandbox without closing an
+operation clears the run (`failing_run_end!`): every closing write's
+`close_set!`, which may land with nothing open, ingest converging a
+published restore to `started`, the sweeper converging a restore it found
+alive (`idle_landing_reclaiming`, even when it reclaims the overdue
+restore's operation), and the sweeper's repair of a failed start.
+Without that, a sandbox that came up that way and then stopped could be
+held on the failures before it came up. The lifecycle alone doesn't end a
+run: a start on a row that's still `started` but whose execution is gone
+can keep failing, and it stays bounded.
+
+The bound is enforced by the open itself. With it on, the gate's pending
+open of a start or restore carries it (`PendingOpen::retry_bound`, one
+operation deadline), and the open's guarded `UPDATE` (`acquire_sql!`)
+refuses an attempt that would continue an exhausted run
+(`failing_run_exhausted!`): a current run that began more than one deadline
+ago and whose last failure closed within one deadline of now. The test is on
+the row the open locks, so no attempt can open past it, whether it's the
+first, a joiner whose wake went away, or one that raced another attempt's
+close. The open answers `Acquired::Exhausted`, and the gate then records
+the hold `retries_exhausted` (`hold_exhausted_retries`, one conditional
+`UPDATE` by key that sets the hold and the outcome `quarantined` and bumps
+`lifecycle_epoch`, so a write fenced on the epoch it read before the hold
+can't land past it), within
+the caller's own deadline. The attempt answers as held (`409`) only once
+that write lands; if it fails, times out or loses to another operation, it
+answers `503` and the next attempt records the hold. Every later attempt is
+refused by the hold until an operator clears it. The attempt is refused
+before its operation does any work. A run
+that stopped (its last failure a deadline old) isn't held, and the next
+failure starts a new one. The bound is measured on the run's closes, not on
+any operation's deadline, so a lease extension can't stretch it. A client
+that keeps retrying a failing start ends within about two deadlines of its
+first failure, in a landed start or a hold.
+
+The check runs only with `SPACE_GOLDEN_LIFECYCLE_RETRY_HOLD` set to `true`
+or `1` on the API (off by default, per the mixed-version rule in
+`AGENTS.md`). An older writer's close ends a run rather than extending it,
+and a close of an operation an older writer opened starts one, so mixing
+releases shortens runs. The one exception is a landing outside any
+operation by an older writer, which doesn't clear the run; a sandbox that
+came up that way and failed again within a deadline could be held early,
+which is why the switch stays off until every writer runs this release,
+and one operation deadline past that, so a run such a landing left behind
+has stopped. A
+client retrying through older replicas isn't bounded until every API
+replica runs this release. Off, the gate adds no statement. On, a start or
+restore opens in a statement of its own instead of inside its first write,
+since the fused statements don't bind the bound; that's one more statement
+per start and restore, and a refusal adds the hold's.
+
+`local.golden_lifecycle_interrupted_restore_retries_are_bounded` drives it
+on KinD with the switch on: the source is cordoned, sandbox-manager on the
+destination is killed mid-download so its restart cancels the interrupted
+scope, and the client retries Start with a 30-second request timeout until
+it connects or finds a hold, inside two attempt deadlines, three reconcile
+intervals and a slack for the killed sandbox-manager's restart, timed from
+the first attempt so the interrupter's setup and cleanup add nothing. An
+attempt's deadline is the longer of the configured one and the 300 seconds
+a Kubernetes execution claim renews a restore to
+(`RESTORE_EXECUTION_OWNERSHIP_TTL`). Either way no retry may stream into the
+interrupted scope. A hold it ends in, the retry bound's or the reconciler's
+quarantine of an expired restore, must refuse the next Start and stay as it
+was; it's cleared in the scenario's cleanup, so the sandbox can be deleted.
+
 ## Loosened test bounds
 
 | Test | Before | Now | Why |
@@ -1057,3 +1210,12 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
 - The reconciler starts on every API replica with no switch, as in C1, and
   quarantines an expired operation whose facts settle neither origin nor
   target.
+- The retry bound is off by default (see above). With it on, the fused
+  opens of a start or restore fall back to a standalone open, so turning it
+  on costs a statement on those paths until the fused statements bind it.
+- A retry checks the scope's owner before it repoints the interrupted
+  restore's durable source, but the owner only advances when the retry
+  claims the scope after that. If sandbox-manager stops between the two, a
+  delayed older operation still admitted by the old owner can repoint the
+  source again. The base had no check there at all; claiming the scope
+  before the source write would close it.

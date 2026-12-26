@@ -154,6 +154,7 @@ from space_smoke.drain_v2 import (
 from space_smoke.golden_lifecycle import (
     ENV_KEYS as GOLDEN_LIFECYCLE_ENV_KEYS,
     HOLD_OWNER as GOLDEN_LIFECYCLE_HOLD_OWNER,
+    RETRY_HOLD_ENV as GOLDEN_LIFECYCLE_RETRY_HOLD_ENV,
     LeaseCensus,
     LifecycleLease,
 )
@@ -1504,6 +1505,16 @@ UPDATE sandboxes AS l
  WHERE l.id = '{sandbox_id}'::uuid
    AND l.op_kind IS NULL AND l.hold_reason IS NULL
 RETURNING 'row:' || l.lifecycle_epoch;
+"""
+# Clears the hold on a scenario-owned sandbox so its cleanup can delete it.
+CLEAR_RETRY_HOLD_SQL = """
+UPDATE sandboxes AS s
+   SET hold_reason = NULL
+  FROM (SELECT id, hold_reason FROM sandboxes
+         WHERE id = '{sandbox_id}'::uuid FOR UPDATE) AS prior
+ WHERE s.id = prior.id
+   AND prior.hold_reason IS NOT NULL
+RETURNING 'row:' || prior.hold_reason;
 """
 SANDBOX_ACTIVATING_CLIENT_SQL = """
 SELECT 'row:' || coalesce(activating_client_id, '')
@@ -5300,7 +5311,12 @@ class KindHarness:
         for key, value in values.items():
             if value is None:
                 continue
-            if not value.isdigit():
+            # Seconds, and the retry bound's switch in any spelling the API
+            # reads, so a standing literal goes back verbatim.
+            if key.endswith(f":{GOLDEN_LIFECYCLE_RETRY_HOLD_ENV}"):
+                if value.strip().lower() not in {"", "0", "1", "true", "false"}:
+                    raise ValueError(f"refusing golden-lifecycle setting {key}={value!r}")
+            elif not value.isdigit():
                 raise ValueError(f"refusing golden-lifecycle setting {key}={value!r}")
         self._apply_renderer_env(values, allowed=allowed, controller_first=True, what="golden-lifecycle")
 
@@ -5356,6 +5372,18 @@ class KindHarness:
         if not value.startswith("row:"):
             raise SmokeConfigurationError(f"the lease of {sandbox_id} already has an open operation or a hold")
         return int(value.removeprefix("row:"))
+
+    def clear_retry_hold(self, sandbox_id: str) -> str | None:
+        """Clear the hold on the sandbox; the one it cleared, if any."""
+
+        self._require_isolated_kind("clearing a lifecycle lease hold")
+        value = self._psql(
+            CLEAR_RETRY_HOLD_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="clear the sandbox's hold",
+        ).strip()
+        # RETURNING prints its row before the command tag.
+        value = value.splitlines()[0].strip() if value else ""
+        return value.removeprefix("row:") if value.startswith("row:") else None
 
     # --- environment placement gate -----------------------------------------
     #
@@ -14670,12 +14698,15 @@ class _SdkSandbox:
     def pause(self) -> None:
         self._sandbox.pause()
 
-    def connect(self, *, timeout: int = 300) -> EcwSandbox:
+    def connect(self, *, timeout: int = 300, request_timeout: float | None = None) -> EcwSandbox:
         sandbox_type = importlib.import_module("e2b").Sandbox
+        options = self._config.sdk_options()
+        if request_timeout is not None:
+            options["request_timeout"] = request_timeout
         self._sandbox = sandbox_type.connect(
             self.sandbox_id,
             timeout=timeout,
-            **self._config.sdk_options(),
+            **options,
         )
         self._local_sdk = None
         return self

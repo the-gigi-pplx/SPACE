@@ -47,7 +47,10 @@ macro_rules! open_epoch {
 }
 
 /// The `SET` items that open the pending operation on sandbox row `$row`
-/// ([`FirstOpen::bind`]'s `$1` to `$5`).
+/// ([`FirstOpen::bind`]'s `$1` to `$5`), dropping a run of failures that
+/// ended ([`failing_run_open!`](crate::failing_run_open)) as a standalone
+/// open does. `$row` reads
+/// `lifecycle`, `last_outcome_at` and `failing_run`.
 #[macro_export]
 macro_rules! open_set {
     ($row:literal) => {
@@ -60,7 +63,8 @@ macro_rules! open_set {
             $row,
             ".lifecycle, op_opened_at = clock_timestamp(), \
              op_deadline = clock_timestamp() + make_interval(secs => $3::DOUBLE PRECISION), \
-             op_key = $4, op_join = $5"
+             op_key = $4, op_join = $5, ",
+            $crate::failing_run_open!($row, "$1", "$3::DOUBLE PRECISION")
         )
     };
 }
@@ -148,6 +152,12 @@ pub fn take(sandbox_id: SandboxId) -> Option<FirstOpen> {
                 if deferral.ended.load(std::sync::atomic::Ordering::SeqCst) =>
             {
                 *state = DeferredState::Refused(None);
+                return None;
+            }
+            // An open under the retry bound opens on its own
+            // ([`super::open_pending`]), the statement that binds the bound.
+            DeferredState::Pending(open) if open.retry_bound.is_some() => {
+                *state = DeferredState::Pending(open);
                 return None;
             }
             // `Opening` while the write runs; a dropped or failed write

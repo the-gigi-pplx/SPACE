@@ -391,6 +391,11 @@ pub(super) struct CrossNodeRestoreRequest<'a> {
     pub(super) storage_uri: Option<&'a str>,
     pub(super) execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
     pub(super) activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    /// The lifecycle operation's activation attempt, when the control plane
+    /// sends one: the transfer scope's row records it, since a Kubernetes
+    /// route can keep its attempt across retries.
+    pub(super) operation_activation_attempt_id:
+        Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     /// A foreground caller may insert a missing row only while it holds
     /// the producer admission it acquired before staging.
     pub(super) first_materialization: Option<&'a super::write_gate::WriteAdmission>,
@@ -1254,6 +1259,7 @@ impl SandboxManagerService {
             storage_uri: Some(&plan.storage_uri),
             execution_generation: Some(plan.execution_generation),
             activation_attempt_id: None,
+            operation_activation_attempt_id: None,
             first_materialization: None,
             recovery: Some(QuarantineRecoveryContext {
                 plan,
@@ -1291,11 +1297,19 @@ impl SandboxManagerService {
         .await
     }
 
+    /// Mints a fresh transfer scope for the given attempt and records it as
+    /// `sandbox_id`'s restore transfer scope; refused when the sandbox already
+    /// has one. Every mint is a new scope, so an attempt never pulls into one
+    /// it found on the row, and the row's attempt columns order it against
+    /// other attempts.
     pub(super) fn create_restore_transfer_scope(
         &self,
         sandbox_id: &str,
         execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
         activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+        operation_activation_attempt_id: Option<
+            pplx_space_sandbox_model::SandboxActivationAttemptId,
+        >,
     ) -> Result<pplx_space_snapshot_model::TransferScopeId, crate::snapshot_restore::RestoreError>
     {
         let scope = pplx_space_snapshot_model::TransferScopeId::new();
@@ -1307,13 +1321,16 @@ impl SandboxManagerService {
                     "sandbox database mutex poisoned".to_string(),
                 )
             })?;
-            crate::db::insert_restore_transfer_scope(
+            crate::db::insert_restore_transfer_scope_row(
                 &db,
                 sandbox_id,
-                scope,
-                execution_generation,
-                activation_attempt_id,
-                &staging_dir.to_string_lossy(),
+                &crate::db::RestoreTransferScopeRow {
+                    transfer_scope_id: scope,
+                    execution_generation,
+                    activation_attempt_id,
+                    staging_dir: staging_dir.to_string_lossy().into_owned(),
+                    operation_activation_attempt_id,
+                },
             )
             .map_err(|source| {
                 crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source }
@@ -1336,6 +1353,9 @@ impl SandboxManagerService {
         existing: &crate::db::RestoreTransferScopeRow,
         execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
         activation_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId,
+        operation_activation_attempt_id: Option<
+            pplx_space_sandbox_model::SandboxActivationAttemptId,
+        >,
     ) -> Result<
         Option<pplx_space_snapshot_model::TransferScopeId>,
         crate::snapshot_restore::RestoreError,
@@ -1343,7 +1363,11 @@ impl SandboxManagerService {
         // Pre-fencing releases wrote scopes without attempt ownership. A
         // complete authoritative attempt may claim that legacy scope after
         // the same row-locked runtime-free check as a fenced successor.
-        if !existing.admits_attempt(Some(execution_generation), Some(activation_attempt_id)) {
+        if !existing.admits_operation(
+            Some(execution_generation),
+            Some(activation_attempt_id),
+            operation_activation_attempt_id,
+        ) {
             return Ok(None);
         }
 
@@ -1359,6 +1383,7 @@ impl SandboxManagerService {
                 existing.transfer_scope_id,
                 execution_generation,
                 activation_attempt_id,
+                operation_activation_attempt_id,
             )
             .map_err(|source| {
                 crate::snapshot_restore::RestoreError::AdvanceRestorePhase { source }
@@ -1410,6 +1435,7 @@ impl SandboxManagerService {
                 claimed_scope.transfer_scope_id,
                 execution_generation,
                 activation_attempt_id,
+                operation_activation_attempt_id,
                 replacement,
                 &staging_dir.to_string_lossy(),
             )
@@ -1481,6 +1507,7 @@ impl SandboxManagerService {
             storage_uri,
             execution_generation,
             activation_attempt_id,
+            operation_activation_attempt_id,
             first_materialization,
             recovery,
             restore_artifact_as_new,
@@ -1630,7 +1657,7 @@ impl SandboxManagerService {
             if let (Some(claim), Some(source)) = (bound, expected_restore_source.as_ref())
                 && interrupted_restore_source.as_ref() == Some(source)
                 && let Some(prepared) = self
-                    .prepared_restore(row, claim, source, target)
+                    .prepared_restore(row, claim, operation_activation_attempt_id, source, target)
                     .await
                     .map_err(RestoreError::AdmissionRejected)?
             {
@@ -1641,21 +1668,42 @@ impl SandboxManagerService {
                 }));
             }
         }
-        if retrying_interrupted_restore
-            && let (Some(persisted_source), Some(selected_source)) = (
-                interrupted_restore_source.as_ref(),
-                expected_restore_source.as_ref(),
-            )
-        {
+        if retrying_interrupted_restore {
             let db = self
                 .db_conn()
                 .map_err(|_| crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned)?;
-            persist_selected_interrupted_restore_source(
-                &db,
-                sandbox_id,
-                persisted_source,
-                selected_source,
-            )?;
+            // Under one connection guard with the source write, and before
+            // a published root is recovered or finalized: a delayed
+            // operation older than the scope's owner must neither repoint
+            // the newer restore's durable source nor finish its root.
+            let owner = crate::db::read::sandbox_view(&db, &canonical_id)
+                .restore_scope()
+                .scope()
+                .map_err(|source| RestoreError::AdvanceRestorePhase { source })?;
+            if !recovering_orphan_quarantine
+                && owner.is_some_and(|owner| {
+                    !owner.admits_operation(
+                        execution_generation,
+                        activation_attempt_id,
+                        operation_activation_attempt_id,
+                    )
+                })
+            {
+                return Err(RestoreError::Other(format!(
+                    "restore activation attempt is older than the durable scope owner for {canonical_id}; retry"
+                )));
+            }
+            if let (Some(persisted_source), Some(selected_source)) = (
+                interrupted_restore_source.as_ref(),
+                expected_restore_source.as_ref(),
+            ) {
+                persist_selected_interrupted_restore_source(
+                    &db,
+                    sandbox_id,
+                    persisted_source,
+                    selected_source,
+                )?;
+            }
         }
         // Interrupted retries stage the same source selected for conflict
         // classification. Keep incoming-over-persisted precedence in the one
@@ -1846,6 +1894,7 @@ impl SandboxManagerService {
                         &existing,
                         execution_generation,
                         activation_attempt_id,
+                        operation_activation_attempt_id,
                     )
                     .await?
                     .ok_or_else(|| {
@@ -1854,8 +1903,23 @@ impl SandboxManagerService {
                         ))
                     })?
                 } else {
-                    // Even this attempt's own scope is replaced: background
-                    // cleanup may have cancelled it and then failed to finish.
+                    // The scope is retired even when it's this attempt's own:
+                    // background cleanup may have cancelled it and then failed
+                    // to finish, and the attempt pulls into a fresh one. A
+                    // first materialization that's older than the scope's
+                    // owner is refused before anything is retired; differing
+                    // attempt ids alone don't order them.
+                    if !recovering_orphan_quarantine
+                        && !existing.admits_operation(
+                            execution_generation,
+                            activation_attempt_id,
+                            operation_activation_attempt_id,
+                        )
+                    {
+                        return Err(RestoreError::AdmissionRejected(Status::aborted(format!(
+                            "restore activation attempt is older than the durable scope owner for {canonical_id}"
+                        ))));
+                    }
                     let retired = if recovering_orphan_quarantine {
                         self.retire_orphan_quarantine_restore_transfer_scope(
                             &canonical_id,
@@ -1880,6 +1944,7 @@ impl SandboxManagerService {
                         &canonical_id,
                         execution_generation,
                         activation_attempt_id,
+                        operation_activation_attempt_id,
                     )?
                 }
             } else {
@@ -1887,6 +1952,7 @@ impl SandboxManagerService {
                     &canonical_id,
                     execution_generation,
                     activation_attempt_id,
+                    operation_activation_attempt_id,
                 )?
             }
         };
@@ -2161,6 +2227,7 @@ impl SandboxManagerService {
             let prepared = super::restore_preparation::Preparation::new(
                 sandbox_id,
                 transfer_scope_id,
+                operation_activation_attempt_id,
                 claim,
                 execution_fence.current(),
                 restore_source.clone(),

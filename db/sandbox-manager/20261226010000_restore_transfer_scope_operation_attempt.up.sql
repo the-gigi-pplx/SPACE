@@ -1,0 +1,1 @@
+ALTER TABLE sandbox_restore_transfer_scopes ADD COLUMN operation_activation_attempt_id TEXT;

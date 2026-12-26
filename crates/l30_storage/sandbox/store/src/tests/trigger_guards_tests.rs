@@ -27,6 +27,8 @@ const BOOKKEEPING: &[&str] = &[
     "last_outcome",
     "last_outcome_at",
     "hold_reason",
+    "failing_run",
+    "failing_run_vetted",
 ];
 
 #[tokio::test(flavor = "current_thread")]

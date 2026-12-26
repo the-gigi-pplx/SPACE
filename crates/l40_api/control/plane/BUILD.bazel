@@ -469,6 +469,7 @@ space_rust_test(
         "src/fork_operation_executor.rs",
         "src/golden_lifecycle.rs",
         "src/golden_lifecycle/reconciler.rs",
+        "src/golden_lifecycle/retries_tests.rs",
         "src/golden_lifecycle/tests.rs",
         "src/fork_operation_executor/tests.rs",
         "src/ingress_activation.rs",

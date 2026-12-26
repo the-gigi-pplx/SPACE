@@ -119,6 +119,7 @@ async fn restore_scope_cleanup_rejects_paths_not_owned_by_its_identity_before_re
             execution_generation: None,
             activation_attempt_id: None,
             staging_dir,
+            operation_activation_attempt_id: None,
         };
         let error = service
             .cancel_restore_transfer_scope_and_remove_staging(&id, &scope)

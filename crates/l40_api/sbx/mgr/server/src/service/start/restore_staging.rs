@@ -44,16 +44,30 @@ pub(in crate::service) fn local_suspend_snapshot_materialized(
     plaintext_snapshot || same_node_encrypted_snapshot || cross_node_encrypted_snapshot
 }
 
+/// The activation attempts a restore runs under: the route's, which its
+/// ownership rows record, and the operation's, which its transfer scope row
+/// records when the request sends one (a Kubernetes route keeps its attempt
+/// across retries).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct RestoreAttempts {
+    pub(super) route: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    pub(super) operation: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+}
+
 pub(super) async fn prepare_suspend_restore_dir(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
     sandbox_id: String,
     storage_uri: Option<String>,
     execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
-    activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+    attempts: RestoreAttempts,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
     use crate::snapshot_restore::RestoreError;
+    let RestoreAttempts {
+        route: activation_attempt_id,
+        operation: operation_activation_attempt_id,
+    } = attempts;
     let existing_scope = {
         let db = service.db.lock().map_err(|_| {
             crate::snapshot_restore::RestoreError::Other(
@@ -68,7 +82,11 @@ pub(super) async fn prepare_suspend_restore_dir(
             )?
     };
     if let Some(previous) = &existing_scope {
-        if !previous.admits_attempt(execution_generation, activation_attempt_id) {
+        if !previous.admits_operation(
+            execution_generation,
+            activation_attempt_id,
+            operation_activation_attempt_id,
+        ) {
             return Err(RestoreError::AdmissionRejected(Status::aborted(
                 "restore transfer belongs to another activation",
             )));
@@ -94,6 +112,7 @@ pub(super) async fn prepare_suspend_restore_dir(
         )
         .to_string_lossy()
         .into_owned(),
+        operation_activation_attempt_id,
     };
     // Capture authority before downloads, never refresh it when a stale request retries.
     let execution_fence = read_node_execution_fence(&service.db, &sandbox_id)
@@ -161,13 +180,22 @@ pub(super) async fn prepare_suspend_restore_dir(
         }
     };
 
-    finish_in_place_restore(service, sandbox, transfer_scope_id, claim, prepared).await
+    finish_in_place_restore(
+        service,
+        sandbox,
+        transfer_scope_id,
+        operation_activation_attempt_id,
+        claim,
+        prepared,
+    )
+    .await
 }
 
 pub(in crate::service) async fn finish_in_place_restore(
     service: &SandboxManagerService,
     sandbox: &crate::db::SandboxRow,
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+    operation_activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
     claim: Option<&crate::db::route_activation_claims::OpenRouteActivationClaim>,
     prepared: crate::snapshot_restore::RestorePrepared,
 ) -> Result<RestoredSnapshotProvenance, crate::snapshot_restore::RestoreError> {
@@ -186,6 +214,7 @@ pub(in crate::service) async fn finish_in_place_restore(
                 .parse()
                 .map_err(|_| RestoreError::Other("invalid restore sandbox".into()))?,
             transfer_scope_id,
+            operation_activation_attempt_id,
             claim,
             sandbox
                 .node_execution_id

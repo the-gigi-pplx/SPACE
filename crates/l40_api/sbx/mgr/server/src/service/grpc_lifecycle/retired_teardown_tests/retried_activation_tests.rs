@@ -386,6 +386,7 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
                 &service,
                 &before,
                 scope,
+                None,
                 Some(&received.claim),
                 staged.clone(),
             )
@@ -420,12 +421,53 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
         // there is no second pull, receive input or node-manager.
         drop(published);
         std::fs::remove_file(staged.snapshot_dir.join("rootfs.btrfs-send")).unwrap();
+
+        // On a route that kept its attempt, an operation older than the one
+        // the scope was minted for, or one that sends none, doesn't reuse it.
+        let operation = |n: u128| {
+            Some(pplx_space_sandbox_model::SandboxActivationAttemptId::from_uuid(
+                uuid::Uuid::from_u128(0x019c_0000_0000_7000_8000_0000_0000_0000 | n),
+            ))
+        };
+        let mint = |minted: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>| {
+            service
+                .db_conn()
+                .unwrap()
+                .execute(
+                    "UPDATE sandbox_restore_transfer_scopes
+                        SET operation_activation_attempt_id = ?1
+                      WHERE sandbox_id = ?2",
+                    crate::db::fixture::params![minted.map(|value| value.to_string()), id],
+                )
+                .unwrap()
+        };
+        assert_eq!(mint(operation(5)), 1);
+        for delayed in [operation(4), None] {
+            assert!(
+                service
+                    .prepared_restore(
+                        &row,
+                        &received.claim,
+                        delayed,
+                        &received.source,
+                        crate::service::recovery_cross_node::CrossNodeRestoreTarget::SuspendedCheckpoint,
+                    )
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{delayed:?}"
+            );
+        }
+
+        // A newer operation reuses it and takes the scope over, so a delayed
+        // operation between the two can't reuse it after the newer one stops.
         let retry = with_completed_restore_scope(
             &service,
             scope,
             service.prepared_restore(
                 &row,
                 &received.claim,
+                operation(7),
                 &received.source,
                 crate::service::recovery_cross_node::CrossNodeRestoreTarget::SuspendedCheckpoint,
             ),
@@ -433,7 +475,34 @@ async fn prepared_restore_replaces_the_previous_suspend_pin() {
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(retry.scope, received.scope);
+        assert_eq!(
+            retry.scope.transfer_scope_id,
+            received.scope.transfer_scope_id
+        );
+        assert_eq!(retry.scope.operation_activation_attempt_id, operation(7));
+        assert_eq!(
+            crate::db::read::sandbox_view(&service.db_conn().unwrap(), id)
+                .restore_scope()
+                .scope()
+                .unwrap()
+                .unwrap()
+                .operation_activation_attempt_id,
+            operation(7)
+        );
+        assert!(
+            service
+                .prepared_restore(
+                    &row,
+                    &received.claim,
+                    operation(6),
+                    &received.source,
+                    crate::service::recovery_cross_node::CrossNodeRestoreTarget::SuspendedCheckpoint,
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "a delayed operation doesn't reuse a newer one's preparation"
+        );
         let lease = service
             .local_artifacts
             .check_out_for_restore(row.current_local_artifact_id.unwrap())
@@ -587,7 +656,12 @@ async fn check_in_place_replacement() {
         .await
         .unwrap();
     let scope = service
-        .create_restore_transfer_scope(id, route.execution_generation, route.activation_attempt_id)
+        .create_restore_transfer_scope(
+            id,
+            route.execution_generation,
+            route.activation_attempt_id,
+            None,
+        )
         .unwrap();
     let uri = source();
     meta.local_artifact_id = Some(b);
@@ -637,8 +711,15 @@ async fn check_in_place_replacement() {
         );
     };
     let finish = async |service: &SandboxManagerService| {
-        start::finish_in_place_restore(service, &before, scope, Some(&claim), received.clone())
-            .await
+        start::finish_in_place_restore(
+            service,
+            &before,
+            scope,
+            None,
+            Some(&claim),
+            received.clone(),
+        )
+        .await
     };
     assert!(
         matches!(finish(&service).await, Err(crate::snapshot_restore::RestoreError::AdmissionRejected(e)) if e.code()==tonic::Code::Unavailable)
@@ -797,6 +878,7 @@ async fn prepared_restore_retries_only_the_proven_exchange_remnant() {
                 storage_uri: Some(received.source.as_wire()),
                 execution_generation: received.scope.execution_generation,
                 activation_attempt_id: received.scope.activation_attempt_id,
+                operation_activation_attempt_id: None,
                 first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: None,
@@ -934,12 +1016,19 @@ async fn prepared_restore_keeps_legacy_checkpoints_on_the_ordinary_path() {
                     id,
                     Some(claim.execution_generation()),
                     Some(claim.activation_attempt_id()),
+                    None,
                 )
                 .unwrap();
-            let ordinary =
-                start::finish_in_place_restore(&service, &row, scope, Some(claim), staged.clone())
-                    .await
-                    .unwrap();
+            let ordinary = start::finish_in_place_restore(
+                &service,
+                &row,
+                scope,
+                None,
+                Some(claim),
+                staged.clone(),
+            )
+            .await
+            .unwrap();
             assert!(ordinary.preparation.is_none());
             assert_eq!(
                 ordinary.local_artifact_id,
@@ -1031,6 +1120,7 @@ async fn unpublished_route_can_finish_an_interrupted_ordinary_restore() {
                 id,
                 received.scope.execution_generation,
                 received.scope.activation_attempt_id,
+                None,
             )
             .unwrap();
         let claim = service
@@ -1038,9 +1128,10 @@ async fn unpublished_route_can_finish_an_interrupted_ordinary_restore() {
             .await
             .unwrap();
         write_received(&root, &received.source, &staged.meta);
-        let ordinary = start::finish_in_place_restore(&service, &row, scope, claim, staged.clone())
-            .await
-            .unwrap();
+        let ordinary =
+            start::finish_in_place_restore(&service, &row, scope, None, claim, staged.clone())
+                .await
+                .unwrap();
         assert!(ordinary.preparation.is_none());
         service.require_published_checkpoint(id).unwrap();
         assert_eq!(
@@ -1121,6 +1212,7 @@ async fn unpublished_route_restages_a_pinned_root_without_a_receipt() {
             storage_uri: Some(received.source.as_wire()),
             execution_generation: received.scope.execution_generation,
             activation_attempt_id: received.scope.activation_attempt_id,
+            operation_activation_attempt_id: None,
             first_materialization: None,
             recovery: None,
             restore_artifact_as_new: None,

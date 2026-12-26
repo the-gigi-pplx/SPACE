@@ -117,6 +117,7 @@ impl RestoreTransferScopeScan {
             let mut statement = conn.prepare(
                 "SELECT scopes.rowid, scopes.sandbox_id, scopes.transfer_scope_id,
                     scopes.execution_generation, scopes.activation_attempt_id, scopes.staging_dir,
+                    scopes.operation_activation_attempt_id,
                     EXISTS (SELECT 1 FROM sandboxes WHERE id = scopes.sandbox_id)
              FROM sandbox_restore_transfer_scopes AS scopes
              WHERE scopes.rowid >= ?1 AND scopes.rowid <= ?2
@@ -133,7 +134,7 @@ impl RestoreTransferScopeScan {
                 } else {
                     self.next = rowid + 1;
                 }
-                if row.get::<_, bool>(6)? {
+                if row.get::<_, bool>(7)? {
                     continue;
                 }
                 let decoded = (|| Ok((row.get(1)?, super::restore_transfer_scope_from_row(row, 2)?)))();

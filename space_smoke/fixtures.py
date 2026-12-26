@@ -3053,7 +3053,9 @@ class KindAdmin(ScenarioFixture):
         if self._golden_lifecycle_control is None:
             raise SmokeConfigurationError("golden lifecycle control is only available on the kind backend")
         if self._golden_lifecycle is None:
-            self._golden_lifecycle = GoldenLifecycle(self, self._golden_lifecycle_control)
+            self._golden_lifecycle = GoldenLifecycle(
+                self, self._golden_lifecycle_control, self._context.scope
+            )
         return self._golden_lifecycle
 
     _ecw_creator: EcwSdk | None = None
@@ -4438,7 +4440,12 @@ class SuspendCodecAssertions:
 
     @contextmanager
     def interrupting_streamed_restore(
-        self, node_name: str, *, payload_bytes: int, window_seconds: int = 900
+        self,
+        node_name: str,
+        *,
+        payload_bytes: int,
+        window_seconds: int = 900,
+        retried: Callable[[], bool] = lambda: True,
     ) -> Iterator[None]:
         """Kill sandbox-manager on `node_name` while the body's restore streams its rootfs.
 
@@ -4465,6 +4472,11 @@ class SuspendCodecAssertions:
 
         The cleanup is armed before the interrupter starts. It ends the
         interrupter and waits for sandbox-manager to answer again.
+
+        `retried` says, once the body completes, whether the body expects
+        the restore to have retried: a body whose retries ended in a hold
+        instead requires the interruption, and that no retry streamed into
+        the old scope.
         """
 
         self._control.restart_node_service(node_name, "sandbox-manager", timeout=300)
@@ -4505,11 +4517,12 @@ class SuspendCodecAssertions:
             end.release()
             self._fixture.record("restore_interrupt", reports)
         work.join(timeout=1)
-        self._expect_interrupted_restore_retried(node_name, reports[0], payload_bytes)
+        self._expect_interrupted_restore(reports[0], payload_bytes)
+        self._expect_old_scope_left_alone(reports[0])
+        if retried():
+            self._expect_interrupted_restore_retried(node_name, reports[0])
 
-    def _expect_interrupted_restore_retried(
-        self, node_name: str, report: Mapping[str, Any], payload_bytes: int
-    ) -> None:
+    def _expect_interrupted_restore(self, report: Mapping[str, Any], payload_bytes: int) -> None:
         verify = self._fixture.verify
         cut = report["interrupted"]
         verify(cut is not None, "the restore never streamed its rootfs, so nothing was interrupted", report=report)
@@ -4524,18 +4537,30 @@ class SuspendCodecAssertions:
         verify(cut["caller_gone"], "volume-manager kept the killed sandbox-manager's connections", report=report)
         verify(report["receiver_ended"], "node-manager left the interrupted receive running", report=report)
         verify(not report["completed_instance"], "the interrupted receive finished anyway", report=report)
+
+    def _expect_old_scope_left_alone(self, report: Mapping[str, Any]) -> None:
+        """No retry streamed into the interrupted attempt's scope, whether the
+        retries landed or ended in a hold, and the services that remember its
+        cancellation never restarted."""
+
+        verify = self._fixture.verify
+        cut = report["interrupted"]
         verify(
             all(len(cut[name]) == 1 and report[name] == cut[name] for name in ("volume_manager", "node_manager")),
             "volume-manager or node-manager restarted, so the old scope's cancellation may be forgotten",
             report=report,
         )
+        verify(cut["scope"] not in report["received_scopes"], "a retry streamed into the old scope", report=report)
+
+    def _expect_interrupted_restore_retried(self, node_name: str, report: Mapping[str, Any]) -> None:
+        verify = self._fixture.verify
+        cut = report["interrupted"]
         verify(
             len(report["scopes"]) > 1 and report["scopes"][0] == cut["scope"],
             "the retry didn't move to a new transfer scope",
             report=report,
         )
         retried = report["scopes"][-1]
-        verify(cut["scope"] not in report["received_scopes"], "a retry streamed into the old scope", report=report)
         jobs = self._control.transfer_jobs(node_name, self._fixture.sandbox.sandbox_id)
         pulled = {
             PurePosixPath(job.local_path).name

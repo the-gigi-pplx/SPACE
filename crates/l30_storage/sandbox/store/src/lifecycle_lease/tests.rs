@@ -26,6 +26,7 @@ use crate::k8s_executions::{claim, unclaimed_generation};
 use crate::{delete, lifecycle_lease, row_locks};
 
 mod execution_split_tests;
+mod retries_tests;
 
 const MINUTE: Duration = Duration::from_secs(60);
 

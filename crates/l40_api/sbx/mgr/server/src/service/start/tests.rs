@@ -540,6 +540,7 @@ async fn selected_remote_stage_retries_a_fenced_local_checkpoint_but_not_a_live_
             staging_dir: crate::snapshot_restore::remote_restore_metadata_staging_dir(&id, scope)
                 .to_string_lossy()
                 .into_owned(),
+            operation_activation_attempt_id: None,
         };
         let row = service.lookup_sandbox(&id).unwrap();
         assert!(begin_in_place_restore(&service.db_conn().unwrap(), &row, None, &owner).unwrap());
@@ -1330,6 +1331,7 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
         execution_generation: Some(ExecutionGeneration::new(2).unwrap()),
         activation_attempt_id: Some("019c0000-0000-7000-8000-000000000002".parse().unwrap()),
         staging_dir: "/synthetic/foreign/staging".to_owned(),
+        operation_activation_attempt_id: None,
     };
     assert!(
         crate::db::insert_restore_transfer_scope(
@@ -1363,7 +1365,10 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
             id.clone(),
             None,
             generation,
-            attempt,
+            super::restore_staging::RestoreAttempts {
+                route: attempt,
+                operation: None,
+            },
             None,
         )
         .await
@@ -1380,7 +1385,10 @@ async fn suspend_restore_dir_keeps_a_previous_scope_it_cannot_cancel() {
         id.clone(),
         Some("s3://snapshots/suspend/synthetic?region=us-east-1".to_owned()),
         Some(ExecutionGeneration::new(3).unwrap()),
-        Some(SandboxActivationAttemptId::new()),
+        super::restore_staging::RestoreAttempts {
+            route: Some(SandboxActivationAttemptId::new()),
+            operation: None,
+        },
         None,
     )
     .await

@@ -8,6 +8,10 @@ pub struct RestoreTransferScopeRow {
     pub execution_generation: Option<ExecutionGeneration>,
     pub activation_attempt_id: Option<SandboxActivationAttemptId>,
     pub staging_dir: String,
+    /// The operation's activation attempt the scope was minted for, when
+    /// the request sent one. A Kubernetes route keeps its activation attempt
+    /// across operations, so this orders two operations on one route.
+    pub operation_activation_attempt_id: Option<SandboxActivationAttemptId>,
 }
 
 impl RestoreTransferScopeRow {
@@ -24,6 +28,23 @@ impl RestoreTransferScopeRow {
                 (Some(new), Some(next)) if (new.get(), next) >= (old.get(), owner)),
             previous => previous == (generation, attempt),
         }
+    }
+
+    /// [`Self::admits_attempt`], and on the same route attempt, an operation
+    /// no older than the one the scope was minted for: a delayed operation
+    /// on a route that kept its attempt can't retire a newer operation's
+    /// scope. A scope minted without an operation orders by route alone.
+    pub fn admits_operation(
+        &self,
+        generation: Option<ExecutionGeneration>,
+        attempt: Option<SandboxActivationAttemptId>,
+        operation: Option<SandboxActivationAttemptId>,
+    ) -> bool {
+        self.admits_attempt(generation, attempt)
+            && ((generation, attempt) != (self.execution_generation, self.activation_attempt_id)
+                || self
+                    .operation_activation_attempt_id
+                    .is_none_or(|minted| operation.is_some_and(|next| next >= minted)))
     }
 }
 
@@ -63,6 +84,17 @@ pub(super) fn restore_transfer_scope_from_row(
                 )
             })?,
         staging_dir: row.get(first_column + 3)?,
+        operation_activation_attempt_id: row
+            .get::<_, Option<String>>(first_column + 4)?
+            .map(|value| value.parse())
+            .transpose()
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    first_column + 4,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?,
     })
 }
 
@@ -72,7 +104,8 @@ db_private_outside_tests! {
         sandbox_id: &str,
     ) -> Result<Option<RestoreTransferScopeRow>> {
         conn.query_row(
-            "SELECT transfer_scope_id, execution_generation, activation_attempt_id, staging_dir
+            "SELECT transfer_scope_id, execution_generation, activation_attempt_id, staging_dir,
+                operation_activation_attempt_id
            FROM sandbox_restore_transfer_scopes
           WHERE sandbox_id = ?1",
             params![sandbox_id],
@@ -89,7 +122,7 @@ db_private_outside_tests! {
         let mut statement = conn.prepare(
             "SELECT scopes.sandbox_id, scopes.transfer_scope_id,
                 scopes.execution_generation, scopes.activation_attempt_id,
-                scopes.staging_dir
+                scopes.staging_dir, scopes.operation_activation_attempt_id
            FROM sandbox_restore_transfer_scopes AS scopes
       LEFT JOIN sandboxes ON sandboxes.id = scopes.sandbox_id
           WHERE sandboxes.id IS NULL",
@@ -169,12 +202,16 @@ pub fn claim_retryable_restore_transfer_scope_if_current_or_newer(
     transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
     execution_generation: ExecutionGeneration,
     activation_attempt_id: SandboxActivationAttemptId,
+    operation_activation_attempt_id: Option<SandboxActivationAttemptId>,
 ) -> Result<bool> {
+    // On the same route attempt, the operation orders the claim
+    // (`RestoreTransferScopeRow::admits_operation`).
     let changed = conn.execute(
         "UPDATE sandbox_restore_transfer_scopes
             SET execution_generation = ?1,
                 activation_attempt_id = ?2,
-                created_at = ?5
+                created_at = ?5,
+                operation_activation_attempt_id = ?6
           WHERE sandbox_id = ?3
             AND transfer_scope_id = ?4
             AND (
@@ -189,7 +226,15 @@ pub fn claim_retryable_restore_transfer_scope_if_current_or_newer(
                         execution_generation < ?1
                         OR (
                             execution_generation = ?1
-                            AND activation_attempt_id <= ?2
+                            AND activation_attempt_id < ?2
+                        )
+                        OR (
+                            execution_generation = ?1
+                            AND activation_attempt_id = ?2
+                            AND (
+                                operation_activation_attempt_id IS NULL
+                                OR operation_activation_attempt_id <= ?6
+                            )
                         )
                     )
                 )
@@ -218,6 +263,42 @@ pub fn claim_retryable_restore_transfer_scope_if_current_or_newer(
             sandbox_id,
             transfer_scope_id.to_string(),
             now()?,
+            operation_activation_attempt_id.map(|value| value.to_string()),
+        ],
+    )?;
+    Ok(changed == 1)
+}
+
+/// Record that a newer operation on the scope's own route attempt took the
+/// scope over (a reuse of its completed preparation), so a delayed operation
+/// between the two can't reuse or retire it any more. Returns `false` and
+/// changes nothing when the scope moved, another route attempt owns it, or
+/// a newer operation already does.
+pub fn advance_restore_transfer_scope_operation(
+    conn: &Connection,
+    sandbox_id: &str,
+    transfer_scope_id: pplx_space_snapshot_model::TransferScopeId,
+    execution_generation: ExecutionGeneration,
+    activation_attempt_id: SandboxActivationAttemptId,
+    operation_activation_attempt_id: SandboxActivationAttemptId,
+) -> Result<bool> {
+    let changed = conn.execute(
+        "UPDATE sandbox_restore_transfer_scopes
+            SET operation_activation_attempt_id = ?5
+          WHERE sandbox_id = ?1
+            AND transfer_scope_id = ?2
+            AND execution_generation = ?3
+            AND activation_attempt_id = ?4
+            AND (
+                operation_activation_attempt_id IS NULL
+                OR operation_activation_attempt_id <= ?5
+            )",
+        params![
+            sandbox_id,
+            transfer_scope_id.to_string(),
+            execution_generation.get(),
+            activation_attempt_id.to_string(),
+            operation_activation_attempt_id.to_string(),
         ],
     )?;
     Ok(changed == 1)
@@ -232,12 +313,14 @@ pub fn claim_retryable_restore_transfer_scope_if_current_or_newer(
 /// the only durable reference to them. Returns `false` and changes nothing
 /// when another attempt owns the scope or the sandbox is no longer a
 /// runtime-free interrupted restore.
+#[allow(clippy::too_many_arguments)]
 pub fn replace_cleaned_restore_transfer_scope(
     conn: &Connection,
     sandbox_id: &str,
     cleaned: pplx_space_snapshot_model::TransferScopeId,
     execution_generation: ExecutionGeneration,
     activation_attempt_id: SandboxActivationAttemptId,
+    operation_activation_attempt_id: Option<SandboxActivationAttemptId>,
     replacement: pplx_space_snapshot_model::TransferScopeId,
     staging_dir: &str,
 ) -> Result<bool> {
@@ -250,6 +333,7 @@ pub fn replace_cleaned_restore_transfer_scope(
             AND transfer_scope_id = ?2
             AND execution_generation = ?3
             AND activation_attempt_id = ?4
+            AND operation_activation_attempt_id IS ?8
             AND EXISTS (
                 SELECT 1
                   FROM sandboxes
@@ -276,6 +360,7 @@ pub fn replace_cleaned_restore_transfer_scope(
             replacement.to_string(),
             staging_dir,
             now()?,
+            operation_activation_attempt_id.map(|value| value.to_string()),
         ],
     )?;
     Ok(changed == 1)
@@ -348,19 +433,43 @@ pub fn insert_restore_transfer_scope(
     activation_attempt_id: Option<SandboxActivationAttemptId>,
     staging_dir: &str,
 ) -> Result<bool> {
+    insert_restore_transfer_scope_row(
+        conn,
+        sandbox_id,
+        &RestoreTransferScopeRow {
+            transfer_scope_id,
+            execution_generation,
+            activation_attempt_id,
+            staging_dir: staging_dir.to_owned(),
+            operation_activation_attempt_id: None,
+        },
+    )
+}
+
+/// Inserts `scope` as `sandbox_id`'s restore transfer scope, with the
+/// operation attempt it was minted for. `false`: the sandbox has one.
+pub fn insert_restore_transfer_scope_row(
+    conn: &Connection,
+    sandbox_id: &str,
+    scope: &RestoreTransferScopeRow,
+) -> Result<bool> {
     let changed = conn.execute(
         "INSERT INTO sandbox_restore_transfer_scopes (
              sandbox_id, transfer_scope_id, execution_generation,
-             activation_attempt_id, staging_dir, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             activation_attempt_id, staging_dir, created_at,
+             operation_activation_attempt_id
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(sandbox_id) DO NOTHING",
         params![
             sandbox_id,
-            transfer_scope_id.to_string(),
-            execution_generation.map(ExecutionGeneration::get),
-            activation_attempt_id.map(|value| value.to_string()),
-            staging_dir,
+            scope.transfer_scope_id.to_string(),
+            scope.execution_generation.map(ExecutionGeneration::get),
+            scope.activation_attempt_id.map(|value| value.to_string()),
+            scope.staging_dir,
             now()?,
+            scope
+                .operation_activation_attempt_id
+                .map(|value| value.to_string()),
         ],
     )?;
     Ok(changed == 1)

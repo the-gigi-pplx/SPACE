@@ -72,6 +72,7 @@ fn pending(kind: OperationKind) -> lease::PendingOpen {
         deadline: Duration::from_secs(60),
         join: None,
         open_by: None,
+        retry_bound: None,
     }
 }
 

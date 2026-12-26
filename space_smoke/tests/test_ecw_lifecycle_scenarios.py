@@ -122,7 +122,7 @@ class _LifecycleSandbox:
         self.trace.append("pause")
         self.state = EcwSandboxState.PAUSED
 
-    def connect(self, *, timeout: int = 300) -> _LifecycleSandbox:
+    def connect(self, *, timeout: int = 300, request_timeout: float | None = None) -> _LifecycleSandbox:
         self.trace.append(f"connect:{timeout}")
         self.state = EcwSandboxState.RUNNING
         return self

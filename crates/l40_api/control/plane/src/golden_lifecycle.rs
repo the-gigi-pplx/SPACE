@@ -51,11 +51,15 @@ pub const OP_DEADLINE_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_OP_DEADLINE_SECS";
 pub const RECONCILE_INTERVAL_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS";
 pub const LAG_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_LAG_SECS";
 pub const DELETE_RETRY_WINDOW_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_DELETE_RETRY_WINDOW_SECS";
+/// Turns on the retry bound ([`Config::retry_hold`]); off by default.
+pub const RETRY_HOLD_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_RETRY_HOLD";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
     #[error("{0} must be a positive whole number of seconds, not {1:?}")]
     Seconds(&'static str, String),
+    #[error("{0} must be true or false, not {1:?}")]
+    Switch(&'static str, String),
 }
 
 /// The gate's and the reconciler's settings.
@@ -74,6 +78,13 @@ pub struct Config {
     /// teardown; past it, a delete that still fails is quarantined, and
     /// stays not-found to users.
     pub delete_retry_window: Duration,
+    /// Whether a client's retries of a failing start or restore are bounded:
+    /// when on, the gate holds a sandbox whose starts and restores have kept
+    /// failing for longer than [`Self::op_deadline`] before the next one
+    /// opens ([`lease::retries::hold_exhausted_retries`]). Off by default,
+    /// per the mixed-version rule: it's turned on once every API and
+    /// reconciler writer keeps `failing_run`.
+    pub retry_hold: bool,
 }
 
 impl Default for Config {
@@ -84,6 +95,7 @@ impl Default for Config {
             bounds: Bounds::default(),
             scan_limit: 1000,
             delete_retry_window: Duration::from_secs(1200),
+            retry_hold: false,
         }
     }
 }
@@ -98,6 +110,20 @@ fn seconds(
         Some(raw) => match raw.trim().parse::<u64>() {
             Ok(secs) if secs > 0 => Ok(Duration::from_secs(secs)),
             _ => Err(ConfigError::Seconds(name, raw)),
+        },
+    }
+}
+
+fn switch(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<bool, ConfigError> {
+    match lookup(name) {
+        None => Ok(false),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" | "" => Ok(false),
+            _ => Err(ConfigError::Switch(name, raw)),
         },
     }
 }
@@ -136,6 +162,7 @@ impl Config {
                 DELETE_RETRY_WINDOW_ENV,
                 default.delete_retry_window,
             )?,
+            retry_hold: switch(&lookup, RETRY_HOLD_ENV)?,
         })
     }
 
@@ -263,7 +290,7 @@ impl Gate {
         } else {
             Outcome::Failed
         };
-        if let Err(error) = lease::close(db, sandbox_id, epoch, outcome).await {
+        if let Err(error) = close(db, sandbox_id, epoch, outcome, &result).await {
             // The reconciler closes it once its deadline passes.
             tracing::warn!(
                 %sandbox_id, epoch = epoch.get(), %error,
@@ -508,6 +535,7 @@ impl Gate {
                         deadline: self.config.deadline_for(kind),
                         join: join_key.clone().filter(|_| is_wake(kind)),
                         open_by: caller_until.map(tokio::time::Instant::into_std),
+                        retry_bound: self.retry_bound(kind),
                     };
                     let (result, end) = lease::deferred(sandbox_id, open, operation(left())).await;
                     match end {
@@ -628,6 +656,26 @@ impl Gate {
                     held = true;
                     format!("sandbox {sandbox_id} is held for an operator: {reason}")
                 }
+                // The retry bound refused this attempt. It answers as held
+                // only once the hold is recorded; otherwise nothing holds
+                // the row yet, so it answers retryable and the next attempt
+                // records it. The recorded hold is the answer: its write
+                // found the row live with nothing open, so it reads nothing
+                // more past the caller's deadline.
+                Ok(Acquired::Exhausted) => {
+                    if !self
+                        .hold_exhausted(db, sandbox_id, kind, caller_until)
+                        .await
+                    {
+                        return Err(ControllerError::service_unavailable(
+                            "retries exhausted; the hold isn't recorded yet",
+                        ));
+                    }
+                    return Err(ControllerError::conflict(format!(
+                        "sandbox {sandbox_id} is held for an operator: {}",
+                        lease::retries::RETRIES_EXHAUSTED
+                    )));
+                }
                 // A wake racing others retries a few times: the winner may
                 // already have closed. Only one that hasn't run yet can.
                 Ok(Acquired::Contended)
@@ -670,6 +718,63 @@ impl Gate {
             "golden lifecycle: lease refused"
         );
         Err(refused(db, sandbox_id, kind, held, refusal).await)
+    }
+
+    /// The retry bound an open of `kind` runs under
+    /// ([`lease::PendingOpen::retry_bound`]): one operation deadline for a
+    /// start or a restore while the switch is on, `None` otherwise.
+    fn retry_bound(&self, kind: OperationKind) -> Option<Duration> {
+        (self.config.retry_hold && matches!(kind, OperationKind::Start | OperationKind::Restore))
+            .then_some(self.config.op_deadline)
+    }
+
+    /// Records the hold for a start or restore whose open the retry bound
+    /// refused ([`lease::retries::hold_exhausted_retries`]), so every later
+    /// attempt is refused by the hold itself and an operator sees it.
+    /// Returns whether it recorded the hold. The open refused this attempt
+    /// either way, so a failure here, or the caller's deadline passing,
+    /// leaves the hold to the next attempt.
+    async fn hold_exhausted(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        kind: OperationKind,
+        until: Option<tokio::time::Instant>,
+    ) -> bool {
+        let Some(bound) = self.retry_bound(kind) else {
+            return false;
+        };
+        let hold = lease::retries::hold_exhausted_retries(db, sandbox_id, kind, bound);
+        let held = match until {
+            Some(until) => match tokio::time::timeout_at(until, hold).await {
+                Ok(held) => held,
+                Err(_) => {
+                    tracing::warn!(
+                        %sandbox_id, op = kind.as_str(),
+                        "golden lifecycle: retry hold unrecorded by the caller's deadline"
+                    );
+                    return false;
+                }
+            },
+            None => hold.await,
+        };
+        match held {
+            Ok(Some(reason)) => {
+                tracing::warn!(
+                    %sandbox_id, op = kind.as_str(), %reason,
+                    "golden lifecycle: retries exhausted; held"
+                );
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(
+                    %sandbox_id, op = kind.as_str(), %error,
+                    "golden lifecycle: retry hold unrecorded"
+                );
+                false
+            }
+        }
     }
 
     /// Answers an operation whose one result write ([`lease::settle`]) was
@@ -812,7 +917,7 @@ impl Gate {
         } else {
             Outcome::Failed
         };
-        match lease::close(db, sandbox_id, epoch, outcome).await {
+        match close(db, sandbox_id, epoch, outcome, &result).await {
             Ok(true) => tracing::debug!(
                 %sandbox_id, op = kind.as_str(), epoch = epoch.get(),
                 outcome = outcome.as_str(), "golden lifecycle: lease closed"
@@ -1052,6 +1157,32 @@ async fn join(
     }
 }
 
+/// Closes the operation at `epoch` with `outcome`, the outcome of `result`.
+/// A refusal to admit it (a rate limit or a capacity cap) closes it as
+/// failed without counting toward a run of failures
+/// ([`lease::close_refused`]): nothing ran, so a healthy sandbox that's
+/// only rate limited is never held for retrying.
+async fn close<T>(
+    db: &Db,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+    outcome: Outcome,
+    result: &Result<T, ControllerError>,
+) -> Result<bool, lease::LeaseError> {
+    match result {
+        Err(error) if is_admission_refusal(error) => {
+            lease::close_refused(db, sandbox_id, epoch).await
+        }
+        _ => lease::close(db, sandbox_id, epoch, outcome).await,
+    }
+}
+
+/// Whether `error` is a refusal to admit the operation at all: an
+/// activation admission rejection or a live-cap refusal.
+fn is_admission_refusal(error: &ControllerError) -> bool {
+    error.activation_rejection().is_some() || error.is_live_cap_refusal()
+}
+
 /// The answer for an operation on a sandbox whose delete was accepted.
 fn deleted(sandbox_id: SandboxId) -> ControllerError {
     ControllerError::not_found(format!("sandbox {sandbox_id} not found"))
@@ -1129,3 +1260,6 @@ mod first_write_tests;
 
 #[cfg(test)]
 mod delete_tests;
+
+#[cfg(test)]
+mod retries_tests;

@@ -158,7 +158,8 @@ static OPEN_AND_MINT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
         "UPDATE sandboxes s_w SET ",
         crate::open_set!("s"),
         "
-          FROM (SELECT p.id, p.hold_reason, p.last_outcome, p.lifecycle, p.lifecycle_epoch,
+          FROM (SELECT p.id, p.hold_reason, p.last_outcome, p.last_outcome_at, p.failing_run,
+                       p.lifecycle, p.lifecycle_epoch,
                        p.op_key, p.op_key_epoch, p.op_kind, x.execution_generation
                   FROM sandboxes p
                   JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
@@ -270,7 +271,8 @@ where
 /// execution as it is, without writing it.
 const OPEN_MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
     "WITH s AS MATERIALIZED (
-         SELECT p.id, p.hold_reason, p.last_outcome, p.lifecycle, p.lifecycle_epoch,
+         SELECT p.id, p.hold_reason, p.last_outcome, p.last_outcome_at, p.failing_run,
+                       p.lifecycle, p.lifecycle_epoch,
                 p.op_key, p.op_key_epoch, p.op_kind
            FROM sandboxes p WHERE p.id = $8 FOR NO KEY UPDATE
      ),

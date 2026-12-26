@@ -189,6 +189,7 @@ impl Preparation {
     pub(super) fn new(
         id: SandboxId,
         scope: TransferScopeId,
+        operation: Option<SandboxActivationAttemptId>,
         claim: &OpenRouteActivationClaim,
         node_execution: SandboxActivationAttemptId,
         source: ExactStorageUri,
@@ -202,6 +203,7 @@ impl Preparation {
                 staging_dir: remote_restore_metadata_staging_dir(&id.to_string(), scope)
                     .to_string_lossy()
                     .into_owned(),
+                operation_activation_attempt_id: operation,
             },
             claim: claim.clone(),
             artifact,
@@ -423,10 +425,14 @@ impl SandboxManagerService {
 
     /// A completion can survive either side of the atomic root rename.
     /// Never read through a staging path supplied by the database.
+    /// `operation` is the caller's operation attempt: on a route that kept
+    /// its attempt, an operation older than the one the scope was minted
+    /// for doesn't reuse its preparation.
     pub(super) async fn prepared_restore(
         &self,
         row: &db::SandboxRow,
         claim: &OpenRouteActivationClaim,
+        operation: Option<SandboxActivationAttemptId>,
         source: &ExactStorageUri,
         target: CrossNodeRestoreTarget,
     ) -> Result<Option<Preparation>, Status> {
@@ -444,10 +450,35 @@ impl SandboxManagerService {
         else {
             return Ok(None);
         };
-        if scope.execution_generation != Some(claim.execution_generation())
-            || scope.activation_attempt_id != Some(claim.activation_attempt_id())
+        let route = (
+            Some(claim.execution_generation()),
+            Some(claim.activation_attempt_id()),
+        );
+        if (scope.execution_generation, scope.activation_attempt_id) != route
+            || !scope.admits_operation(route.0, route.1, operation)
         {
             return Ok(None);
+        }
+        // A newer operation that reuses the preparation takes the scope over
+        // first, so a delayed operation between the two can't reuse or
+        // retire it after this one is interrupted.
+        let mut scope = scope;
+        if let Some(next) = operation
+            && scope.operation_activation_attempt_id != Some(next)
+        {
+            let advanced = db::advance_restore_transfer_scope_operation(
+                &*self.db_conn()?,
+                &row.id,
+                scope.transfer_scope_id,
+                claim.execution_generation(),
+                claim.activation_attempt_id(),
+                next,
+            )
+            .map_err(|e| Status::internal(format!("advance preparation scope: {e}")))?;
+            if !advanced {
+                return Ok(None);
+            }
+            scope.operation_activation_attempt_id = Some(next);
         }
         let canonical = self.cache_root().join(&row.id);
         let staged = self.restore_staging_root(id, scope.transfer_scope_id);
@@ -475,6 +506,7 @@ impl SandboxManagerService {
                 let prepared = Preparation::new(
                     id,
                     scope.transfer_scope_id,
+                    scope.operation_activation_attempt_id,
                     &claim,
                     node_execution,
                     source,

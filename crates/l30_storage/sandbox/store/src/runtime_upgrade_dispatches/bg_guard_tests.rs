@@ -228,6 +228,13 @@ async fn r1b_all_paths_enforce_three_state_and_ordinary_behavior() -> TestResult
             assert_eq!((list.iter().any(|r| r.id == id), fail.is_some()), (ok, ok));
         }
         let conv = seed_ex(p, "restoring", n, st, None).await?;
+        // A run of failures the converge ends when it lands.
+        sqlx::query(sql!(
+            "UPDATE sandboxes SET failing_run = tstzrange(now(), now(), '[]') WHERE id = $1"
+        ))
+        .bind(conv)
+        .execute(p)
+        .await?;
         let rev = seed_k8s(p, "restoring", Some(n), n, st).await?;
         let _ = seed_snap(p, rev, n, "full", "suspend", 10_800).await?;
         let rlo = seed_k8s(p, "restoring", Some(n), n, st).await?;
@@ -239,6 +246,13 @@ async fn r1b_all_paths_enforce_three_state_and_ordinary_behavior() -> TestResult
             sw::revert_to_suspended_lifecycle_only(&mut *stx, rlo, K8S, Life::Restoring, age, None)
                 .await?;
         stx.commit().await?;
+        let run_ended: bool = sqlx::query_scalar(sql!(
+            "SELECT failing_run IS NULL FROM sandboxes WHERE id = $1"
+        ))
+        .bind(conv)
+        .fetch_one(p)
+        .await?;
+        assert_eq!(run_ended, c, "a converged restore ends the run ({st:?})");
         let un = seed_k8s(p, "restoring", None, n, st).await?;
         let u_in = sw::list_unrestorable_restoring(p, K8S, age, 100)
             .await?
@@ -536,10 +550,25 @@ async fn r1b_tx1_tx2_ordering_rollback_and_crash_across_both_reader_snapshots() 
     // The publication is a background write: it lands once the restore's
     // operation is closed (here as the reconciler leaves a lapsed one).
     crate::test_support::lifecycle_operation::reconciler_rolled_back(p, id_g).await?;
+    // The run of failures this release's roll back would have begun.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET failing_run = tstzrange(last_outcome_at, last_outcome_at, '[]') WHERE id = $1"
+    ))
+    .bind(id_g)
+    .execute(p)
+    .await?;
     let mut rtx_b2 = p.begin().await?;
     let b2 = ig::converge_published_restoring_to_started(&mut rtx_b2, nb, pub_r2s(id_g)).await?;
     rtx_b2.commit().await?;
     assert_eq!((b2, lc_of(p, id_g).await?), (vec![id_g], "started".into()));
+    // The converged restore ends the run.
+    let run_ended: bool = sqlx::query_scalar(sql!(
+        "SELECT failing_run IS NULL FROM sandboxes WHERE id = $1"
+    ))
+    .bind(id_g)
+    .fetch_one(p)
+    .await?;
+    assert!(run_ended, "a converged restore ends the run");
     Ok(())
 }
 

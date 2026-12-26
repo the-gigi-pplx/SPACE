@@ -953,6 +953,7 @@ impl SandboxManagerService {
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
+                operation_activation_attempt_id: ctx.operation_activation_attempt_id,
                 first_materialization,
                 recovery: None,
                 restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
@@ -1274,6 +1275,7 @@ impl SandboxManagerService {
                 storage_uri: ctx.suspend_restore_storage_uri.as_deref(),
                 execution_generation: ctx.execution_generation,
                 activation_attempt_id: ctx.space_api_route_identity.activation_attempt_id,
+                operation_activation_attempt_id: ctx.operation_activation_attempt_id,
                 first_materialization: None,
                 recovery: None,
                 restore_artifact_as_new: ctx.restore_artifact_as_new.as_ref(),
@@ -1564,7 +1566,13 @@ impl SandboxManagerService {
                 }
                 if let Some(claim) = bound
                     && let Some(prepared) = self
-                        .prepared_restore(&sandbox, claim, &source, ctx.restore_target)
+                        .prepared_restore(
+                            &sandbox,
+                            claim,
+                            ctx.operation_activation_attempt_id,
+                            &source,
+                            ctx.restore_target,
+                        )
                         .await?
                 {
                     restored_snapshot.storage_uri = Some(uri.to_owned());
@@ -1592,7 +1600,10 @@ impl SandboxManagerService {
                                 sandbox_id,
                                 storage_uri,
                                 ctx.execution_generation,
-                                ctx.space_api_route_identity.activation_attempt_id,
+                                restore_staging::RestoreAttempts {
+                                    route: ctx.space_api_route_identity.activation_attempt_id,
+                                    operation: ctx.operation_activation_attempt_id,
+                                },
                                 claim,
                             )
                         },
