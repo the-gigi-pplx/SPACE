@@ -2736,15 +2736,22 @@ pub(crate) use epoch_floor::epoch_floor;
 /// The `SET` items that close the open operation of sandbox row `$row` as
 /// `completed`, for a final write that lands under its epoch. A row with no
 /// operation open keeps its last outcome. Either way the landing ends any
-/// run of failures ([`failing_run_end!`](crate::failing_run_end)).
+/// run of failures ([`failing_run_end!`](crate::failing_run_end)). A write
+/// with no fence (`$epoch` NULL, outside any operation) is a background
+/// lifecycle write and bumps the epoch as one does
+/// ([`epoch_floor!`](crate::epoch_floor)), so a writer fenced at the epoch
+/// it moved past is refused. A fenced write keeps the epoch: the second
+/// closer of a joined wake lands at the same one.
 #[macro_export]
 macro_rules! close_set {
-    ($row:literal) => {
+    ($row:literal, $epoch:literal) => {
         concat!(
             "op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL, op_deadline = NULL, ",
             $crate::failing_run_end!(), ", ",
             "last_outcome = CASE WHEN ", $row, ".op_kind IS NULL THEN ", $row, ".last_outcome ELSE 'completed' END, ",
-            "last_outcome_at = CASE WHEN ", $row, ".op_kind IS NULL THEN ", $row, ".last_outcome_at ELSE now() END"
+            "last_outcome_at = CASE WHEN ", $row, ".op_kind IS NULL THEN ", $row, ".last_outcome_at ELSE now() END, ",
+            "lifecycle_epoch = CASE WHEN ", $epoch, "::BIGINT IS NULL THEN ", $crate::epoch_floor!($row),
+            " ELSE ", $row, ".lifecycle_epoch END"
         )
     };
 }
@@ -2757,7 +2764,7 @@ macro_rules! close_set {
 /// no hold is set, and closes the open operation as `completed`
 /// ([`close_set!`](crate::close_set)) in the same row version, so two closers
 /// of one epoch (a joined wake) serialize on the row and the second keeps the
-/// first's outcome. `$xact` is the transaction that opened at `$epoch`
+/// first's outcome. A write with `$2` NULL bumps the epoch. `$xact` is the transaction that opened at `$epoch`
 /// ([`fence_xact`]): the write also requires it to be this one or committed,
 /// since an epoch whose open rolled back can be a later opener's, which this
 /// write mustn't land on or close. The statement selects the number of rows
@@ -2771,7 +2778,7 @@ macro_rules! closing_write {
             " SET ",
             $set,
             ", ",
-            $crate::close_set!($row),
+            $crate::close_set!($row, $epoch),
             " WHERE (",
             $filter,
             ") AND ",

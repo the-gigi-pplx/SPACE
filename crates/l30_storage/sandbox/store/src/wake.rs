@@ -43,7 +43,7 @@ use crate::lifecycle_lease;
 /// One statement, serialized by the lifecycle lease
 /// ([`lifecycle_lease::fence_epoch`]): inside the wake's operation it lands
 /// under the operation's epoch and closes the operation; outside one it
-/// lands only while no operation is open.
+/// lands only while no operation is open, and bumps the epoch.
 pub async fn complete_wake(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -106,7 +106,7 @@ pub async fn complete_wake(
 /// `closing_write!` shape, spelled out because the routability fragment is
 /// built at runtime): it lands only while the row is at that epoch, and
 /// closes the wake's operation in the same `SET`. Outside an operation it
-/// lands only while none is open, and closes nothing.
+/// lands only while none is open, closes nothing and bumps the epoch.
 fn fenced_completion_cas() -> String {
     let routable = routable_execution_or_non_k8s("sandboxes", "$2");
     format!(
@@ -130,7 +130,7 @@ fn fenced_completion_cas() -> String {
                AND {fence}
             RETURNING sandboxes_w.id)
          SELECT count(*) FROM written",
-        close = crate::close_set!("sandboxes"),
+        close = crate::close_set!("sandboxes", "$3"),
         fence = crate::fence_row!("sandboxes", "$3"),
     )
 }

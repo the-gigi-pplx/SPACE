@@ -13,8 +13,8 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::{Acquired, acquire, fenced, is_fence_refusal};
-use crate::{restore_lease, suspend};
+use super::{Acquired, Settle, acquire, fenced, is_fence_refusal, settle};
+use crate::{restore_lease, suspend, wake};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -189,5 +189,47 @@ async fn a_missing_pod_finalize_of_a_gone_sandbox_writes_nothing_as_before() -> 
         suspend::finalize_missing_pod_from_current_snapshot(&mut *tx, id, false),
     )
     .await?;
+    Ok(())
+}
+
+async fn epoch(pool: &PgPool, id: SandboxId) -> TestResult<i64> {
+    Ok(
+        sqlx::query_scalar(sql!("SELECT lifecycle_epoch FROM sandboxes WHERE id = $1"))
+            .bind(id)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+#[tokio::test]
+async fn an_unscoped_closing_write_bumps_the_epoch_past_a_stale_fenced_writer() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "restoring").await?;
+    let stale = epoch(pool, id).await?;
+
+    assert!(
+        wake::complete_wake(pool, id, false).await?,
+        "the wake lands with nothing open"
+    );
+    let current = epoch(pool, id).await?;
+    assert!(
+        current > stale,
+        "the unscoped close bumps the epoch: {stale} -> {current}"
+    );
+
+    let refused = fenced(id, Epoch::new(stale), settle(pool, id, Settle::Started)).await;
+    assert!(
+        matches!(&refused, Ok(false)) || refused.as_ref().is_err_and(is_fence_refusal),
+        "a writer fenced at the old epoch is refused: {refused:?}"
+    );
+    assert_eq!(epoch(pool, id).await?, current);
+
+    assert!(
+        fenced(id, Epoch::new(current), settle(pool, id, Settle::Started)).await?,
+        "the current epoch writes"
+    );
     Ok(())
 }
