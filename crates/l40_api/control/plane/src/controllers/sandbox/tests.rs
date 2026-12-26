@@ -2061,7 +2061,6 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
                 "on_node",
                 Some(node),
                 true,
-                None,
             )
             .await?
             {

@@ -331,11 +331,7 @@ pub(super) async fn insert_created(
 /// Finish the create `started` and unplaced, its command readiness still
 /// pending or confirmed.
 async fn finish_create(pool: &PgPool, sandbox_id: SandboxId, pending: bool) -> TestResult {
-    if !finalize_created(
-        pool, sandbox_id, "started", "unplaced", None, !pending, None,
-    )
-    .await?
-    {
+    if !finalize_created(pool, sandbox_id, "started", "unplaced", None, !pending).await? {
         return Err("the create's finalize was refused".into());
     }
     Ok(())

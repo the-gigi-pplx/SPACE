@@ -7,6 +7,7 @@ use crate::controllers::substrate::{
 use pplx_space_accounts::{ClientId, Email, OrgId, UserId};
 use pplx_space_sandbox_model::SandboxId;
 
+use super::lifecycle::CreateDiscard;
 use super::lifecycle::requested_size_metrics::{self, stored_resource};
 use super::responses::{
     fetch_observed_only_sandboxes, fetch_sandbox_observed_states, observed_only_sandbox_response,
@@ -82,44 +83,6 @@ const POOLED_PREPARE_RECLAIMABLE_ERROR_FRAGMENTS: &[&str] = &[
     "transport error",
     "transport is closing",
 ];
-
-use crate::controllers::substrate::ActivationLeaseCompletion;
-use pplx_space_sandbox_model::SandboxActivationAttemptId;
-
-fn resolve_create_execution_fence(
-    lease_completion: Option<ActivationLeaseCompletion>,
-    rollback_attempt: Option<(i64, SandboxActivationAttemptId)>,
-    binding_generation: Option<u64>,
-) -> (Option<i64>, Option<SandboxActivationAttemptId>) {
-    let attempt = lease_completion
-        .map(|c| (c.generation, c.attempt_id))
-        .or(rollback_attempt);
-    let generation = attempt
-        .map(|(g, _)| g)
-        .or_else(|| binding_generation?.try_into().ok());
-    (generation, attempt.map(|(_, id)| id))
-}
-
-async fn finalize_created_sandbox(
-    db: &Db,
-    sandbox_id: SandboxId,
-    lifecycle: &str,
-    placement: &str,
-    active_node_id: Option<NodeId>,
-    command_ready: bool,
-    restore_operation_id: Option<OperationId>,
-) -> Result<bool, DbError> {
-    sandbox_store::create::finalize_created(
-        db,
-        sandbox_id,
-        lifecycle,
-        placement,
-        active_node_id,
-        command_ready,
-        restore_operation_id.map(|_| sandbox_store::create::CREATE_RESTORE_EPOCH),
-    )
-    .await
-}
 
 struct PooledCreateInput<'a> {
     federated_grant_audience: pplx_space_accounts::FederatedGrantAudience,
@@ -608,44 +571,6 @@ fn post_rollback_controller_error(error: ControllerError, removed: bool) -> Cont
         ControllerError::internal(error.to_string())
     } else {
         error.demoted_after_side_effect()
-    }
-}
-
-async fn check_create_rollback_ownership(
-    db: &Db,
-    sandbox_id: SandboxId,
-    fence: sandbox_store::create::CreateRollbackFence,
-) -> Result<Option<bool>, ControllerError> {
-    let current = pplx_space_sandbox_store::get(db, sandbox_id)
-        .await
-        .map_err(|err| internal_error("CAS fetch failed", sandbox_store_db_error(err)))?;
-    Ok(current.map(|record| sandbox_store::create::create_rollback_row_matches(&record, fence)))
-}
-
-async fn try_delete_unclaimed_failed_create(
-    db: &Db,
-    sandbox_id: SandboxId,
-    restore_epoch: Option<i64>,
-    context: &'static str,
-) -> bool {
-    let result: Result<bool, DbError> = async {
-        let mut tx = db.begin().await?;
-        let deleted = sandbox_store::create::delete_failed_create_if_unclaimed(
-            &mut tx,
-            sandbox_id,
-            restore_epoch,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(deleted)
-    }
-    .await;
-    match result {
-        Ok(removed) => removed,
-        Err(error) => {
-            tracing::warn!(%sandbox_id, %error, "{context}");
-            false
-        }
     }
 }
 
@@ -1369,9 +1294,7 @@ impl SandboxController {
                 attribution: ActivationAttribution::resolve(restore.activating_client, None),
             },
         );
-        self.golden_lifecycle
-            .guard_restoring_create(db, restore.sandbox_id, create)
-            .await
+        create.await
     }
 
     async fn create_with_sandbox_id_inner(
@@ -1382,7 +1305,48 @@ impl SandboxController {
         metric_identity: SandboxApiMetricIdentity,
         mode: SandboxCreateExecutionMode<'_>,
     ) -> Result<SandboxResponse, ControllerError> {
-        Box::pin(self.create_with_sandbox_id_unboxed(db, actor, req, metric_identity, mode)).await
+        // The create runs under the operation its insert opens, at the row's
+        // first epoch; see `Gate::guard_create`.
+        let (sandbox_id, restoring) = (mode.sandbox_id, mode.restore_operation_id.is_some());
+        let create =
+            Box::pin(self.create_with_sandbox_id_unboxed(db, actor, req, metric_identity, mode));
+        if restoring {
+            // A restoring create lasts its restore lease, as before.
+            return self
+                .golden_lifecycle
+                .guard_create(db, sandbox_id, true, create)
+                .await;
+        }
+        // A plain create gives up at its deadline while its operation is
+        // open. Past it the reconciler may take the create over and discard
+        // it, and a substrate call still running could then start a pod for
+        // a row that's gone. The timer starts before the insert, so it fires
+        // before the deadline the insert stores; what the dropped call
+        // already started, its own cancel cleanup and the reconciler's
+        // discard tear down. Once the finalize closed the create, the rest
+        // runs to its result.
+        let deadline = self
+            .golden_lifecycle
+            .config()
+            .deadline_for(pplx_space_golden_lifecycle::graph::OperationKind::Create);
+        let timed_out = move || {
+            tracing::warn!(
+                %sandbox_id,
+                deadline_secs = deadline.as_secs(),
+                "sandbox create reached its deadline; left for the reconciler's discard"
+            );
+            on_demand_create_terminal_error(
+                crate::controllers::substrate::SubstrateError::Unavailable {
+                    message:
+                        "sandbox create reached its deadline; the reconciler discards it; retry"
+                            .into(),
+                },
+                false,
+            )
+        };
+        self.golden_lifecycle
+            .guard_create_until(db, sandbox_id, false, Some((deadline, timed_out)), create)
+            .await
     }
 
     async fn create_with_sandbox_id_unboxed(
@@ -1737,19 +1701,32 @@ impl SandboxController {
             egress_profiles: &egress_profile_names,
             activating_client_id: client_id.as_ref(),
         };
-        let inserted_at = match (federated_owner, federated_service_grant) {
+        // The insert opens the create's operation; a restoring create's
+        // lasts its restore lease, a plain one the create deadline.
+        let op_lease_seconds = if restore_operation_id.is_some() {
+            i64::from(restore_lease_seconds)
+        } else {
+            i64::try_from(
+                self.golden_lifecycle
+                    .config()
+                    .deadline_for(pplx_space_golden_lifecycle::graph::OperationKind::Create)
+                    .as_secs(),
+            )
+            .unwrap_or(i64::MAX)
+        };
+        match (federated_owner, federated_service_grant) {
             (None, None) => {
                 if let Some(guest_config) = req.guest_config.clone() {
                     let mut tx = db.begin().await.map_err(|err| {
                         db_contention_error("failed to start sandbox create transaction", &err)
                     })?;
-                    let inserted_at = pplx_space_sandbox_store::create::insert_unplaced_at(
+                    pplx_space_sandbox_store::create::insert_unplaced_at(
                         &mut tx,
                         &insert,
                         federated.tenant,
                         volume_encryption,
                         restore_operation_id.map(|operation_id| operation_id.as_uuid()),
-                        i64::from(restore_lease_seconds),
+                        op_lease_seconds,
                     )
                     .await
                     .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
@@ -1768,7 +1745,6 @@ impl SandboxController {
                     tx.commit().await.map_err(|err| {
                         db_contention_error("failed to commit sandbox create transaction", &err)
                     })?;
-                    inserted_at
                 } else {
                     pplx_space_sandbox_store::create::insert_unplaced_at(
                         db,
@@ -1776,10 +1752,10 @@ impl SandboxController {
                         federated.tenant,
                         volume_encryption,
                         restore_operation_id.map(|operation_id| operation_id.as_uuid()),
-                        i64::from(restore_lease_seconds),
+                        op_lease_seconds,
                     )
                     .await
-                    .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?
+                    .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
                 }
             }
             (Some(owner), Some(grant)) => {
@@ -1789,13 +1765,13 @@ impl SandboxController {
                         &err,
                     )
                 })?;
-                let inserted_at = pplx_space_sandbox_store::create::insert_unplaced_at(
+                pplx_space_sandbox_store::create::insert_unplaced_at(
                     &mut tx,
                     &insert,
                     federated.tenant,
                     volume_encryption,
                     restore_operation_id.map(|operation_id| operation_id.as_uuid()),
-                    i64::from(restore_lease_seconds),
+                    op_lease_seconds,
                 )
                 .await
                 .map_err(|err| sandbox_insert_error(sandbox_store_db_error(err)))?;
@@ -1829,7 +1805,6 @@ impl SandboxController {
                         &err,
                     )
                 })?;
-                inserted_at
             }
             _ => {
                 return Err(ControllerError::bad_request(
@@ -1844,15 +1819,17 @@ impl SandboxController {
                 .skip_admitted_pool_generation(sandbox_id)
                 .await
         {
-            // Nothing has been created yet; remove the row if still unclaimed so
-            // a retry starts clean rather than allocating the slot pod's generation.
-            if !try_delete_unclaimed_failed_create(
-                db,
-                sandbox_uuid,
-                restore_operation_id.map(|_| sandbox_store::create::CREATE_RESTORE_EPOCH),
-                "failed to delete sandbox row after reserving its execution generation failed",
-            )
-            .await
+            // Nothing has been created yet; discard the row so a retry starts
+            // clean rather than allocating the slot pod's generation.
+            if !self
+                .discard_failed_create(
+                    db,
+                    sandbox_id,
+                    None,
+                    CreateDiscard::FailedSubstrateCall,
+                    restore_operation_id.is_some(),
+                )
+                .await
             {
                 return Err(post_rollback_controller_error(error, false));
             }
@@ -1935,21 +1912,28 @@ impl SandboxController {
                     SandboxEventType::CreateFailed,
                     create_event_details().error(err.to_string()),
                 );
-                let row_removal_confirmed = try_delete_unclaimed_failed_create(
-                    db,
-                    sandbox_uuid,
-                    restore_operation_id.map(|_| sandbox_store::create::CREATE_RESTORE_EPOCH),
-                    "failed to delete sandbox row after substrate create failure",
-                )
-                .await;
+                // The discard deletes the row when the failed call left
+                // nothing a teardown could reach (Absent). A node or an
+                // active execution it left, such as one Kubernetes keeps
+                // after an unconfirmed Kueue delete, stays for the
+                // reconciler, as main's failed create leaves it.
+                let row_removal_confirmed = self
+                    .discard_failed_create(
+                        db,
+                        sandbox_id,
+                        None,
+                        CreateDiscard::FailedSubstrateCall,
+                        restore_operation_id.is_some(),
+                    )
+                    .await;
                 // With the row gone, this create did NOT leave node work
                 // converging (a timeout here failed the substrate's preserve
                 // check, e.g. the pod never scheduled), so strip any retry
                 // marker — ECW/native clients must not retry/resume a deleted
-                // sandbox. When the delete itself failed (or stepped aside for
-                // an active execution) the row survives, and every retryable
-                // status or marker must demote so a `create` retry cannot add a
-                // second row alongside it.
+                // sandbox. When the discard's teardown failed the row survives
+                // `deleting` for the reconciler to quarantine, and every
+                // retryable status or marker must demote so a `create` retry
+                // cannot add a second row alongside it.
                 return Err(on_demand_create_terminal_error(err, row_removal_confirmed));
             }
         };
@@ -1963,25 +1947,17 @@ impl SandboxController {
         let mut lifecycle = outcome.initial_lifecycle;
         let mut placement = outcome.initial_placement;
         let mut lease_completion = outcome.lease_completion;
-        let (mut execution_generation, mut activation_attempt_id) = resolve_create_execution_fence(
-            lease_completion,
-            outcome.rollback_attempt,
-            outcome.binding.as_ref().map(|b| b.execution_generation),
-        );
-        let restore_epoch =
-            restore_operation_id.map(|_| sandbox_store::create::CREATE_RESTORE_EPOCH);
-        let mk_rollback_fence = |execution_generation, activation_attempt_id, only_failed| {
-            sandbox_store::create::CreateRollbackFence {
-                created_at: inserted_at,
-                active_node_id: outcome.active_node_id,
-                restore_epoch,
-                execution_generation,
-                activation_attempt_id,
-                only_failed,
-            }
+        // A failure from here on discards the create: deletes the row and
+        // tears down the pod (Absent), fenced at the create's epoch.
+        let discard = |l| {
+            self.discard_failed_create(
+                db,
+                outcome_sandbox_uuid,
+                l,
+                CreateDiscard::Request,
+                restore_operation_id.is_some(),
+            )
         };
-        let rb_and_release =
-            |f, l| self.rollback_created_and_release_lease(db, outcome_sandbox_uuid, f, l);
         let complete_lease = |l| {
             self.lifecycle
                 .substrate
@@ -2031,8 +2007,7 @@ impl SandboxController {
                      could be enabled",
                 ),
             );
-            let fence = mk_rollback_fence(execution_generation, activation_attempt_id, false);
-            let removed = rb_and_release(fence, lease_completion).await;
+            let removed = discard(lease_completion).await;
             let msg = "sandbox create exceeded its readiness budget before file-change tracking could be enabled; retry";
             return Err(on_demand_create_terminal_error(
                 crate::controllers::substrate::SubstrateError::Unavailable {
@@ -2076,30 +2051,17 @@ impl SandboxController {
                             SandboxEventType::CreateFailed,
                             create_event_details().error(err.to_string()),
                         );
-                        complete_lease(lease_completion).await;
-                        // The one arm in this block that does *not* roll back, so
-                        // the sandbox created above is still there. Every retryable
-                        // status or marker must demote so a `create` retry cannot
-                        // provision a second sandbox while this one runs until the
-                        // transient-lifecycle sweeper ages it out.
-                        return Err(on_demand_create_terminal_error(err, false));
+                        let removed = discard(lease_completion).await;
+                        return Err(on_demand_create_terminal_error(err, removed));
                     }
                 };
                 if started.lease_completion.is_some() {
                     complete_lease(lease_completion).await;
                     lease_completion = started.lease_completion;
-                    activation_attempt_id = lease_completion.map(|lease| lease.attempt_id);
                 }
-                execution_generation = lease_completion
-                    .map(|lease| lease.generation)
-                    .or_else(|| started.binding.execution_generation.try_into().ok())
-                    .or(execution_generation);
                 lifecycle = "started";
                 placement = "on_node";
             }
-
-            let rollback_fence =
-                mk_rollback_fence(execution_generation, activation_attempt_id, false);
 
             let mut client = match self
                 .lifecycle
@@ -2121,7 +2083,7 @@ impl SandboxController {
                         SandboxEventType::CreateFailed,
                         create_event_details().error(err.to_string()),
                     );
-                    let removed = rb_and_release(rollback_fence, lease_completion).await;
+                    let removed = discard(lease_completion).await;
                     return Err(post_rollback_controller_error(err, removed));
                 }
             };
@@ -2137,7 +2099,7 @@ impl SandboxController {
                     SandboxEventType::CreateFailed,
                     create_event_details().error(err.to_string()),
                 );
-                rb_and_release(rollback_fence, lease_completion).await;
+                discard(lease_completion).await;
                 return Err(ControllerError::internal(format!(
                     "sandbox file-change tracking could not wait for readiness: {err}"
                 )));
@@ -2161,7 +2123,7 @@ impl SandboxController {
                     SandboxEventType::CreateFailed,
                     create_event_details().error(err.to_string()),
                 );
-                rb_and_release(rollback_fence, lease_completion).await;
+                discard(lease_completion).await;
                 return Err(ControllerError::internal(format!(
                     "sandbox file-change tracking could not be enabled: {err}"
                 )));
@@ -2181,54 +2143,41 @@ impl SandboxController {
         // readiness gate, and the access path confirms and clears it on first
         // use; until then data-plane ops get the SDK-recoverable
         // `sandbox_timeout`.
-        let finalized = finalize_created_sandbox(
+        let finalized = sandbox_store::create::finalize_created(
             db,
             outcome.sandbox_id,
             lifecycle,
             placement,
             outcome.active_node_id,
             outcome.command_ready,
-            restore_operation_id,
         )
         .await
         // Not classified: post-side-effect, as above.
         .map_err(|err| internal_error("Sandbox started but DB update failed", err))?;
 
         if !finalized {
+            // Only a takeover moves a row under an open create: the
+            // reconciler took this create over past its deadline and owns
+            // the row now (it discards it), so this request leaves it alone.
             tracing::warn!(
                 sandbox_id = %outcome.sandbox_id,
-                "sandbox create lost the lifecycle CAS — the drain abandon-stuck-creating \
-                 sweep (or another supervisor) flipped the row out of 'creating' while \
-                 this create was in flight; rolling back substrate-side state"
+                "sandbox create's finalize was fenced out: the reconciler took the \
+                 create over past its deadline"
             );
             emit_create_sandbox_event(
                 outcome.sandbox_id,
                 SandboxEventType::CreateFailed,
                 create_event_details()
-                    .error("lifecycle CAS lost during create")
+                    .error("create taken over by the reconciler")
                     .logged_by_caller(),
             );
-            let lost_cas_fence =
-                mk_rollback_fence(execution_generation, activation_attempt_id, true);
-            let own =
-                check_create_rollback_ownership(db, outcome_sandbox_uuid, lost_cas_fence).await;
-            let removed = match own {
-                Ok(Some(true)) | Err(_) => rb_and_release(lost_cas_fence, lease_completion).await,
-                Ok(None) => {
-                    complete_lease(lease_completion).await;
-                    true
-                }
-                Ok(Some(false)) => {
-                    complete_lease(lease_completion).await;
-                    return Err(ControllerError::conflict("create lost ownership"));
-                }
-            };
-            let msg = "sandbox create was abandoned while in flight (node likely draining); retry";
+            complete_lease(lease_completion).await;
+            let msg = "sandbox create outlived its deadline and was discarded; retry";
             return Err(on_demand_create_terminal_error(
                 crate::controllers::substrate::SubstrateError::Unavailable {
                     message: msg.into(),
                 },
-                removed,
+                false,
             ));
         }
 

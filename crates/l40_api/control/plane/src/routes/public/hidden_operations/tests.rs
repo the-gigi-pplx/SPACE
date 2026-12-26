@@ -508,7 +508,6 @@ impl Fixture {
             "on_node",
             Some(node),
             true,
-            None,
         )
         .await?
         {

@@ -239,17 +239,16 @@ async fn insert_started_sandbox_placed(
     if restore_owner.is_none() {
         record_created_placement(pool, sandbox_id, node_id).await?;
     }
-    if !finalize_created(
-        pool,
-        sandbox_id,
-        "started",
-        "on_node",
-        Some(node_id),
-        true,
-        restore_owner.map(|_| pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH),
-    )
-    .await?
-    {
+    let finalize = finalize_created(pool, sandbox_id, "started", "on_node", Some(node_id), true);
+    let finalized = if restore_owner.is_some() {
+        pplx_space_sandbox_store::test_support::lifecycle_operation::as_create_restore(
+            pool, sandbox_id, finalize,
+        )
+        .await??
+    } else {
+        finalize.await?
+    };
+    if !finalized {
         return Err(format!("the create of {sandbox_id} did not finalize").into());
     }
     if let Some(ago) = placed_ago {

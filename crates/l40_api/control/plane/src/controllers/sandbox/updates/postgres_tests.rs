@@ -133,10 +133,8 @@ async fn seed_timeout_sandbox(
     let moved = match (seeded, lifecycle) {
         (_, lifecycle) if lifecycle == seeded => true,
         ("creating", "created") => {
-            sandbox_store::create::finalize_created(
-                pool, id, "created", "unplaced", None, true, None,
-            )
-            .await?
+            sandbox_store::create::finalize_created(pool, id, "created", "unplaced", None, true)
+                .await?
         }
         ("creating" | "paused", "started") => stamp(Settle::Started).await?,
         ("paused", "stopped") => stamp(Settle::Stopped).await?,

@@ -823,17 +823,7 @@ async fn insert_started_sandbox_with_active_execution(
 }
 
 async fn finish_create(pool: &PgPool, sandbox_id: SandboxId, node_id: NodeId) -> TestResult {
-    if !finalize_created(
-        pool,
-        sandbox_id,
-        "started",
-        "on_node",
-        Some(node_id),
-        true,
-        None,
-    )
-    .await?
-    {
+    if !finalize_created(pool, sandbox_id, "started", "on_node", Some(node_id), true).await? {
         return Err("the create was not finalized".into());
     }
     Ok(())

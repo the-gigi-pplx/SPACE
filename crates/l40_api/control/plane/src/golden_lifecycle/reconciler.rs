@@ -48,18 +48,33 @@ pub type DeleteRun = Arc<
 >;
 
 /// The reconciler's delete retry: which substrate's deletes it retries and
-/// how.
+/// how, and how it discards an expired create.
 #[derive(Clone)]
 pub struct DeleteRetry {
     /// The `managed_by` of the rows whose deletes this reconciler retries;
     /// `None` retries every row's (a single-substrate test).
     managed_by: Option<&'static str>,
     run: DeleteRun,
+    /// Discards an expired create: marks its row `deleting` and runs
+    /// delete's teardown and finalization once, which deletes the row and
+    /// tears down the pod (Absent). `Ok` once the row is gone. Without one,
+    /// an expired create is quarantined.
+    discard: Option<DeleteRun>,
 }
 
 impl DeleteRetry {
     pub fn new(managed_by: Option<&'static str>, run: DeleteRun) -> Self {
-        Self { managed_by, run }
+        Self {
+            managed_by,
+            run,
+            discard: None,
+        }
+    }
+
+    /// With `discard` for an expired create.
+    pub fn with_discard(mut self, discard: DeleteRun) -> Self {
+        self.discard = Some(discard);
+        self
     }
 }
 
@@ -178,7 +193,9 @@ pub async fn tick(
             *report.repairs.entry("awaiting_report").or_default() += 1;
             continue;
         }
-        if open.kind == OperationKind::Delete {
+        // An expired create's discard runs delete's teardown, so it's
+        // batched with the delete retries.
+        if matches!(open.kind, OperationKind::Delete | OperationKind::Create) {
             deletes.push((sandbox_id, open));
             continue;
         }
@@ -318,10 +335,44 @@ pub(crate) async fn repair_expired(
                 }
             }
         }
-        // Nothing opens a create operation until the insert does (slice H2),
-        // which wires its discard; until then hold one for an operator.
         Repair::DiscardCreate { .. } => {
-            quarantine(db, sandbox_id, epoch, op, "create discard not wired").await?
+            let Some(discard) = repairs.retry_delete.discard.as_ref() else {
+                return Ok(Some(
+                    quarantine(db, sandbox_id, epoch, op, "create discard not wired").await?,
+                ));
+            };
+            let discarded = lease::fenced(sandbox_id, epoch, discard(sandbox_id));
+            match tokio::time::timeout(deadline.min(DELETE_RETRY_TIMEOUT), discarded).await {
+                Ok(Ok(())) => {
+                    // The finalize removed the row and its lease with it; a
+                    // row still standing closes completed.
+                    lease::close(db, sandbox_id, epoch, Outcome::Completed).await?;
+                    tracing::info!(
+                        %sandbox_id, op, epoch = epoch.get(),
+                        "golden lifecycle: discarded expired create"
+                    );
+                    repair.label()
+                }
+                // A pod may still be on a node: hold the row for an
+                // operator, never Absent and never back to creating.
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        %sandbox_id, op, epoch = epoch.get(), %error,
+                        "golden lifecycle: create discard failed"
+                    );
+                    quarantine(db, sandbox_id, epoch, op, "create discard failed").await?
+                }
+                Err(_) => {
+                    quarantine(
+                        db,
+                        sandbox_id,
+                        epoch,
+                        op,
+                        "create discard outlasted its deadline",
+                    )
+                    .await?
+                }
+            }
         }
         Repair::Quarantine { .. } | Repair::OperatorHold => {
             quarantine(

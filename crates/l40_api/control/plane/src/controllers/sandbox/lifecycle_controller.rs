@@ -21,8 +21,9 @@
 //!   (`set_access_idle_timeout`, `update_access_idle_deadline`,
 //!   `resolve_access_idle_execution`, `send_access_idle_deadline`,
 //!   `observe_access_idle_update`, `observe_deadline_execution`),
-//!   `touch_auto_lifecycle_access_if_started`, snapshot `rollback`, and
-//!   `rollback_created_sandbox`, the rollback of a failed create.
+//!   `touch_auto_lifecycle_access_if_started` and snapshot `rollback`;
+//! - `lifecycle`: `discard_create`, the rollback of a failed or expired
+//!   create, which deletes the row and tears down the pod (Absent).
 //!
 //! It holds only what those need, so it never reaches back into the
 //! controller. The controller keeps a one-line delegate (`lifecycle_delegates`)
@@ -37,5 +38,4 @@ use crate::controllers::substrate::Substrate;
 pub(crate) struct LifecycleController {
     pub(super) substrate: Substrate,
     pub(super) cluster_admission: Option<std::sync::Arc<ClusterSandboxAdmission>>,
-    pub(super) rollback_settle_base_delay: std::time::Duration,
 }

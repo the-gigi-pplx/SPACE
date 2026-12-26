@@ -452,7 +452,6 @@ async fn seed_sandbox(pool: &sqlx::PgPool, org_id: OrgId, user_id: UserId) -> Te
         "on_node",
         Some(node),
         true,
-        None,
     )
     .await?
     {

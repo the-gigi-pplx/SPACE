@@ -717,17 +717,7 @@ mod postgres_backed {
         )
         .await?;
         record_created_placement(pool, sandbox_id, node_id).await?;
-        if !finalize_created(
-            pool,
-            sandbox_id,
-            "started",
-            "on_node",
-            Some(node_id),
-            true,
-            None,
-        )
-        .await?
-        {
+        if !finalize_created(pool, sandbox_id, "started", "on_node", Some(node_id), true).await? {
             return Err("the create's finalize was refused".into());
         }
         place_on(pool, sandbox_id, node_id).await?;

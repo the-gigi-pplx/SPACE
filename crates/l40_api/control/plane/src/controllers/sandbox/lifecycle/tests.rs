@@ -107,10 +107,8 @@ async fn insert_created_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestRes
         0,
     )
     .await?;
-    if !sandbox_store::create::finalize_created(
-        pool, sandbox_id, "created", "unplaced", None, true, None,
-    )
-    .await?
+    if !sandbox_store::create::finalize_created(pool, sandbox_id, "created", "unplaced", None, true)
+        .await?
     {
         return Err("the creating row takes the create's finalize".into());
     }

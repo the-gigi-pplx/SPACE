@@ -157,6 +157,7 @@ from space_smoke.golden_lifecycle import (
     RETRY_HOLD_ENV as GOLDEN_LIFECYCLE_RETRY_HOLD_ENV,
     LeaseCensus,
     LifecycleLease,
+    OpenCreate,
 )
 from space_smoke.environment_placement_gate import (
     GATE_ENV as ENVIRONMENT_PLACEMENT_GATE_ENV,
@@ -1491,6 +1492,13 @@ SELECT 'row:' || count(*) || '|' || count(*) FILTER (WHERE op_kind IS NOT NULL)
        || '|' || count(*) FILTER (WHERE op_deadline < now())
        || '|' || count(*) FILTER (WHERE hold_reason IS NOT NULL)
   FROM sandboxes;
+"""
+# Rows with a create operation open and no hold: the insert opened it and
+# neither the create's request nor the reconciler has closed it yet.
+OPEN_CREATES_SQL = """
+SELECT 'row:' || id || '|' || lifecycle_epoch || '|' || coalesce(op_owner, '')
+  FROM sandboxes
+ WHERE op_kind = 'create' AND hold_reason IS NULL;
 """
 # An open operation on a scenario-owned sandbox row, as an actor that died
 # with it open leaves it: the next epoch on a row with no open operation. A
@@ -5378,6 +5386,70 @@ class KindHarness:
         if not value.startswith("row:"):
             raise SmokeConfigurationError(f"the lease of {sandbox_id} already has an open operation or a hold")
         return int(value.removeprefix("row:"))
+
+    def open_creates(self) -> list[OpenCreate]:
+        """Every row with its create operation open and no hold."""
+
+        creates = []
+        for line in self._psql(OPEN_CREATES_SQL, action="list the open creates").splitlines():
+            line = line.strip()
+            if not line.startswith("row:"):
+                continue
+            sandbox_id, epoch, owner = line.removeprefix("row:").split("|")
+            creates.append(OpenCreate(sandbox_id=sandbox_id, epoch=int(epoch), op_owner=owner))
+        return creates
+
+    def kill_public_api_pods(self) -> list[str]:
+        """Kill every ready public API pod as a crash would: SIGKILL its server
+        process on its Kind node, so no request it serves drains (a forced
+        delete alone still gets the kubelet's SIGTERM and the pod's grace
+        period), then force-delete the pod so a fresh one replaces it."""
+
+        self._require_isolated_kind("killing the public API's pods")
+        pods = self.public_api_pod_names()
+        if not pods:
+            raise SmokeConfigurationError("no ready public API pod to kill")
+        for name in pods:
+            document = json.loads(
+                _require_ok(self.kubectl("get", "pod", name, "-o", "json", timeout=15), f"read {name}") or "{}"
+            )
+            spec = document.get("spec") or {}
+            node = str(spec.get("nodeName") or "")
+            main = str(((spec.get("containers") or [{}])[0]).get("name") or "")
+            container_id = next(
+                (str(entry.get("containerID") or "").partition("://")[2]
+                 for entry in (document.get("status") or {}).get("containerStatuses") or ()
+                 if entry.get("name") == main),
+                "",
+            )
+            if not node or not container_id:
+                raise SmokeConfigurationError(f"{name} has no running server container to kill")
+            inspected = json.loads(
+                _require_ok(self._docker_exec(node, "crictl", "inspect", container_id), f"inspect {name}")
+            )
+            _require_ok(
+                self._docker_exec(
+                    node, "python3", "-c", _SIGNAL_PROCESSES_SCRIPT, "KILL", str(int(inspected["info"]["pid"]))
+                ),
+                f"SIGKILL {name}'s server",
+            )
+        _require_ok(
+            self.kubectl("delete", "pod", *pods, "--grace-period=0", "--force", "--wait=false", timeout=60),
+            "kill the public API's pods",
+        )
+        return pods
+
+    def sandbox_pod_uids(self, sandbox_id: str) -> list[str]:
+        """UIDs of every pod labeled with the sandbox, terminating ones too."""
+
+        result = self.kubectl(
+            "get", "pods", "-l", f"{SANDBOX_ID_LABEL}={_sql_uuid(sandbox_id)}",
+            "-o", "json", timeout=15,
+            namespace=KIND_SANDBOX_NAMESPACE,
+        )
+        _require_ok(result, "list sandbox pods")
+        items = json.loads(result.stdout or "{}").get("items", [])
+        return sorted(str((pod.get("metadata") or {}).get("uid", "")) for pod in items if isinstance(pod, dict))
 
     def clear_retry_hold(self, sandbox_id: str) -> str | None:
         """Clear the hold on the sandbox; the one it cleared, if any."""

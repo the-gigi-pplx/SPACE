@@ -396,7 +396,7 @@ async fn a_declined_sandbox_is_found_again_and_a_deleted_one_doesnt_hold_complet
     record(&db.pool, campaign, &[retryable, gone]).await?;
     // Only the row goes, as a delete outside `delete_with_dependents` leaves
     // it: the sandbox's observed state stays behind.
-    pplx_space_sandbox_store::create::delete_failed_create(
+    pplx_space_sandbox_test_fixtures::corrupt::row_deleted_alone(
         &db.pool,
         pplx_space_sandbox_model::SandboxId::from_uuid(gone),
     )

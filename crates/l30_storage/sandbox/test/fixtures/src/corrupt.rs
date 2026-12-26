@@ -112,3 +112,24 @@ pub async fn execution_generation_rewritten_in_place(
         .await?,
     )
 }
+
+/// Delete `sandbox_id`'s row alone, whatever its lifecycle: only what
+/// cascades from it goes, and its observed and reconcile state stay. Fails
+/// with `DbErrorKind::NotFound` when the row doesn't exist.
+///
+/// No verb leaves this: a user delete and a discarded create both remove
+/// the row through delete's finalization
+/// (`pplx_space_sandbox_store::delete::delete_with_dependents`). A reader
+/// that meets a row gone from under it (a claimed public delete, an upgrade
+/// campaign's member) covers that arm by deleting the row itself.
+pub async fn row_deleted_alone(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<(), DbError> {
+    wrote_a_row(
+        sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id)
+            .execute(executor.into_sqlx())
+            .await?,
+    )
+}

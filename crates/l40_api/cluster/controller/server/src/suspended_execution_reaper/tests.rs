@@ -734,7 +734,6 @@ mod postgres_backed {
             "on_node",
             spec.active_node_id,
             true,
-            None,
         )
         .await?
         {

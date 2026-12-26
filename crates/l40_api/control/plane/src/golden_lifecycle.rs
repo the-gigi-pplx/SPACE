@@ -134,7 +134,7 @@ impl Config {
     /// default, and the handoff and final write come after it.
     pub fn deadline_for(&self, kind: OperationKind) -> Duration {
         match kind {
-            OperationKind::Suspend => self.op_deadline.saturating_mul(2),
+            OperationKind::Suspend | OperationKind::Create => self.op_deadline.saturating_mul(2),
             _ => self.op_deadline,
         }
     }
@@ -258,43 +258,88 @@ impl Gate {
         &self.owner
     }
 
-    /// Runs a restoring create, a fork restored as a new sandbox, under the
-    /// `restore` operation its insert opens
-    /// ([`pplx_space_sandbox_store::create::insert_unplaced`]) at
-    /// [`CREATE_RESTORE_EPOCH`](pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH):
-    /// the row is born owned, so no acquire runs. The create is fenced at that
-    /// epoch, and its operation is closed after it like any other gated
-    /// operation. A close that matches nothing is a create whose row went
-    /// away with its lease, one that never inserted it, or one the reconciler
-    /// took over after its deadline, whose repair stands.
+    /// Runs a create under the operation its insert opens
+    /// ([`pplx_space_sandbox_store::create::insert_unplaced_at`]): `create`
+    /// for a plain create, `restore` for a fork restored as a new sandbox.
+    /// The row is born owned at a fresh incarnation epoch, so no acquire
+    /// runs; the insert fences the rest of the create at that epoch
+    /// ([`lease::inserting`]). A plain create's finalize is its closing
+    /// write. One the create's own writes didn't close is closed here once
+    /// it succeeded. A failed plain create has already discarded its row
+    /// (deletes the row and tears down the pod: Absent) or, when that
+    /// teardown failed, left its operation open for the reconciler, which
+    /// discards it after the deadline or quarantines it, so its failure
+    /// closes nothing. A failed restoring create is closed as failed, as
+    /// before. A close that matches nothing is a create the reconciler took
+    /// over after its deadline, whose repair stands.
     ///
     /// One attempt at a time: the public operation's claim serializes its
-    /// attempts, and an attempt that finds the row already there waits
-    /// rather than create it again.
-    pub async fn guard_restoring_create<T, F>(
+    /// attempts, and an attempt that finds an earlier attempt's create still
+    /// open waits for it rather than create the row again.
+    pub async fn guard_create<T, F>(
         &self,
         db: &Db,
         sandbox_id: SandboxId,
+        restoring: bool,
         operation: F,
     ) -> Result<T, ControllerError>
     where
         F: Future<Output = Result<T, ControllerError>>,
     {
-        let epoch = Epoch::new(pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH);
-        let (result, closed) = lease::fenced_closing(sandbox_id, epoch, operation).await;
-        if closed {
+        self.guard_create_until(
+            db,
+            sandbox_id,
+            restoring,
+            None::<(std::time::Duration, fn() -> ControllerError)>,
+            operation,
+        )
+        .await
+    }
+
+    /// [`Self::guard_create`] for a create that gives up at `deadline`
+    /// (`Some((after, error))`): while its operation is still open when
+    /// `after` passes, the create is dropped and answers `error()`, so no
+    /// substrate call of it outlives the deadline the reconciler's takeover
+    /// starts at. A create whose closing write already landed (or that left
+    /// its operation for the reconciler) isn't dropped: what's left of it is
+    /// past the operation, and its caller gets its result.
+    pub async fn guard_create_until<T, F, E>(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+        restoring: bool,
+        deadline: Option<(std::time::Duration, E)>,
+        operation: F,
+    ) -> Result<T, ControllerError>
+    where
+        F: Future<Output = Result<T, ControllerError>>,
+        E: FnOnce() -> ControllerError,
+    {
+        let bounded = async move {
+            let Some((after, timed_out)) = deadline else {
+                return operation.await;
+            };
+            let mut operation = std::pin::pin!(operation);
+            match tokio::time::timeout(after, operation.as_mut()).await {
+                Ok(result) => result,
+                Err(_) if lease::scope_released() => operation.await,
+                Err(_) => Err(timed_out()),
+            }
+        };
+        let (result, epoch, closed) = lease::inserting(sandbox_id, bounded).await;
+        let Some(epoch) = epoch.filter(|_| !closed) else {
             return result;
-        }
-        let outcome = if result.is_ok() {
-            Outcome::Completed
-        } else {
-            Outcome::Failed
+        };
+        let outcome = match (&result, restoring) {
+            (Ok(_), _) => Outcome::Completed,
+            (Err(_), true) => Outcome::Failed,
+            (Err(_), false) => return result,
         };
         if let Err(error) = close(db, sandbox_id, epoch, outcome, &result).await {
             // The reconciler closes it once its deadline passes.
             tracing::warn!(
                 %sandbox_id, epoch = epoch.get(), %error,
-                "golden lifecycle: restoring create's lease close failed"
+                "golden lifecycle: create's lease close failed"
             );
         }
         result
@@ -1263,3 +1308,6 @@ mod delete_tests;
 
 #[cfg(test)]
 mod retries_tests;
+
+#[cfg(test)]
+mod create_deadline_tests;

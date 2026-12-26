@@ -112,6 +112,7 @@ fn clock_running_out_after(now: Instant, reads: u32) -> impl Fn() -> Instant + S
 fn plan_row(lifecycle: SandboxLifecycle) -> orphan::plan::OrphanPlanRow {
     orphan::plan::OrphanPlanRow {
         from_lifecycle: lifecycle,
+        idle: true,
         recoverable: false,
         creating_snapshot: false,
         node_reports_copy: false,
@@ -140,7 +141,7 @@ fn lost_comes_after_every_keeping_disposition_and_before_quarantine() {
         orphan::plan::OrphanPlanRow,
         ClassifyGuard,
         OrphanDisposition,
-    ); 10] = [
+    ); 11] = [
         (
             "lost",
             plan_row(started),
@@ -176,6 +177,15 @@ fn lost_comes_after_every_keeping_disposition_and_before_quarantine() {
             plan_row(SandboxLifecycle::Creating),
             absent.clone(),
             OrphanDisposition::FinalizeDelete(OrphanDeleteReason::AbandonedCreate),
+        ),
+        (
+            "create still open",
+            orphan::plan::OrphanPlanRow {
+                idle: false,
+                ..plan_row(SandboxLifecycle::Creating)
+            },
+            absent.clone(),
+            OrphanDisposition::Defer(OrphanDeferReason::LifecycleOperationOpen),
         ),
         (
             "legacy deleting",

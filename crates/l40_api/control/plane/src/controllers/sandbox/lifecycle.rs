@@ -1184,6 +1184,111 @@ impl super::lifecycle_controller::LifecycleController {
             .await
     }
 
+    /// Discards a create that failed or expired: the rollback its graph
+    /// names, which deletes the row and tears down the pod (Absent). It runs
+    /// fenced at the create's epoch, in the API's create scope or at the
+    /// reconciler's takeover: one write marks the row `deleting` under the
+    /// create's operation, then delete's teardown and finalization run once.
+    /// The row is deleted only after a confirmed teardown (or a node that had
+    /// no such sandbox), or when it names no node and no execution, which a
+    /// failed substrate create leaves only once it cleaned up after itself
+    /// ([`DiscardView::names_no_execution`](sandbox_store::create::DiscardView)).
+    /// That reading needs a substrate call that returned, so only the
+    /// create's own request reads it ([`CreateDiscard`]): a takeover's create
+    /// may have died inside the call, before the substrate recorded a node
+    /// it reached, so it always tears down and quarantines when it can't.
+    /// After a failed substrate call, a row that still names a node or an
+    /// execution isn't torn down here at all: the substrate's own cleanup
+    /// chose to leave it (Kubernetes keeps an execution whose Kueue delete
+    /// it couldn't confirm), so the create stays open and the reconciler's
+    /// takeover discards it after the deadline, as main leaves such a row
+    /// to its reconcilers.
+    /// Any other failure leaves the row `deleting` and the
+    /// operation open, so the reconciler quarantines it at its deadline: a
+    /// pod may still be on a node. `Ok` when the row is gone, including a row
+    /// an earlier discard already deleted, which this one leaves alone.
+    ///
+    /// The teardown isn't fenced by the row's incarnation: once the row is
+    /// gone, a retry may insert the same ID and start a new pod. So the
+    /// create's own request runs its discard only before the create's
+    /// deadline and drops it there, before the reconciler can take the
+    /// create over and delete the row; the reconciler bounds its own.
+    pub(crate) async fn discard_create(
+        &self,
+        db: &Db,
+        id: SandboxId,
+        caller: CreateDiscard,
+    ) -> Result<(), ControllerError> {
+        let substrate_returned = caller != CreateDiscard::Takeover;
+        let mut tx = db
+            .begin()
+            .await
+            .map_err(|error| db_contention_error("failed to begin create discard", &error))?;
+        let Some(view) = sandbox_store::create::discard_view(&mut tx, id)
+            .await
+            .map_err(|error| db_contention_error("failed to read failed create's row", &error))?
+        else {
+            return Ok(());
+        };
+        // The request's own discard owns the row only until the deadline.
+        let own_window = match view.seconds_to_deadline {
+            Some(left) if substrate_returned => {
+                if left <= 0.0 {
+                    return Err(ControllerError::service_unavailable(
+                        "sandbox create passed its deadline; the reconciler discards it",
+                    ));
+                }
+                Some(std::time::Duration::from_secs_f64(left))
+            }
+            _ => None,
+        };
+        let nothing_to_tear_down = substrate_returned && view.names_no_execution;
+        if caller == CreateDiscard::FailedSubstrateCall && !nothing_to_tear_down {
+            return Err(ControllerError::service_unavailable(
+                "the failed sandbox create left work on a node; the reconciler discards it \
+                 after the create's deadline",
+            ));
+        }
+        mark_deleting(&mut tx, id).await.map_err(|error| {
+            db_contention_error("failed to mark failed create deleting", &error)
+        })?;
+        tx.commit()
+            .await
+            .map_err(|error| db_contention_error("failed to commit create discard mark", &error))?;
+        let discard = async {
+            let teardown = self.live_teardown(id).await;
+            if nothing_to_tear_down {
+                self.forget_live_sandbox(teardown).await;
+            } else {
+                match self.substrate.delete_execution(id).await {
+                    Ok(()) | Err(SubstrateError::NotFound { .. }) => {
+                        self.forget_live_sandbox(teardown).await;
+                    }
+                    Err(err) => return Err(ControllerError::from(err)),
+                }
+            }
+            finalize_sandbox_db_delete_user_initiated_resilient(db, id)
+                .await
+                .map_err(|err| match err {
+                    FinalizeSandboxDbDeleteError::Db(err) => {
+                        db_contention_error("failed to delete discarded create", &err)
+                    }
+                    other => ControllerError::internal(format!(
+                        "failed to delete discarded create: {other}"
+                    )),
+                })
+        };
+        match own_window {
+            Some(window) => tokio::time::timeout(window, discard).await.map_err(|_| {
+                ControllerError::service_unavailable(
+                    "sandbox create's discard reached the create's deadline; the reconciler \
+                     discards it",
+                )
+            })?,
+            None => discard.await,
+        }
+    }
+
     /// Run a lifecycle action. `spent` is how much of its blocking budget the
     /// caller already used (a wake that waited on the lifecycle gate), which
     /// a wake's substrate timeout leaves out; other callers pass zero.
@@ -2453,3 +2558,15 @@ mod kubernetes_suspend_tests;
 // isn't injectable from outside the controllers module. The fix is verifiable
 // by reading the function body — the gate is the first statement. Building a
 // substrate mock so this can be asserted is tracked separately.
+
+/// Who discards a create ([`LifecycleController::discard_create`]), and what
+/// its substrate call left to read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreateDiscard {
+    /// The reconciler's takeover of an expired create.
+    Takeover,
+    /// The create's own request, after its substrate create failed.
+    FailedSubstrateCall,
+    /// The create's own request, after its substrate create returned.
+    Request,
+}

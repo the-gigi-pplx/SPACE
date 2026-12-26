@@ -366,7 +366,7 @@ async fn the_debug_response_lists_env_names_without_values()
     )
     .await?;
     if !pplx_space_sandbox_store::create::finalize_created(
-        &db.pool, sandbox_id, "started", "on_node", None, true, None,
+        &db.pool, sandbox_id, "started", "on_node", None, true,
     )
     .await?
     {

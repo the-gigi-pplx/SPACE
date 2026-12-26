@@ -2045,7 +2045,6 @@ pub mod k8s_store_postgres_tests {
             "on_node",
             Some(node_id),
             true,
-            None,
         )
         .await?
         {

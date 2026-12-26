@@ -66,7 +66,7 @@ pub async fn insert_unplaced_k8s_sandbox(
         0,
     )
     .await?;
-    if !create::finalize_created(pool, sandbox_id, lifecycle, "on_node", None, true, None).await? {
+    if !create::finalize_created(pool, sandbox_id, lifecycle, "on_node", None, true).await? {
         return Err(format!("sandbox {sandbox_id} refused to finish as {lifecycle}").into());
     }
     Ok(())

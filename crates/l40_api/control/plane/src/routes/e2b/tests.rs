@@ -1074,7 +1074,16 @@ async fn execution_states(
         pplx_space_sandbox_store::debug_reads::executions(pool, sandbox_id)
             .await?
             .into_iter()
-            .map(|execution| (execution.generation, execution.active, execution.state))
+            // Counted from the row's incarnation, as these tests count it.
+            .map(|execution| {
+                (
+                    pplx_space_sandbox_store::create::epoch_within_incarnation(
+                        execution.generation,
+                    ),
+                    execution.active,
+                    execution.state,
+                )
+            })
             .collect();
     executions.sort_by_key(|(generation, _, _)| *generation);
     Ok(executions)
@@ -5881,7 +5890,6 @@ async fn drive_sandbox_to(
                 "on_node",
                 Some(node),
                 false,
-                None,
             )
             .await?
             {
@@ -5952,7 +5960,6 @@ async fn start_sandbox(
         "on_node",
         active_node_id,
         true,
-        None,
     )
     .await?
     {

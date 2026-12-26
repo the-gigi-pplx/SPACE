@@ -3071,17 +3071,7 @@ mod postgres_backed {
         let node_id = NodeId::new();
         insert_created(pool, sandbox_id, managed_by, None).await?;
         record_created_placement(pool, sandbox_id, node_id).await?;
-        if !finalize_created(
-            pool,
-            sandbox_id,
-            "started",
-            "on_node",
-            Some(node_id),
-            false,
-            None,
-        )
-        .await?
-        {
+        if !finalize_created(pool, sandbox_id, "started", "on_node", Some(node_id), false).await? {
             return Err("the create's finalize was refused".into());
         }
         age_lifecycle(pool, sandbox_id, lifecycle_changed_at_offset_secs).await
@@ -3367,7 +3357,6 @@ mod postgres_backed {
             "on_node",
             Some(NodeId::new()),
             true,
-            None,
         )
         .await?
         {

@@ -1188,6 +1188,196 @@ time is about 0.36 ms against main's 0.42 ms, in one transaction instead of
 two. In the same runs, total w16 throughput was −0.6% (medians 1,586 vs 1,596
 ok/s) and the background suspend and delete p99s were +9% and +11%.
 
+### API-shaped A/B after G
+
+The same API-shaped A/B as P7's, on a perf box, compared main
+(`a229e69e8f`), E (`ab367c9f8f`) and G9 (`2247181b5f`):
+
+| Measure, G9 | Closed w16 | Closed w64 | Open loop at 2,450 ops/s | Open loop at 3,900 ops/s |
+|---|---:|---:|---:|---:|
+| Throughput vs main | +2.8% | +1.7% | Every build held the rate | +0.4% |
+| Throughput vs E | -0.1% | -1.5% | Every build held the rate | -3.1% |
+| Pod CPU per op vs main | -1.2% | -0.5% | -0.0% | -1.3% |
+| Postgres foreground CPU per op vs main | +2.0% | +1.5% | +2.8% | +0.9% |
+| Statements per step vs main | -22.8% | -21.1% | -21.7% | -21.0% |
+
+User-facing p99 vs main:
+
+- Closed w16: every verb at parity or better (stop -14%, restore -7%,
+  start -2%).
+- Closed w64, reps without a tail stall: stop -9%, restore -6%, start -1%,
+  create +2%, pause +2%, resume +3%.
+- Open loop at 2,450 ops/s: restore -8%, stop -7%, start -3%.
+
+At w16 a stop's DB time is 0.464 ms on main, 0.379 ms on E and 0.380 ms on
+G9, and the retire `UPDATE` writes 7.2 KB of WAL against main's 22.4 KB.
+
+Open items from that run:
+
+- Tail stalls the profile doesn't attribute hit 3 of 6 w64 reps on G9 and
+  2 of 6 on main. Counting every rep, G9's w64 p99 is +14% for start and +7%
+  for restore.
+- Failed operations: main 16, E 24, G9 29, of about 1.25 million each. The
+  extra ones are lease conflicts an operation meets when it races another
+  open operation (`409`); main reports the same races as lost
+  compare-and-sets.
+- Postgres logged 34 `lifecycle fence refuses a write` errors (E 21, G9 13,
+  main 0). All come from the deferred open's refusal when two workers hit
+  the same sandbox. They're correct refusals, raised as an exception so
+  nothing in the transaction lands, and they surface as that `409`.
+
+## Create as an operation (H)
+
+A create is now a golden-lifecycle operation like start or stop. Absent is
+the graph's name for "no row": Create starts there, and delete or a create's
+rollback ends there. It's never stored, and no column or CHECK names it.
+
+- The INSERT opens the operation. It writes the row `creating` (or
+  `restoring` for a restore-shaped create) with `op_kind` set to `create`
+  (or `restore`), in the same statement, so a create still costs no extra
+  statement or transaction.
+- The claim and the placement are steps at the create's epoch. The finalize
+  to `started` is the create's closing write: it lands only while the row is
+  still at the epoch the INSERT opened, and closes the operation in the same
+  statement.
+- A failure after the INSERT discards the create: it deletes the row and
+  tears down the pod (Absent). One write marks the row `deleting` under the
+  create's operation, then delete's teardown and finalization run once,
+  fenced at the create's epoch. The row is deleted only after a confirmed
+  teardown, or a node with no such sandbox.
+- If the teardown fails, the operation stays open and the row stays
+  `deleting`. At the create's deadline the reconciler quarantines it. The
+  row is never deleted while a pod may still be on a node, and never goes
+  back to `creating`.
+- The multi-transaction rollback is gone, along with its `xid8`/`xmin` and
+  `created_at` witnesses and its rollback types.
+
+### Incarnation epoch
+
+The INSERT sets `lifecycle_epoch` to `nextval('sandbox_incarnation_seq') <<
+20` (migration `20261226000305`). Every incarnation of an ID starts above
+any epoch an earlier one reached, up to 2^20 writes each, and execution
+generations share that clock. A stale executor from incarnation 1 writing
+against incarnation 2 of the same ID is refused by the fence
+(`a_stale_incarnation_is_refused_on_a_reinserted_id`). This also closes the
+restore-create ABA this branch had before H: a restore-shaped create always
+started at epoch 1, so a stale owner of a deleted row could match the
+re-inserted one.
+
+### The reconciler's takeover
+
+An expired create is taken over like any other expired operation:
+
+1. Row `started` and the node agrees: converge. The create finished but
+   never closed.
+2. Row still `creating`: discard. The reconciler runs the same discard as
+   one attempt, bounded by the smaller of the create's deadline and the
+   delete retry timeout.
+3. Anything else, or a discard that fails or outlasts its deadline:
+   quarantine.
+
+A create's deadline is twice the operation deadline, since it covers the
+pod's first boot. The KinD scenario
+`golden_lifecycle_killed_create_is_discarded` kills the public API's pods
+while a create's operation is open and its pod exists, then checks that the
+reconciler deletes the row and tears down the pod, with no lease left
+expired or held.
+
+### Retries
+
+Retries stay above the lifecycle. The queued public `CreateSandbox`
+dispatcher retries within its attempt and deadline limits, and each retry
+opens a fresh Create operation at a new incarnation for the same planned
+sandbox ID.
+
+- A retry that finds the row with its create still open (the previous
+  attempt, or its discard, still in flight) is refused with
+  `workflow_progress`, the same reason an open lifecycle operation gives.
+  It doesn't spend the retry budget, it's bounded by the create's and the
+  public operation's deadlines, and it never counts as success.
+- The refusal's message carries the earlier attempt's stored reason
+  ("waiting for an earlier attempt's create of this sandbox to finish; it
+  last reported: ..."), so when the public operation's deadline or attempts
+  run out on a refusal, its final failure still records the create's own
+  reason. The row is gone by then, so that's the only place it's kept.
+- A held (quarantined) row keeps main's retry until the attempts or the
+  deadline run out.
+- Once the row is gone, the next attempt inserts the same planned ID.
+
+### Paths that failed a creating row
+
+Before H, three paths could fail or delete a `creating` row: the create's
+own failure, whose rollback put the row back to `failed` when the teardown
+failed; the transient lifecycle sweeper, past
+`creating_age`; and the orphan reconciler's `AbandonedCreate` delete. Under
+H the open create has one owner, its request or, past its deadline, the
+reconciler:
+
+1. The create's own failure discards it (above).
+2. The sweeper's writes are idle writes, refused while any operation is
+   open. Its reclaiming form takes over only a `restore` or `suspend`
+   operation past its deadline, so a restore-shaped create, whose operation
+   is a `restore`, keeps the reclaim it had before H. H3 deletes the
+   `creating` arm.
+3. The orphan reconciler defers `AbandonedCreate` with
+   `lifecycle_operation_open` while the create is open.
+4. The drain doesn't fail a `creating` row; it holds the drain open, as
+   before.
+
+### Behavior changes from H
+
+- A failed create still deletes the row and tears down the pod (Absent),
+  now in one fenced discard instead of the multi-transaction rollback, so a
+  `GET` of the planned ID answers not found and the create's failure reason
+  is on the public operation.
+- A discard whose teardown fails no longer puts the row back to `failed`.
+  It leaves the row `deleting` with the create's operation open, and the
+  reconciler quarantines it at the create's deadline. Before H a node delete the node didn't admit
+  (`NodeDeleteNotAdmitted`) was retried inside the request for up to 144 s;
+  now it isn't retried in the request, so a transient refusal ends in
+  quarantine instead of a delete. That trades a few minutes of retry for one
+  owner per row; an operator lifts the hold.
+- A discard skips the teardown only when the create's own substrate call
+  returned and the row names no node and no execution, as main's failed
+  create did. A reconciler takeover can't know the call returned, so it
+  always tears down.
+- When the substrate call itself failed and the row still names a node or
+  an active execution, the request doesn't tear it down. That's work the
+  substrate's own cleanup chose to keep: Kubernetes keeps an execution whose
+  Kueue timeout delete it couldn't confirm, rather than delete a pod Kueue
+  may have just admitted, and Direct records the node when its compensating
+  delete fails. The create stays open and the reconciler's takeover
+  discards it after the deadline, as main left such a row to its reconcilers
+  (`a_failed_create_leaves_a_kept_execution_to_the_reconciler`). A
+  restore-shaped create is the exception: its restore gate, not the
+  reconciler, closes the operation, so it isn't left open
+  (`a_failed_restoring_create_is_closed_by_its_gate`).
+- A plain create gives up at its deadline. Its timer starts before the
+  INSERT, so it fires before the deadline the INSERT stores, and the
+  reconciler can't take over a create whose substrate call is still running
+  and then miss a pod that call starts later. The request answers "sandbox
+  create reached its deadline; the reconciler discards it; retry", with no
+  retry marker. A restore-shaped create keeps its restore lease, as before.
+  The timer only drops a create whose operation is still open. Once the
+  finalize or a discard has closed it, the request runs on to its result,
+  so a late timer can't cancel a closed create halfway through its cleanup
+  (`an_open_create_is_dropped_at_its_deadline`,
+  `a_closed_create_runs_past_its_deadline_to_its_result`).
+- A same-ID retry of a discarded Kubernetes create mints generation 1
+  again, so its pod has the name its predecessor's pod had, which may still
+  be terminating: the discard's teardown accepts a DELETE the apiserver
+  took. Main has the same reuse after a failed create's row delete, and the
+  same defense holds: the pod create's conflict recovery reads the pod at
+  the name, finds it deleting (`PodDeleting`), deletes it again and answers
+  retryably, so the retry never adopts the old pod and succeeds once the
+  name is free. Generation 1 stays the first execution's, since the pod
+  create context, the shim's teardown and the restore-pod GC read it that
+  way.
+- A create whose finalize is fenced out because the reconciler took it over
+  past its deadline fails with "sandbox create outlived its deadline and was
+  discarded; retry", with no retry marker, since the row may still be
+  `deleting`.
+
 ## Teardown and label GC
 
 Pod names are recorded on the row and derived from the generation, so a
@@ -1199,30 +1389,82 @@ generations, which the row no longer names, are found by the
 
 ## Results
 
-Gates on the build devbox, at the final code head (the same
-package set as the earlier passes: 29 workspace packages, with the
-`kubernetes` and `test-support` features):
+Gates on the build devbox at the H2 commit (create as an operation), with
+the same package set as the earlier passes: 29 workspace packages, with the
+`kubernetes` and `test-support` features:
 
 | Gate | Result |
 |---|---|
+| `cargo fmt --check` | Clean |
 | `cargo clippy --all-targets -D warnings` | 0 warnings |
-| `cargo nextest run` | 9,104 passed, 3 skipped |
 | `cargo arch` | 0 required findings |
-| `cargo fmt --check` | Clean except a diff in `l30_storage/data/plane/session/store/src/tests.rs`, a file this branch doesn't touch |
-| Python (`space_smoke` unit tests, at `1c62095a02`; later commits change no Python) | 6 failures, all from the runner's environment |
+| `cargo nextest run` | 9,154 passed, 3 skipped |
+| Migration version check | Clean |
+| Python (`space_smoke` unit tests the KinD runner selects: concurrent restore, cross-node restore, drain v2 faults, ECW retry and cleanup) | 98 passed |
 
 KinD (`local.*` on the ECW surface, two API replicas, the golden lifecycle
-on with its defaults), at `7d483e78fd`:
+on with its defaults, the manual scenarios with a shortened deadline and
+reconcile interval), at the H2 code:
 
 | Scenario | Result |
 |---|---|
+| `golden_lifecycle_interrupted_restore_retries_are_bounded` | PASS |
 | `golden_lifecycle_generation_is_epoch` | PASS |
 | `golden_lifecycle_held_operation_is_repaired` | PASS |
 | `golden_lifecycle_reconnect_after_suspend_rollback` | PASS |
-| `golden_lifecycle_concurrent_restore_converges` | PASS, 3 of 3 runs |
+| `golden_lifecycle_concurrent_restore_converges` | PASS |
 | `golden_lifecycle_interrupted_cross_node_restore` | PASS |
-| `concurrent_restore_converges_to_one_execution` | Happy, handoff and failed_post phases pass in 3 of 3 runs; the teardown phase ends `INFRA_ERROR` (see below) |
-| `orphaned_restore_pod_gc_removes_suspended_warm_pod` | Not run: its cold setup needs an admin token file and a durable receipt directory this stack doesn't have |
+| `concurrent_restore_converges_to_one_execution` | PASS |
+| `golden_lifecycle_killed_create_is_discarded` (new in H2) | PASS |
+
+The killed-create scenario's run: the first attempt's API container was
+killed (SIGKILL on its main process, then a forced pod delete) while its
+create was open at epoch `9437184` (incarnation 9), with the create's pod
+running. The client saw the connection drop. Past the create's deadline the
+reconciler took the create over and discarded it: the row was deleted, the
+pod (matched by UID) went away, and the lease census showed nothing open,
+held or expired. The raw attempt's cleanup was disarmed once its run markers
+listed no sandbox, since the discard left nothing to delete. After the run,
+the row census showed no row with an execution generation above its epoch,
+no open operation and no hold, and teardown was clean.
+
+Create performance at H2, on the same harness and PostgreSQL as the
+earlier passes (50,000 sandboxes, 25 s cells, medians of 3 runs each,
+`main` and this branch interleaved):
+
+| Cell | Metric | `main` | H2 |
+|---|---|---|---|
+| create w16 | Throughput (ok/s) | 1,189 | 1,191 |
+| create w16 | p99 (ms) | 14.86 | 14.95 |
+| create w64 | Throughput (ok/s) | 3,123 | 3,147 |
+| create w64 | p99 (ms) | 24.34 | 24.04 |
+| create, both | Round trips per create | 11.00 | 11.00 |
+| create, both | Statements per create (trigger included) | 12.00 | 12.00 |
+| create, both | Transactions per create | 7.01 | 7.01 |
+| disjoint w16 | Throughput (ok/s) | 1,615 | 1,610 |
+| disjoint w16 | p99 (ms) | 17.35 | 16.90 |
+
+The incarnation epoch rides on the INSERT, and the finalize's close rides
+on the write it already made, so a create costs what it did on `main`. The
+w16 p99 is 0.09 ms above `main`'s median and inside the spread of the runs
+(`main` 14.76 to 14.89 ms, H2 14.86 to 15.34 ms). These numbers were taken
+before the review round below, whose fixes add no statement to a create.
+
+Review: `codex review` of the uncommitted H2 work, three rounds. Round 1
+and 2 findings are fixed in this commit. Round 3 raised four:
+
+- A failed restore-shaped create left its operation open for the
+  reconciler, which its restore gate closes instead. Fixed: only a plain
+  create leaves a kept execution open.
+- The create's deadline timer could cancel a request after its finalize or
+  discard had closed the operation. Fixed: the timer drops only a create
+  whose operation is still open.
+- A same-ID retry reuses the predecessor's pod name. Not changed, since
+  `main` has the same reuse and the same conflict recovery covers it (see
+  Behavior changes from H).
+- The hard cut. Documented under Limitations.
+
+### Earlier runs
 
 At `82730adb39` the two concurrent-restore scenarios failed in their happy
 phase: 18 callers got `200` and 2 got `409 lease contended, retry`, though
@@ -1328,3 +1570,18 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
 - The retry bound is off by default (see above). With it on, the fused
   opens of a start or restore fall back to a standalone open, so turning it
   on costs a statement on those paths until the fused statements bind it.
+- The transient lifecycle sweeper's `creating` arm stays for one release.
+  Under H the idle fence refuses it on any row whose create is open, so it
+  only reaches a `creating` row from before the migration, with no create
+  open. A fresh KinD database never has one; H3 deletes the arm. A rollout
+  over a live database would keep it until no such row is left.
+- A reconciler takeover of a Direct create that died before the substrate
+  recorded a node can't find a node to tear down, so it quarantines the row
+  instead of deleting it. An operator lifts the hold.
+- Create as an operation is a hard cut, like the rest of this branch. A
+  binary from before H doesn't read `op_kind = 'create'` as an operation it
+  knows, and its idle writers refuse a row with any operation open, so
+  rolling back while a create is open strands that row until an operator
+  clears the operation. A real rollout would ship the reader, and the
+  reconciler's discard behind a default-off switch, a release before the
+  writer.

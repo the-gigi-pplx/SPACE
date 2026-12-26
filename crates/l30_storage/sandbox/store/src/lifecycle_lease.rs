@@ -1105,9 +1105,9 @@ pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Sc
 /// deadline, oldest deadline first. Only operations this release can read
 /// (kind and origin it knows) are scanned, so a page of a newer release's
 /// leases can't starve the repairs behind it. With `delete_managed_by` set,
-/// a delete is scanned only on rows that substrate manages: a reconciler
-/// retries only its own substrate's teardowns, and another's can't starve
-/// its page either.
+/// a delete or a create is scanned only on rows that substrate manages: a
+/// reconciler retries a delete's teardown and runs a create's discard only
+/// through its own substrate, and another's can't starve its page either.
 pub async fn expired(
     executor: impl Executor<'_> + Copy,
     limit: i64,
@@ -1127,7 +1127,7 @@ pub async fn expired(
           WHERE s.op_deadline < now()
             AND s.op_kind = ANY($2)
             AND s.op_origin = ANY($3)
-            AND ($4::TEXT IS NULL OR s.op_kind <> 'delete' OR s.managed_by = $4)
+            AND ($4::TEXT IS NULL OR s.op_kind NOT IN ('create', 'delete') OR s.managed_by = $4)
           ORDER BY s.op_deadline, s.id
           LIMIT $1"
     ))
@@ -1257,13 +1257,9 @@ fn known_lifecycles() -> Vec<String> {
         .collect()
 }
 
-/// The operations a takeover scan selects. A create stays out until its
-/// discard is wired (slice H2): this release would otherwise hold a create
-/// a newer one opened for an operator instead of discarding it.
 fn known_operations() -> Vec<&'static str> {
     OperationKind::ALL
         .iter()
-        .filter(|kind| **kind != OperationKind::Create)
         .map(|kind| kind.as_str())
         .collect()
 }
@@ -1287,6 +1283,35 @@ pub fn fenced<T>(
         .ok()
         .map(|value| pplx_space_fencing_token::Token::new(sandbox_id.as_uuid(), value));
     pplx_space_fencing_token::scope(token, operation)
+}
+
+/// Runs a create, whose insert opens its operation
+/// ([`crate::create::insert_unplaced_at`]): the scope starts unfenced, and
+/// the insert fences it at the row's first epoch ([`fence_inserted`]), so
+/// every write after it is the create's. Returns the operation's result,
+/// the epoch the insert fenced the scope at (`None`: nothing was inserted),
+/// and whether the create's own final write closed the operation.
+pub async fn inserting<T>(
+    sandbox_id: SandboxId,
+    operation: impl std::future::Future<Output = T>,
+) -> (T, Option<Epoch>, bool) {
+    let ((output, epoch), closed) = pplx_space_fencing_token::scope_releasing(None, async {
+        let output = operation.await;
+        (output, fence_epoch(sandbox_id).map(Epoch::new))
+    })
+    .await;
+    (output, epoch, closed)
+}
+
+/// Fences the current [`inserting`] scope at `epoch`, the first epoch of the
+/// row a create's insert wrote. Outside a scope it does nothing.
+pub(crate) fn fence_inserted(sandbox_id: SandboxId, epoch: i64) {
+    if let Ok(value) = u64::try_from(epoch) {
+        let _ = pplx_space_fencing_token::set(pplx_space_fencing_token::Token::new(
+            sandbox_id.as_uuid(),
+            value,
+        ));
+    }
 }
 
 /// [`fenced`], plus whether the operation's own final write closed the
@@ -2125,6 +2150,14 @@ fn take_pending_for_settle(
 /// from the facts.
 pub fn leave_open_for_reconciler() {
     pplx_space_fencing_token::mark_released();
+}
+
+/// Whether the operation in the current [`inserting`] or [`fenced_closing`]
+/// scope no longer needs its gate: its closing write landed, or it was left
+/// open for the reconciler ([`leave_open_for_reconciler`]). `false` outside
+/// one.
+pub fn scope_released() -> bool {
+    pplx_space_fencing_token::released()
 }
 
 /// Records that a final write closed the operation's lease, when `closed`

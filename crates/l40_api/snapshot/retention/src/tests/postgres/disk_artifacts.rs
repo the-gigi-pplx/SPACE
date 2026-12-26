@@ -72,7 +72,6 @@ async fn stop_on_node(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<NodeId
         "on_node",
         Some(node_id),
         true,
-        None,
     )
     .await?
     .then_some(())

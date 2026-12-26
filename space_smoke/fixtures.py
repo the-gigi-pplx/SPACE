@@ -984,6 +984,17 @@ class EcwSandboxCollection(SandboxCollection):
                 refused_statuses=refused_statuses,
             )
 
+    def disarm_unlisted_attempts(self) -> int:
+        """Drop the cleanup of raw creates whose run markers list no sandbox.
+
+        Only for a scenario that proved the platform discarded those creates
+        (a create whose request died, which the reconciler deleted): nothing
+        is left to delete, so the teardown's lookup would find nothing. A
+        create that lists a sandbox stays armed. Answers how many it dropped.
+        """
+
+        return self._sandboxes.disarm_unlisted_attempts()
+
     def fork(
         self,
         source: EcwSandbox,

@@ -341,3 +341,76 @@ async fn insert_pooled_records_the_adopting_client_and_tenant() -> TestResult {
     assert_eq!(tenant_id, Some(tenant.as_uuid()));
     Ok(())
 }
+
+/// A row's first epoch is its incarnation's. A create executor still fenced
+/// at an ID's first incarnation, after a rollback deleted that row and a
+/// second create inserted the same ID again, plain or restoring, matches
+/// nothing on the new row: it can't finalize or delete it, and the new
+/// incarnation's own writes still land.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stale_incarnation_is_refused_on_a_reinserted_id() -> TestResult {
+    use crate::lifecycle_lease::fenced;
+    use pplx_space_golden_lifecycle::lease::Epoch;
+
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let inputs = Inputs::new(6)?;
+    let egress_profiles = inputs.egress_profiles();
+    for restore_owner in [None, Some(Uuid::now_v7())] {
+        let case = format!("restore owner {restore_owner:?}");
+        let id = SandboxId::new();
+        let create = inputs.create(id, &egress_profiles);
+        let insert = || {
+            crate::create::insert_unplaced_at(
+                &db.pool,
+                &create,
+                pplx_space_tenant::Tenant::Unset,
+                false,
+                restore_owner,
+                i64::from(LEASE_SECONDS),
+            )
+        };
+        let first = insert().await?;
+        // The first incarnation's rollback deletes its row.
+        sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+            .bind(id)
+            .execute(&db.pool)
+            .await?;
+        let second = insert().await?;
+        assert!(
+            second.epoch > first.epoch,
+            "{case}: {first:?} then {second:?}"
+        );
+        // Everything but the deadline, which reads relative to now.
+        let settled = || async {
+            let mut row = row(&db.pool, id).await?;
+            row.lease_remaining_secs = None;
+            TestResult::Ok(row)
+        };
+        let before = settled().await?;
+
+        let finalize =
+            || crate::create::finalize_created(&db.pool, id, "failed", "unplaced", None, false);
+        let stale = Epoch::new(first.epoch);
+        assert!(
+            !fenced(id, stale, finalize()).await?,
+            "{case}: the stale incarnation finalized the new row"
+        );
+        let mut tx = db.pool.begin().await?;
+        let marked = fenced(id, stale, crate::delete::mark_deleting(&mut *tx, id)).await;
+        tx.rollback().await?;
+        assert!(
+            marked.is_err(),
+            "{case}: the stale incarnation marked the new row deleting"
+        );
+        assert_eq!(settled().await?, before, "{case}");
+
+        assert!(
+            fenced(id, Epoch::new(second.epoch), finalize()).await?,
+            "{case}: the current incarnation must still finalize"
+        );
+        assert_eq!(row(&db.pool, id).await?.lifecycle, "failed", "{case}");
+    }
+    Ok(())
+}

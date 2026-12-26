@@ -1099,6 +1099,9 @@ class _ScenarioSandboxes:
             "space_smoke_run": uuid.uuid4().hex,
         }
         self._created: list[EcwSandbox] = []
+        # Raw creates' markers, cleanups and seen ids, for
+        # `disarm_unlisted_attempts`.
+        self._raw_attempts: list[tuple[dict[str, str], Compensation, list[str]]] = []
         self._fork_children: set[str] = set()
         self._fork_lock = Lock()
 
@@ -1201,6 +1204,7 @@ class _ScenarioSandboxes:
         create_metadata = self._create_metadata()
         observed_ids: list[str] = []
         cleanup = self._arm_cleanup(create_metadata, [], observed_ids=observed_ids)
+        self._raw_attempts.append((create_metadata, cleanup, observed_ids))
         observed = self._ecw.attempt_create(
             template=self._template if template is None else template,
             timeout=self._timeout,
@@ -1225,6 +1229,20 @@ class _ScenarioSandboxes:
             assert isinstance(sandbox_ids, list)
             sandbox_ids.append(observed.sandbox_id)
         return observed
+
+    def disarm_unlisted_attempts(self) -> int:
+        """Disarm armed raw creates that returned no id and whose run markers
+        list no sandbox; see the fixture's method of the same name."""
+
+        dropped = 0
+        for create_metadata, cleanup, observed_ids in self._raw_attempts:
+            if not cleanup.armed or observed_ids:
+                continue
+            listed = self._ecw.list_pages(create_metadata, limit=10, max_pages=1)
+            if not listed.has_more and not any(listed.pages):
+                cleanup.disarm()
+                dropped += 1
+        return dropped
 
     def fork(
         self,

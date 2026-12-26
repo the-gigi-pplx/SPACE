@@ -344,6 +344,20 @@ impl AppState {
             let controller = sandbox_controller.clone();
             let db = pool.clone();
             let managed_by = sandbox_controller.managed_by();
+            let discard: crate::golden_lifecycle::reconciler::DeleteRun = {
+                let controller = controller.clone();
+                let db = db.clone();
+                std::sync::Arc::new(move |sandbox_id| {
+                    let controller = controller.clone();
+                    let db = db.clone();
+                    Box::pin(async move {
+                        controller
+                            .discard_create(&db, sandbox_id)
+                            .await
+                            .map_err(|error| error.to_string())
+                    })
+                })
+            };
             let run: crate::golden_lifecycle::reconciler::DeleteRun =
                 std::sync::Arc::new(move |sandbox_id| {
                     let controller = controller.clone();
@@ -356,6 +370,7 @@ impl AppState {
                     })
                 });
             crate::golden_lifecycle::reconciler::DeleteRetry::new(Some(managed_by), run)
+                .with_discard(discard)
         };
         task_tracker.spawn(crate::golden_lifecycle::reconciler::run(
             pool.clone(),

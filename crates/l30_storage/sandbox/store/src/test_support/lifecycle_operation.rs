@@ -97,18 +97,31 @@ async fn claimed_or_closed(
     Ok(None)
 }
 
+/// The epoch of the restore operation a restoring create's insert opened
+/// on `sandbox_id` (its incarnation's first epoch). `0`: none is open.
+pub async fn create_restore_epoch(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Epoch, LeaseError> {
+    let epoch: Option<i64> = sqlx::query_scalar(pplx_space_sql_locator::sql!(
+        "SELECT lifecycle_epoch FROM sandboxes WHERE id = $1 AND op_kind = 'restore'"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(executor.into_sqlx())
+    .await
+    .map_err(pplx_space_postgres_pool::DbError::from)?;
+    Ok(Epoch::new(epoch.unwrap_or(0)))
+}
+
 /// Runs `operation` fenced at the create's own restore operation
-/// ([`CREATE_RESTORE_EPOCH`](crate::create::CREATE_RESTORE_EPOCH)), as the
-/// create's restore writes do.
-pub fn as_create_restore<T>(
+/// ([`create_restore_epoch`]), as the create's restore writes do.
+pub async fn as_create_restore<T>(
+    executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     operation: impl std::future::Future<Output = T>,
-) -> impl std::future::Future<Output = T> {
-    lifecycle_lease::fenced(
-        sandbox_id,
-        Epoch::new(crate::create::CREATE_RESTORE_EPOCH),
-        operation,
-    )
+) -> Result<T, LeaseError> {
+    let epoch = create_restore_epoch(executor, sandbox_id).await?;
+    Ok(lifecycle_lease::fenced(sandbox_id, epoch, operation).await)
 }
 
 /// Runs `operation` fenced at the restore owner's `epoch` (a claim's
@@ -141,19 +154,13 @@ pub async fn close_owner_failed(
 }
 
 /// Closes the create's own restore operation as rolled back, as the create
-/// does once its restore rolls back. `false`: it wasn't open at that epoch
-/// any more.
+/// does once its restore rolls back. `false`: it wasn't open any more.
 pub async fn roll_back_create_restore(
-    executor: impl Executor<'_>,
+    executor: impl Executor<'_> + Copy,
     sandbox_id: SandboxId,
 ) -> Result<bool, LeaseError> {
-    lifecycle_lease::close(
-        executor,
-        sandbox_id,
-        Epoch::new(crate::create::CREATE_RESTORE_EPOCH),
-        Outcome::RolledBack,
-    )
-    .await
+    let epoch = create_restore_epoch(executor, sandbox_id).await?;
+    lifecycle_lease::close(executor, sandbox_id, epoch, Outcome::RolledBack).await
 }
 
 /// [`open_restore`] inside the caller's open transaction (`conn`), so a

@@ -52,10 +52,8 @@ use crate::StoredSandboxLifecycle;
 /// (`complete_wake_lifecycle`), its post-action stamps
 /// ([`crate::lifecycle_lease`]) and its pooled post-wake update refuse the row.
 /// Re-asserting `deleting` on a row already in `deleting` advances
-/// `lifecycle_changed_at` past any prior create-rollback delete claim
-/// ([`crate::create::CreateRollbackDeleteClaim`]) so rollback compensation
-/// cannot revert an explicit delete's intent. Other writers can still move it
-/// off `deleting`.
+/// `lifecycle_changed_at` by at least a microsecond, so each intent stamps a
+/// distinct time. Other writers can still move it off `deleting`.
 ///
 /// The caller must pass its open transaction.
 pub async fn mark_deleting<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>

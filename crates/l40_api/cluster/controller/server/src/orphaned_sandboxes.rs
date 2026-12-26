@@ -591,6 +591,9 @@ pub enum OrphanDeferReason {
     AwaitingLostIdle,
     /// The guarded plan no longer gives the row up as lost.
     LostPlanChanged,
+    /// An abandoned create's row still has its create operation open (or a
+    /// hold): its owner, the request or the golden reconciler, deletes it.
+    LifecycleOperationOpen,
 }
 
 impl OrphanDeferReason {
@@ -601,6 +604,7 @@ impl OrphanDeferReason {
             Self::NodeReportsLocalCopy => "node_reports_local_copy",
             Self::AwaitingLostIdle => "awaiting_lost_idle",
             Self::LostPlanChanged => "lost_plan_changed",
+            Self::LifecycleOperationOpen => "lifecycle_operation_open",
         }
     }
 }
@@ -2660,6 +2664,10 @@ fn decide_disposition(
         // The `FinalizeDelete` arms are the cleanup `OrphanCandidate::is_cleanup`
         // orders last; a new one belongs there too.
         OrphanDisposition::FinalizeDelete(OrphanDeleteReason::ExplicitDeleting)
+    } else if row.from_lifecycle == SandboxLifecycle::Creating && !row.recoverable && !row.idle {
+        // An open create has one owner, its request or the golden
+        // reconciler past its deadline, which deletes the row itself.
+        OrphanDisposition::Defer(OrphanDeferReason::LifecycleOperationOpen)
     } else if row.from_lifecycle == SandboxLifecycle::Creating && !row.recoverable {
         OrphanDisposition::FinalizeDelete(OrphanDeleteReason::AbandonedCreate)
     } else if row.recoverable && row.node_reports_copy {

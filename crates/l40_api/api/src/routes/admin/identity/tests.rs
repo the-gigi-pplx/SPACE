@@ -547,7 +547,6 @@ async fn insert_tombstoned_sandbox(
         "on_node",
         Some(node_id),
         true,
-        None,
     )
     .await?
     {

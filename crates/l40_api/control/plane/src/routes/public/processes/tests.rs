@@ -326,7 +326,7 @@ async fn seed_started_sandbox(pool: &sqlx::PgPool, node: NodeId) -> TestDbResult
         0,
     )
     .await?;
-    if !finalize_created(pool, id, "started", "on_node", Some(node), true, None).await? {
+    if !finalize_created(pool, id, "started", "on_node", Some(node), true).await? {
         return Err(format!("sandbox {id}: the create's finalize was refused").into());
     }
     Ok(id)

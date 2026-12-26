@@ -1643,7 +1643,7 @@ async fn create_started_sandbox(
     )
     .await?;
     if !pplx_space_sandbox_store::create::finalize_created(
-        pool, sandbox_id, "started", "unplaced", None, true, None,
+        pool, sandbox_id, "started", "unplaced", None, true,
     )
     .await?
     {

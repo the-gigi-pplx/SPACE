@@ -496,7 +496,6 @@ where
         placement.as_str(),
         placement.active_node_id(),
         true,
-        None,
     )
     .await?
     {

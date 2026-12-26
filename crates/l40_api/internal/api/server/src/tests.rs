@@ -2682,7 +2682,6 @@ async fn sandbox_desired_state_uses_active_node_ownership_for_port_exposures() -
         "on_node",
         Some(other_node_id),
         true,
-        None,
     )
     .await?
     {
@@ -4307,7 +4306,6 @@ async fn start_created_sandbox_on(
         "on_node",
         Some(node_id),
         command_ready,
-        None,
     )
     .await?
     {

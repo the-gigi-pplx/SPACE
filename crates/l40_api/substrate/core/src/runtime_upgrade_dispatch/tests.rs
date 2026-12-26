@@ -236,10 +236,11 @@ async fn dispatch_takeover_guards_active_and_stale_contexts() -> TestResult {
     // The create's own restore settles the row (closing its operation).
     assert!(
         pplx_space_sandbox_store::test_support::lifecycle_operation::as_create_restore(
+            p,
             sbx,
             settle(p, sbx, Settle::Stopped)
         )
-        .await?
+        .await??
     );
     (d.operation_id, d.target_state, d.checkpoint_id) =
         (Uuid::now_v7(), TargetState::Started, None);

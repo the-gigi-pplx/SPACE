@@ -493,9 +493,9 @@ struct Case {
 #[case::stopped_owners_receipt_matches(Case {
     label: "restoring row whose stopped owner's receipt matches the record",
     record_status: "running",
-    record_generation: 2,
-    route: (RouteOn::Source, 2),
-    last_generation: 2,
+    record_generation: 3,
+    route: (RouteOn::Source, 3),
+    last_generation: 3,
     row: Row::RestoringAbandoned,
     source_is_candidate: true,
     expect: Expect::Adopted,

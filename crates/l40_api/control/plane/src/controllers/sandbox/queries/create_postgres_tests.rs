@@ -115,6 +115,39 @@ async fn insert_actor(pool: &PgPool) -> TestResult<User> {
 /// Insert a Kubernetes-managed restore-shaped create, still `restoring` and
 /// unplaced under `restore_owner`, as a create that restores from a
 /// snapshot inserts it.
+/// The epoch a matrix row's restore is open at.
+const LEASED_EPOCH: i64 = 1;
+
+/// The create's finalize, fenced at `epoch` as the create's scope fences it
+/// after its insert; `None` runs it outside any scope.
+async fn finalize_at(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    (lifecycle, placement, node): (&str, &str, Option<NodeId>),
+    command_ready: bool,
+    epoch: Option<i64>,
+) -> TestResult<bool> {
+    let finalize = pplx_space_sandbox_store::create::finalize_created(
+        pool,
+        sandbox_id,
+        lifecycle,
+        placement,
+        node,
+        command_ready,
+    );
+    Ok(match epoch {
+        Some(epoch) => {
+            pplx_space_sandbox_store::lifecycle_lease::fenced(
+                sandbox_id,
+                pplx_space_golden_lifecycle::lease::Epoch::new(epoch),
+                finalize,
+            )
+            .await?
+        }
+        None => finalize.await?,
+    })
+}
+
 async fn insert_restoring_create(
     pool: &PgPool,
     actor: &User,
@@ -349,18 +382,16 @@ async fn create_finalization_finalizes_only_the_lifecycle_its_create_owns() -> T
                 sandbox_id,
                 stored,
                 placed_on,
-                restore_owner.map(|_| pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH),
+                restore_owner.map(|_| LEASED_EPOCH),
             )
             .await?;
 
-            let finalized = finalize_created_sandbox(
-                &Db::from(db.pool.clone()),
+            let finalized = finalize_at(
+                &db.pool,
                 sandbox_id,
-                "started",
-                "on_node",
-                Some(node_id),
+                ("started", "on_node", Some(node_id)),
                 false,
-                restore_owner,
+                restore_owner.map(|_| LEASED_EPOCH),
             )
             .await?;
 
@@ -386,12 +417,10 @@ async fn create_finalization_accepts_receipt_converged_started_state() -> TestRe
     insert_ready_worker_node(&db.pool, node_id).await?;
     insert_receipt_converged_create(&db.pool, &actor, sandbox_id, node_id).await?;
 
-    let finalized = finalize_created_sandbox(
-        &Db::from(db.pool.clone()),
+    let finalized = finalize_at(
+        &db.pool,
         sandbox_id,
-        "started",
-        "on_node",
-        Some(node_id),
+        ("started", "on_node", Some(node_id)),
         false,
         None,
     )
@@ -422,30 +451,33 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     insert_restoring_create(&db.pool, &actor, sandbox_id, restore_owner.as_uuid()).await?;
 
     // The restore's owner is the lease epoch the create opened; a write
-    // under any other epoch must not finalize the row.
-    let wrong_owner_finalized = pplx_space_sandbox_store::create::finalize_created(
-        &Db::from(db.pool.clone()),
-        sandbox_id,
-        "started",
-        "on_node",
-        Some(node_id),
-        true,
-        Some(pplx_space_sandbox_store::create::CREATE_RESTORE_EPOCH + 1),
+    // under any other epoch, or none, must not finalize the row.
+    let epoch = pplx_space_sandbox_store::test_support::lifecycle_operation::create_restore_epoch(
+        &db.pool, sandbox_id,
     )
-    .await?;
-    assert!(
-        !wrong_owner_finalized,
-        "a different operation epoch must not finalize the restoring row"
-    );
+    .await?
+    .get();
+    for wrong in [None, Some(epoch + 1)] {
+        let wrong_owner_finalized = finalize_at(
+            &db.pool,
+            sandbox_id,
+            ("started", "on_node", Some(node_id)),
+            true,
+            wrong,
+        )
+        .await?;
+        assert!(
+            !wrong_owner_finalized,
+            "a different operation epoch must not finalize the restoring row"
+        );
+    }
 
-    let finalized = finalize_created_sandbox(
-        &Db::from(db.pool.clone()),
+    let finalized = finalize_at(
+        &db.pool,
         sandbox_id,
-        "started",
-        "on_node",
-        Some(node_id),
+        ("started", "on_node", Some(node_id)),
         false,
-        Some(restore_owner),
+        Some(epoch),
     )
     .await?;
 
@@ -461,8 +493,8 @@ async fn create_finalization_accepts_operation_leased_restoring_state() -> TestR
     );
     let placement_changed_at = row.placement_changed_at;
     assert!(
-        remaining_restore_lease.is_some(),
-        "the create's gate, not its finalization, closes the restore operation"
+        remaining_restore_lease.is_none(),
+        "the create's finalization closes its restore operation"
     );
     assert!(
         !preserve_local_artifact,
@@ -489,6 +521,7 @@ async fn restoring_convergence_clears_fork_only_artifact_retention() -> TestResu
 
     // The create's own restore settles the row, closing its operation.
     if !pplx_space_sandbox_store::test_support::lifecycle_operation::as_create_restore(
+        &db.pool,
         sandbox_id,
         pplx_space_sandbox_store::lifecycle_lease::settle(
             &db.pool,
@@ -496,7 +529,7 @@ async fn restoring_convergence_clears_fork_only_artifact_retention() -> TestResu
             pplx_space_sandbox_store::lifecycle_lease::Settle::Started,
         ),
     )
-    .await?
+    .await??
     {
         return Err("the restoring row takes the start stamp".into());
     }
@@ -520,14 +553,12 @@ async fn restore_finalization_requires_the_receipt_converged_node_binding() -> T
 
     let other_node_id = NodeId::new();
     insert_ready_worker_node(&db.pool, other_node_id).await?;
-    let mismatched = finalize_created_sandbox(
-        &Db::from(db.pool.clone()),
+    let mismatched = finalize_at(
+        &db.pool,
         sandbox_id,
-        "started",
-        "on_node",
-        Some(other_node_id),
+        ("started", "on_node", Some(other_node_id)),
         false,
-        Some(OperationId::new()),
+        None,
     )
     .await?;
     assert!(!mismatched, "a different node receipt must lose the CAS");
@@ -539,14 +570,12 @@ async fn restore_finalization_requires_the_receipt_converged_node_binding() -> T
         "a losing receipt must not stamp placement freshness"
     );
 
-    let finalized = finalize_created_sandbox(
-        &Db::from(db.pool.clone()),
+    let finalized = finalize_at(
+        &db.pool,
         sandbox_id,
-        "started",
-        "on_node",
-        Some(node_id),
+        ("started", "on_node", Some(node_id)),
         false,
-        Some(OperationId::new()),
+        None,
     )
     .await?;
     assert!(finalized, "the converged node receipt is idempotent");
@@ -569,15 +598,18 @@ async fn create_finalization_records_operation_leased_restore_failure() -> TestR
     let sandbox_id = SandboxId::new();
     let restore_operation_id = OperationId::new();
     insert_restoring_create(&db.pool, &actor, sandbox_id, restore_operation_id.as_uuid()).await?;
+    let epoch = pplx_space_sandbox_store::test_support::lifecycle_operation::create_restore_epoch(
+        &db.pool, sandbox_id,
+    )
+    .await?
+    .get();
 
-    let finalized = finalize_created_sandbox(
-        &Db::from(db.pool.clone()),
+    let finalized = finalize_at(
+        &db.pool,
         sandbox_id,
-        "failed",
-        "unplaced",
-        None,
+        ("failed", "unplaced", None),
         false,
-        Some(restore_operation_id),
+        Some(epoch),
     )
     .await?;
     assert!(

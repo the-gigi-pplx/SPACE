@@ -558,7 +558,6 @@ mod batch_body_limits {
             "on_node",
             Some(node),
             true,
-            None,
         )
         .await?
         {

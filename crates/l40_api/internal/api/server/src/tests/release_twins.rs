@@ -2247,18 +2247,10 @@ async fn place_started_sandbox(
     )
     .await?;
     record_created_placement(pool, sandbox_id, node_id).await?;
-    finalize_created(
-        pool,
-        sandbox_id,
-        "started",
-        "on_node",
-        Some(node_id),
-        false,
-        None,
-    )
-    .await?
-    .then_some(())
-    .ok_or("the create's finalize matched no row")?;
+    finalize_created(pool, sandbox_id, "started", "on_node", Some(node_id), false)
+        .await?
+        .then_some(())
+        .ok_or("the create's finalize matched no row")?;
     Ok(())
 }
 

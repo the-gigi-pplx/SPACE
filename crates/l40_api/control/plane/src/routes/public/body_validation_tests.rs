@@ -130,7 +130,6 @@ async fn seed_stopped_sandbox(pool: &PgPool) -> TestDbResult<SandboxId> {
         "on_node",
         Some(node),
         true,
-        None,
     )
     .await?
     {

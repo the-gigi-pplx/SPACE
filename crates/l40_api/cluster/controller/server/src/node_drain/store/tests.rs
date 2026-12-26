@@ -709,7 +709,7 @@ pub(in crate::node_drain) mod seed {
         } else {
             "unplaced"
         };
-        if !create::finalize_created(pool, id, "started", placement, node_id, true, None).await? {
+        if !create::finalize_created(pool, id, "started", placement, node_id, true).await? {
             return Err(format!("sandbox {id}: the create's finalize matched no row").into());
         }
         Ok(())

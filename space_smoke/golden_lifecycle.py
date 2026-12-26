@@ -67,6 +67,22 @@ class LifecycleLease:
 
 
 @dataclass(frozen=True)
+class OpenCreate:
+    """A `sandboxes` row with its create operation open and no hold."""
+
+    sandbox_id: str
+    epoch: int
+    # `create:<id>`: a create's owner names the sandbox, not the process.
+    op_owner: str
+
+    @property
+    def incarnation(self) -> int:
+        """The insert's sequence draw: the epoch's high bits, which every later epoch of the row keeps."""
+
+        return self.epoch >> 20
+
+
+@dataclass(frozen=True)
 class LeaseCensus:
     """Counts over every lease row on the stack."""
 
@@ -90,6 +106,14 @@ class GoldenLifecycleControl(Protocol):
     def clear_retry_hold(self, sandbox_id: str) -> str | None: ...
 
     def hold_lifecycle_lease(self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int) -> int: ...
+
+    def open_creates(self) -> list[OpenCreate]: ...
+
+    def kill_public_api_pods(self) -> list[str]: ...
+
+    def public_api_pod_names(self) -> list[str]: ...
+
+    def sandbox_pod_uids(self, sandbox_id: str) -> list[str]: ...
 
 
 def settings_values(
@@ -188,6 +212,31 @@ class GoldenLifecycle:
         epoch = self._control.hold_lifecycle_lease(sandbox_id, op_kind=op_kind, origin=origin, seconds=seconds)
         self._fixture.record("golden_lifecycle_hold", {"op_kind": op_kind, "epoch": epoch, "seconds": seconds})
         return epoch
+
+    def open_creates(self) -> list[OpenCreate]:
+        return self._control.open_creates()
+
+    def kill_api(self, create: OpenCreate, *, timeout: float = 300) -> list[str]:
+        """Kill every public API pod with no grace period, so `create`'s request dies
+        mid-create (its owner names the sandbox, not the pod), then wait for as many
+        new pods to be ready."""
+
+        killed = self._control.kill_public_api_pods()
+        self._fixture.record("golden_lifecycle_killed_create", {**create.__dict__, "killed_pods": killed})
+        give_up = time.monotonic() + timeout
+        while True:
+            fresh = [pod for pod in self._control.public_api_pod_names() if pod not in killed]
+            if len(fresh) >= len(killed):
+                return killed
+            if time.monotonic() >= give_up:
+                raise AssertionError(f"the public API didn't come back after its pods were killed: {fresh}")
+            self._fixture.wait(2)
+
+    def sandbox_pod_uids(self, sandbox_id: str) -> list[str]:
+        """UIDs of the sandbox's pods, terminating ones too: a retry's pod
+        can reuse a killed create's pod name, never its UID."""
+
+        return self._control.sandbox_pod_uids(sandbox_id)
 
     def expect_settled(self, sandbox_id: str, *, label: str, after_epoch: int = 0, timeout: float = 180) -> LifecycleLease:
         """Wait until the sandbox's lease has no open operation and no hold."""

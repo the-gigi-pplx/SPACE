@@ -177,17 +177,7 @@ async fn insert_failed_sandbox(pool: &PgPool, spec: &FailedSandboxSpec) -> TestR
     )
     .await?;
     record_created_placement(pool, sandbox_id, node_id).await?;
-    if !finalize_created(
-        pool,
-        sandbox_id,
-        "started",
-        "on_node",
-        Some(node_id),
-        false,
-        None,
-    )
-    .await?
-    {
+    if !finalize_created(pool, sandbox_id, "started", "on_node", Some(node_id), false).await? {
         return Err("the create's finalize was refused".into());
     }
     record_pod_node_placement(&mut *pool.acquire().await?, sandbox_id, node_id).await?;

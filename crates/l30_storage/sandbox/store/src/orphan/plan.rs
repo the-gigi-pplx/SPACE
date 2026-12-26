@@ -28,6 +28,10 @@ use super::{OrphanGuard, lost_idle_sql, lost_shape_sql};
 #[derive(Debug, sqlx::FromRow)]
 pub struct OrphanPlanRow {
     pub from_lifecycle: SandboxLifecycle,
+    /// No lifecycle operation is open on the row and no hold is on it
+    /// (`idle_fence!`). An open create has one owner, its request or the
+    /// golden reconciler, so the abandoned-create delete waits for it.
+    pub idle: bool,
     /// The row may restart from its durable artifacts
     /// (`orphan_recovery_revert_eligibility`).
     pub recoverable: bool,
@@ -64,11 +68,13 @@ fn lost_columns() -> String {
 /// matched execution.
 static LOCK_POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
+    let idle = crate::idle_fence!("s");
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
     let lost_columns = lost_columns();
     sql!(
         format!(
             "SELECT s.lifecycle AS from_lifecycle,
+                    {idle} AS idle,
                     ({recoverable}) AS recoverable,
                     EXISTS (
                         SELECT 1
@@ -115,10 +121,12 @@ static LOCK_POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
 /// [`OrphanGuard::Forgotten`]'s plan, locking the row.
 static LOCK_FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
+    let idle = crate::idle_fence!("s");
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
     sql!(
         format!(
             "SELECT s.lifecycle AS from_lifecycle,
+                    {idle} AS idle,
                     ({recoverable}) AS recoverable,
                     EXISTS (
                         SELECT 1
@@ -152,10 +160,12 @@ static LOCK_FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
 /// [`OrphanGuard::LegacyDeleting`]'s plan, locking the row.
 static LOCK_LEGACY_DELETING_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
+    let idle = crate::idle_fence!("s");
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
     sql!(
         format!(
             "SELECT s.lifecycle AS from_lifecycle,
+                    {idle} AS idle,
                     ({recoverable}) AS recoverable,
                     EXISTS (
                         SELECT 1
@@ -187,11 +197,13 @@ static LOCK_LEGACY_DELETING_PLAN: LazyLock<String> = LazyLock::new(|| {
 /// [`OrphanGuard::PodName`]'s plan, unlocked.
 static POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
+    let idle = crate::idle_fence!("s");
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
     let lost_columns = lost_columns();
     sql!(
         format!(
             "SELECT s.lifecycle AS from_lifecycle,
+                    {idle} AS idle,
                     ({recoverable}) AS recoverable,
                     EXISTS (
                         SELECT 1
@@ -237,10 +249,12 @@ static POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
 /// [`OrphanGuard::Forgotten`]'s plan, unlocked.
 static FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
+    let idle = crate::idle_fence!("s");
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
     sql!(
         format!(
             "SELECT s.lifecycle AS from_lifecycle,
+                    {idle} AS idle,
                     ({recoverable}) AS recoverable,
                     EXISTS (
                         SELECT 1
@@ -273,10 +287,12 @@ static FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
 /// [`OrphanGuard::LegacyDeleting`]'s plan, unlocked.
 static LEGACY_DELETING_PLAN: LazyLock<String> = LazyLock::new(|| {
     let recoverable = orphan_recovery_revert_eligibility("s").eligible;
+    let idle = crate::idle_fence!("s");
     let node_observes = node_observes_sandbox("s", "s.active_node_id");
     sql!(
         format!(
             "SELECT s.lifecycle AS from_lifecycle,
+                    {idle} AS idle,
                     ({recoverable}) AS recoverable,
                     EXISTS (
                         SELECT 1

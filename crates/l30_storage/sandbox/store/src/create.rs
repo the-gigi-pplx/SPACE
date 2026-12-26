@@ -4,275 +4,14 @@ use pplx_space_accounts::{ClientId, NodeId, OrgId, UserId};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
-use pplx_space_sql_locator::{sql, sql_concat};
+use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sql_locator::sql;
 use pplx_space_tenant::Tenant;
 use sqlx::types::JsonValue;
 use uuid::Uuid;
 
-use crate::{SandboxMetadata, SandboxRecord, SandboxStoreError};
-
-/// Ownership witness captured by an on-demand cold or restore `create` to fence
-/// rollback teardown and row deletion against successor activations or deletes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CreateRollbackFence {
-    pub created_at: time::OffsetDateTime,
-    pub active_node_id: Option<NodeId>,
-    /// The lifecycle-lease epoch a restoring create owns its row at
-    /// ([`CREATE_RESTORE_EPOCH`]); `None` for a plain create.
-    pub restore_epoch: Option<i64>,
-    pub execution_generation: Option<i64>,
-    pub activation_attempt_id: Option<SandboxActivationAttemptId>,
-    /// Match only a `failed` row (lost CAS).
-    pub only_failed: bool,
-}
-
-/// Commit-attributed witness (`xid8` + `xmin` + `lifecycle_changed_at`) for a
-/// `deleting` transition written by [`claim_failed_create_for_delete`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CreateRollbackDeleteClaim {
-    pub xact_id: u64,
-    pub tuple_xmin: u32,
-    pub lifecycle_changed_at: time::OffsetDateTime,
-}
-
-/// Disposition of [`restore_failed_create_from_deleting`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RestoreRollbackClaimOutcome {
-    Restored,
-    StillClaimed,
-    Superseded,
-    DeferredByRunningDelete,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct ClaimSlotState {
-    confirmed: Option<CreateRollbackDeleteClaim>,
-    tentative: Option<CreateRollbackDeleteClaim>,
-    dispatched: bool,
-    uncertain_until: Option<std::time::Instant>,
-    in_flight_ambiguous: bool,
-    worker_admitted: bool,
-    pod_deleted: bool,
-    pods_swept: bool,
-    teardown_confirmed: bool,
-    cancelled: bool,
-}
-
-/// Shared slot recording confirmed and in-flight [`CreateRollbackDeleteClaim`]
-/// witnesses across retry attempts and asynchronous caller cancellation.
-#[derive(Debug, Default)]
-pub struct CreateRollbackClaimSlot {
-    state: std::sync::Mutex<ClaimSlotState>,
-    #[cfg(any(test, feature = "test-support"))]
-    clock: Option<std::sync::Mutex<std::time::Instant>>,
-}
-
-impl CreateRollbackClaimSlot {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new_paused_for_tests() -> Self {
-        Self {
-            state: std::sync::Mutex::new(ClaimSlotState::default()),
-            clock: Some(std::sync::Mutex::new(std::time::Instant::now())),
-        }
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn advance_clock_for_tests(&self, delta: std::time::Duration) {
-        if let Some(clock) = &self.clock {
-            let mut now = clock.lock().unwrap_or_else(|p| p.into_inner());
-            *now += delta;
-        }
-    }
-
-    fn now(&self) -> std::time::Instant {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(clock) = &self.clock {
-            return *clock.lock().unwrap_or_else(|p| p.into_inner());
-        }
-        std::time::Instant::now()
-    }
-
-    fn inner(&self) -> std::sync::MutexGuard<'_, ClaimSlotState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
-    pub fn is_empty(&self) -> bool {
-        let s = *self.inner();
-        s.confirmed.is_none() && s.tentative.is_none()
-    }
-
-    pub fn confirmed(&self) -> Option<CreateRollbackDeleteClaim> {
-        self.inner().confirmed
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.inner().cancelled
-    }
-
-    const fn is_unmutated(s: &ClaimSlotState) -> bool {
-        let mut_flag = s.dispatched
-            || s.in_flight_ambiguous
-            || s.worker_admitted
-            || s.pod_deleted
-            || s.pods_swept;
-        !mut_flag && !s.teardown_confirmed && s.uncertain_until.is_none()
-    }
-
-    pub fn cancel_if_undispatched(&self) -> bool {
-        let mut s = self.inner();
-        s.cancelled = true;
-        Self::is_unmutated(&s)
-    }
-
-    pub fn try_mark_destructive_dispatched(&self) -> bool {
-        let mut s = self.inner();
-        if Self::is_unmutated(&s) {
-            if s.cancelled {
-                return false;
-            }
-            s.dispatched = true;
-        }
-        true
-    }
-
-    pub fn clear_unconfirmed_dispatch(&self) {
-        self.inner().dispatched = false;
-    }
-
-    pub fn has_uncertain_dispatch(&self) -> bool {
-        let s = *self.inner();
-        s.uncertain_until.is_some() || s.in_flight_ambiguous
-    }
-
-    pub fn has_in_flight_ambiguous_dispatch(&self) -> bool {
-        self.inner().in_flight_ambiguous
-    }
-
-    pub fn mark_uncertain_dispatch(&self, window: std::time::Duration) {
-        let (dl, mut s) = (self.now() + window, self.inner());
-        (s.dispatched, s.uncertain_until) =
-            (false, Some(s.uncertain_until.map_or(dl, |d| d.max(dl))));
-    }
-
-    pub fn mark_in_flight_uncertain_dispatch(&self, window: std::time::Duration) {
-        let (dl, mut s) = (self.now() + window, self.inner());
-        s.dispatched = false;
-        s.in_flight_ambiguous = true;
-        s.uncertain_until = Some(s.uncertain_until.map_or(dl, |d| d.max(dl)));
-    }
-
-    pub fn clear_expired_uncertain_dispatch(&self) {
-        let (now, mut s) = (self.now(), self.inner());
-        if !s.in_flight_ambiguous && s.uncertain_until.is_some_and(|d| now >= d) {
-            (s.uncertain_until, s.dispatched) = (None, false);
-        }
-    }
-
-    pub fn clear_fence_serialized_uncertain_dispatch(&self) {
-        let (now, mut s) = (self.now(), self.inner());
-        if s.uncertain_until.is_none_or(|d| now >= d) {
-            (s.uncertain_until, s.in_flight_ambiguous, s.dispatched) = (None, false, false);
-        }
-    }
-
-    pub fn uncertain_dispatch_remaining(&self) -> Option<std::time::Duration> {
-        let (now, u) = (self.now(), self.inner().uncertain_until);
-        u.and_then(|d| d.checked_duration_since(now))
-            .filter(|d| !d.is_zero())
-    }
-
-    pub fn is_worker_delete_admitted(&self) -> bool {
-        let s = *self.inner();
-        s.worker_admitted || s.teardown_confirmed
-    }
-
-    pub fn mark_worker_delete_admitted(&self) {
-        let mut s = self.inner();
-        (s.worker_admitted, s.uncertain_until) = (true, None);
-        (s.in_flight_ambiguous, s.dispatched) = (false, false);
-    }
-
-    pub fn mark_pod_deleted(&self) {
-        let mut s = self.inner();
-        (s.pod_deleted, s.dispatched) = (true, false);
-    }
-
-    pub fn are_pods_deleted(&self) -> bool {
-        let s = *self.inner();
-        s.pods_swept || s.teardown_confirmed
-    }
-
-    pub fn mark_pods_deleted(&self) {
-        let mut s = self.inner();
-        (s.pods_swept, s.dispatched) = (true, false);
-    }
-
-    pub fn is_teardown_confirmed(&self) -> bool {
-        self.inner().teardown_confirmed
-    }
-
-    pub fn mark_teardown_confirmed(&self) {
-        let mut s = self.inner();
-        (s.teardown_confirmed, s.uncertain_until) = (true, None);
-        (s.in_flight_ambiguous, s.dispatched) = (false, false);
-    }
-
-    pub fn blocks_claim_release(&self) -> bool {
-        let s = *self.inner();
-        s.worker_admitted
-            || s.uncertain_until.is_some()
-            || s.in_flight_ambiguous
-            || s.pod_deleted
-            || s.teardown_confirmed
-    }
-
-    pub fn candidates(&self) -> impl Iterator<Item = CreateRollbackDeleteClaim> {
-        let s = *self.inner();
-        let (t, c) = (s.tentative, s.confirmed);
-        t.into_iter().chain(c.filter(move |x| Some(*x) != t))
-    }
-
-    pub fn set_tentative(&self, claim: CreateRollbackDeleteClaim) {
-        self.inner().tentative = Some(claim);
-    }
-
-    pub fn confirm(&self, claim: CreateRollbackDeleteClaim) {
-        let mut s = self.inner();
-        (s.confirmed, s.tentative) = (Some(claim), None);
-    }
-
-    pub fn clear(&self) {
-        let mut s = self.inner();
-        (s.confirmed, s.tentative) = (None, None);
-        (s.dispatched, s.uncertain_until, s.in_flight_ambiguous) = (false, None, false);
-        (s.worker_admitted, s.pod_deleted) = (false, false);
-        (s.pods_swept, s.teardown_confirmed) = (false, false);
-    }
-}
-
-/// Whether `record` still matches `fence` prior to claiming `deleting`.
-///
-/// A pre-check only: the restoring create's epoch isn't on the record, so
-/// the claim's statement ([`claim_failed_create_for_delete`]) re-checks it.
-pub fn create_rollback_row_matches(r: &SandboxRecord, f: CreateRollbackFence) -> bool {
-    let restoring = f.restore_epoch.is_some();
-    let lc_ok = match r.lifecycle.as_str() {
-        "restoring" => !f.only_failed && restoring,
-        "failed" => true,
-        "started" => !f.only_failed,
-        "creating" => !f.only_failed && !restoring,
-        _ => false,
-    };
-    let node_ok = f
-        .active_node_id
-        .is_none_or(|e| r.active_node_id.is_none_or(|a| a == e));
-    r.created_at == f.created_at && lc_ok && node_ok
-}
+use crate::lifecycle_lease;
+use crate::{SandboxMetadata, SandboxStoreError};
 
 /// Values shared by cold creation and warm-pool adoption.
 #[derive(Debug)]
@@ -299,45 +38,97 @@ pub struct SandboxCreate<'a> {
     pub activating_client_id: Option<&'a ClientId>,
 }
 
-/// The lifecycle-lease epoch a restoring create opens its `restore`
-/// operation at, in the insert itself: a new row's first epoch, past the
-/// generation floor of a sandbox with no executions yet.
-pub const CREATE_RESTORE_EPOCH: i64 = 1;
+/// What a create's insert wrote: its `created_at`, and the epoch its row
+/// starts at, which the operation it opened is fenced at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inserted {
+    pub created_at: time::OffsetDateTime,
+    pub epoch: i64,
+}
 
-/// Insert an unplaced sandbox. A restore owner (the public operation that
-/// restores it) starts it in `restoring` with a `restore` lifecycle operation
-/// open at [`CREATE_RESTORE_EPOCH`] for `restore_lease_seconds` by the
-/// database clock, in the same statement; otherwise it starts in `creating`
-/// with nothing open.
+/// A fixture's unplaced sandbox: [`insert_unplaced_at`]'s row with no
+/// tenant. With a restore owner it opens the `restore` operation as a
+/// restoring create does; without one it leaves the `creating` row with
+/// nothing open, a row whose create already let go of it, which tests build
+/// on. A production create inserts through [`insert_unplaced_at`], which
+/// opens its `create`. Returns the row's first epoch.
 pub async fn insert_unplaced(
     executor: impl Executor<'_>,
     input: &SandboxCreate<'_>,
     volume_encryption: bool,
     restore_owner: Option<Uuid>,
     restore_lease_seconds: i64,
-) -> Result<(), SandboxStoreError> {
-    insert_unplaced_at(
+) -> Result<i64, SandboxStoreError> {
+    insert_row(
         executor,
         input,
         Tenant::Unset,
         volume_encryption,
-        restore_owner,
+        (restore_owner, false),
         restore_lease_seconds,
     )
     .await
-    .map(drop)
+    .map(|inserted| inserted.epoch)
 }
 
-/// [`insert_unplaced`] with the request's optional tenant, returning `created_at`.
+/// Insert a create's unplaced sandbox and open its lifecycle operation in
+/// the same statement, by the database clock, for `op_lease_seconds`. A
+/// restore owner (the public operation that restores it) starts it in
+/// `restoring` with a `restore` operation open; otherwise it starts in
+/// `creating` with a `create` open at origin `creating`. Absent, where a
+/// create starts, is the graph's name for no row and is never stored.
+///
+/// The row's first epoch is its incarnation's: the next value of
+/// `sandbox_incarnation_seq` shifted left by 20 bits, above every epoch an
+/// earlier row with the same ID could reach, so a writer still fenced at an
+/// earlier incarnation matches nothing on this one. Inside a create's scope
+/// ([`lifecycle_lease::inserting`]) the insert fences the scope at that
+/// epoch, so every write the create makes from here on is the operation's.
 pub async fn insert_unplaced_at(
     executor: impl Executor<'_>,
     input: &SandboxCreate<'_>,
     tenant: Tenant,
     volume_encryption: bool,
     restore_owner: Option<Uuid>,
-    restore_lease_seconds: i64,
-) -> Result<time::OffsetDateTime, SandboxStoreError> {
-    Ok(sqlx::query_scalar(sql!(
+    op_lease_seconds: i64,
+) -> Result<Inserted, SandboxStoreError> {
+    let inserted = insert_row(
+        executor,
+        input,
+        tenant,
+        volume_encryption,
+        (restore_owner, true),
+        op_lease_seconds,
+    )
+    .await?;
+    lifecycle_lease::fence_inserted(input.id, inserted.epoch);
+    Ok(inserted)
+}
+
+/// The low bits of a lifecycle epoch that count its row's writes; the bits
+/// above them are the row's incarnation, a draw from
+/// `sandbox_incarnation_seq` its insert shifts by this much (the inserts'
+/// SQL spells the shift out).
+pub const INCARNATION_EPOCH_BITS: u32 = 20;
+
+/// `epoch` counted from its incarnation's first epoch: what it was before
+/// rows drew an incarnation, for readers that count a row's writes.
+pub fn epoch_within_incarnation(epoch: i64) -> i64 {
+    epoch & ((1_i64 << INCARNATION_EPOCH_BITS) - 1)
+}
+
+/// The one insert behind [`insert_unplaced_at`] and [`insert_unplaced`]:
+/// `opening` is the restore owner and whether a create with none opens its
+/// `create`.
+async fn insert_row(
+    executor: impl Executor<'_>,
+    input: &SandboxCreate<'_>,
+    tenant: Tenant,
+    volume_encryption: bool,
+    (restore_owner, opens_create): (Option<Uuid>, bool),
+    op_lease_seconds: i64,
+) -> Result<Inserted, SandboxStoreError> {
+    let (created_at, epoch): (time::OffsetDateTime, i64) = sqlx::query_as(sql!(
         "INSERT INTO sandboxes (
             id, name, user_id, org_id, managed_by, lifecycle, placement,
             template_id, content_hash, vcpu, memory_mib, disk_mib,
@@ -353,15 +144,16 @@ pub async fn insert_unplaced_at(
             CASE WHEN $18::uuid IS NULL THEN 'creating' ELSE 'restoring' END,
             'unplaced', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 1, $17,
             $18::uuid IS NOT NULL, $20, $21, $22,
-            CASE WHEN $18::uuid IS NULL THEN 0 ELSE $23 END,
-            CASE WHEN $18::uuid IS NULL THEN NULL ELSE 'restore' END,
-            'create:' || $18::uuid::text,
-            CASE WHEN $18::uuid IS NULL THEN NULL ELSE 'restoring' END,
-            CASE WHEN $18::uuid IS NULL THEN NULL ELSE now() END,
-            CASE WHEN $18::uuid IS NULL THEN NULL
-                 ELSE now() + make_interval(secs => $19::double precision) END
+            nextval('sandbox_incarnation_seq') << 20,
+            CASE WHEN $18::uuid IS NOT NULL THEN 'restore' WHEN $23 THEN 'create' END,
+            CASE WHEN $18::uuid IS NOT NULL OR $23
+                 THEN 'create:' || COALESCE($18::uuid, $1)::text END,
+            CASE WHEN $18::uuid IS NOT NULL THEN 'restoring' WHEN $23 THEN 'creating' END,
+            CASE WHEN $18::uuid IS NOT NULL OR $23 THEN now() END,
+            CASE WHEN $18::uuid IS NOT NULL OR $23
+                 THEN now() + make_interval(secs => $19::double precision) END
         )
-        RETURNING created_at"
+        RETURNING created_at, lifecycle_epoch"
     ))
     .bind(input.id)
     .bind(input.name)
@@ -381,16 +173,18 @@ pub async fn insert_unplaced_at(
     .bind(input.network_policy_override_json)
     .bind(volume_encryption)
     .bind(restore_owner)
-    .bind(restore_lease_seconds)
+    .bind(op_lease_seconds)
     .bind(input.egress_profiles)
     .bind(input.activating_client_id)
     .bind(tenant.stored())
-    .bind(CREATE_RESTORE_EPOCH)
+    .bind(opens_create)
     .fetch_one(executor.into_sqlx())
-    .await?)
+    .await?;
+    Ok(Inserted { created_at, epoch })
 }
 
-/// Insert a sandbox adopted from a warm pool with its existing placement.
+/// Insert a sandbox adopted from a warm pool with its existing placement,
+/// at its incarnation's first epoch as [`insert_unplaced_at`] starts one.
 /// Substrates without a database node row pass no active node id.
 /// The caller owns the transaction that also records the pool claim. The
 /// caller must pass its open transaction.
@@ -424,12 +218,13 @@ where
             disk_io_max_operations_per_sec,
             disk_io_max_bandwidth_mib_per_sec, env, metadata,
             auto_lifecycle_json, network_policy_override_json, network_policy_generation,
-            egress_profiles, activating_client_id, tenant_id
+            egress_profiles, activating_client_id, tenant_id, lifecycle_epoch
         )
         VALUES (
             $1, $2, $3, $4, $5, 'paused', 'on_node',
             $6, $6, NOW(),
-            $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $20
+            $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 1, $18, $19, $20,
+            nextval('sandbox_incarnation_seq') << 20
         )"
     ))
     .bind(input.id)
@@ -459,29 +254,31 @@ where
 
 /// Finish a create (or a create that restores from a snapshot) by moving the
 /// row to the `lifecycle`, `placement` and `active_node_id` the substrate
-/// reported. An **operation step**: it ends the create's in-flight work.
-/// Returns whether the row matched; `false` is a lost compare-and-set, not an
-/// error.
+/// reported. The create's **closing write**: inside the create's scope it
+/// lands only while the row is still at the epoch the insert opened, and
+/// closes the operation as `completed` in the same statement
+/// ([`closing_write!`](crate::closing_write)). Returns whether the row
+/// matched; `false` is a lost epoch (the reconciler took the create over) or
+/// a row that moved, not an error.
 ///
-/// The `WHERE` is the guard, and it accepts three rows:
+/// The filter accepts three rows:
 ///
-/// * a plain create (`restore_epoch` is `None`) still `creating` with
-///   no conflicting `active_node_id`;
-/// * a restoring create still `restoring` while its lifecycle lease is at
-///   `restore_epoch`, finishing as `started` or `failed`;
-/// * a row already `started` at this placement and node, which a matching
-///   activation-completion receipt may have converged while the create waited
-///   for command readiness. The write is then idempotent.
+/// * a plain create still `creating` with no conflicting `active_node_id`;
+/// * a restoring create still `restoring`, finishing as `started` or
+///   `failed`;
+/// * a row already `started` at this placement and node. The write is then
+///   idempotent.
 ///
 /// In the third case the row already has the reported lifecycle, placement
 /// and node, so a create whose row is already `started` on a different node
-/// or placement loses the compare-and-set. When a restoring create matches
-/// that case and reports `on_node` with a node, the write also sets
-/// `placement_changed_at` to `NOW()` if it is still null; no other case
-/// changes that column. `command_ready_pending` is set to `!command_ready`
+/// or placement loses. When the write matches that case and reports
+/// `on_node` with a node, it also sets `placement_changed_at` to `NOW()` if
+/// it is still null (a receipt converged the row without stamping it); no
+/// other case changes that column. `command_ready_pending` is set to `!command_ready`
 /// only while the row is `creating` (a row trigger clears it again when the
-/// write moves the row to a lifecycle other than `started`). The `WHERE`
-/// alone guards the write: it needs no row lock from its caller.
+/// write moves the row to a lifecycle other than `started`). Outside a
+/// create's scope (a fixture's row with nothing open) it lands only while no
+/// operation is open, and bumps the epoch as a background write does.
 pub async fn finalize_created(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -489,42 +286,19 @@ pub async fn finalize_created(
     placement: &str,
     active_node_id: Option<NodeId>,
     command_ready: bool,
-    restore_epoch: Option<i64>,
 ) -> Result<bool, DbError> {
-    let result = sqlx::query(crate::lease_sql!(
-        "UPDATE sandboxes
-         SET lifecycle = CASE
-                 WHEN $6::bigint IS NOT NULL
-                      AND lifecycle = 'started'
-                      AND placement = 'on_node'
-                      AND active_node_id IS NOT NULL
-                 THEN lifecycle
-                 ELSE $1
-             END,
-             placement = CASE
-                 WHEN $6::bigint IS NOT NULL
-                      AND lifecycle = 'started'
-                      AND placement = 'on_node'
-                      AND active_node_id IS NOT NULL
-                 THEN placement
-                 ELSE $2
-             END,
-             active_node_id = CASE
-                 WHEN $6::bigint IS NOT NULL
-                      AND lifecycle = 'started'
-                      AND placement = 'on_node'
-                      AND active_node_id IS NOT NULL
-                 THEN active_node_id
-                 ELSE $3
-             END,
+    let finalized = sqlx::query_scalar::<_, i64>(crate::lease_sql!(crate::closing_write!(
+        "sandboxes",
+        "$6",
+        "$7",
+        "lifecycle = $1,
+             placement = $2,
+             active_node_id = $3,
              placement_changed_at = CASE
-                 WHEN $6::bigint IS NOT NULL
-                      AND $1 = 'started'
+                 WHEN $1 = 'started'
                       AND $2 = 'on_node'
                       AND $3 IS NOT NULL
                       AND lifecycle = 'started'
-                      AND placement = 'on_node'
-                      AND active_node_id IS NOT DISTINCT FROM $3
                  THEN COALESCE(placement_changed_at, NOW())
                  ELSE placement_changed_at
              END,
@@ -535,36 +309,35 @@ pub async fn finalize_created(
              preserve_local_artifact_on_restore_failure = CASE
                  WHEN lifecycle = 'restoring' AND $1 IN ('started', 'failed') THEN FALSE
                  ELSE preserve_local_artifact_on_restore_failure
-             END
-         WHERE id = $4
+             END",
+        "id = $4
            AND (
-               ($6::bigint IS NULL AND lifecycle = 'creating' AND (active_node_id IS NULL OR active_node_id = $3))
-               OR (
-                   $6::bigint IS NOT NULL
-                   AND lifecycle = 'restoring'
-                   AND ",
-        crate::epoch_owns!("sandboxes", "$6"),
-        "
-                   AND $1 IN ('started', 'failed')
+               (
+                   lifecycle = 'creating'
+                   AND op_kind IS DISTINCT FROM 'restore'
+                   AND (active_node_id IS NULL OR active_node_id = $3)
                )
+               OR (lifecycle = 'restoring' AND op_kind = 'restore' AND $1 IN ('started', 'failed'))
                OR (
                    $1 = 'started'
                    AND lifecycle = 'started'
                    AND placement = $2
                    AND active_node_id IS NOT DISTINCT FROM $3
                )
-           )"
-    ))
+           )",
+    )))
     .bind(lifecycle)
     .bind(placement)
     .bind(active_node_id)
     .bind(sandbox_id.as_uuid())
     .bind(!command_ready)
-    .bind(restore_epoch)
-    .execute(executor.into_sqlx())
-    .await?;
-
-    Ok(result.rows_affected() == 1)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    .bind(lifecycle_lease::fence_xact(sandbox_id))
+    .fetch_one(executor.into_sqlx())
+    .await?
+        > 0;
+    lifecycle_lease::note_closed(sandbox_id, finalized);
+    Ok(finalized)
 }
 
 /// Record the node a just-created sandbox landed on and stamp
@@ -592,294 +365,80 @@ pub async fn record_created_placement(
     Ok(())
 }
 
+/// A failed create's row as its discard reads it ([`discard_view`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiscardView {
+    /// The row names nothing a teardown could reach: unplaced, with no
+    /// active or target node and no active Kubernetes execution (a retired
+    /// one keeps its pod's name), as main's unclaimed check reads it. A
+    /// substrate whose create fails leaves a node or an active execution on
+    /// the row whenever its own cleanup may have left something on a node
+    /// (Direct records the node when its compensating delete fails), so a
+    /// discard deletes a row naming neither without a teardown, as main's
+    /// failed create does.
+    pub names_no_execution: bool,
+    /// Seconds left before the open operation's deadline, negative once it
+    /// passed; `None` with no operation open.
+    pub seconds_to_deadline: Option<f64>,
+}
+
+/// Reads a failed create's row for its discard and locks it until the
+/// caller's transaction ends, so no other writer deletes it between this
+/// read and the discard's mark. `None` when the row is gone: an earlier
+/// discard deleted it and tore down its pod.
+pub async fn discard_view<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+) -> Result<Option<DiscardView>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let row = sqlx::query_as::<_, (bool, Option<f64>)>(crate::lease_sql!(
+        "SELECT s.active_node_id IS NULL
+                AND s.target_node_id IS NULL
+                AND s.placement = 'unplaced'
+                AND NOT (",
+        pplx_space_sandbox_execution::k8s_execution!("x"),
+        " AND x.execution_active),
+                EXTRACT(EPOCH FROM (s.op_deadline - now()))::float8
+           FROM sandboxes s
+           JOIN sandbox_execution x ON x.execution_sandbox_id = s.id
+          WHERE s.id = $1
+            FOR NO KEY UPDATE OF s"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    Ok(
+        row.map(|(names_no_execution, seconds_to_deadline)| DiscardView {
+            names_no_execution,
+            seconds_to_deadline,
+        }),
+    )
+}
+
 /// Record post-create `active_node_id` and `placement_changed_at` while the row
-/// is still `creating` and unplaced.
+/// is still `creating` and unplaced. A step of the create: inside its scope
+/// it lands only while the row is still at the create's epoch.
 pub async fn record_created_placement_if_unplaced_creating(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     active_node_id: NodeId,
 ) -> Result<(), DbError> {
-    sqlx::query(sql!(
+    sqlx::query(crate::lease_sql!(
         "UPDATE sandboxes
          SET active_node_id = $1,
              placement_changed_at = NOW()
          WHERE id = $2
            AND lifecycle = 'creating'
-           AND active_node_id IS NULL"
+           AND active_node_id IS NULL
+           AND ",
+        crate::fence_row!("sandboxes", "$3")
     ))
     .bind(active_node_id)
     .bind(sandbox_id)
+    .bind(lifecycle_lease::fence_epoch(sandbox_id))
     .execute(executor.into_sqlx())
     .await?;
     Ok(())
-}
-
-/// Delete the row of a create that failed or was rolled back. An
-/// **operation step**: the create's compensation.
-///
-/// No lifecycle predicate: it deletes the row whatever its lifecycle, relying
-/// on the caller to pass only the id its own create inserted. Unlike
-/// [`crate::delete::delete_with_dependents`] it clears no dependents beyond
-/// what cascades from the row; reconcile state, which does not cascade, is left
-/// to the caller. The statement carries no `sql!` locator,
-/// as at the call sites it moved from.
-pub async fn delete_failed_create(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-) -> Result<(), DbError> {
-    sqlx::query("DELETE FROM sandboxes WHERE id = $1")
-        .bind(sandbox_id.as_uuid())
-        .execute(executor.into_sqlx())
-        .await?;
-    Ok(())
-}
-
-/// Delete a failed `create`'s `sandboxes` row under `FOR UPDATE` when it is
-/// still owned by this create and holds no active Kubernetes execution.
-/// Returns `true` when the row was deleted or already absent.
-///
-/// The caller must pass its open transaction.
-pub async fn delete_failed_create_if_unclaimed<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    restore_epoch: Option<i64>,
-) -> Result<bool, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    if crate::row_locks::lock_lifecycle(&mut *tx, sandbox_id)
-        .await?
-        .is_none()
-    {
-        return Ok(true);
-    }
-    let deleted = sqlx::query(crate::lease_sql!(
-        "DELETE FROM sandboxes s_w
-         USING (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR UPDATE OF p FOR SHARE OF x) s
-         WHERE s_w.id = s.id AND s.id = $1
-           AND s.active_node_id IS NULL
-           AND s.placement = 'unplaced'
-           AND (
-               ($2::bigint IS NULL AND s.lifecycle = 'creating')
-               OR ($2::bigint IS NOT NULL AND s.lifecycle = 'restoring' AND ",
-        crate::epoch_owns!("s", "$2"),
-        ")
-           )
-           AND NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active
-           )"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(restore_epoch)
-    .execute(tx.into_sqlx())
-    .await?;
-    Ok(deleted.rows_affected() > 0)
-}
-
-macro_rules! rollback_ownership_where {
-    () => {
-        concat!(
-        "s.id = $1 AND s.created_at = $2
-         AND ($3::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $3)
-         AND (
-             ($6::text IS NOT NULL AND s.lifecycle = 'deleting'
-              AND (COALESCE(pg_xact_status($6::xid8) = 'committed', TRUE)
-                   OR $6::xid8 = pg_current_xact_id_if_assigned())
-              AND s.lifecycle_changed_at = $7
-              AND (s.parent_xmin::text = $8 OR NOT EXISTS (
-                  SELECT 1 FROM public_operations op
-                   WHERE op.org_id = s.org_id AND op.target_type = 'sandbox'
-                     AND op.target_id IN (s.id::text, 'sbx_' || s.id::text)
-                     AND op.kind = 'delete_sandbox' AND op.state = 'running')))
-             OR ($6::text IS NULL AND (
-                 (s.lifecycle = 'restoring' AND NOT $5::bool AND $4::bigint IS NOT NULL AND ",
-        crate::epoch_owns!("s", "$4"),
-        ")
-                 OR s.lifecycle = 'failed'
-                 OR (NOT $5::bool AND (s.lifecycle = 'started' OR ($4::bigint IS NULL AND s.lifecycle = 'creating')))))
-         )
-         AND ($9::bigint IS NULL OR NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_generation > $9
-         ))"
-        )
-    };
-}
-
-fn bind_rollback_ownership(
-    query: &'static str,
-    sandbox_id: SandboxId,
-    fence: CreateRollbackFence,
-    claim: Option<CreateRollbackDeleteClaim>,
-) -> sqlx::query::Query<'static, sqlx::Postgres, sqlx::postgres::PgArguments> {
-    sqlx::query(query)
-        .bind(sandbox_id.as_uuid())
-        .bind(fence.created_at)
-        .bind(fence.active_node_id)
-        .bind(fence.restore_epoch)
-        .bind(fence.only_failed)
-        .bind(claim.map(|c| c.xact_id.to_string()))
-        .bind(claim.map(|c| c.lifecycle_changed_at))
-        .bind(claim.map(|c| c.tuple_xmin.to_string()))
-        .bind(fence.execution_generation)
-}
-
-/// Lock a failed create's `sandboxes` row and mark it `deleting` when it still
-/// matches `fence` or `prior_claim` inside `tx`.
-pub async fn claim_failed_create_for_delete<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    fence: CreateRollbackFence,
-    prior_claim: Option<CreateRollbackDeleteClaim>,
-) -> Result<Option<CreateRollbackDeleteClaim>, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    use sqlx::Row;
-    let query = concat!(
-        sql!(
-            "UPDATE sandboxes s_w
-             SET lifecycle = 'deleting'
-             FROM (SELECT p.*, p.xmin AS parent_xmin, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s
-             WHERE s_w.id = s.id AND "
-        ),
-        rollback_ownership_where!(),
-        " RETURNING pg_current_xact_id()::text, s_w.xmin::text, s_w.lifecycle_changed_at"
-    );
-    let row = bind_rollback_ownership(query, sandbox_id, fence, prior_claim)
-        .fetch_optional(tx.into_sqlx())
-        .await?;
-    row.map(|r| {
-        let decode = |e| sqlx::Error::Decode(Box::new(e));
-        Ok(CreateRollbackDeleteClaim {
-            xact_id: r.try_get::<String, _>(0)?.parse().map_err(decode)?,
-            tuple_xmin: r.try_get::<String, _>(1)?.parse().map_err(decode)?,
-            lifecycle_changed_at: r.try_get(2)?,
-        })
-    })
-    .transpose()
-}
-
-/// Compensate or inspect a create-rollback delete claim under `FOR UPDATE` in `tx`.
-pub async fn restore_failed_create_from_deleting<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    fence: CreateRollbackFence,
-    claim: CreateRollbackDeleteClaim,
-    require_no_active_k8s_exec: bool,
-    allow_restore: bool,
-) -> Result<RestoreRollbackClaimOutcome, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    if crate::row_locks::lock_lifecycle(&mut *tx, sandbox_id)
-        .await?
-        .is_none()
-    {
-        return Ok(RestoreRollbackClaimOutcome::Superseded);
-    }
-    let (restored, can_restore, deferred) = sqlx::query_as::<_, (bool, bool, bool)>(sql_concat!("WITH target AS (
-             SELECT s.id,
-                    (s.parent_xmin::text = $5 OR NOT EXISTS (
-                        SELECT 1 FROM public_operations op
-                         WHERE op.org_id = s.org_id AND op.target_type = 'sandbox'
-                           AND op.target_id IN (s.id::text, 'sbx_' || s.id::text)
-                           AND op.kind = 'delete_sandbox' AND op.state = 'running'
-                    )) AS can_restore
-               FROM (SELECT p.*, p.xmin AS parent_xmin, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id) s
-              WHERE s.id = $1 AND s.created_at = $2
-                AND s.lifecycle = 'deleting'
-                AND ($6::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $6)
-                AND (COALESCE(pg_xact_status($3::xid8) = 'committed', TRUE)
-                     OR $3::xid8 = pg_current_xact_id_if_assigned())
-                AND s.lifecycle_changed_at = $4
-                AND ($7::bigint IS NULL OR NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_generation > $7))
-                AND (NOT $8::bool OR NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active))
-         ),
-         updated AS (
-             UPDATE sandboxes s
-                SET lifecycle = 'failed', lifecycle_changed_at = NOW(), updated_at = NOW()
-               FROM target
-              WHERE s.id = target.id AND target.can_restore AND $9::bool
-             RETURNING s.id
-         )
-         SELECT EXISTS (SELECT 1 FROM updated),
-                EXISTS (SELECT 1 FROM target WHERE can_restore),
-                EXISTS (SELECT 1 FROM target WHERE NOT can_restore)"))
-    .bind(sandbox_id.as_uuid())
-    .bind(fence.created_at)
-    .bind(claim.xact_id.to_string())
-    .bind(claim.lifecycle_changed_at)
-    .bind(claim.tuple_xmin.to_string())
-    .bind(fence.active_node_id)
-    .bind(fence.execution_generation)
-    .bind(require_no_active_k8s_exec)
-    .bind(allow_restore)
-    .fetch_one(tx.into_sqlx())
-    .await?;
-    Ok(match (restored, can_restore, deferred) {
-        (true, _, _) => RestoreRollbackClaimOutcome::Restored,
-        (false, true, _) => RestoreRollbackClaimOutcome::StillClaimed,
-        (false, false, true) => RestoreRollbackClaimOutcome::DeferredByRunningDelete,
-        (false, false, false) => RestoreRollbackClaimOutcome::Superseded,
-    })
-}
-
-/// Delete a failed create's `sandboxes` row under `FOR UPDATE` when it matches
-/// `fence` (or `claim`'s committed `deleting` transition) and no active or
-/// successor execution owns the sandbox.
-///
-/// The caller must pass its open transaction.
-pub async fn delete_failed_create_if_owned_or_claimed<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    fence: CreateRollbackFence,
-    claim: Option<CreateRollbackDeleteClaim>,
-) -> Result<bool, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    if crate::row_locks::lock_lifecycle(&mut *tx, sandbox_id)
-        .await?
-        .is_none()
-    {
-        return Ok(false);
-    }
-    let query = concat!(
-        sql!(
-            "DELETE FROM sandboxes s_w
-             USING (SELECT p.*, p.xmin AS parent_xmin, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR UPDATE OF p FOR SHARE OF x) s
-             WHERE s_w.id = s.id AND "
-        ),
-        rollback_ownership_where!(),
-        " AND NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active
-          )"
-    );
-    let deleted = bind_rollback_ownership(query, sandbox_id, fence, claim)
-        .execute(tx.into_sqlx())
-        .await?;
-    Ok(deleted.rows_affected() > 0)
-}
-
-/// Whether the sandbox's recorded execution is strictly newer than
-/// `generation`, retired or not.
-///
-/// The caller must pass its open transaction.
-pub async fn has_k8s_execution_after<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    generation: i64,
-) -> Result<bool, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    Ok(sqlx::query_scalar::<_, bool>(sql_concat!(
-        "SELECT EXISTS (
-             SELECT 1 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
-              WHERE id = $1 AND ",
-        pplx_space_sandbox_execution::k8s_execution!("sandboxes"),
-        " AND execution_generation > $2
-         )"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(generation)
-    .fetch_one(tx.into_sqlx())
-    .await?)
 }

@@ -143,7 +143,7 @@ async fn seed_sandbox(
                 Placed::OnNode(node_id) => ("on_node", Some(node_id)),
             };
             if !pplx_space_sandbox_store::create::finalize_created(
-                pool, sandbox_id, "created", placement, node_id, true, None,
+                pool, sandbox_id, "created", placement, node_id, true,
             )
             .await?
             {

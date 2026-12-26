@@ -370,40 +370,56 @@ impl SandboxController {
             .await
     }
 
-    /// Forwards to `LifecycleController::rollback_created_sandbox`.
-    #[cfg(all(test, feature = "kubernetes"))]
-    pub(super) async fn rollback_created_sandbox(&self, db: &Db, sandbox_id: SandboxId) {
+    /// Forwards to `LifecycleController::discard_create`, outside the
+    /// gate: the golden reconciler calls it fenced at the epoch its takeover
+    /// of an expired create won.
+    pub(crate) async fn discard_create(
+        &self,
+        db: &Db,
+        sandbox_id: SandboxId,
+    ) -> Result<(), ControllerError> {
         self.lifecycle
-            .rollback_created_sandbox(db, sandbox_id)
+            .discard_create(db, sandbox_id, super::lifecycle::CreateDiscard::Takeover)
             .await
     }
 
-    /// Forwards to `LifecycleController::rollback_fenced`.
-    pub(super) async fn rollback_created_sandbox_fenced(
+    /// Discards a create that failed in this request
+    /// (`LifecycleController::discard_create`): deletes the row and tears
+    /// down the pod (Absent). When that fails, or a failed substrate call
+    /// left work on a node, a plain create's operation stays open for the
+    /// reconciler, which discards or quarantines the row at its deadline,
+    /// and this request's activation lease is completed. A restoring create
+    /// (`restoring`: a fork restored as a new sandbox, whose insert opened a
+    /// `restore`) isn't left open: the gate closes its `restore` as failed,
+    /// as before H, and the restore's own repairs take the row from there.
+    /// Returns whether the row is gone.
+    pub(super) async fn discard_failed_create(
         &self,
         db: &Db,
         id: SandboxId,
-        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
-    ) -> bool {
-        self.lifecycle.rollback_fenced(db, id, Some(fence)).await
-    }
-
-    pub(super) async fn rollback_created_and_release_lease(
-        &self,
-        db: &Db,
-        id: SandboxId,
-        fence: pplx_space_sandbox_store::create::CreateRollbackFence,
         lease: Option<pplx_space_substrate::ActivationLeaseCompletion>,
+        caller: super::lifecycle::CreateDiscard,
+        restoring: bool,
     ) -> bool {
         use pplx_space_substrate::SubstrateAdapter;
-        let removed = self.rollback_created_sandbox_fenced(db, id, fence).await;
-        if !removed {
-            self.lifecycle
-                .substrate
-                .complete_activation_lease(id, lease)
-                .await;
+        match self.lifecycle.discard_create(db, id, caller).await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(
+                    sandbox_id = %id, %error, restoring,
+                    "failed create's discard failed; a plain create's operation stays open \
+                     for the reconciler, a restoring one's closes as failed"
+                );
+                if !restoring {
+                    pplx_space_sandbox_store::lifecycle_lease::leave_open_for_reconciler();
+                }
+                self.lifecycle
+                    .substrate
+                    .complete_activation_lease(id, lease)
+                    .await;
+                false
+            }
         }
-        removed
     }
 }
 

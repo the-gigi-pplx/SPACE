@@ -138,7 +138,6 @@ async fn seed_sandbox(
         "on_node",
         Some(node),
         true,
-        None,
     )
     .await?
     {

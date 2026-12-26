@@ -410,7 +410,7 @@ async fn direct_rows_are_not_recovery_candidates() -> TestResult {
     )
     .await?;
     record_created_placement(pool, id, node).await?;
-    if !finalize_created(pool, id, "started", "on_node", Some(node), true, None).await? {
+    if !finalize_created(pool, id, "started", "on_node", Some(node), true).await? {
         return Err("the Direct create was not finalized".into());
     }
     register_ready_backup(pool, id, node, LocalArtifactId::new()).await?;

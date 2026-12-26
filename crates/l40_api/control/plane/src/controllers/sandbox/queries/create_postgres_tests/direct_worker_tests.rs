@@ -449,7 +449,6 @@ async fn insert_started_sandbox(
         "on_node",
         Some(node_id),
         true,
-        None,
     )
     .await?
     {

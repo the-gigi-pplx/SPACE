@@ -105,7 +105,8 @@ async fn execution_by_generation_row(
 struct SandboxLeaseRow {
     lifecycle: String,
     evacuation_restore_target: Option<String>,
-    /// The lifecycle lease's epoch, which owns the restore.
+    /// The lifecycle lease's epoch, which owns the restore, counted from
+    /// its incarnation's first epoch.
     lease_epoch: i64,
     /// The lifecycle lease's open operation, if any.
     open_operation: Option<String>,
@@ -151,7 +152,7 @@ async fn sandbox_lease_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<S
     Ok(SandboxLeaseRow {
         lifecycle: sandbox.lifecycle,
         evacuation_restore_target: sandbox.evacuation_restore_target,
-        lease_epoch,
+        lease_epoch: pplx_space_sandbox_store::create::epoch_within_incarnation(lease_epoch),
         open_operation,
     })
 }
@@ -392,7 +393,7 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
     )
     .await?;
     if !pplx_space_sandbox_store::create::finalize_created(
-        pool, sandbox_id, lifecycle, "unplaced", None, true, None,
+        pool, sandbox_id, lifecycle, "unplaced", None, true,
     )
     .await?
     {
@@ -2716,7 +2717,7 @@ async fn wait_for_blocked_query_count(
 async fn seed_started_command_ready_pending(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     seed_sandbox(pool, sandbox_id, SandboxLifecycle::Creating).await?;
     if !pplx_space_sandbox_store::create::finalize_created(
-        pool, sandbox_id, "started", "unplaced", None, false, None,
+        pool, sandbox_id, "started", "unplaced", None, false,
     )
     .await?
     {
@@ -5766,7 +5767,6 @@ async fn finish_create_awaiting_command_readiness(
         "on_node",
         Some(node_id),
         false,
-        None,
     )
     .await?
     {
@@ -8214,7 +8214,6 @@ async fn forget_pod_tracking_recovers_started_with_current_suspend_backup(
         "on_node",
         Some(node_id),
         false,
-        None,
     )
     .await?
     {

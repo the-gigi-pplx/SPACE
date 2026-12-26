@@ -176,7 +176,6 @@ async fn finalize_cold_create_started(
         "on_node",
         Some(node_id),
         command_ready,
-        None,
     )
     .await?
     {

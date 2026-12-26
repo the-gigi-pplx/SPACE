@@ -349,7 +349,7 @@ async fn stamped(pool: &PgPool, node: NodeId, stamp: Settle) -> TestResult<Sandb
 async fn suspended_with_id(pool: &PgPool, id: SandboxId, node: NodeId) -> TestResult {
     create(pool, id, true).await?;
     seed::place_pod(pool, id, node).await?;
-    lifecycle_operation::as_create_restore(id, async {
+    lifecycle_operation::as_create_restore(pool, id, async {
         let mut tx = pool.begin().await?;
         if sandbox_store::row_locks::lock_id(&mut *tx, id)
             .await?
@@ -367,7 +367,7 @@ async fn suspended_with_id(pool: &PgPool, id: SandboxId, node: NodeId) -> TestRe
         tx.commit().await?;
         TestResult::Ok(())
     })
-    .await?;
+    .await??;
     lifecycle_operation::roll_back_create_restore(pool, id).await?;
     Ok(())
 }

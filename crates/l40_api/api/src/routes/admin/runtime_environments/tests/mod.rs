@@ -756,7 +756,7 @@ async fn finalize_create(
     node: Option<NodeId>,
 ) -> TestResult {
     if !pplx_space_sandbox_store::create::finalize_created(
-        pool, sandbox_id, lifecycle, placement, node, true, None,
+        pool, sandbox_id, lifecycle, placement, node, true,
     )
     .await?
     {

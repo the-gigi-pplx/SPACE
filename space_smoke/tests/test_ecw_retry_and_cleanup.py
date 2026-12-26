@@ -246,6 +246,24 @@ class EcwCreateRetryAndCleanupTests(unittest.TestCase):
         self.assertEqual(context.scope.close(), ())
         self.assertFalse(any(item.startswith("ecw.kill_matching:") for item in trace))
 
+    def test_a_killed_attempt_is_disarmed_only_while_its_markers_list_nothing(self) -> None:
+        for listed, expect_kill_matching in [((), False), ((("sbx-1",),), True)]:
+            with self.subTest(listed=listed):
+                trace: list[str] = []
+                sandboxes, context = _make_sandboxes(trace, [])
+                ecw = cast(Any, sandboxes._ecw)
+                ecw.attempt_create = mock.Mock(side_effect=ConnectionError("reset"))
+                ecw.list_pages = mock.Mock(return_value=EcwSandboxPages(listed, False))
+                with self.assertRaises(ConnectionError):
+                    sandboxes.attempt_create()
+
+                dropped = sandboxes.disarm_unlisted_attempts()
+
+                self.assertEqual(dropped, 0 if expect_kill_matching else 1)
+                self.assertEqual(context.scope.close(), ())
+                ran_reconcile = any(item.startswith("ecw.kill_matching:") for item in trace)
+                self.assertEqual(ran_reconcile, expect_kill_matching)
+
     def test_create_cleanup_disarming_matrix_4xx_vs_5xx_and_timeouts(self) -> None:
         cases: list[tuple[Exception, bool]] = [
             (e2b.InvalidArgumentException("400: invalid"), False),

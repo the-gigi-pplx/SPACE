@@ -548,7 +548,6 @@ impl SandboxController {
             lifecycle: lifecycle_controller::LifecycleController {
                 substrate,
                 cluster_admission: None,
-                rollback_settle_base_delay: std::time::Duration::from_millis(50),
             },
             twin_worker_reader,
             route_ed25519_authority: None,
@@ -565,15 +564,6 @@ impl SandboxController {
     /// The golden-lifecycle lease gate.
     pub fn golden_lifecycle(&self) -> &crate::golden_lifecycle::Gate {
         &self.golden_lifecycle
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_rollback_settle_base_delay(
-        mut self,
-        base_delay: std::time::Duration,
-    ) -> Self {
-        self.lifecycle.rollback_settle_base_delay = base_delay;
-        self
     }
 
     pub fn with_cluster_admission(

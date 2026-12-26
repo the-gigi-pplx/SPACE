@@ -194,7 +194,6 @@ async fn seed_target(fixture: &Fixture, response: &Value) -> TestDbResult<Public
         "on_node",
         Some(node),
         true,
-        None,
     )
     .await?
     {
@@ -396,11 +395,12 @@ async fn deleted_sandbox_replay_is_authorized_by_its_retained_operation(
         })
         .await?;
     assert_eq!(claim.operations[0].id, operation_id);
-    // The row goes while the delete is claimed. `delete_failed_create` is the
-    // store's plain row delete (`DELETE FROM sandboxes WHERE id = $1`, no
-    // lifecycle guard); no create failed here.
-    pplx_space_sandbox_store::create::delete_failed_create(&fixture.db.pool, sandbox_id.into())
-        .await?;
+    // The row goes while the delete is claimed.
+    pplx_space_sandbox_test_fixtures::corrupt::row_deleted_alone(
+        &fixture.db.pool,
+        sandbox_id.into(),
+    )
+    .await?;
     assert!(
         store
             .complete_claimed_operation(CompleteClaimedPublicOperation {

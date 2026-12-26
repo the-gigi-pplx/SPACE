@@ -1004,7 +1004,6 @@ async fn seed_sandbox(pool: &PgPool, org_id: OrgId, user_id: UserId) -> TestResu
         "on_node",
         None,
         true,
-        None,
     )
     .await?
     {

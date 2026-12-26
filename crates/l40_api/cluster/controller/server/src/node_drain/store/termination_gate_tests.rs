@@ -669,7 +669,6 @@ async fn a_sandbox_attaching_concurrently_still_refuses_the_phase_write() -> Tes
         "on_node",
         Some(node_id),
         true,
-        None,
     )
     .await?
     {

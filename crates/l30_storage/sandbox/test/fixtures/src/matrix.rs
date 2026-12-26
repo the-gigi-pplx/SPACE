@@ -197,7 +197,7 @@ pub async fn direct_row_on_node(
 /// [`stored_lifecycle`] does, on the shapes a create's finalize meets: an
 /// unplaced row, one on a node, and one a restore-shaped create leases
 /// (`create::insert_unplaced` with its restore operation's owner, which
-/// writes only `restoring` and opens the restore at `CREATE_RESTORE_EPOCH`). The matrix crosses every stored value with
+/// writes only `restoring` and opens the restore at its row's first epoch). The matrix crosses every stored value with
 /// each shape.
 pub async fn kubernetes_row_for_finalize(
     executor: impl Executor<'_>,

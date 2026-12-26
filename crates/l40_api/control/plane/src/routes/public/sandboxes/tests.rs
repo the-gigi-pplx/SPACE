@@ -197,7 +197,6 @@ impl SandboxSeed {
             "on_node",
             Some(node_id),
             command_ready,
-            None,
         )
         .await?
         .then_some(())
@@ -3119,7 +3118,6 @@ async fn insert_legacy_sandbox(
         "on_node",
         Some(node),
         true,
-        None,
     )
     .await?
     {

@@ -132,7 +132,7 @@ pub(in crate::routes::admin) async fn start_on(
     )
     .await?;
     create::record_created_placement(pool, id, node).await?;
-    if !create::finalize_created(pool, id, "started", "on_node", Some(node), true, None).await? {
+    if !create::finalize_created(pool, id, "started", "on_node", Some(node), true).await? {
         return Err(format!("{id} didn't start on {node}").into());
     }
     Ok(id)

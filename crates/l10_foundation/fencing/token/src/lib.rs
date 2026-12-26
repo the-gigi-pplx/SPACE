@@ -213,6 +213,12 @@ pub fn mark_released() {
     let _ = RELEASED.try_with(|released| released.set(true));
 }
 
+/// Whether the work in the enclosing [`scope_releasing`] has released its
+/// claim so far ([`mark_released`]); `false` outside one.
+pub fn released() -> bool {
+    RELEASED.try_with(std::cell::Cell::get).unwrap_or(false)
+}
+
 tokio::task_local! {
     static CLAIMANT: Option<String>;
 }

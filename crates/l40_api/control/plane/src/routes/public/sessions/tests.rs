@@ -246,7 +246,6 @@ mod not_running {
                     "on_node",
                     Some(node),
                     true,
-                    None,
                 )
                 .await?
                     && pplx_space_sandbox_store::quarantine::converge_activation_rollback(
@@ -265,7 +264,7 @@ mod not_running {
             }
             "failed" => {
                 pplx_space_sandbox_store::create::finalize_created(
-                    pool, id, "failed", "on_node", None, true, None,
+                    pool, id, "failed", "on_node", None, true,
                 )
                 .await?
             }
@@ -277,7 +276,7 @@ mod not_running {
                 // names.
                 let pod_uid = format!("pod-{id}");
                 pplx_space_sandbox_store::create::finalize_created(
-                    pool, id, "started", "on_node", None, true, None,
+                    pool, id, "started", "on_node", None, true,
                 )
                 .await?
                     && pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
@@ -331,7 +330,6 @@ mod not_running {
                     "on_node",
                     Some(node),
                     true,
-                    None,
                 )
                 .await?
                     && (other == "started" || stamp(fixture, sandbox_id, other).await?)

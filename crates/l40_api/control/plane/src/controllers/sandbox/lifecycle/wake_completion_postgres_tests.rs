@@ -72,7 +72,7 @@ async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId, lifecycle: &str) -
             .await?;
     } else if lifecycle == "created" {
         if !pplx_space_sandbox_store::create::finalize_created(
-            pool, sandbox_id, "created", "unplaced", None, true, None,
+            pool, sandbox_id, "created", "unplaced", None, true,
         )
         .await?
         {

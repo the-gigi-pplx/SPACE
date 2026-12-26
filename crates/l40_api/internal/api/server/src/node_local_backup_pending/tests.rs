@@ -160,7 +160,6 @@ impl Mirror {
             "on_node",
             Some(self.node_id),
             true,
-            None,
         )
         .await?
         .then_some(sandbox_id)

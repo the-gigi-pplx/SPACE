@@ -138,7 +138,6 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     use crate::controllers::substrate::{ActivationRejectionKind as K, SubstrateError as E};
     use ControllerError as CE;
     use StatusCode as S;
-    use pplx_space_sandbox_model::SandboxActivationAttemptId as AttId;
 
     let (s503, s429) = (S::SERVICE_UNAVAILABLE, S::TOO_MANY_REQUESTS);
     let (s500, s412, s409) = (
@@ -165,18 +164,6 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
     let ce409 = post_rollback_controller_error(CE::conflict("c"), false);
     assert_eq!(ce409.status(), s409);
 
-    let (att, att2) = (AttId::new(), AttId::new());
-    let lc = ActivationLeaseCompletion {
-        generation: 2,
-        attempt_id: att2,
-    };
-    for (lc_in, rb_in, bg_in, exp) in [
-        (None, Some((3, att)), Some(9), (Some(3), Some(att))),
-        (Some(lc), Some((3, att)), Some(9), (Some(2), Some(att2))),
-        (None, None, Some(5), (Some(5), None)),
-    ] {
-        assert_eq!(resolve_create_execution_fence(lc_in, rb_in, bg_in), exp);
-    }
     let m = String::new;
     let rej = |kind, live_cap| E::AdmissionRejected {
         message: m(),
@@ -198,7 +185,7 @@ fn on_demand_create_and_post_rollback_errors_demote_when_sandbox_survives() {
             message: m(),
             lease_remaining: hint,
             same_target: false,
-            owner_attempt_id: att,
+            owner_attempt_id: pplx_space_sandbox_model::SandboxActivationAttemptId::new(),
         };
         let u503 = [
             E::Unavailable { message: retry_msg },

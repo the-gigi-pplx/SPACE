@@ -498,6 +498,64 @@ impl CreateSandboxOperationExecutor {
         scope_request_client_id(client_id, self.execute_create(operation, payload)).await
     }
 
+    /// `Some` while an earlier attempt's create operation is still open on
+    /// the planned sandbox's row with no quarantine hold. It's workflow
+    /// progress, so it spends no retry budget; the create's deadline and its
+    /// reconciler takeover bound it, then a later attempt opens a fresh
+    /// create at a new epoch. Its message keeps the earlier attempt's
+    /// stored reason, so a final failure records the create's own failure,
+    /// not this wait.
+    ///
+    /// The lease is read after the row, so a row discarded in between reads
+    /// as gone here: that's progress too, and the next attempt inserts the
+    /// row again. A held row is never success, whatever its lifecycle (a
+    /// quarantine keeps the lifecycle it found): it's retried as a row that
+    /// doesn't confirm the create, until the attempts or the deadline run
+    /// out.
+    async fn earlier_create_still_open(
+        &self,
+        operation: &ClaimedPublicOperation,
+        sandbox_id: SandboxId,
+    ) -> Result<Option<PublicOperationExecutionResult>, CreateSandboxExecutionError> {
+        use pplx_space_golden_lifecycle::graph::OperationKind as LifecycleOp;
+        let Some(lease) =
+            pplx_space_sandbox_store::lifecycle_lease::read(&self.pool, sandbox_id).await?
+        else {
+            return Ok(Some(PublicOperationExecutionResult::workflow_progress(
+                "an earlier attempt's sandbox row was discarded; creating it again",
+                LIFECYCLE_OPERATION_OPEN_POLL,
+            )));
+        };
+        if let Some(reason) = lease.hold {
+            return Err(CreateSandboxExecutionError::ExistingRowHeld(reason));
+        }
+        if !lease
+            .open
+            .is_some_and(|open| open.kind == LifecycleOp::Create)
+        {
+            return Ok(None);
+        }
+        let earlier = match crate::public_operations::PublicOperationStore::new(self.pool.clone())
+            .fetch_operation(operation.org_id, operation.id)
+            .await
+        {
+            Ok(record) => record.map(|record| record.progress_message),
+            Err(error) => {
+                tracing::warn!(
+                    operation_id = %operation.id,
+                    %sandbox_id,
+                    %error,
+                    "couldn't read the create operation's earlier progress message"
+                );
+                None
+            }
+        };
+        Ok(Some(PublicOperationExecutionResult::workflow_progress(
+            earlier_create_open_message(earlier.as_deref()),
+            LIFECYCLE_OPERATION_OPEN_POLL,
+        )))
+    }
+
     async fn execute_create(
         &self,
         operation: &ClaimedPublicOperation,
@@ -526,6 +584,15 @@ impl CreateSandboxOperationExecutor {
                 })
             {
                 return Err(CreateSandboxExecutionError::TargetOrgMismatch);
+            }
+            // An earlier attempt's create still open on the row (its
+            // request still running, or the reconciler discarding it) is
+            // never success: wait for it to finish or be discarded.
+            if let Some(waiting) = self
+                .earlier_create_still_open(operation, existing.id)
+                .await?
+            {
+                return Ok(waiting);
             }
             // A retry can renew the grant after an earlier attempt persisted
             // the row; completion scrubs the payload, so persist it now.
@@ -1141,6 +1208,23 @@ pub(crate) fn create_success_result(
 /// retries so the operation can never claim success for a sandbox that did not
 /// finish creating. The explicit match makes new lifecycle variants fail to
 /// compile until their create-operation disposition is chosen deliberately.
+/// The progress message of a create attempt that found an earlier
+/// attempt's create still open: the wait, followed by the earlier attempt's
+/// reason, kept as is when it's already such a wait.
+fn earlier_create_open_message(earlier: Option<&str>) -> String {
+    match earlier {
+        Some(earlier) if earlier.starts_with(EARLIER_CREATE_OPEN) => earlier.to_owned(),
+        Some(earlier) if !earlier.is_empty() => {
+            format!("{EARLIER_CREATE_OPEN}; it last reported: {earlier}")
+        }
+        _ => EARLIER_CREATE_OPEN.to_owned(),
+    }
+}
+
+/// The start of [`earlier_create_open_message`]'s message.
+const EARLIER_CREATE_OPEN: &str =
+    "waiting for an earlier attempt's create of this sandbox to finish";
+
 fn ensure_existing_row_confirms_create(
     active_node_id: Option<NodeId>,
     lifecycle: SandboxLifecycle,
@@ -1574,10 +1658,14 @@ enum CreateSandboxExecutionError {
         "sandbox create's existing row in lifecycle '{0}' does not confirm create success; retrying"
     )]
     ExistingRowNotCreateSuccess(SandboxLifecycle),
+    #[error("sandbox create's existing row is held ({0}); retrying")]
+    ExistingRowHeld(String),
     #[error("unknown sandbox lifecycle: {0}")]
     UnknownLifecycle(#[from] SandboxLifecycleParseError),
     #[error("database error: {0}")]
     Sql(#[from] DbError),
+    #[error("lifecycle lease read failed: {0}")]
+    Lease(#[from] pplx_space_sandbox_store::lifecycle_lease::LeaseError),
     #[error("sandbox create failed: {0}")]
     Controller(#[from] ControllerError),
 }
@@ -1610,6 +1698,18 @@ impl CreateSandboxExecutionError {
                     CREATE_RETRY_AFTER,
                 )
             }
+            Self::ExistingRowHeld(reason) => {
+                tracing::warn!(
+                    operation_id = %operation.id,
+                    sandbox_id = operation_sandbox_id(operation),
+                    hold = %reason,
+                    "existing sandbox row is held; retrying create instead of reporting it as success"
+                );
+                PublicOperationExecutionResult::retry(
+                    Self::ExistingRowHeld(reason).to_string(),
+                    CREATE_RETRY_AFTER,
+                )
+            }
             Self::Sql(error) => {
                 tracing::warn!(
                     operation_id = %operation.id,
@@ -1619,6 +1719,20 @@ impl CreateSandboxExecutionError {
                 );
                 PublicOperationExecutionResult::retry(
                     "database unavailable while creating sandbox",
+                    CREATE_RETRY_AFTER,
+                )
+            }
+            // A row this release can't read may hold a newer release's open
+            // operation: never success, so retry.
+            Self::Lease(error) => {
+                tracing::warn!(
+                    operation_id = %operation.id,
+                    sandbox_id = operation_sandbox_id(operation),
+                    error = %error,
+                    "retrying create_sandbox operation after a lease read error"
+                );
+                PublicOperationExecutionResult::retry(
+                    "sandbox lifecycle lease unreadable while creating sandbox",
                     CREATE_RETRY_AFTER,
                 )
             }
