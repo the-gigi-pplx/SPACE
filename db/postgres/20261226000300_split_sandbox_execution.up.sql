@@ -308,7 +308,9 @@ GRANT SELECT (sandbox_id, generation, k8s_node_name, active) ON TABLE sandbox_k8
 -- one row with it.
 GRANT SELECT ON TABLE public.sandbox_execution TO space_credmgr;
 
--- The floor reads the execution generation from the child.
+-- The floor reads the execution generation from the child, locking the
+-- parent before the child like the store's epoch_floor! expression, so a
+-- caller that waited on the parent reads the child's committed generation.
 CREATE OR REPLACE FUNCTION public.sandbox_lifecycle_generation_floor(p_sandbox_id UUID)
     RETURNS BIGINT
     LANGUAGE plpgsql
@@ -322,7 +324,7 @@ BEGIN
       FROM sandboxes s
       JOIN sandbox_execution x ON x.execution_sandbox_id = s.id
      WHERE s.id = p_sandbox_id
-       FOR NO KEY UPDATE OF s;
+       FOR NO KEY UPDATE OF s FOR SHARE OF x;
     RETURN GREATEST(
         COALESCE(own, 0) + 1,
         (SELECT COALESCE(GREATEST(p.last_route_generation, p.last_execution_generation), 0) + 1

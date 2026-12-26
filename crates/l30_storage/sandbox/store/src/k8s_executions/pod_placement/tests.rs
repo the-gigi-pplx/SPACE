@@ -86,15 +86,15 @@ async fn read_execution(
     .await?)
 }
 
-/// The sandbox row's tuple version: a write that changes nothing still
+/// The execution child row's tuple version: a write that changes nothing still
 /// moves it.
 async fn row_version(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar::<_, String>(sql!("SELECT xmin::TEXT FROM sandboxes WHERE id = $1"))
-            .bind(sandbox_id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(sqlx::query_scalar::<_, String>(sql!(
+        "SELECT xmin::TEXT FROM sandbox_execution WHERE execution_sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// Whether `sandbox_id` holds no execution at `generation`: its row keeps only

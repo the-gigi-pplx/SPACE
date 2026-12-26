@@ -70,15 +70,15 @@ pub(crate) async fn insert_execution(
     Ok(SeededExecution { id, pod_name })
 }
 
-/// The execution's sandbox row's live tuple's inserting transaction id: it
+/// The execution's child row's live tuple's inserting transaction id: it
 /// changes exactly when a statement wrote the row.
 pub(crate) async fn execution_version(pool: &PgPool, id: Uuid) -> TestResult<String> {
-    Ok(
-        sqlx::query_scalar(sql!("SELECT xmin::TEXT FROM sandboxes WHERE id = $1"))
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT xmin::TEXT FROM sandbox_execution WHERE execution_sandbox_id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// The execution row's `active` and `state`, as stored.

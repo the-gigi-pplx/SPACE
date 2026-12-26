@@ -212,10 +212,11 @@ it writes no parent version. A parent write that reads execution columns is
    then update the parent deadlock on the upgrade.
 6. The epoch floor (`epoch_floor!`, used by every open and takeover) reads
    the child's generation through the same parent-then-child lock, so an
-   open that waited out a mint lands past the generation it committed.
+   open that waited out a mint lands past the generation it committed. The
+   SQL `sandbox_lifecycle_generation_floor` locks the same way.
 
 `lifecycle_lease/tests/execution_split_tests.rs` checks rules 2, 3 and 6
-under a real lock wait (including that the plain join does act on the stale
+(both floors) under a real lock wait (including that the plain join does act on the stale
 row), and runs eight workers through interleaved single-statement and
 two-statement transactions of both orders, which must finish with no
 deadlock.
@@ -820,6 +821,13 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
   while the concurrent index build of `20261224014311` runs. A real rollout
   would ship the drops as a later contract migration and create the view in
   the drop's transaction.
+- The split isn't staged either. `20261226000300` drops the execution
+  columns from `sandboxes` in the transaction that copies them to the child,
+  holding `SHARE ROW EXCLUSIVE` on `sandboxes` for the copy, so a replica on
+  the previous revision can't read or write executions once it runs, and a
+  large table blocks writers for the copy. A real rollout would add the
+  child, keep both in sync, backfill in batches and drop the columns in a
+  later contract migration.
 - The fold's down migration recreates only the current execution, so a
   rolled-back binary loses the residue nodes of earlier executions
   (`stopped_residue_k8s_node_names`) that keep a stopped re-placement off
