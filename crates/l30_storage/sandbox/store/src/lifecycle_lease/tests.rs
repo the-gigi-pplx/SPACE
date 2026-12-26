@@ -687,7 +687,14 @@ async fn the_sql_agrees_with_the_reference_model() -> TestResult {
     for step in 0..300 {
         match rng.below(4) {
             0 | 1 => {
-                let kind = OperationKind::ALL[usize::try_from(rng.below(7))?];
+                // A create opens only through its insert, never an acquire.
+                let acquirable: Vec<OperationKind> = OperationKind::ALL
+                    .iter()
+                    .copied()
+                    .filter(|kind| *kind != OperationKind::Create)
+                    .collect();
+                let pick = rng.below(u64::try_from(acquirable.len())?);
+                let kind = acquirable[usize::try_from(pick)?];
                 let sql = acquire(pool, id, kind, "model", None, MINUTE).await?;
                 let want = model.acquire(kind, far);
                 match (&sql, want) {

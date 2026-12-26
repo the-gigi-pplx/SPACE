@@ -361,6 +361,15 @@ fn every_expired_operation_has_exactly_one_epoch_carrying_repair() {
                 assert_eq!(e, epoch);
                 assert_eq!(Some(to), GoldenState::from_lifecycle(open.origin));
             }
+            Repair::DiscardCreate { epoch: e } => {
+                assert_eq!(e, epoch);
+                assert_eq!(kind, OperationKind::Create, "only a create discards");
+                assert_eq!(
+                    facts.stored,
+                    StoredFact::Live(SandboxLifecycle::Creating),
+                    "only a still-creating row discards: {facts:?}"
+                );
+            }
             Repair::RetryDelete { epoch: e } => {
                 assert_eq!(e, epoch);
                 assert_eq!(kind, OperationKind::Delete, "only a delete retries");
@@ -383,9 +392,14 @@ fn target_and_origin_evidence_never_both_hold() {
     for kind in OperationKind::ALL {
         let spec = kind.spec();
         for origin in spec.origins {
-            let rows = [spec.transitional, origin.lifecycle().expect("row")]
-                .into_iter()
-                .chain(spec.target.lifecycle());
+            // Absent, create's origin, has no row.
+            let rows = [
+                Some(spec.transitional),
+                origin.lifecycle(),
+                spec.target.lifecycle(),
+            ]
+            .into_iter()
+            .flatten();
             for stored in rows {
                 for observed in observed_facts() {
                     let target_ok = spec.target != GoldenState::Absent
@@ -412,9 +426,12 @@ fn unknown_facts_never_produce_a_convergent_action() {
             return;
         }
         if let Cell::Problem(problem) = cell {
-            // A marked delete's retry reads only the row, which is known.
-            let retried_delete = matches!(problem.repair, Repair::RetryDelete { .. })
-                && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting);
+            // A marked delete's retry, and a create's discard, read only the
+            // row, which is known.
+            let retried_delete = (matches!(problem.repair, Repair::RetryDelete { .. })
+                && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting))
+                || (matches!(problem.repair, Repair::DiscardCreate { .. })
+                    && facts.stored == StoredFact::Live(SandboxLifecycle::Creating));
             assert!(
                 retried_delete
                     || matches!(
@@ -438,10 +455,12 @@ fn a_stale_report_never_repairs_an_expired_operation() {
             return;
         }
         if let Cell::Problem(problem) = cell {
-            // A marked delete's retry reads no report: it tears down
-            // whatever runs and deletes the row.
-            let retried_delete = matches!(problem.repair, Repair::RetryDelete { .. })
-                && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting);
+            // A marked delete's retry, and a create's discard, read no
+            // report: they tear down whatever runs and delete the row.
+            let retried_delete = (matches!(problem.repair, Repair::RetryDelete { .. })
+                && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting))
+                || (matches!(problem.repair, Repair::DiscardCreate { .. })
+                    && facts.stored == StoredFact::Live(SandboxLifecycle::Creating));
             assert!(
                 retried_delete
                     || matches!(
@@ -604,6 +623,101 @@ fn expired_operations_finalize_only_from_rest_and_quarantine_transitional_rows()
     );
 }
 
+#[test]
+fn only_create_opens_from_absent_and_its_rollback_is_a_delete() {
+    for kind in OperationKind::ALL {
+        let spec = kind.spec();
+        let from_absent = spec.origins.contains(&GoldenState::Absent);
+        assert_eq!(from_absent, *kind == OperationKind::Create, "{kind}");
+        assert_eq!(spec.rolls_back_through_delete(), from_absent, "{kind}");
+    }
+    let create = OperationKind::Create.spec();
+    assert_eq!(create.origins, &[GoldenState::Absent]);
+    assert_eq!(create.transitional, SandboxLifecycle::Creating);
+    assert_eq!(create.target, GoldenState::Started);
+    // No stored lifecycle is absent, so no acquire opens a create: only the
+    // insert that writes the row does.
+    for lifecycle in SandboxLifecycle::all() {
+        assert!(!create.opens_from(*lifecycle), "{lifecycle}");
+    }
+}
+
+#[test]
+fn validate_keeps_absent_to_create() {
+    static OPEN_ONLY: [Step; 1] = [Step {
+        machine: Machine::Sandbox,
+        ..s("open", &[], Dependency::Hard, FailurePolicy::Compensate)
+    }];
+    let steps: &'static [Step] = &OPEN_ONLY;
+    let start_from_absent = OperationSpec {
+        kind: OperationKind::Start,
+        origins: &[GoldenState::Absent],
+        transitional: SandboxLifecycle::Starting,
+        target: GoldenState::Started,
+        steps,
+    };
+    assert_eq!(
+        start_from_absent.validate(),
+        Err(GraphError::AbsentOrigin(OperationKind::Start))
+    );
+    let create_from_a_row = OperationSpec {
+        kind: OperationKind::Create,
+        origins: &[GoldenState::Absent, GoldenState::Stopped],
+        transitional: SandboxLifecycle::Creating,
+        target: GoldenState::Started,
+        steps,
+    };
+    assert_eq!(
+        create_from_a_row.validate(),
+        Err(GraphError::AbsentOrigin(OperationKind::Create))
+    );
+    let create_without_absent = OperationSpec {
+        origins: &[GoldenState::Stopped],
+        ..create_from_a_row
+    };
+    assert_eq!(
+        create_without_absent.validate(),
+        Err(GraphError::AbsentOrigin(OperationKind::Create))
+    );
+}
+
+#[test]
+fn an_expired_create_converges_discards_or_quarantines() {
+    use ObservedFact::{Absent, Reported};
+    use SandboxLifecycle as L;
+    let e = Epoch::new(3);
+    // The insert's origin is the row it wrote.
+    let create = |stored, observed| expired(OperationKind::Create, L::Creating, stored, observed);
+    // The owner, or an activation receipt, reached started but never closed.
+    assert_eq!(
+        create(L::Started, Reported(L::Started)),
+        Repair::Converge {
+            epoch: e,
+            to: GoldenState::Started
+        }
+    );
+    // Still creating, whatever runs: the rollback deletes the row and tears
+    // down the pod.
+    for observed in [
+        Absent,
+        Reported(L::Started),
+        Reported(L::Creating),
+        ObservedFact::Stale,
+    ] {
+        assert_eq!(
+            create(L::Creating, observed.clone()),
+            Repair::DiscardCreate { epoch: e },
+            "{observed:?}"
+        );
+    }
+    // A rollback already marked deleting that outlived its deadline is
+    // held for an operator: never absent, never creating again.
+    assert_eq!(create(L::Deleting, Absent), Repair::Quarantine { epoch: e });
+    // A started row the node doesn't confirm, or a failed one, is held too.
+    assert_eq!(create(L::Started, Absent), Repair::Quarantine { epoch: e });
+    assert_eq!(create(L::Failed, Absent), Repair::Quarantine { epoch: e });
+}
+
 // --- lease model: random interleavings ---
 
 /// A small deterministic generator, so the interleavings replay exactly.
@@ -629,6 +743,11 @@ fn lease_protocol_invariants_hold_under_random_interleavings() {
     const ACTORS: usize = 5;
     let mut accepted_closes = 0u32;
     let mut stale_rejections = 0u32;
+    let acquirable: Vec<OperationKind> = OperationKind::ALL
+        .iter()
+        .copied()
+        .filter(|kind| *kind != OperationKind::Create)
+        .collect();
     for seed in 1..=500u64 {
         let mut rng = XorShift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let mut lease = LeaseModel::default();
@@ -639,7 +758,9 @@ fn lease_protocol_invariants_hold_under_random_interleavings() {
         for _ in 0..200 {
             now += secs(i64::try_from(rng.below(20)).expect("small"));
             let actor = usize::try_from(rng.below(ACTORS as u64)).expect("small");
-            let kind = OperationKind::ALL[usize::try_from(rng.below(7)).expect("small")];
+            // A create opens only through its insert, never an acquire.
+            let kind =
+                acquirable[usize::try_from(rng.below(acquirable.len() as u64)).expect("small")];
             match rng.below(4) {
                 0 => {
                     if let Ok(epoch) = lease.acquire(kind, now + secs(30)) {

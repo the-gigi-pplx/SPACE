@@ -19,7 +19,9 @@ use std::str::FromStr;
 use pplx_space_sandbox_model::SandboxLifecycle;
 
 /// A steady, known-good sandbox state. Every operation starts in one and ends
-/// in one. [`GoldenState::Absent`] is the end of a delete: no row is left.
+/// in one. [`GoldenState::Absent`] is the graph's name for no row, never a
+/// stored lifecycle: a create starts there, and a delete, or a create's
+/// rollback, ends there by deleting the row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GoldenState {
     Created,
@@ -86,6 +88,10 @@ impl fmt::Display for GoldenState {
 /// A lifecycle operation that holds the lease while it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OperationKind {
+    /// Creates a sandbox where no row exists: the only operation whose
+    /// origin is [`GoldenState::Absent`]. The statement that inserts the row
+    /// opens it.
+    Create,
     Start,
     Suspend,
     Restore,
@@ -97,6 +103,7 @@ pub enum OperationKind {
 
 impl OperationKind {
     pub const ALL: &'static [Self] = &[
+        Self::Create,
         Self::Start,
         Self::Suspend,
         Self::Restore,
@@ -108,6 +115,7 @@ impl OperationKind {
 
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Create => "create",
             Self::Start => "start",
             Self::Suspend => "suspend",
             Self::Restore => "restore",
@@ -134,6 +142,7 @@ impl OperationKind {
     /// The operation's graph and states.
     pub fn spec(self) -> &'static OperationSpec {
         match self {
+            Self::Create => &CREATE,
             Self::Start => &START,
             Self::Suspend => &SUSPEND,
             Self::Restore => &RESTORE,
@@ -253,6 +262,8 @@ pub enum GraphError {
     TransitionalNotTransient(OperationKind, SandboxLifecycle),
     #[error("{0}: has no origin, or its target {1} is also an origin")]
     BadOriginTarget(OperationKind, GoldenState),
+    #[error("{0}: only create starts at absent (no row), and create starts nowhere else")]
+    AbsentOrigin(OperationKind),
 }
 
 impl OperationSpec {
@@ -268,7 +279,11 @@ impl OperationSpec {
     /// - no hard or independent step waits on an asynchronous one, so the
     ///   user-visible state never waits on a background step;
     /// - the transitional lifecycle is transient, and the target is not an
-    ///   origin.
+    ///   origin;
+    /// - [`GoldenState::Absent`] (no row) is an origin of create alone, and
+    ///   create's only one: no other operation can open on a row that doesn't
+    ///   exist, and a create that could open on an existing row would
+    ///   overwrite it.
     pub fn validate(&self) -> Result<(), GraphError> {
         let kind = self.kind;
         let Some(first) = self.steps.first() else {
@@ -313,6 +328,11 @@ impl OperationSpec {
         if self.origins.is_empty() || self.origins.contains(&self.target) {
             return Err(GraphError::BadOriginTarget(kind, self.target));
         }
+        let from_absent = self.origins.contains(&GoldenState::Absent);
+        let only_absent = self.origins == [GoldenState::Absent];
+        if from_absent != (kind == OperationKind::Create) || (from_absent && !only_absent) {
+            return Err(GraphError::AbsentOrigin(kind));
+        }
         Ok(())
     }
 
@@ -329,6 +349,16 @@ impl OperationSpec {
         self.steps
             .first()
             .is_some_and(|step| step.on_failure == FailurePolicy::Compensate)
+    }
+
+    /// Whether rolling the operation back means deleting the sandbox: one
+    /// that opened where no row existed has no state to return to, so its
+    /// compensation deletes the row and tears down the pod, through delete's
+    /// teardown and finalization. It runs once: a teardown that fails or
+    /// outlasts its deadline holds the row for an operator, never moving it
+    /// back to creating and never deleting a row a pod may still back.
+    pub fn rolls_back_through_delete(&self) -> bool {
+        self.rolls_back() && self.origins.contains(&GoldenState::Absent)
     }
 
     /// Whether the steps after the opening one include asynchronous work, so
@@ -472,6 +502,65 @@ static RESTORE: OperationSpec = OperationSpec {
             Machine::Execution,
             "running",
             &["slot", "fetch"],
+            Hard,
+            Compensate,
+        ),
+        step(
+            "exposure",
+            Machine::PortExposure,
+            "armed",
+            &["boot"],
+            Independent,
+            Retry,
+        ),
+        step(
+            "facets",
+            Machine::Facets,
+            "started",
+            &["boot"],
+            Async,
+            Retry,
+        ),
+    ],
+};
+
+/// A plain create. The insert opens it (the row is born `creating` with the
+/// operation open), claim and placement write under its epoch, and the
+/// finalize that moves the row to `started` closes it. On any failure, the
+/// API's own or the reconciler's takeover of an expired create, the rollback
+/// deletes the row and tears down the pod through delete's teardown
+/// ([`OperationSpec::rolls_back_through_delete`]); a teardown that fails
+/// quarantines the row instead.
+/// Pooled and restoring creates aren't this operation: they open `resume` and
+/// `restore`.
+static CREATE: OperationSpec = OperationSpec {
+    kind: OperationKind::Create,
+    origins: &[GoldenState::Absent],
+    transitional: SandboxLifecycle::Creating,
+    target: GoldenState::Started,
+    steps: &[
+        step("open", Machine::Sandbox, "creating", &[], Hard, Compensate),
+        step(
+            "claim",
+            Machine::Execution,
+            "claimed",
+            &["open"],
+            Hard,
+            Compensate,
+        ),
+        step(
+            "boot",
+            Machine::Execution,
+            "running",
+            &["claim"],
+            Hard,
+            Compensate,
+        ),
+        step(
+            "placement",
+            Machine::Sandbox,
+            "on_node",
+            &["boot"],
             Hard,
             Compensate,
         ),

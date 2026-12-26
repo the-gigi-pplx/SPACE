@@ -168,8 +168,16 @@ pub enum Repair {
     RollBack { epoch: Epoch, to: GoldenState },
     /// Take the expired delete over from `epoch` and run its teardown and
     /// finalization again: its mark is durable, so the row only moves on to
-    /// absent. A delete still failing past its retry window is quarantined.
+    /// being deleted. A delete still failing past its retry window is
+    /// quarantined.
     RetryDelete { epoch: Epoch },
+    /// Take the expired create over from `epoch`, mark its `creating` row
+    /// `deleting`, and run delete's teardown and finalization once, which
+    /// deletes the row and tears down the pod: an unfinished create holds
+    /// nothing a user owns yet, so its rollback is the delete its graph names
+    /// ([`crate::graph::OperationSpec::rolls_back_through_delete`]). A
+    /// teardown that fails or outlasts its deadline quarantines the row.
+    DiscardCreate { epoch: Epoch },
     /// Take the expired operation over from `epoch`, then close it and set a
     /// hold for an operator.
     Quarantine { epoch: Epoch },
@@ -184,6 +192,7 @@ impl Repair {
             Self::Converge { .. } => "converge",
             Self::RollBack { .. } => "roll_back",
             Self::RetryDelete { .. } => "retry_delete",
+            Self::DiscardCreate { .. } => "discard_create",
             Self::Quarantine { .. } => "quarantine",
             Self::OperatorHold => "operator_hold",
         }
@@ -252,6 +261,9 @@ fn rests_at(state: GoldenState, facts: &Facts) -> bool {
 /// - They still rest at the origin (nothing happened, or the owner's own
 ///   compensation already ran) and the graph's opening step compensates: roll
 ///   back.
+/// - A create whose row is still `creating`: its graph rolls back through
+///   delete, so discard it. Its teardown reads no report, as a marked
+///   delete's doesn't: it removes whatever runs.
 /// - A delete whose row is `deleting`: its mark is durable and its teardown
 ///   steps retry, so retry the teardown and finalization (the reconciler
 ///   quarantines one still failing past its retry window).
@@ -270,6 +282,9 @@ pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
         && rests_at(origin, facts)
     {
         return Repair::RollBack { epoch, to: origin };
+    }
+    if spec.rolls_back_through_delete() && facts.stored == StoredFact::Live(spec.transitional) {
+        return Repair::DiscardCreate { epoch };
     }
     if open.kind == OperationKind::Delete
         && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting)

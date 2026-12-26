@@ -318,6 +318,11 @@ pub(crate) async fn repair_expired(
                 }
             }
         }
+        // Nothing opens a create operation until the insert does (slice H2),
+        // which wires its discard; until then hold one for an operator.
+        Repair::DiscardCreate { .. } => {
+            quarantine(db, sandbox_id, epoch, op, "create discard not wired").await?
+        }
         Repair::Quarantine { .. } | Repair::OperatorHold => {
             quarantine(
                 db,

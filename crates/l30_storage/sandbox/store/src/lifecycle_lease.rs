@@ -1257,9 +1257,13 @@ fn known_lifecycles() -> Vec<String> {
         .collect()
 }
 
+/// The operations a takeover scan selects. A create stays out until its
+/// discard is wired (slice H2): this release would otherwise hold a create
+/// a newer one opened for an operator instead of discarding it.
 fn known_operations() -> Vec<&'static str> {
     OperationKind::ALL
         .iter()
+        .filter(|kind| **kind != OperationKind::Create)
         .map(|kind| kind.as_str())
         .collect()
 }
