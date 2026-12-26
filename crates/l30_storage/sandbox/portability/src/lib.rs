@@ -1133,11 +1133,13 @@ pub fn node_published_execution_identity_matches(
     pod_uid_missing_authority: &str,
 ) -> String {
     format!(
-        "{sandbox_alias}.execution_generation = {generation_expression}\n\
+        "{k8s}\n\
+         AND {sandbox_alias}.execution_generation = {generation_expression}\n\
          AND (\n\
              {sandbox_alias}.execution_pod_uid = {pod_uid_expression}\n\
              OR ({pod_uid_missing_authority} AND {sandbox_alias}.execution_pod_uid IS NULL)\n\
-         )"
+         )",
+        k8s = pplx_space_sandbox_execution::k8s_execution(sandbox_alias),
     )
 }
 

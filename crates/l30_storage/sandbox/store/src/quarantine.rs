@@ -153,13 +153,13 @@ pub async fn rollback_restore_retirable(
         sql!(
             format!(
                 "SELECT s.evacuation_restore_target IS NULL
-                    AND (s.execution_generation IS NOT NULL
+                    AND ({k8s_s}
                            AND s.execution_generation = $2
                            AND s.execution_created_at >= s.lifecycle_changed_at
                     )
                     AND ({susp_proven} OR ({retry_proven} AND {forfeits_window}))
                FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-              WHERE s.id = $1"
+              WHERE s.id = $1", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
             )
             .as_str()
         )

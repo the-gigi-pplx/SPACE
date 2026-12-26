@@ -28,7 +28,7 @@ use pplx_space_sandbox_portability::{
     orphan_recovery_revert_eligibility, started_restore_source_absent,
 };
 use pplx_space_sandbox_residency::node_observes_sandbox;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 
 pub mod plan;
 
@@ -572,15 +572,14 @@ pub async fn list_candidates_after(
         active_execution_required_lifecycles,
         managed_by,
     } = scan;
-    Ok(sqlx::query_as(sql!(
-        r"
+    Ok(sqlx::query_as(sql_concat!(r"
             SELECT s.id AS sandbox_id,
                    e.pod_name,
                    e.pod_namespace,
                    NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
                    s.lifecycle
             FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-            LEFT JOIN LATERAL (SELECT s.execution_pod_name AS pod_name, s.execution_pod_namespace AS pod_namespace, s.execution_pod_uid AS pod_uid, s.id AS sandbox_id, s.execution_active AS active, s.execution_state AS state, s.execution_updated_at AS updated_at WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
+            LEFT JOIN LATERAL (SELECT s.execution_pod_name AS pod_name, s.execution_pod_namespace AS pod_namespace, s.execution_pod_uid AS pod_uid, s.id AS sandbox_id, s.execution_active AS active, s.execution_state AS state, s.execution_updated_at AS updated_at WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), r" AND s.execution_active) e ON TRUE
             WHERE s.managed_by = $9
               AND s.lifecycle <> ALL($1)
               AND (
@@ -614,7 +613,7 @@ pub async fn list_candidates_after(
                   -- reachable here.
                   OR (
                       s.lifecycle = ANY($8)
-                      AND s.execution_generation IS NOT NULL
+                      AND ", pplx_space_sandbox_execution::k8s_execution!("s"), r"
                       AND s.execution_state = 'forgotten'
                   )
                   OR s.lifecycle = 'deleting'
@@ -638,8 +637,7 @@ pub async fn list_candidates_after(
               AND s.id <= $3
             ORDER BY s.id
             LIMIT $4
-            "
-    ))
+            "))
     .bind(stop_lifecycles)
     .bind(after)
     .bind(upper_bound)
@@ -735,9 +733,13 @@ fn classify_guard_sql(guard: &OrphanGuard<'_>) -> &'static str {
             )"
         }
         OrphanGuard::Forgotten { .. } => {
-            "s.lifecycle = ANY($3)
-             AND s.execution_generation IS NOT NULL
+            concat!(
+                "s.lifecycle = ANY($3)
+             AND ",
+                pplx_space_sandbox_execution::k8s_execution!("s"),
+                "
              AND s.execution_state = 'forgotten'"
+            )
         }
         OrphanGuard::LegacyDeleting => "s.lifecycle = 'deleting'",
     }

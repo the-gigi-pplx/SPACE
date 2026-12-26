@@ -13,7 +13,7 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{
     SandboxActivationAttemptId, SandboxCleanupEpisodeId, SandboxId, SandboxTransitionReceiptKind,
 };
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use sqlx::types::{Json, JsonValue};
 
 use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
@@ -40,8 +40,7 @@ pub struct ActivationRollbackCandidateRow {
 }
 
 /// [`lock_activation_rollback_candidates`]'s statement.
-const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
-    "SELECT s.id,
+const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql_concat!("SELECT s.id,
             input.transition_receipt_id,
             input.transition_receipt_execution_generation,
             input.transition_receipt_activation_attempt_id,
@@ -73,7 +72,7 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
             pod_uid TEXT
        )
          ON input.sandbox_id = s.id
-       WHERE s.execution_generation IS NOT NULL
+       WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
         AND s.execution_active
         AND s.execution_generation = input.transition_receipt_execution_generation
         AND s.execution_activation_attempt_id = input.transition_receipt_activation_attempt_id AND s.id = ANY($5::uuid[])
@@ -90,8 +89,7 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
              WHERE d.sandbox_id = s.id
                AND d.settled_at IS NULL
         ) IS NULL
-      FOR UPDATE OF s"
-);
+      FOR UPDATE OF s");
 
 /// Lock, `FOR UPDATE OF s`, each sandbox active on `node_id` (with its
 /// active execution on the same row), for the receipts in `rows` of `receipt_kind` whose
@@ -128,8 +126,7 @@ where
     );
     // Acquire `FOR UPDATE OF s` in a separate statement before checking
     // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
-    let locked: Vec<SandboxId> = sqlx::query_scalar(sql!(
-        "SELECT s.id
+    let locked: Vec<SandboxId> = sqlx::query_scalar(sql_concat!("SELECT s.id
            FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            JOIN jsonb_to_recordset($2::jsonb) AS input(
                 sandbox_id UUID,
@@ -140,7 +137,7 @@ where
                 transition_receipt_activation_attempt_id UUID
            )
              ON input.sandbox_id = s.id
-           WHERE s.execution_generation IS NOT NULL
+           WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
             AND s.execution_active
             AND s.execution_generation = input.transition_receipt_execution_generation
             AND s.execution_activation_attempt_id = input.transition_receipt_activation_attempt_id AND s.active_node_id = $1
@@ -149,8 +146,7 @@ where
             AND input.transition_receipt_target_state IN ('created', 'stopped', 'suspended')
             AND LOWER(TRIM(s.lifecycle)) NOT IN ('quarantined', 'deleted', 'deleting')
           ORDER BY s.id
-            FOR UPDATE OF s"
-    ))
+            FOR UPDATE OF s"))
     .bind(node_id)
     .bind(Json(&rows))
     .bind(receipt_kind.as_str())
@@ -208,15 +204,13 @@ pub async fn retire_rolled_back_execution(
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> Result<bool, DbError> {
     let mut tx = executor.begin_guard_tx().await?;
-    let locked: Option<i32> = sqlx::query_scalar(sql!(
-        "SELECT 1
+    let locked: Option<i32> = sqlx::query_scalar(sql_concat!("SELECT 1
            FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-           WHERE s.execution_generation IS NOT NULL AND s.id = $1
+           WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.id = $1
             AND s.execution_generation = $2
             AND s.execution_activation_attempt_id = $3
             AND s.execution_active
-            FOR NO KEY UPDATE OF s"
-    ))
+            FOR NO KEY UPDATE OF s"))
     .bind(sandbox_id)
     .bind(generation)
     .bind(activation_attempt_id)

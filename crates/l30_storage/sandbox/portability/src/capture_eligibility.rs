@@ -329,7 +329,7 @@ fn restore_retry_source_capture_window_with_captured(
                        SELECT 1 \
                          FROM snapshots post_pin \
                          JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) post_exec \
-                           ON post_exec.execution_generation IS NOT NULL AND post_exec.id = {sandbox_alias}.id \
+                           ON {k8s_post_exec} AND post_exec.id = {sandbox_alias}.id \
                           AND post_exec.execution_generation = post_pin.generation \
                         WHERE post_pin.sandbox_id = {sandbox_alias}.id \
                           AND {post_pin_matches} \
@@ -337,7 +337,8 @@ fn restore_retry_source_capture_window_with_captured(
                           AND post_exec.execution_created_at >= {sandbox_alias}.lifecycle_changed_at\
                    )) \
                OR ({snapshot_alias}.local_artifact_id IS NOT NULL \
-                   AND {snapshot_alias}.artifact_kind = 'full')))"
+                   AND {snapshot_alias}.artifact_kind = 'full')))",
+        k8s_post_exec = pplx_space_sandbox_execution::k8s_execution!("post_exec")
     )
 }
 
@@ -957,7 +958,7 @@ pub fn suspend_snapshot_is_current_capture(sandbox_alias: &str, snapshot_alias: 
                         AND capture_ssl.orphaned_at IS NULL) \
           AND {captured} >= {sandbox_alias}.lifecycle_changed_at \
           AND EXISTS (SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) capture_execution \
-                      WHERE capture_execution.execution_generation IS NOT NULL AND capture_execution.id = {sandbox_alias}.id \
+                      WHERE {k8s_capture_execution} AND capture_execution.id = {sandbox_alias}.id \
                         AND capture_execution.execution_active \
                         AND capture_execution.execution_generation = {snapshot_alias}.generation) \
           AND {no_newer} \
@@ -969,7 +970,8 @@ pub fn suspend_snapshot_is_current_capture(sandbox_alias: &str, snapshot_alias: 
                 AND capture_tie.local_artifact_id IS DISTINCT FROM {snapshot_alias}.local_artifact_id \
                 AND capture_tie.timestamp >= {sandbox_alias}.lifecycle_changed_at \
                 AND {tie_captured} = {captured} \
-                AND {tie_rank} IS NOT DISTINCT FROM {rank}))"
+                AND {tie_rank} IS NOT DISTINCT FROM {rank}))",
+        k8s_capture_execution = pplx_space_sandbox_execution::k8s_execution!("capture_execution")
     )
 }
 

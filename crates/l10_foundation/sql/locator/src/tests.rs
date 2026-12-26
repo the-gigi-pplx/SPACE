@@ -28,3 +28,13 @@ fn expr_form_prepends_locator_to_runtime_sql() {
         )
     );
 }
+
+#[test]
+fn concat_form_is_static_and_carries_module_and_line() {
+    let expected_line = line!() + 1;
+    let sql: &'static str = crate::sql_concat!("SELECT ", stringify!(1), " AS one");
+    assert_eq!(
+        sql,
+        format!("/*pplx_space_sql_locator::tests:{expected_line}*/ SELECT 1 AS one")
+    );
+}

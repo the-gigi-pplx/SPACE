@@ -41,5 +41,17 @@ macro_rules! sql {
     };
 }
 
+/// [`sql!`] for a statement joined at compile time from literal parts and
+/// macros that expand to literals, such as a shared predicate:
+/// `sql_concat!("SELECT 1 FROM t x WHERE ", predicate!("x"))`. The expansion
+/// is a `&'static str` with the same locator comment, so it drops into
+/// `sqlx::query*` like a literal statement.
+#[macro_export]
+macro_rules! sql_concat {
+    ($($part:expr),+ $(,)?) => {
+        concat!("/*", module_path!(), ":", line!(), "*/ ", $($part),+)
+    };
+}
+
 #[cfg(test)]
 mod tests;

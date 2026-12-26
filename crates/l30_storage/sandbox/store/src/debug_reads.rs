@@ -14,7 +14,7 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::{NodeAddress, NodeManagedBy, NodeRole};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use sqlx::FromRow;
 use sqlx::types::{Json, JsonValue};
 use time::OffsetDateTime;
@@ -240,8 +240,7 @@ pub async fn executions(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Vec<ExecutionRow>, DbError> {
-    Ok(sqlx::query_as::<_, ExecutionRow>(sql!(
-        "SELECT id,
+    Ok(sqlx::query_as::<_, ExecutionRow>(sql_concat!("SELECT id,
                 id AS sandbox_id,
                 execution_generation AS generation,
                 execution_pod_name AS pod_name,
@@ -260,9 +259,8 @@ pub async fn executions(
                 execution_activation_attempt_expires_at AS activation_attempt_expires_at,
                 execution_activation_attempt_target_state AS activation_attempt_target_state
            FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
-          WHERE execution_generation IS NOT NULL AND id = $1
-          ORDER BY execution_created_at DESC, execution_generation DESC"
-    ))
+          WHERE ", pplx_space_sandbox_execution::k8s_execution!("sandboxes"), " AND id = $1
+          ORDER BY execution_created_at DESC, execution_generation DESC"))
     .bind(sandbox_id)
     .fetch_all(executor.into_sqlx())
     .await?)
@@ -340,8 +338,7 @@ pub async fn timeline(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Vec<TimelineEvent>, DbError> {
-    Ok(sqlx::query_as::<_, TimelineEvent>(sql!(
-        "SELECT at, kind, detail
+    Ok(sqlx::query_as::<_, TimelineEvent>(sql_concat!("SELECT at, kind, detail
            FROM (
                  SELECT s.created_at AS at,
                         'sandbox_created' AS kind,
@@ -392,7 +389,7 @@ pub async fn timeline(
                         ) AS detail
                    FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ske
                   WHERE ske.id = $1
-                    AND ske.execution_generation IS NOT NULL
+                    AND ", pplx_space_sandbox_execution::k8s_execution!("ske"), "
                  UNION ALL
                  SELECT ske.execution_updated_at AS at,
                         'pod_updated' AS kind,
@@ -404,7 +401,7 @@ pub async fn timeline(
                         ) AS detail
                    FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ske
                   WHERE ske.id = $1
-                    AND ske.execution_generation IS NOT NULL
+                    AND ", pplx_space_sandbox_execution::k8s_execution!("ske"), "
                     AND ske.execution_updated_at <> ske.execution_created_at
                  UNION ALL
                  SELECT ske.execution_terminated_at AS at,
@@ -417,7 +414,7 @@ pub async fn timeline(
                         ) AS detail
                    FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ske
                   WHERE ske.id = $1
-                    AND ske.execution_generation IS NOT NULL
+                    AND ", pplx_space_sandbox_execution::k8s_execution!("ske"), "
                     AND ske.execution_terminated_at IS NOT NULL
                  UNION ALL
                  SELECT snap.timestamp AS at,
@@ -460,8 +457,7 @@ pub async fn timeline(
                   WHERE spe.sandbox_id = $1
                 ) timeline
           ORDER BY at DESC
-          LIMIT 200"
-    ))
+          LIMIT 200"))
     .bind(sandbox_id)
     .fetch_all(executor.into_sqlx())
     .await?)

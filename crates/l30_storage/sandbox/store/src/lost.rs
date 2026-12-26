@@ -17,7 +17,7 @@ use pplx_space_sandbox_portability::{
 use pplx_space_sandbox_residency::{
     active_execution_bound_elsewhere, active_inflight_start_execution_exists,
 };
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use uuid::Uuid;
 
 /// Quiet period a same-node `creating` snapshot row must have sat without a
@@ -88,7 +88,7 @@ pub async fn started_lost_candidates(
                    FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                    LEFT JOIN nodes n ON n.id = s.active_node_id
                    LEFT JOIN node_k8s nk ON nk.node_id = n.id
-                  WHERE s.execution_generation IS NOT NULL
+                  WHERE {k8s_s}
                    AND s.execution_active
                     AND s.execution_state = 'recovery_failed'
                     AND NULLIF(BTRIM(s.execution_pod_uid), '') IS NULL
@@ -101,7 +101,7 @@ pub async fn started_lost_candidates(
                     AND ($2::UUID IS NULL OR s.id > $2)
                     AND {no_restore_source}
                   ORDER BY s.id
-                  LIMIT $3"
+                  LIMIT $3", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
             )
             .as_str()
         )
@@ -155,7 +155,7 @@ where
                     AND s.managed_by = $5
                     AND s.lifecycle = 'started'
                     AND s.active_node_id = $2
-                    AND (s.execution_generation IS NOT NULL
+                    AND ({k8s_s}
                            AND s.execution_active
                            AND s.execution_state = 'recovery_failed'
                            AND s.execution_generation = $3
@@ -163,7 +163,7 @@ where
                            AND s.execution_pod_ip IS NULL
                            AND s.execution_k8s_node_name IS NULL
                     )
-                    AND {no_restore_source}"
+                    AND {no_restore_source}", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
                 ),
                 "s"
             )
@@ -264,12 +264,10 @@ where
     .execute((&mut *tx).into_sqlx())
     .await?;
     release_lost_placement(&mut *tx, node_id, ids).await?;
-    let slot_cleanup_ids: Vec<SandboxId> = sqlx::query_scalar(sql!(
-        "SELECT s.id FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
+    let slot_cleanup_ids: Vec<SandboxId> = sqlx::query_scalar(sql_concat!("SELECT s.id FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
           WHERE s.id = ANY($1) AND s.lifecycle = 'failed' AND s.active_node_id IS NULL
-            AND NOT (s.execution_generation IS NOT NULL AND s.execution_active
-            )"
-    ))
+            AND NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active
+            )"))
     .bind(ids)
     .fetch_all((&mut *tx).into_sqlx())
     .await?;
@@ -531,11 +529,11 @@ where
                 AND s.lifecycle = 'created' AND s.evacuation_restore_target IS NULL
                 AND NOT {inflight_start}
                 AND NOT {bound_elsewhere}
-                AND NOT (s.execution_generation IS NOT NULL AND s.execution_active AND NOT (s.id = ANY($6))
+                AND NOT ({k8s_s} AND s.execution_active AND NOT (s.id = ANY($6))
                 )
                 AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $4 AND drain_engine IS NULL AND managed_by = $5)
                 AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $2)
-               RETURNING s_w.id"
+               RETURNING s_w.id", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
         ))
     });
     static LOCK_EXECS_QUERY: LazyLock<String> = LazyLock::new(|| {

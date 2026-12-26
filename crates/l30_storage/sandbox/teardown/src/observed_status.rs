@@ -4,7 +4,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use sqlx::FromRow;
 use sqlx::types::Json;
 
@@ -313,8 +313,7 @@ pub async fn record_local_suspend_handoffs(
     facet: &str,
     key: &str,
 ) -> Result<(), DbError> {
-    sqlx::query(sql!(
-        "WITH input AS MATERIALIZED (
+    sqlx::query(sql_concat!("WITH input AS MATERIALIZED (
              SELECT input.sandbox_id, input.execution_generation, input.pod_uid,
                     CASE WHEN input.published_lifecycle = 'suspended'
                                AND input.current_local_artifact_id IS NOT NULL
@@ -346,7 +345,7 @@ pub async fn record_local_suspend_handoffs(
              SELECT candidate.sandbox_id, candidate.payload
                FROM candidate
                JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = candidate.sandbox_id
-              WHERE s.execution_generation IS NOT NULL
+              WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
                AND s.active_node_id = $1
                 AND s.managed_by = $5
                 AND s.lifecycle = 'started'
@@ -365,8 +364,7 @@ pub async fn record_local_suspend_handoffs(
              observed_at = EXCLUDED.observed_at,
              updated_at = NOW()
          WHERE node_facet_observed_status.observed_payload -> $4::TEXT
-               IS DISTINCT FROM EXCLUDED.observed_payload -> $4::TEXT"
-    ))
+               IS DISTINCT FROM EXCLUDED.observed_payload -> $4::TEXT"))
     .bind(node_id)
     .bind(Json(rows))
     .bind(facet)

@@ -140,9 +140,9 @@ where
                     OR (s.active_node_id IS NULL AND s.placement = 'unplaced')
                 )
                 AND {durable}
-                AND NOT (s.execution_generation IS NOT NULL
+                AND NOT ({k8s_s}
                        AND s.execution_active
-                )"
+                )", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
         ))
     });
     let result = sqlx::query(sqlx::AssertSqlSafe(QUERY.as_str()))
@@ -193,7 +193,7 @@ where
               FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
                 AND s.lifecycle = 'restoring'
                 AND s.evacuation_restore_target IS NULL
-                AND NOT (s.execution_generation IS NOT NULL
+                AND NOT ({k8s_s}
                        AND s.execution_active
                 )
                 AND {agreed_revert_snapshot}
@@ -204,7 +204,7 @@ where
                       FROM sandbox_runtime_upgrade_dispatches d
                      WHERE d.sandbox_id = s.id
                        AND d.settled_at IS NULL
-                ) IS NULL"
+                ) IS NULL", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
         ),
         "s",
     );
@@ -309,17 +309,17 @@ where
                 AND s.lifecycle = 'started'
                 AND s.placement = 'unplaced'
                 AND s.active_node_id IS NULL
-                AND NOT (s.execution_generation IS NOT NULL
+                AND NOT ({k8s_s}
                        AND s.execution_active
                  )
-                 AND NOT (s.execution_generation IS NOT NULL
+                 AND NOT ({k8s_s}
                        AND s.execution_pod_ip IS NOT NULL
                  )
                 AND {eligible}
                 AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_current})",
             clear_marker = eligibility.clear_marker,
             eligible = eligibility.eligible,
-        )), "s")
+         k8s_s = pplx_space_sandbox_execution::k8s_execution!("s"),)), "s")
     });
     /// Built once: every input is a literal or a bind placeholder.
     static FAILED_RECOVERY_QUERY: LazyLock<String> = LazyLock::new(|| {
@@ -351,7 +351,7 @@ where
                 AND s.lifecycle = 'started'
                 AND s.placement = 'unplaced'
                 AND s.active_node_id IS NULL
-                AND (s.execution_generation IS NOT NULL
+                AND ({k8s_s}
                        AND s.execution_generation = args.generation
                        AND s.execution_active
                        AND s.execution_state = 'recovery_failed'
@@ -359,7 +359,7 @@ where
                        AND s.execution_pod_ip IS NULL
                        AND s.execution_k8s_node_name IS NULL
                  )
-                 AND NOT (s.execution_generation IS NOT NULL
+                 AND NOT ({k8s_s}
                        AND s.execution_active
                        AND s.execution_generation > args.generation
                  )
@@ -367,7 +367,7 @@ where
                 AND (NOT (pre.clear_marker OR s.current_local_artifact_id IS NULL) OR {k8s_current})",
             clear_marker = eligibility.clear_marker,
             eligible = eligibility.eligible,
-        )), "s")
+         k8s_s = pplx_space_sandbox_execution::k8s_execution!("s"),)), "s")
     });
     let (generation, query) = match proof {
         StartedSuspendRecoveryProof::ExecutionRetired => (None, &*EXECUTION_RETIRED_QUERY),

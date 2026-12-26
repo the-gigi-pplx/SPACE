@@ -9,7 +9,7 @@
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::sql_concat;
 use uuid::Uuid;
 
 /// Lock every execution row of the sandbox, active or not, `FOR UPDATE`.
@@ -19,9 +19,7 @@ pub async fn lock_executions<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(),
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "SELECT id FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE execution_generation IS NOT NULL AND id = $1 FOR UPDATE"
-    ))
+    sqlx::query(sql_concat!("SELECT id FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE ", pplx_space_sandbox_execution::k8s_execution!("sandboxes"), " AND id = $1 FOR UPDATE"))
     .bind(sandbox_id)
     .execute(tx.into_sqlx())
     .await?;
@@ -37,11 +35,9 @@ pub async fn retire_recovered_execution<C>(tx: &mut C, execution_id: Uuid) -> Re
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query(sql!(
-        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = 'suspended', execution_pod_ip = NULL,
+    Ok(sqlx::query(sql_concat!("UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = 'suspended', execution_pod_ip = NULL,
              execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = NOW()
-          FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND sx_w.execution_generation IS NOT NULL AND id = $1"
-    ))
+          FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND ", pplx_space_sandbox_execution::k8s_execution!("sx_w"), " AND id = $1"))
     .bind(execution_id)
     .execute(tx.into_sqlx())
     .await?

@@ -59,7 +59,7 @@ use pplx_space_sandbox_portability::{
 use pplx_space_sandbox_routability::{
     routable_execution_or_non_k8s, routable_k8s_execution_exists,
 };
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use time::OffsetDateTime;
 
 use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps};
@@ -176,12 +176,13 @@ fn restoring_episode_overdue(binds: EpisodeDeadlineBinds) -> String {
                          SELECT 1
                            FROM sandbox_execution overdue
                           WHERE overdue.execution_sandbox_id = sandboxes.id
-                            AND overdue.execution_generation IS NOT NULL
+                            AND {k8s_overdue}
                             AND overdue.execution_active
                             AND overdue.execution_pod_ip IS NOT NULL
                      )
                      AND {revert_agreed}
-                     AND {source_agreed})"
+                     AND {source_agreed})",
+        k8s_overdue = pplx_space_sandbox_execution::k8s_execution!("overdue")
     )
 }
 
@@ -272,13 +273,14 @@ fn activation_owner_guard(age_param: &str) -> String {
                 AND NOT EXISTS (
                     SELECT 1
                       FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) owner
-                     WHERE owner.execution_generation IS NOT NULL AND owner.id = sandboxes.id
+                     WHERE {k8s_owner} AND owner.id = sandboxes.id
                        AND owner.execution_active
                        AND (owner.execution_activation_attempt_expires_at >=
                                NOW() - make_interval(secs => {age_param}::BIGINT)
                             OR (owner.execution_activation_attempt_id IS NOT NULL
                                 AND owner.execution_activation_attempt_expires_at IS NULL))
-                )"
+                )",
+        k8s_owner = pplx_space_sandbox_execution::k8s_execution!("owner")
     )
 }
 
@@ -539,12 +541,12 @@ pub fn list_aged_transient_query(lifecycle: SandboxLifecycle) -> String {
                 ) AS activation_abandoned,
                 {episode_overdue} AS episode_overdue
            FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
-           LEFT JOIN LATERAL (SELECT sandboxes.execution_k8s_node_name AS k8s_node_name, sandboxes.execution_pod_name AS pod_name, sandboxes.execution_activation_attempt_id AS activation_attempt_id, sandboxes.execution_pod_uid AS pod_uid, sandboxes.execution_route_activation_id AS route_activation_id, sandboxes.execution_generation AS generation, sandboxes.execution_activation_attempt_expires_at AS activation_attempt_expires_at, sandboxes.id AS sandbox_id, sandboxes.execution_active AS active WHERE sandboxes.execution_generation IS NOT NULL AND sandboxes.execution_active) e ON TRUE
+           LEFT JOIN LATERAL (SELECT sandboxes.execution_k8s_node_name AS k8s_node_name, sandboxes.execution_pod_name AS pod_name, sandboxes.execution_activation_attempt_id AS activation_attempt_id, sandboxes.execution_pod_uid AS pod_uid, sandboxes.execution_route_activation_id AS route_activation_id, sandboxes.execution_generation AS generation, sandboxes.execution_activation_attempt_expires_at AS activation_attempt_expires_at, sandboxes.id AS sandbox_id, sandboxes.execution_active AS active WHERE {k8s_sandboxes} AND sandboxes.execution_active) e ON TRUE
           WHERE sandboxes.managed_by = $1
             AND sandboxes.lifecycle = $2
             {guards}
           ORDER BY random()
-          LIMIT $4"
+          LIMIT $4", k8s_sandboxes = pplx_space_sandbox_execution::k8s_execution!("sandboxes")
     )
 }
 
@@ -630,8 +632,7 @@ pub async fn list_aged_transient(
 /// set, and no fixed front-of-queue can monopolize the batch. The matching set
 /// (aged, never-retried preserved creates) is small, so the random sort is
 /// cheap.
-pub(crate) const LIST_COMMAND_READY_PENDING_SQL: &str = sql!(
-    "SELECT
+pub(crate) const LIST_COMMAND_READY_PENDING_SQL: &str = sql_concat!("SELECT
          s.id,
          EXTRACT(EPOCH FROM (NOW() - s.lifecycle_changed_at))::BIGINT AS age_secs,
          e.pod_name,
@@ -640,14 +641,13 @@ pub(crate) const LIST_COMMAND_READY_PENDING_SQL: &str = sql!(
          e.route_activation_id,
          e.generation
      FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-     LEFT JOIN LATERAL (SELECT s.execution_pod_name AS pod_name, s.execution_activation_attempt_id AS activation_attempt_id, s.execution_pod_uid AS pod_uid, s.execution_route_activation_id AS route_activation_id, s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
+     LEFT JOIN LATERAL (SELECT s.execution_pod_name AS pod_name, s.execution_activation_attempt_id AS activation_attempt_id, s.execution_pod_uid AS pod_uid, s.execution_route_activation_id AS route_activation_id, s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active) e ON TRUE
      WHERE s.managed_by = $1
        AND s.lifecycle = 'started'
        AND s.command_ready_pending = true
        AND s.lifecycle_changed_at < NOW() - make_interval(secs => $2)
      ORDER BY random()
-     LIMIT $3"
-);
+     LIMIT $3");
 
 /// One row of `LIST_COMMAND_READY_PENDING_SQL`: a `started` row whose
 /// `command_ready_pending` marker outlived the age, with its active
@@ -871,11 +871,12 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
             "\n            AND NOT ({} AND EXISTS (\
              \n                SELECT 1\
              \n                  FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) held\
-             \n                 WHERE held.execution_generation IS NOT NULL AND held.id = sandboxes.id\
+             \n                 WHERE {k8s_held} AND held.id = sandboxes.id\
              \n                   AND held.execution_active\
              \n                   AND held.execution_activation_attempt_id IS NOT NULL\
              \n            ))",
-            routable_k8s_execution_exists("sandboxes")
+            routable_k8s_execution_exists("sandboxes"),
+            k8s_held = pplx_space_sandbox_execution::k8s_execution!("held")
         ),
     };
     let locked = locked_sandbox_by_param("$4");
@@ -1371,7 +1372,7 @@ fn unrestorable_restoring_guards() -> String {
                 SELECT 1
                   FROM sandbox_execution unrestorable
                  WHERE unrestorable.execution_sandbox_id = sandboxes.id
-                   AND NOT (unrestorable.execution_generation IS NOT NULL
+                   AND NOT ({k8s_unrestorable}
                           AND unrestorable.execution_active
                    )
                    AND COALESCE(unrestorable.execution_k8s_node_name, unrestorable.stopped_residue_k8s_node_names[cardinality(unrestorable.stopped_residue_k8s_node_names)]) IS NULL
@@ -1387,7 +1388,7 @@ fn unrestorable_restoring_guards() -> String {
                    AND d.settled_at IS NULL
             ) IS NULL
             AND sandboxes.placement_changed_at IS NOT NULL
-            AND sandboxes.placement_changed_at < NOW() - make_interval(secs => $2::BIGINT)"
+            AND sandboxes.placement_changed_at < NOW() - make_interval(secs => $2::BIGINT)", k8s_unrestorable = pplx_space_sandbox_execution::k8s_execution!("unrestorable")
     )
 }
 
@@ -1603,8 +1604,7 @@ pub async fn restoring_unrestorable(
 pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
         crate::lifecycle_lease::idle_write(
-            sql!(
-                "UPDATE sandboxes s_w SET lifecycle = 'started',
+            sql_concat!("UPDATE sandboxes s_w SET lifecycle = 'started',
          current_local_artifact_id = CASE
              WHEN s.current_local_artifact_kind = 'disk' THEN NULL
              ELSE s.current_local_artifact_id
@@ -1621,7 +1621,7 @@ pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String
      AND s.managed_by = $2
      AND s.lifecycle = 'failed'
      AND s.placement = 'on_node'
-     AND (s.execution_generation IS NOT NULL
+     AND (", pplx_space_sandbox_execution::k8s_execution!("s"), "
             AND s.execution_active
             AND NOT (
                 s.execution_state IN ('creating', 'created')
@@ -1635,8 +1635,7 @@ pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String
           WHERE d.sandbox_id = s.id
             AND d.settled_at IS NULL
      ) IS NULL
-    RETURNING s_w.id"
-            ),
+    RETURNING s_w.id"),
             "s",
         )
     });

@@ -52,7 +52,7 @@ pub async fn live_execution_evidence(
                                    AND nfos.observed_payload -> $11 = jsonb_build_object('status', o.status, 'execution_generation', cur.execution_generation, 'pod_uid', NULLIF(BTRIM(cur.execution_pod_uid), '')))))
                           OR (s.managed_by = $2 AND ((cur.id IS NOT NULL AND (cur.execution_terminated_at IS NOT NULL OR cur.execution_state = ANY($7)))
                               OR (cur.id IS NULL AND EXISTS (SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ret
-                                  WHERE ret.execution_generation IS NOT NULL AND ret.id = s.id AND NOT ret.execution_active AND COALESCE(ret.execution_terminated_at, ret.execution_updated_at) >= s.lifecycle_changed_at))))
+                                  WHERE {k8s_ret} AND ret.id = s.id AND NOT ret.execution_active AND COALESCE(ret.execution_terminated_at, ret.execution_updated_at) >= s.lifecycle_changed_at))))
                           OR (s.placement = $9 AND s.active_node_id IS NOT NULL
                               AND (direct_route.current_node_id IS NULL OR direct_route.current_node_id = s.active_node_id)
                               AND GREATEST(s.placement_changed_at, COALESCE(cur.execution_created_at, s.placement_changed_at)) < NOW() - make_interval(secs => $4::DOUBLE PRECISION)
@@ -79,10 +79,10 @@ pub async fn live_execution_evidence(
              LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
              LEFT JOIN node_status_snapshots nss_active ON nss_active.node_id = s.active_node_id
              LEFT JOIN node_status_snapshots nss_obs ON nss_obs.node_id = o.node_id
-             LEFT JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) cur ON cur.execution_generation IS NOT NULL AND s.managed_by = $2 AND cur.id = s.id AND cur.execution_active
+             LEFT JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) cur ON {k8s_cur} AND s.managed_by = $2 AND cur.id = s.id AND cur.execution_active
              LEFT JOIN node_facet_observed_status nfos ON nfos.node_id = o.node_id AND nfos.facet = $10 AND nfos.element = s.id::text
              WHERE s.id = $1",
-            publish_carries_execution("o")
+            publish_carries_execution("o"), k8s_cur = pplx_space_sandbox_execution::k8s_execution!("cur"), k8s_ret = pplx_space_sandbox_execution::k8s_execution!("ret")
         ))
     });
     use SandboxLifecycle::{Failed, Paused, Started, Stopped};

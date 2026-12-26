@@ -15,7 +15,7 @@
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use uuid::Uuid;
 
 /// Claim the recovery of `sandbox_id`'s active execution at `generation`,
@@ -83,16 +83,14 @@ pub async fn lock_recovering_execution<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_as::<_, RecoveringActivationAttempt>(sql!(
-        "SELECT s.execution_activation_attempt_id AS activation_attempt_id, s.execution_activation_attempt_target_state AS activation_attempt_target_state
+    Ok(sqlx::query_as::<_, RecoveringActivationAttempt>(sql_concat!("SELECT s.execution_activation_attempt_id AS activation_attempt_id, s.execution_activation_attempt_target_state AS activation_attempt_target_state
                FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-               WHERE s.execution_generation IS NOT NULL
+               WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
                 AND s.execution_generation = $2
                 AND s.execution_active
                 AND s.execution_state = 'recovering' AND s.id = $1
                 AND s.lifecycle = 'started'
-              FOR UPDATE OF s"
-    ))
+              FOR UPDATE OF s"))
     .bind(sandbox_id)
     .bind(generation)
     .fetch_optional(conn.into_sqlx())

@@ -23,7 +23,7 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_teardown::{
     delete_reconcile_state_for_elements, observed_states, sandbox_reconcile_cleanup_refs,
 };
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use time::OffsetDateTime;
 
 use crate::lifecycle_lease;
@@ -167,15 +167,19 @@ where
     .await?)
 }
 
+/// Whether the sandbox has an active Kubernetes execution.
+///
 /// Check after locking the sandbox, in a fresh statement: execution claims
 /// take the same parent lock but may insert a child without updating the parent.
 pub async fn has_active_execution(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar(sql!(
+    Ok(sqlx::query_scalar(sql_concat!(
         "SELECT EXISTS (
-             SELECT 1 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1 AND execution_active
+             SELECT 1 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1 AND execution_active AND ",
+        pplx_space_sandbox_execution::k8s_execution!("sandboxes"),
+        "
          )"
     ))
     .bind(sandbox_id)

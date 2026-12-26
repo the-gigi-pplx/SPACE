@@ -18,7 +18,7 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{
     ExecutionGeneration, RouteGeneration, SandboxActivationAttemptId, SandboxId, SandboxLifecycle,
 };
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::sql_concat;
 use sqlx::FromRow;
 use time::OffsetDateTime;
 
@@ -78,8 +78,7 @@ pub async fn live_session_route(
     session_id: &str,
     protocol_session_id: Option<&str>,
 ) -> Result<Option<SessionRoute>, DbError> {
-    Ok(sqlx::query_as::<_, SessionRoute>(sql!(
-        "SELECT d.session_id,
+    Ok(sqlx::query_as::<_, SessionRoute>(sql_concat!("SELECT d.session_id,
                 d.protocol_session_id,
                 d.org_id,
                 d.sandbox_id,
@@ -124,11 +123,10 @@ pub async fn live_session_route(
            ON n.id = COALESCE(direct_route.current_node_id, s.active_node_id)
          LEFT JOIN node_k8s nk ON nk.node_id = n.id
          LEFT JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
-         LEFT JOIN LATERAL (SELECT s.execution_pod_uid AS pod_uid, s.execution_generation AS generation, s.execution_route_activation_id AS route_activation_id, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
+         LEFT JOIN LATERAL (SELECT s.execution_pod_uid AS pod_uid, s.execution_generation AS generation, s.execution_route_activation_id AS route_activation_id, s.id AS sandbox_id, s.execution_active AS active WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active) e ON TRUE
          WHERE d.session_id = $1
            AND ($2::TEXT IS NULL OR d.protocol_session_id = $2)
-           AND (d.expires_at IS NULL OR d.expires_at > NOW())"
-    ))
+           AND (d.expires_at IS NULL OR d.expires_at > NOW())"))
     .bind(session_id)
     .bind(protocol_session_id)
     .fetch_optional(executor.into_sqlx())
@@ -153,8 +151,7 @@ pub async fn repoint_session_route<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_as::<_, SessionRoute>(sql!(
-        "UPDATE data_plane_sessions d
+    Ok(sqlx::query_as::<_, SessionRoute>(sql_concat!("UPDATE data_plane_sessions d
          SET current_node_id = $2,
              backend_endpoint = $3,
              backend_transport = $4,
@@ -175,7 +172,7 @@ where
            ON n.id = COALESCE(direct_route.current_node_id, s.active_node_id)
          LEFT JOIN node_k8s nk ON nk.node_id = n.id
          LEFT JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
-         LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_pod_uid AS pod_uid, s.execution_generation AS generation, s.execution_route_activation_id AS route_activation_id WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
+         LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_pod_uid AS pod_uid, s.execution_generation AS generation, s.execution_route_activation_id AS route_activation_id WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active) e ON TRUE
          WHERE d.session_id = $1
            AND s.id = d.sandbox_id
          RETURNING d.session_id,
@@ -212,8 +209,7 @@ where
                        AS execution_generation,
                    COALESCE(e.route_activation_id, direct_route.activation_attempt_id)
                        AS activation_attempt_id,
-                   d.backend_process_id"
-    ))
+                   d.backend_process_id"))
     .bind(session_id)
     .bind(current_node_id)
     .bind(backend_endpoint)

@@ -7,6 +7,7 @@ use pplx_space_test_env::TestResult;
 
 use super::*;
 use crate::{NewSession, insert_session};
+use pplx_space_sql_locator::sql;
 
 async fn insert(
     pool: &sqlx::PgPool,

@@ -326,7 +326,7 @@ pub async fn write_published_observed_states(
              LEFT JOIN sandbox_direct_route_identities direct_route
                ON direct_route.sandbox_id = s.id
              LEFT JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) cur
-               ON cur.execution_generation IS NOT NULL AND s.managed_by = $30 AND cur.id = s.id AND cur.execution_active
+               ON {k8s_cur} AND s.managed_by = $30 AND cur.id = s.id AND cur.execution_active
              LEFT JOIN node_facet_observed_status prior_nfos
                ON prior_nfos.node_id = $1 AND prior_nfos.facet = $32 AND prior_nfos.element = input.sandbox_id::TEXT
              WHERE s.id IS NULL
@@ -568,7 +568,7 @@ pub async fn write_published_observed_states(
          FROM publishable
          LEFT JOIN upserted ON upserted.sandbox_id = publishable.sandbox_id
          LEFT JOIN observed_current ON observed_current.sandbox_id = publishable.sandbox_id",
-            publish_carries_execution("input")
+            publish_carries_execution("input"), k8s_cur = pplx_space_sandbox_execution::k8s_execution!("cur")
         ))
     });
     let query = sqlx::AssertSqlSafe(WRITE_PUBLISHED.as_str());

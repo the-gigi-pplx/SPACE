@@ -6,7 +6,7 @@ use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::Executor;
 use pplx_space_sandbox_model::{SandboxId, SandboxQuarantineSource};
 use pplx_space_snapshot_model::LocalArtifactId;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::sql_concat;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -35,8 +35,7 @@ pub async fn get(
     sandbox_id: SandboxId,
     source: SandboxQuarantineSource,
 ) -> Result<Option<QuarantineRecoveryAuthority>, SandboxStoreError> {
-    Ok(sqlx::query_as::<_, QuarantineRecoveryAuthority>(sql!(
-        "SELECT quarantine.quarantine_id,
+    Ok(sqlx::query_as::<_, QuarantineRecoveryAuthority>(sql_concat!("SELECT quarantine.quarantine_id,
                 quarantine.reason_code,
                 quarantine.entered_at,
                 sandbox.active_node_id,
@@ -47,12 +46,11 @@ pub async fn get(
            FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandbox
            JOIN sandbox_quarantine_state quarantine
              ON quarantine.sandbox_id = sandbox.id
-           LEFT JOIN LATERAL (SELECT sandbox.execution_generation AS generation, sandbox.id AS sandbox_id, sandbox.execution_active AS active WHERE sandbox.execution_generation IS NOT NULL AND sandbox.execution_active) execution ON TRUE
+           LEFT JOIN LATERAL (SELECT sandbox.execution_generation AS generation, sandbox.id AS sandbox_id, sandbox.execution_active AS active WHERE ", pplx_space_sandbox_execution::k8s_execution!("sandbox"), " AND sandbox.execution_active) execution ON TRUE
           WHERE sandbox.id = $1
             AND sandbox.lifecycle = 'quarantined'
             AND quarantine.source = $2
-            AND quarantine.entered_from_lifecycle = 'restoring'"
-    ))
+            AND quarantine.entered_from_lifecycle = 'restoring'"))
     .bind(sandbox_id.as_uuid())
     .bind(source.as_str())
     .fetch_optional(executor.into_sqlx())

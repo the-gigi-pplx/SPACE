@@ -4,6 +4,7 @@ use super::*;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, TestDbResult, pg_test_db};
 use pplx_space_node_model::NodeRole;
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
+use pplx_space_sql_locator::sql;
 use serde_json::json;
 
 #[tokio::test]

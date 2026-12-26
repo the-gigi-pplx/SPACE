@@ -4,7 +4,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::Executor;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::sql_concat;
 use sqlx::types::{Json, JsonValue};
 use uuid::Uuid;
 
@@ -40,8 +40,7 @@ pub async fn list(
     node_id: NodeId,
     inputs: JsonValue,
 ) -> Result<Vec<PublishedQuarantineCandidate>, SandboxStoreError> {
-    Ok(sqlx::query_as::<_, PublishedQuarantineCandidate>(sql!(
-        "SELECT
+    Ok(sqlx::query_as::<_, PublishedQuarantineCandidate>(sql_concat!("SELECT
                      s.id,
                      s.lifecycle,
                      input.failure_reason,
@@ -65,7 +64,7 @@ pub async fn list(
                  LEFT JOIN LATERAL (
                      SELECT s.execution_generation AS generation,
                             NULLIF(BTRIM(s.execution_pod_uid), '') AS pod_uid
-                      WHERE s.execution_generation IS NOT NULL AND s.managed_by = $3
+                      WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.managed_by = $3
                  ) latest ON TRUE
                  WHERE s.active_node_id = $1
                    AND LOWER(TRIM(s.lifecycle)) NOT IN ('quarantined', 'deleted')
@@ -80,8 +79,7 @@ pub async fn list(
                                AND latest.pod_uid <> NULLIF(BTRIM(input.pod_uid), '')
                            )
                        )
-                   )"
-    ))
+                   )"))
     .bind(node_id)
     .bind(Json(inputs))
     .bind(SubstrateKind::Kubernetes)

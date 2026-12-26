@@ -790,12 +790,12 @@ pub fn active_execution_bound_elsewhere(sandbox_alias: &str, node_id_param: &str
     format!(
         "EXISTS (
             SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
-             WHERE e.execution_generation IS NOT NULL AND e.id = {sandbox_alias}.id AND e.execution_active AND e.execution_k8s_node_name IS NOT NULL
+             WHERE {k8s_e} AND e.id = {sandbox_alias}.id AND e.execution_active AND e.execution_k8s_node_name IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1 FROM node_k8s nk
                     WHERE nk.node_id = {node_id_param} AND nk.k8s_node_name = e.execution_k8s_node_name
                )
-        )"
+        )", k8s_e = pplx_space_sandbox_execution::k8s_execution!("e")
     )
 }
 
@@ -808,11 +808,12 @@ pub fn active_inflight_start_execution_exists(sandbox_alias: &str) -> String {
     format!(
         "EXISTS (
             SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
-             WHERE e.execution_generation IS NOT NULL AND e.id = {sandbox_alias}.id AND e.execution_active
+             WHERE {k8s_e} AND e.id = {sandbox_alias}.id AND e.execution_active
                AND e.execution_activation_attempt_id IS NOT NULL
                AND e.execution_activation_attempt_target_state IS DISTINCT FROM '{created}'
                AND e.execution_activation_attempt_expires_at > NOW()
-        )"
+        )",
+        k8s_e = pplx_space_sandbox_execution::k8s_execution!("e")
     )
 }
 

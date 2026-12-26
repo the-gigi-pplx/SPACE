@@ -11,7 +11,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId, SandboxId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::sql_concat;
 
 /// The latest execution's fencing evidence, as
 /// [`lock_latest_execution_evidence`] reads it.
@@ -48,8 +48,7 @@ pub async fn lock_latest_execution_evidence<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_as::<_, CompletionEvidenceRow>(sql!(
-        "SELECT execution.execution_generation AS latest_execution_generation,
+    Ok(sqlx::query_as::<_, CompletionEvidenceRow>(sql_concat!("SELECT execution.execution_generation AS latest_execution_generation,
                 execution.execution_route_activation_id AS route_activation_id,
                 EXISTS (
                     SELECT 1
@@ -66,9 +65,8 @@ where
                 ) AS creating_snapshot_exists
            FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) execution
           WHERE execution.id = $1
-            AND execution.execution_generation IS NOT NULL
-          FOR UPDATE OF execution NOWAIT"
-    ))
+            AND ", pplx_space_sandbox_execution::k8s_execution!("execution"), "
+          FOR UPDATE OF execution NOWAIT"))
     .bind(sandbox_id)
     .bind(publisher_node_id)
     .fetch_optional(conn.into_sqlx())

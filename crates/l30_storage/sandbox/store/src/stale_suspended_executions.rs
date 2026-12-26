@@ -55,7 +55,7 @@ pub async fn list(
                     s.execution_pod_uid AS pod_uid, s.execution_state AS state, s.active_node_id,
                     s.current_local_artifact_id
                FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-              WHERE s.execution_generation IS NOT NULL
+              WHERE {k8s_s}
                AND s.execution_active
                AND s.managed_by = $5
                 AND s.lifecycle = 'suspended'
@@ -65,7 +65,7 @@ pub async fn list(
                 AND ($2::uuid IS NULL OR s.id > $2)
                 AND s.id <= $3
               ORDER BY s.id
-              LIMIT $4"
+              LIMIT $4", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
         ))
     });
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))

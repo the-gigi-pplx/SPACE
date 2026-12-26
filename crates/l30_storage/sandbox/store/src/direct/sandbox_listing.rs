@@ -388,7 +388,8 @@ const SANDBOX_COLUMNS: &str = "
 ";
 
 /// The joins [`SANDBOX_COLUMNS`] reads, onto `sandboxes s`.
-const SANDBOX_JOIN_TAIL: &str = "
+const SANDBOX_JOIN_TAIL: &str = concat!(
+    "
     JOIN users owner_user ON owner_user.id = s.user_id
     JOIN organizations owner_org ON owner_org.id = s.org_id
     LEFT JOIN templates t ON t.name = s.template_id
@@ -406,7 +407,9 @@ const SANDBOX_JOIN_TAIL: &str = "
                x.execution_route_activation_id AS route_activation_id
           FROM sandbox_execution x
          WHERE x.execution_sandbox_id = s.id
-           AND x.execution_generation IS NOT NULL
+           AND ",
+    pplx_space_sandbox_execution::k8s_execution!("x"),
+    "
            AND x.execution_active
     ) active_execution ON TRUE
     LEFT JOIN LATERAL (
@@ -416,7 +419,8 @@ const SANDBOX_JOIN_TAIL: &str = "
         WHERE tr.template_name = s.template_id
           AND tr.hash = s.content_hash
     ) release_tags ON TRUE
-";
+"
+);
 
 static BY_ID_SQL: LazyLock<String> = LazyLock::new(|| {
     sql!(format!(

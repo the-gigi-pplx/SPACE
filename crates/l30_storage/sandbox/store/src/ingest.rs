@@ -48,7 +48,7 @@ use std::sync::LazyLock;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_portability::node_published_execution_identity_matches;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use sqlx::types::{Json, JsonValue};
 use uuid::Uuid;
 
@@ -95,8 +95,7 @@ pub async fn mark_published_quarantined(
     claimed: JsonValue,
 ) -> Result<Vec<SandboxId>, DbError> {
     Ok(sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
-sql!(
-        "UPDATE sandboxes s_w
+sql_concat!("UPDATE sandboxes s_w
                  SET lifecycle = 'quarantined'
                  FROM jsonb_to_recordset($1::jsonb) AS input(
                      sandbox_id UUID,
@@ -118,7 +117,7 @@ sql!(
                              FROM (
                                  SELECT s.execution_generation AS generation,
                                         NULLIF(BTRIM(s.execution_pod_uid), '') AS pod_uid
-                                  WHERE s.execution_generation IS NOT NULL
+                                  WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
                              ) latest
                             WHERE (input.execution_generation IS NOT NULL AND latest.generation <> input.execution_generation)
                                OR (
@@ -128,8 +127,7 @@ sql!(
                                )
                        )
                    )
-                 RETURNING s_w.id"
-    ), "s")))
+                 RETURNING s_w.id"), "s")))
     .bind(Json(claimed))
     .bind(node_id)
     .bind(SubstrateKind::Kubernetes)
@@ -925,6 +923,7 @@ pub async fn release_completed_activations(
     // Acquire `FOR NO KEY UPDATE OF sandbox` in a separate statement before checking
     // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
     static LOCK_QUERY: LazyLock<String> = LazyLock::new(|| {
+        let k8s_sandbox = pplx_space_sandbox_execution::k8s_execution!("sandbox");
         sql!(format!(
             "SELECT sandbox.id
                FROM jsonb_to_recordset($2::jsonb) AS input({TRANSITION_RECEIPT_RECORD_COLUMNS})
@@ -933,6 +932,7 @@ pub async fn release_completed_activations(
                 AND input.transition_receipt_kind = $3
                 AND input.published_lifecycle = input.transition_receipt_target_state
                 AND sandbox.execution_active
+                AND {k8s_sandbox}
                 AND sandbox.execution_generation = input.transition_receipt_execution_generation
                 AND sandbox.execution_activation_attempt_id = input.transition_receipt_activation_attempt_id
                 AND sandbox.execution_route_activation_id IS NOT NULL
@@ -963,6 +963,7 @@ pub async fn release_completed_activations(
         tx.finish().await?;
         return Ok(Vec::new());
     }
+    let k8s_sandbox = pplx_space_sandbox_execution::k8s_execution!("sandbox");
     let idle = crate::idle_fence!("sandbox");
     // The release and the lifecycle projection are one update of the sandbox
     // row, which holds the execution: the release lands whenever the receipt
@@ -990,6 +991,7 @@ pub async fn release_completed_activations(
                 AND input.published_lifecycle = input.transition_receipt_target_state
                 -- Retained receipts that no longer match need no sandbox lock.
                 AND sandbox.execution_active
+                AND {k8s_sandbox}
                 AND sandbox.execution_generation = input.transition_receipt_execution_generation
                 AND sandbox.execution_activation_attempt_id = input.transition_receipt_activation_attempt_id
                 AND sandbox.execution_route_activation_id IS NOT NULL

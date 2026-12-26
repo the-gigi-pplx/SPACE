@@ -138,11 +138,15 @@ impl MemoryDropRefusal {
 }
 
 /// Unplaced and without an active Kubernetes execution on `s`.
-pub(super) const UNPLACED: &str = "s.active_node_id IS NULL
+pub(super) const UNPLACED: &str = concat!(
+    "s.active_node_id IS NULL
             AND s.evacuation_restore_target IS NULL
-            AND NOT (s.execution_generation IS NOT NULL
+            AND NOT (",
+    pplx_space_sandbox_execution::k8s_execution!("s"),
+    "
                    AND s.execution_active
-            )";
+            )"
+);
 
 /// Not volume-encrypted on `s`.
 pub(super) const UNENCRYPTED: &str = "NOT COALESCE(s.volume_encryption, FALSE)";

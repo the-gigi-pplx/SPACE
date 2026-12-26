@@ -10,7 +10,7 @@
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 
 /// Lock every execution row of the sandbox, active or not, `FOR UPDATE`, in
 /// generation order. The lock lasts until the caller's transaction ends.
@@ -22,13 +22,11 @@ pub async fn lock_executions_in_generation_order<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    sqlx::query(sql!(
-        "SELECT 1
+    sqlx::query(sql_concat!("SELECT 1
            FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
-          WHERE execution_generation IS NOT NULL AND id = $1
+          WHERE ", pplx_space_sandbox_execution::k8s_execution!("sandboxes"), " AND id = $1
           ORDER BY execution_generation
-            FOR UPDATE"
-    ))
+            FOR UPDATE"))
     .bind(sandbox_id)
     .execute(tx.into_sqlx())
     .await?;

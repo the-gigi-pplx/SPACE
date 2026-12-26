@@ -23,7 +23,7 @@ use pplx_space_k8s_ids::PodUid;
 use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxActivationAttemptId, SandboxId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use uuid::Uuid;
 
 use crate::SandboxStoreError;
@@ -51,39 +51,52 @@ pub mod suspended_reaper;
 pub mod transient_sweeper;
 pub mod transition;
 
-/// The `SET` items that retire the active execution of sandbox row `$row` as
-/// `$state` (a quoted SQL literal) in the same update as the row's own
-/// lifecycle write: `retire_execution_set!("s", "'suspended'")`. A row whose
-/// execution is already retired, or that has none, keeps it as it is.
+/// The `SET` items that retire the active Kubernetes execution of sandbox
+/// row `$row` as `$state` (a quoted SQL literal) in the same update as the
+/// row's own lifecycle write: `retire_execution_set!("s", "'suspended'")`. A
+/// row whose execution is already retired, that has none, or whose execution
+/// is Direct's (see [`pplx_space_sandbox_execution::k8s_execution!`]) keeps
+/// it as it is: the Direct substrate retires its own.
 #[macro_export]
 macro_rules! retire_execution_set {
     ($row:literal, $state:literal) => {
         concat!(
             "execution_state = CASE WHEN ",
             $row,
-            ".execution_active THEN ",
+            ".execution_active AND ",
+            pplx_space_sandbox_execution::k8s_execution!($row),
+            " THEN ",
             $state,
             " ELSE ",
             $row,
             ".execution_state END, ",
             "execution_pod_ip = CASE WHEN ",
             $row,
-            ".execution_active THEN NULL ELSE ",
+            ".execution_active AND ",
+            pplx_space_sandbox_execution::k8s_execution!($row),
+            " THEN NULL ELSE ",
             $row,
             ".execution_pod_ip END, ",
             "execution_terminated_at = CASE WHEN ",
             $row,
-            ".execution_active THEN COALESCE(",
+            ".execution_active AND ",
+            pplx_space_sandbox_execution::k8s_execution!($row),
+            " THEN COALESCE(",
             $row,
             ".execution_terminated_at, NOW()) ELSE ",
             $row,
             ".execution_terminated_at END, ",
             "execution_updated_at = CASE WHEN ",
             $row,
-            ".execution_active THEN NOW() ELSE ",
+            ".execution_active AND ",
+            pplx_space_sandbox_execution::k8s_execution!($row),
+            " THEN NOW() ELSE ",
             $row,
             ".execution_updated_at END, ",
-            "execution_active = FALSE"
+            "execution_active = ",
+            $row,
+            ".execution_active AND NOT ",
+            pplx_space_sandbox_execution::k8s_execution!($row)
         )
     };
 }
@@ -323,8 +336,7 @@ pub async fn list_failed_active_executions(
     after: Option<SandboxId>,
     limit: i64,
 ) -> Result<Vec<FailedActiveExecutionRecord>, DbError> {
-    Ok(sqlx::query_as::<_, FailedActiveExecutionRecord>(sql!(
-        "SELECT s.id, s.execution_k8s_node_name AS k8s_node_name, s.execution_pod_name AS pod_name, s.execution_activation_attempt_id AS activation_attempt_id, s.execution_generation AS generation,
+    Ok(sqlx::query_as::<_, FailedActiveExecutionRecord>(sql_concat!("SELECT s.id, s.execution_k8s_node_name AS k8s_node_name, s.execution_pod_name AS pod_name, s.execution_activation_attempt_id AS activation_attempt_id, s.execution_generation AS generation,
                 NULLIF(BTRIM(s.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS pod_uid, s.execution_route_activation_id AS route_activation_id,
                 COALESCE(
                     s.execution_state IN ('creating', 'created')
@@ -340,13 +352,12 @@ pub async fn list_failed_active_executions(
                     FALSE
                 ) AS first_activation_abandoned
          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-         WHERE s.execution_generation IS NOT NULL AND s.managed_by = $1
+         WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.managed_by = $1
            AND s.lifecycle = 'failed'
            AND s.execution_active
            AND ($2::uuid IS NULL OR s.id > $2)
          ORDER BY s.id
-         LIMIT $3"
-    ))
+         LIMIT $3"))
     .bind(managed_by)
     .bind(after)
     .bind(limit)
@@ -365,8 +376,7 @@ pub async fn first_activation(
     sandbox_id: SandboxId,
     managed_by: SubstrateKind,
 ) -> Result<Option<FirstActivationRecord>, DbError> {
-    Ok(sqlx::query_as::<_, FirstActivationRecord>(sql!(
-        "SELECT COALESCE(
+    Ok(sqlx::query_as::<_, FirstActivationRecord>(sql_concat!("SELECT COALESCE(
                     s.execution_state IN ('creating', 'created')
                         AND (s.execution_activation_attempt_id IS NOT NULL
                              OR s.execution_activation_attempt_expires_at IS NOT NULL),
@@ -380,11 +390,10 @@ pub async fn first_activation(
                     FALSE
                 ) AS first_activation_abandoned
          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-         WHERE s.execution_generation IS NOT NULL AND s.id = $1
+         WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.id = $1
            AND s.managed_by = $2
            AND s.lifecycle = 'failed'
-           AND s.execution_active"
-    ))
+           AND s.execution_active"))
     .bind(sandbox_id)
     .bind(managed_by)
     .fetch_optional(executor.into_sqlx())
@@ -427,12 +436,10 @@ pub async fn newest_first(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Vec<ExecutionPodRef>, SandboxStoreError> {
-    Ok(sqlx::query_as::<_, ExecutionPodRef>(sql!(
-        "SELECT execution_generation AS generation, execution_pod_namespace AS pod_namespace, execution_pod_name AS pod_name
+    Ok(sqlx::query_as::<_, ExecutionPodRef>(sql_concat!("SELECT execution_generation AS generation, execution_pod_namespace AS pod_namespace, execution_pod_name AS pod_name
            FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
-          WHERE execution_generation IS NOT NULL AND id = $1
-          ORDER BY execution_generation DESC"
-    ))
+          WHERE ", pplx_space_sandbox_execution::k8s_execution!("sandboxes"), " AND id = $1
+          ORDER BY execution_generation DESC"))
     .bind(sandbox_id)
     .fetch_all(executor.into_sqlx())
     .await?)
@@ -519,14 +526,12 @@ pub async fn predates_current_stop(
     sandbox_id: SandboxId,
     generation: i64,
 ) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
+    Ok(sqlx::query_scalar(sql_concat!("SELECT EXISTS (
                 SELECT 1 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandbox
-                WHERE sandbox.execution_generation IS NOT NULL AND sandbox.id = $1 AND sandbox.execution_generation = $2
+                WHERE ", pplx_space_sandbox_execution::k8s_execution!("sandbox"), " AND sandbox.id = $1 AND sandbox.execution_generation = $2
                   AND sandbox.execution_active AND sandbox.lifecycle = 'stopped'
                   AND sandbox.execution_created_at <= sandbox.lifecycle_changed_at
-            )"
-    ))
+            )"))
     .bind(sandbox_id)
     .bind(generation)
     .fetch_one(executor.into_sqlx())
@@ -545,15 +550,13 @@ pub async fn unclaimed_generation(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<i64>, DbError> {
-    Ok(sqlx::query_scalar::<_, Option<i64>>(sql!(
-        "SELECT CASE
+    Ok(sqlx::query_scalar::<_, Option<i64>>(sql_concat!("SELECT CASE
                         WHEN BOOL_OR(execution_active) THEN NULL
                         WHEN MAX(execution_generation) IS NULL THEN 1
                         ELSE GREATEST(MAX(execution_generation) + 1, COALESCE($2::BIGINT, 0))
                     END
              FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
-             WHERE execution_generation IS NOT NULL AND id = $1"
-    ))
+             WHERE ", pplx_space_sandbox_execution::k8s_execution!("sandboxes"), " AND id = $1"))
     .bind(sandbox_id)
     .bind(crate::lifecycle_lease::fence_epoch(sandbox_id))
     .fetch_one(executor.into_sqlx())
@@ -668,14 +671,12 @@ pub async fn execution_gc_bound(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<ExecutionGcBound>, DbError> {
-    Ok(sqlx::query_as::<_, ExecutionGcBound>(sql!(
-        "SELECT execution_generation AS generation,
+    Ok(sqlx::query_as::<_, ExecutionGcBound>(sql_concat!("SELECT execution_generation AS generation,
                 execution_active AS active,
                 NULLIF(BTRIM(execution_pod_name), '') AS pod_name
                FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
               WHERE id = $1
-                AND execution_generation IS NOT NULL"
-    ))
+                AND ", pplx_space_sandbox_execution::k8s_execution!("sandboxes")))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
     .await?)
@@ -703,12 +704,10 @@ pub async fn recovering_execution(
     live_states: [&str; 3],
 ) -> Result<Option<RecoveringExecution>, DbError> {
     let [first, second, third] = live_states;
-    Ok(sqlx::query_as::<_, RecoveringExecution>(sql!(
-        "SELECT s.execution_generation AS generation, s.execution_state AS state, s.execution_pod_name AS pod_name, host(s.execution_pod_ip) AS pod_ip, s.lifecycle
+    Ok(sqlx::query_as::<_, RecoveringExecution>(sql_concat!("SELECT s.execution_generation AS generation, s.execution_state AS state, s.execution_pod_name AS pod_name, host(s.execution_pod_ip) AS pod_ip, s.lifecycle
              FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-             WHERE s.execution_generation IS NOT NULL AND s.id = $1 AND s.execution_generation >= $2 AND s.execution_active
-               AND s.execution_state IN ($3, $4, $5)"
-    ))
+             WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.id = $1 AND s.execution_generation >= $2 AND s.execution_active
+               AND s.execution_state IN ($3, $4, $5)"))
     .bind(sandbox_id)
     .bind(generation)
     .bind(first)
@@ -757,8 +756,7 @@ pub async fn active_execution_status(
     sandbox_id: SandboxId,
     create_ttl_secs: i64,
 ) -> Result<Option<ActiveExecutionStatus>, DbError> {
-    Ok(sqlx::query_as::<_, ActiveExecutionStatus>(sql!(
-        "SELECT s.execution_generation AS generation, s.execution_pod_name AS pod_name, NULLIF(BTRIM(s.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS pod_uid,
+    Ok(sqlx::query_as::<_, ActiveExecutionStatus>(sql_concat!("SELECT s.execution_generation AS generation, s.execution_pod_name AS pod_name, NULLIF(BTRIM(s.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') AS pod_uid,
                     host(s.execution_pod_ip) AS pod_ip, s.active_node_id AS current_node_id,
                     (s.placement = 'on_node' AND s.active_node_id IS NOT NULL AND (s.target_node_id IS NULL OR s.target_node_id = s.active_node_id)) AS pod_node_placed,
                     s.execution_k8s_node_name AS k8s_node_name, s.execution_state AS state, s.lifecycle,
@@ -768,8 +766,7 @@ pub async fn active_execution_status(
                     s.execution_route_activation_id AS route_activation_id, s.activating_client_id, s.execution_updated_at AS updated_at,
                     s.execution_runtime_upgrade_operation_id IS NOT NULL AS records_stopped_runtime_upgrade
              FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-             WHERE s.execution_generation IS NOT NULL AND s.id = $1 AND s.execution_active"
-    ))
+             WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.id = $1 AND s.execution_active"))
     .bind(sandbox_id)
     .bind(create_ttl_secs)
     .fetch_optional(executor.into_sqlx())

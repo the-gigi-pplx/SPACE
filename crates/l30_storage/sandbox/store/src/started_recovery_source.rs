@@ -68,7 +68,7 @@ pub async fn started_recovery_restore_candidate(
                 AND n.state = 'ready'
                 AND n.drain_phase IS NULL
                LEFT JOIN node_k8s nk ON nk.node_id = n.id
-              WHERE s.execution_generation IS NOT NULL
+              WHERE {k8s_s}
                AND s.execution_generation = $2
                 AND s.execution_active
                 AND s.execution_state = 'recovering'
@@ -79,7 +79,7 @@ pub async fn started_recovery_restore_candidate(
                 AND (s.last_access_at IS NULL OR sn.timestamp >= s.last_access_at)
                 AND {no_newer}
               ORDER BY sn.timestamp DESC, sn.id DESC
-              LIMIT 1"
+              LIMIT 1", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
         ))
     });
     let row: Option<(String, Option<String>, Option<String>)> =

@@ -49,7 +49,7 @@ pub async fn reconnect_upload(
               WHERE sn.sandbox_id = $1 AND sn.type = 'full'
                 AND (sn.state = 'creating' OR (sn.state = 'ready' AND s.lifecycle = 'started'
                      AND NOT EXISTS (SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) carrier
-                                  WHERE carrier.execution_generation IS NOT NULL AND carrier.id = s.id AND carrier.execution_active
+                                  WHERE {k8s_carrier} AND carrier.id = s.id AND carrier.execution_active
                                     AND carrier.execution_state IN ('recovering', 'recovery_failed'))))
                 AND (sn.artifact_origin = 'suspend' OR sn.artifact_origin IS NULL)
                 AND CASE WHEN s.lifecycle IN ('suspended', 'restoring') THEN
@@ -59,13 +59,13 @@ pub async fn reconnect_upload(
                     AND ($2::bigint IS NULL OR sn.generation IS NULL OR sn.generation = $2)
                     AND (sn.generation IS NOT NULL OR s.lifecycle <> 'started' OR NOT EXISTS (
                         SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
-                         WHERE e.execution_generation IS NOT NULL AND e.id = s.id AND e.execution_active AND e.execution_created_at > {captured}
+                         WHERE {k8s_e} AND e.id = s.id AND e.execution_active AND e.execution_created_at > {captured}
                     ))
                     AND (s.active_node_id IS NULL OR sn.source_node_id IS NULL
                          OR sn.source_node_id = s.active_node_id)
                     AND {captured} >= s.lifecycle_changed_at
                 END
-              ORDER BY {captured} DESC, sn.timestamp DESC, sn.id DESC LIMIT 1"
+              ORDER BY {captured} DESC, sn.timestamp DESC, sn.id DESC LIMIT 1", k8s_carrier = pplx_space_sandbox_execution::k8s_execution!("carrier"), k8s_e = pplx_space_sandbox_execution::k8s_execution!("e")
         ))
     });
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))

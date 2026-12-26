@@ -5,13 +5,17 @@ space_rust_library(
     srcs = ["src/lib.rs"],
     aliases = {
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l30_storage/sandbox/execution:lib": "pplx_space_sandbox_execution",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_sandbox_residency",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = ["//crates/l20_domain/sandbox/model:lib"],
+    deps = [
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l30_storage/sandbox/execution:lib",
+    ],
 )
 
 space_rust_test(
@@ -22,11 +26,15 @@ space_rust_test(
     ],
     aliases = {
         "//crates/l20_domain/sandbox/model:lib": "pplx_space_sandbox_model",
+        "//crates/l30_storage/sandbox/execution:lib": "pplx_space_sandbox_execution",
     },
     crate_features = ["default"],
     crate_name = "pplx_space_sandbox_residency",
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["//visibility:public"],
-    deps = ["//crates/l20_domain/sandbox/model:lib"],
+    deps = [
+        "//crates/l20_domain/sandbox/model:lib",
+        "//crates/l30_storage/sandbox/execution:lib",
+    ],
 )

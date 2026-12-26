@@ -116,14 +116,15 @@ pub fn restoring_row_accepts_operator_pin(sandbox_alias: &str) -> String {
           AND NOT EXISTS (\n\
               SELECT 1\n\
                 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) pin_exec\n\
-               WHERE pin_exec.execution_generation IS NOT NULL AND pin_exec.id = {sandbox_alias}.id\n\
+               WHERE {k8s_pin_exec} AND pin_exec.id = {sandbox_alias}.id\n\
                  AND pin_exec.execution_active\n\
                  AND (pin_exec.execution_pod_ip IS NOT NULL\n\
                       OR pin_exec.execution_activation_attempt_expires_at > NOW()\n\
                       OR (pin_exec.execution_activation_attempt_id IS NOT NULL\n\
                           AND pin_exec.execution_activation_attempt_expires_at IS NULL))\n\
           )\n\
-          AND {pinnable_pre_claim})"
+          AND {pinnable_pre_claim})",
+        k8s_pin_exec = pplx_space_sandbox_execution::k8s_execution!("pin_exec")
     )
 }
 

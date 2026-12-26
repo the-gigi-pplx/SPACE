@@ -91,7 +91,7 @@ static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
                        AND (o.status IS DISTINCT FROM 'failed' OR o.pid IS NOT NULL)
                 ) AS vm_observed,
                 COALESCE(
-                    s.execution_generation IS NOT NULL
+                    {k8s_s}
                     AND (
                         s.execution_pod_ip IS NOT NULL
                         OR (s.execution_active AND NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT NULL)
@@ -99,7 +99,7 @@ static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
                     FALSE
                 ) AS pod_bound,
                 COALESCE(
-                    s.execution_generation IS NOT NULL
+                    {k8s_s}
                     AND s.execution_updated_at > NOW() - make_interval(secs => $4::BIGINT),
                     FALSE
                 ) AS recent_progress,
@@ -111,7 +111,7 @@ static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
         eligible = eligibility.eligible,
         loses_no_newer_bytes = pod_less_drain_revert_loses_no_newer_bytes("s"),
         unambiguous = newest_full_capture_unambiguous("s"),
-    ))
+     k8s_s = pplx_space_sandbox_execution::k8s_execution!("s"),))
 });
 
 /// Every guard of the give-up for `query.sandbox_id`, evaluated once;

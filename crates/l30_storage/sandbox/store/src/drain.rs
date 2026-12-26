@@ -54,7 +54,7 @@ use pplx_space_sandbox_portability::{
     unpinned_current_suspend_restore_source_agreed, unpinned_latest_restore_source_agreed,
 };
 use pplx_space_sandbox_residency::active_execution_bound_elsewhere;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 
 /// Saturating seconds-as-`i64` for SQL binds; any value above `i64::MAX`
 /// is "never" in human terms.
@@ -547,16 +547,14 @@ pub async fn revert_evacuation_suspend_claim(
     pre_lifecycle: SandboxLifecycle,
 ) -> Result<bool, DbError> {
     let reverted = sqlx::query(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
-        sql!(
-            "UPDATE sandboxes s_w SET lifecycle = $2,
+        sql_concat!("UPDATE sandboxes s_w SET lifecycle = $2,
                 evacuation_restore_target = NULL
           FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
             AND s.lifecycle = 'suspending'
-            AND NOT (s.execution_generation IS NOT NULL
+            AND NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), "
                    AND s.execution_active
                    AND s.execution_state = 'suspended'
-            )"
-        ),
+            )"),
         "s",
     )))
     .bind(sandbox_id)
@@ -1459,7 +1457,7 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
             AND NOT (sandboxes.lifecycle = 'suspending' AND sandboxes.evacuation_restore_target IS NOT NULL AND {recoverable})
             AND NOT {stopped_spared}
             AND NOT {bound_elsewhere}
-            AND NOT (sandboxes.execution_generation IS NOT NULL AND sandboxes.execution_active AND NOT (sandboxes.id = ANY($8)))
+            AND NOT ({k8s_sandboxes} AND sandboxes.execution_active AND NOT (sandboxes.id = ANY($8)))
             AND (
                 SELECT 1
                   FROM sandbox_runtime_upgrade_dispatches d
@@ -1468,7 +1466,7 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
             ) IS NULL
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $6 AND drain_engine IS NULL AND managed_by = $7)
             AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $3)
-           RETURNING sandboxes_w.id, prior.lifecycle"
+           RETURNING sandboxes_w.id, prior.lifecycle", k8s_sandboxes = pplx_space_sandbox_execution::k8s_execution!("sandboxes")
     ), "sandboxes")
 }
 

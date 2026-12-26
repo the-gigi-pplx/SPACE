@@ -19,7 +19,7 @@ use pplx_space_sandbox_portability::{
     missing_suspending_pod_revert_eligibility, pending_suspend_upload_may_become_source,
 };
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use pplx_space_state_reconciliation::{FACET_SANDBOX_DESIRED_STATE, SANDBOX_LOCAL_SUSPEND_KEY};
 use uuid::Uuid;
 
@@ -32,18 +32,16 @@ pub async fn claim_held(
     generation: ExecutionGeneration,
     pod_uid: &PodUid,
 ) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar(sql!(
-        "SELECT EXISTS (
+    Ok(sqlx::query_scalar(sql_concat!("SELECT EXISTS (
                  SELECT 1
                    FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-                   WHERE s.execution_generation IS NOT NULL AND s.id = $1
+                   WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.id = $1
                     AND s.lifecycle = 'suspending'
                     AND s.execution_generation = $2
                     AND s.execution_active
                     AND s.execution_pod_uid = $3
                     AND s.execution_state IN ('running', 'suspended')
-             )"
-    ))
+             )"))
     .bind(sandbox_id)
     .bind(generation.get())
     .bind(pod_uid.as_str())
@@ -73,11 +71,10 @@ pub async fn projection_matches(
     sandbox_id: SandboxId,
     projected: ProjectedSuspend<'_>,
 ) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT EXISTS (
+    Ok(sqlx::query_scalar::<_, bool>(sql_concat!("SELECT EXISTS (
                      SELECT 1
                        FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-                       WHERE s.execution_generation IS NOT NULL
+                       WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
                         AND s.execution_generation = $2
                         AND s.execution_pod_uid = $3 AND s.id = $1
                         AND s.lifecycle = 'suspended'
@@ -86,8 +83,7 @@ pub async fn projection_matches(
                         AND s.current_local_artifact_origin = $6
                         AND s.execution_state = $7
                         AND NOT s.execution_active
-                 )"
-    ))
+                 )"))
     .bind(sandbox_id)
     .bind(projected.generation.get())
     .bind(projected.pod_uid.as_str())
@@ -119,13 +115,12 @@ pub async fn committed_marker(
     generation: ExecutionGeneration,
     pod_uid: &PodUid,
 ) -> Result<Option<CommittedSuspendMarker>, DbError> {
-    Ok(sqlx::query_as::<_, CommittedSuspendMarker>(sql!(
-        "SELECT s.execution_state AS execution_state,
+    Ok(sqlx::query_as::<_, CommittedSuspendMarker>(sql_concat!("SELECT s.execution_state AS execution_state,
                     s.current_local_artifact_id AS artifact_id,
                     s.current_local_artifact_kind AS artifact_kind,
                     s.current_local_artifact_origin AS artifact_origin
                FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-               WHERE s.execution_generation IS NOT NULL
+               WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
                 AND s.execution_generation = $2
                 AND s.execution_pod_uid = $3 AND s.id = $1
                 AND (
@@ -135,8 +130,7 @@ pub async fn committed_marker(
                         AND s.execution_state = 'suspended'
                         AND NOT s.execution_active
                     )
-                )"
-    ))
+                )"))
     .bind(sandbox_id)
     .bind(generation.get())
     .bind(pod_uid.as_str())
@@ -162,12 +156,11 @@ pub async fn durable_suspend_artifact(
     generation: ExecutionGeneration,
     pod_uid: &PodUid,
 ) -> Result<Option<DurableSuspendArtifact>, DbError> {
-    Ok(sqlx::query_as::<_, DurableSuspendArtifact>(sql!(
-        "SELECT sn.local_artifact_id, sn.artifact_kind
+    Ok(sqlx::query_as::<_, DurableSuspendArtifact>(sql_concat!("SELECT sn.local_artifact_id, sn.artifact_kind
                FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                JOIN snapshots sn
                  ON sn.sandbox_id = s.id
-              WHERE s.execution_generation IS NOT NULL
+              WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
                 AND s.execution_generation = $2
                 AND s.execution_pod_uid = $3
                 AND s.execution_active AND s.id = $1
@@ -192,8 +185,7 @@ pub async fn durable_suspend_artifact(
                        AND newer.id <> sn.id
                        AND newer.timestamp >= sn.timestamp
                        AND (newer.state = 'creating' OR newer.type = 'full')
-                )"
-    ))
+                )"))
     .bind(sandbox_id)
     .bind(generation.get())
     .bind(pod_uid.as_str())
@@ -227,7 +219,7 @@ pub async fn local_backup_pending(
                    JOIN snapshots sn
                      ON sn.local_artifact_id::TEXT =
                         observed.observed_payload -> $5::TEXT ->> 'local_artifact_id'
-                  WHERE s.execution_generation IS NOT NULL
+                  WHERE {k8s_s}
                    AND s.id = $1
                     AND s.execution_generation = $2
                     AND s.execution_pod_uid = $3
@@ -236,7 +228,7 @@ pub async fn local_backup_pending(
                     AND observed.observed_payload -> $5::TEXT ->> 'execution_generation' = s.execution_generation::TEXT
                     AND observed.observed_payload -> $5::TEXT ->> 'pod_uid' = s.execution_pod_uid
                     AND {may_become_source}
-             )"
+             )", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
         )
         .as_str())
     });
@@ -281,17 +273,17 @@ where
               WHERE s.id = $1
                 AND LOWER(TRIM(s.lifecycle)) = 'suspending'
                 AND s.active_node_id IS NOT NULL
-                AND (s.execution_generation IS NOT NULL
+                AND ({k8s_s}
                        AND s.execution_generation = $2
                        AND s.execution_pod_uid = $3
                        AND s.execution_active
                        AND s.execution_state IN ('running', 'suspended')
                 )
-                AND NOT (s.execution_generation IS NOT NULL
+                AND NOT ({k8s_s}
                        AND s.execution_generation > $2
                 )
                 AND {eligible}",
-        ))
+         k8s_s = pplx_space_sandbox_execution::k8s_execution!("s"),))
     });
     Ok(
         sqlx::query_scalar::<_, bool>(sqlx::AssertSqlSafe(QUERY.as_str()))

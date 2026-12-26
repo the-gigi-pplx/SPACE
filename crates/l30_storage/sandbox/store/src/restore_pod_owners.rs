@@ -1,7 +1,7 @@
 //! Which sandbox rows and execution generations own a set of restore pods.
 
 use pplx_space_postgres_pool::Executor;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::sql_concat;
 use uuid::Uuid;
 
 use crate::SandboxStoreError;
@@ -44,8 +44,7 @@ pub async fn list(
     sandbox_ids: &[Uuid],
     floor_generations: &[i64],
 ) -> Result<Vec<RestorePodOwnerRow>, SandboxStoreError> {
-    Ok(sqlx::query_as::<_, RestorePodOwnerRow>(sql!(
-        "SELECT s.id, s.managed_by, s.lifecycle,
+    Ok(sqlx::query_as::<_, RestorePodOwnerRow>(sql_concat!("SELECT s.id, s.managed_by, s.lifecycle,
                     e.generation, e.active, e.replaced, e.materialized
                FROM UNNEST($1::uuid[], $2::bigint[]) AS p(sandbox_id, floor_generation)
                JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = p.sandbox_id
@@ -55,7 +54,7 @@ pub async fn list(
                           s.execution_state = 'replaced' AS replaced,
                           s.execution_pod_materialized_at IS NOT NULL
                               OR NULLIF(BTRIM(s.execution_pod_uid), '') IS NOT NULL AS materialized
-                    WHERE s.execution_generation IS NOT NULL
+                    WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
                       AND (s.execution_active OR s.execution_generation >= p.floor_generation)
                    UNION ALL
                    SELECT s.superseded_below_generation, FALSE,
@@ -67,8 +66,7 @@ pub async fn list(
                     WHERE g >= p.floor_generation
                       AND g IS DISTINCT FROM s.superseded_below_generation
                ) e ON TRUE
-              WHERE s.lifecycle <> 'deleted'"
-    ))
+              WHERE s.lifecycle <> 'deleted'"))
     .bind(sandbox_ids)
     .bind(floor_generations)
     .fetch_all(executor.into_sqlx())

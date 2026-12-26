@@ -72,7 +72,7 @@ fn failed_repair_row_state_guards(managed_by_param: &str, min_age_param: &str) -
          AND s.lifecycle = 'failed'
          AND s.lifecycle_changed_at <= NOW() - make_interval(secs => {min_age_param}::BIGINT)
          AND {no_live_op}
-         AND NOT (s.execution_generation IS NOT NULL AND (s.execution_active OR s.execution_pod_ip IS NOT NULL)
+         AND NOT ({k8s_s} AND (s.execution_active OR s.execution_pod_ip IS NOT NULL)
          )
          AND NOT EXISTS (
              SELECT 1 FROM sandbox_observed_states o
@@ -82,6 +82,7 @@ fn failed_repair_row_state_guards(managed_by_param: &str, min_age_param: &str) -
                      OR s.active_node_id IS NOT NULL)
          )",
         no_live_op = crate::no_live_op!("s"),
+        k8s_s = pplx_space_sandbox_execution::k8s_execution!("s"),
     )
 }
 
@@ -121,7 +122,7 @@ pub async fn failed_restorable_candidates(
                 AND s.lifecycle = 'failed'
                 AND s.lifecycle_changed_at <= NOW() - make_interval(secs => $1::BIGINT)
                 AND {no_live_op}
-                AND NOT (s.execution_generation IS NOT NULL AND (s.execution_active OR s.execution_pod_ip IS NOT NULL)
+                AND NOT ({k8s_s} AND (s.execution_active OR s.execution_pod_ip IS NOT NULL)
                 )
                 AND NOT EXISTS (
                     SELECT 1 FROM sandbox_observed_states o
@@ -137,7 +138,7 @@ pub async fn failed_restorable_candidates(
             clear = eligibility.clear_marker,
             eligible = eligibility.eligible,
             no_live_op = crate::no_live_op!("s"),
-        ))
+         k8s_s = pplx_space_sandbox_execution::k8s_execution!("s"),))
     });
     Ok(sqlx::query_as(sqlx::AssertSqlSafe(QUERY.as_str()))
         .bind(duration_secs_i64(min_age))

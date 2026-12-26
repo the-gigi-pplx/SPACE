@@ -22,7 +22,7 @@
 use pplx_space_node_model::{NodeDrainMode, NodeDrainPhase};
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use uuid::Uuid;
 
 /// The active execution claimed by an attempt targeting `stopped`, as
@@ -468,8 +468,7 @@ pub async fn read_leftover_upgrade(
         i64,
         SandboxActivationAttemptId,
     );
-    let row: Option<LeftoverRow> = sqlx::query_as(sql!(
-        "SELECT e.execution_pod_name,
+    let row: Option<LeftoverRow> = sqlx::query_as(sql_concat!("SELECT e.execution_pod_name,
                         NULLIF(BTRIM(e.execution_pod_uid), ''),
                         e.execution_runtime_upgrade_operation_id,
                         COALESCE(e.execution_activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp()), TRUE),
@@ -485,12 +484,11 @@ pub async fn read_leftover_upgrade(
                         e.execution_generation,
                         e.execution_activation_attempt_id
                    FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
-                  WHERE e.execution_generation IS NOT NULL AND e.id = $1
+                  WHERE ", pplx_space_sandbox_execution::k8s_execution!("e"), " AND e.id = $1
                     AND e.execution_active
                     AND e.execution_activation_attempt_id IS NOT NULL
                     AND e.execution_activation_attempt_target_state = $2
-                    AND e.execution_runtime_upgrade_operation_id IS NOT NULL"
-    ))
+                    AND e.execution_runtime_upgrade_operation_id IS NOT NULL"))
     .bind(sandbox_id)
     .bind(target_state)
     .fetch_optional(executor.into_sqlx())

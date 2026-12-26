@@ -142,7 +142,8 @@ fn suspended_projection_query(prelock: bool) -> String {
     let select_list = if prelock {
         "s.id"
     } else {
-        "s.id,
+        concat!(
+            "s.id,
                 CASE WHEN LOWER(TRIM(s.lifecycle)) = 'quarantined'
                      THEN FALSE ELSE susp_ev.clear_marker END AS clear_marker,
                 CASE WHEN LOWER(TRIM(s.lifecycle)) = 'quarantined'
@@ -165,12 +166,15 @@ fn suspended_projection_query(prelock: bool) -> String {
                 CASE WHEN susp_ev.node_evidence
                      THEN input.pod_uid END AS published_pod_uid,
                 CASE WHEN susp_ev.node_evidence
-                     THEN (s.execution_generation IS NOT NULL
+                     THEN (",
+            pplx_space_sandbox_execution::k8s_execution!("s"),
+            "
                             AND s.execution_active
                             AND s.execution_state = 'running'
                             AND s.execution_generation = input.execution_generation
                             AND s.execution_pod_uid IS NULL
                      ) END AS published_pod_uid_was_missing"
+        )
     };
     let locked_and_dispatch_guard = if prelock {
         ""
@@ -244,7 +248,7 @@ fn suspended_projection_query(prelock: bool) -> String {
                     AND qs.source = $4
                     AND qs.reason_code = input.transition_receipt_reason_code
                     AND qs.entered_from_lifecycle = 'restoring'
-                    AND (s.execution_generation IS NOT NULL
+                    AND ({k8s_s}
                            AND s.execution_active
                            AND s.execution_generation = input.transition_receipt_execution_generation
                     )
@@ -283,7 +287,7 @@ fn suspended_projection_query(prelock: bool) -> String {
                 )
             )
           {tail}",
-    )
+     k8s_s = pplx_space_sandbox_execution::k8s_execution!("s"),)
 }
 
 fn suspended_projection_candidates_query() -> String {

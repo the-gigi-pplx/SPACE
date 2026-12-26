@@ -141,9 +141,9 @@ static LOCK_FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.lifecycle = ANY($3)
-                AND s.execution_generation IS NOT NULL
+                AND {k8s_s}
                 AND s.execution_state = 'forgotten'
-              FOR UPDATE OF s"
+              FOR UPDATE OF s", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
         )
         .as_str()
     )
@@ -263,8 +263,8 @@ static FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.lifecycle = ANY($3)
-                AND s.execution_generation IS NOT NULL
-                AND s.execution_state = 'forgotten'"
+                AND {k8s_s}
+                AND s.execution_state = 'forgotten'", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
         )
         .as_str()
     )

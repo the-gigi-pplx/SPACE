@@ -7,7 +7,7 @@ use pplx_space_net_common::{
 };
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::sql_concat;
 use sqlx::types::Json;
 use uuid::Uuid;
 
@@ -124,8 +124,7 @@ pub async fn load_network_policy_candidate(
     // Policy and referenced identities are one SQL statement so the candidate
     // is a coherent authorization snapshot. The second identical read after
     // provider access is the TOCTOU fence.
-    let rows = sqlx::query_as::<_, NetworkPolicyCandidateRow>(sql!(
-        "SELECT s.org_id AS organization_id, s.active_node_id AS node_id,
+    let rows = sqlx::query_as::<_, NetworkPolicyCandidateRow>(sql_concat!("SELECT s.org_id AS organization_id, s.active_node_id AS node_id,
                 k.k8s_node_uid, s.execution_generation AS execution_generation,
                 p.policy_json, p.policy_scope, p.policy_owner, p.policy_generation,
                 requested.credential_reference_id AS requested_reference_id,
@@ -169,10 +168,9 @@ pub async fn load_network_policy_candidate(
          ) requested ON TRUE
          LEFT JOIN credential_references c
              ON c.id::TEXT = requested.credential_reference_id
-         WHERE s.execution_generation IS NOT NULL AND s.execution_active
+         WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active
              AND s.execution_k8s_node_name = k.k8s_node_name AND s.id = $1 AND p.policy_json IS NOT NULL
-         ORDER BY requested.credential_reference_id"
-    ))
+         ORDER BY requested.credential_reference_id"))
     .bind(sandbox_id.as_uuid())
     .fetch_all(executor.into_sqlx())
     .await

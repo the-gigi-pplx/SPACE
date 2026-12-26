@@ -58,7 +58,7 @@ pub async fn list(
            JOIN sandbox_quarantine_state q ON q.sandbox_id = s.id
            JOIN node_k8s n ON n.node_id = s.active_node_id
            JOIN snapshots sn ON sn.sandbox_id = s.id
-          WHERE s.execution_generation IS NOT NULL AND s.managed_by = $4 AND s.lifecycle = 'quarantined'
+          WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.managed_by = $4 AND s.lifecycle = 'quarantined'
             AND s.current_local_artifact_id IS NULL
             AND s.current_local_artifact_kind IS NULL
             AND s.current_local_artifact_origin IS NULL

@@ -296,6 +296,7 @@ where
         let target = target_node_reference("s", "$1");
         let execution = k8s_execution_reference("e", "$2");
         let source_execution = source_execution_query("refs.id", "$2");
+        let k8s_e = pplx_space_sandbox_execution::k8s_execution!("e");
         let captured = capture_registered_at("sn");
         let current = no_newer_full_capture("s", "sn");
         // Each ordered index range need only contribute a page of distinct
@@ -348,7 +349,7 @@ where
                           COALESCE(BOOL_OR({restore_owner}), FALSE) AS restoring,
                           COALESCE(BOOL_OR({activation_owner}), FALSE) AS activating
                      FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
-                    WHERE e.id = refs.id AND e.execution_active
+                    WHERE e.id = refs.id AND e.execution_active AND {k8s_e}
                ) executions
               ORDER BY refs.id"
         ))
@@ -440,8 +441,10 @@ fn restore_in_flight(ttl_param: &str) -> String {
                FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
               WHERE e.id = s.id
                 AND e.execution_active
+                AND {k8s}
                 AND {owner}
-         )"
+         )",
+        k8s = pplx_space_sandbox_execution::k8s_execution!("e"),
     )
 }
 
@@ -456,8 +459,10 @@ fn activation_in_flight() -> String {
                FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
               WHERE e.id = s.id
                 AND e.execution_active
+                AND {k8s}
                 AND {owner}
-         )"
+         )",
+        k8s = pplx_space_sandbox_execution::k8s_execution!("e"),
     )
 }
 

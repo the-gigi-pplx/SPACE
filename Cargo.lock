@@ -6341,6 +6341,7 @@ dependencies = [
  "pplx-space-node-model",
  "pplx-space-node-registration-store",
  "pplx-space-postgres-pool",
+ "pplx-space-sandbox-execution",
  "pplx-space-sandbox-model",
  "pplx-space-sql-locator",
  "serde",
@@ -6640,6 +6641,7 @@ dependencies = [
  "pplx-space-k8s-ids",
  "pplx-space-node-test-fixtures",
  "pplx-space-postgres-pool",
+ "pplx-space-sandbox-execution",
  "pplx-space-sandbox-model",
  "pplx-space-sql-locator",
  "pplx-space-test-env",
@@ -9303,6 +9305,7 @@ dependencies = [
  "pplx-space-postgres-pool",
  "pplx-space-public-api",
  "pplx-space-rollout-queue",
+ "pplx-space-sandbox-execution",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-store",
  "pplx-space-sandbox-teardown",
@@ -9401,6 +9404,10 @@ dependencies = [
  "tracing",
  "uuid",
 ]
+
+[[package]]
+name = "pplx-space-sandbox-execution"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-sandbox-grpc"
@@ -9542,6 +9549,7 @@ dependencies = [
  "pplx-space-db-test-fixtures",
  "pplx-space-net-common",
  "pplx-space-postgres-pool",
+ "pplx-space-sandbox-execution",
  "pplx-space-sandbox-model",
  "pplx-space-snapshot-model",
  "pplx-space-sql-locator",
@@ -9573,6 +9581,7 @@ dependencies = [
 name = "pplx-space-sandbox-residency"
 version = "0.8.3"
 dependencies = [
+ "pplx-space-sandbox-execution",
  "pplx-space-sandbox-model",
 ]
 
@@ -9600,6 +9609,7 @@ dependencies = [
  "pplx-space-node-status-store",
  "pplx-space-node-test-fixtures",
  "pplx-space-postgres-pool",
+ "pplx-space-sandbox-execution",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-portability",
  "pplx-space-sandbox-residency",
@@ -9629,6 +9639,7 @@ dependencies = [
  "pplx-space-net-common",
  "pplx-space-node-model",
  "pplx-space-postgres-pool",
+ "pplx-space-sandbox-execution",
  "pplx-space-sandbox-model",
  "pplx-space-semver",
  "pplx-space-snapshot-model",
@@ -10116,6 +10127,7 @@ dependencies = [
  "pplx-space-node-test-fixtures",
  "pplx-space-object-store",
  "pplx-space-postgres-pool",
+ "pplx-space-sandbox-execution",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-portability",
  "pplx-space-snapshot-model",

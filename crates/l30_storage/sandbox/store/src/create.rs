@@ -5,7 +5,7 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_execution_spec::DiskIoLimits;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{SandboxActivationAttemptId, SandboxId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use pplx_space_tenant::Tenant;
 use sqlx::types::JsonValue;
 use uuid::Uuid;
@@ -665,7 +665,7 @@ where
         crate::epoch_owns!("s", "$2"),
         ")
            )
-           AND NOT (s.execution_generation IS NOT NULL AND s.execution_active
+           AND NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active
            )"
     ))
     .bind(sandbox_id.as_uuid())
@@ -697,7 +697,7 @@ macro_rules! rollback_ownership_where {
                  OR s.lifecycle = 'failed'
                  OR (NOT $5::bool AND (s.lifecycle = 'started' OR ($4::bigint IS NULL AND s.lifecycle = 'creating')))))
          )
-         AND ($9::bigint IS NULL OR NOT (s.execution_generation IS NOT NULL AND s.execution_generation > $9
+         AND ($9::bigint IS NULL OR NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_generation > $9
          ))"
         )
     };
@@ -775,8 +775,7 @@ where
     {
         return Ok(RestoreRollbackClaimOutcome::Superseded);
     }
-    let (restored, can_restore, deferred) = sqlx::query_as::<_, (bool, bool, bool)>(sql!(
-        "WITH target AS (
+    let (restored, can_restore, deferred) = sqlx::query_as::<_, (bool, bool, bool)>(sql_concat!("WITH target AS (
              SELECT s.id,
                     (s.parent_xmin::text = $5 OR NOT EXISTS (
                         SELECT 1 FROM public_operations op
@@ -791,8 +790,8 @@ where
                 AND (COALESCE(pg_xact_status($3::xid8) = 'committed', TRUE)
                      OR $3::xid8 = pg_current_xact_id_if_assigned())
                 AND s.lifecycle_changed_at = $4
-                AND ($7::bigint IS NULL OR NOT (s.execution_generation IS NOT NULL AND s.execution_generation > $7))
-                AND (NOT $8::bool OR NOT (s.execution_generation IS NOT NULL AND s.execution_active))
+                AND ($7::bigint IS NULL OR NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_generation > $7))
+                AND (NOT $8::bool OR NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active))
          ),
          updated AS (
              UPDATE sandboxes s
@@ -803,8 +802,7 @@ where
          )
          SELECT EXISTS (SELECT 1 FROM updated),
                 EXISTS (SELECT 1 FROM target WHERE can_restore),
-                EXISTS (SELECT 1 FROM target WHERE NOT can_restore)"
-    ))
+                EXISTS (SELECT 1 FROM target WHERE NOT can_restore)"))
     .bind(sandbox_id.as_uuid())
     .bind(fence.created_at)
     .bind(claim.xact_id.to_string())
@@ -851,7 +849,7 @@ where
              WHERE s_w.id = s.id AND "
         ),
         rollback_ownership_where!(),
-        " AND NOT (s.execution_generation IS NOT NULL AND s.execution_active
+        " AND NOT (", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active
           )"
     );
     let deleted = bind_rollback_ownership(query, sandbox_id, fence, claim)
@@ -872,10 +870,12 @@ pub async fn has_k8s_execution_after<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_scalar::<_, bool>(sql!(
+    Ok(sqlx::query_scalar::<_, bool>(sql_concat!(
         "SELECT EXISTS (
              SELECT 1 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
-              WHERE id = $1 AND execution_generation > $2
+              WHERE id = $1 AND ",
+        pplx_space_sandbox_execution::k8s_execution!("sandboxes"),
+        " AND execution_generation > $2
          )"
     ))
     .bind(sandbox_id.as_uuid())

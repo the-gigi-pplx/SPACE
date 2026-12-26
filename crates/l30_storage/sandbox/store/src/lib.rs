@@ -233,7 +233,7 @@ use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sandbox_portability::{
     artifact_has_durable_copy, sandbox_attached_anywhere, sandbox_attached_to_node,
 };
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use serde::{Deserialize, Serialize};
 use sqlx::types::JsonValue;
 use time::OffsetDateTime;
@@ -945,18 +945,16 @@ pub async fn auto_lifecycle_execution(
     executor: impl Executor<'_>,
     id: SandboxId,
 ) -> Result<Option<AutoLifecycleExecution>, SandboxStoreError> {
-    Ok(sqlx::query_as::<_, AutoLifecycleExecution>(sql!(
-        "SELECT s.managed_by, s.lifecycle, s.placement,
+    Ok(sqlx::query_as::<_, AutoLifecycleExecution>(sql_concat!("SELECT s.managed_by, s.lifecycle, s.placement,
                 s.active_node_id, s.target_node_id,
                 COALESCE(e.generation, r.execution_generation) AS execution_generation,
                 r.sandbox_id IS NOT NULL AS has_direct_route,
                 s.op_kind IS NOT NULL AS has_activation_lease,
                 s.auto_lifecycle_json AS policy
          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-         LEFT JOIN LATERAL (SELECT s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
+         LEFT JOIN LATERAL (SELECT s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active) e ON TRUE
          LEFT JOIN sandbox_direct_route_identities r ON r.sandbox_id = s.id
-         WHERE s.id = $1"
-    ))
+         WHERE s.id = $1"))
     .bind(id)
     .fetch_optional(executor.into_sqlx())
     .await?)

@@ -602,6 +602,16 @@ pplx-space-sandbox-admission-store = [
   "pplx-space-control-plane",
   "pplx-space-sandbox-admission",
 ]
+pplx-space-sandbox-execution = [
+  "pplx-space-credential-injection-store",
+  "pplx-space-data-plane-session-store",
+  "pplx-space-runtime-upgrade-campaign-store",
+  "pplx-space-sandbox-portability",
+  "pplx-space-sandbox-residency",
+  "pplx-space-sandbox-store",
+  "pplx-space-sandbox-teardown",
+  "pplx-space-snapshot-store",
+]
 pplx-space-sandbox-portability = [
   "pplx-space-cluster-controller-server",
   "pplx-space-internal-api-server",

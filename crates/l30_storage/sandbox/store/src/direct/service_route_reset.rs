@@ -5,7 +5,7 @@
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{RouteGeneration, SandboxId};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::sql_concat;
 
 #[cfg(test)]
 mod tests;
@@ -37,11 +37,10 @@ pub async fn reset_applied_service_port<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    Ok(sqlx::query_scalar::<_, NodeId>(sql!(
-        "WITH current_route AS (
+    Ok(sqlx::query_scalar::<_, NodeId>(sql_concat!("WITH current_route AS (
              SELECT s.id AS sandbox_id, s.active_node_id
              FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-             LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_generation AS generation WHERE s.execution_generation IS NOT NULL
+             LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_generation AS generation WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
               AND s.execution_active) e ON TRUE
              LEFT JOIN sandbox_direct_route_identities direct_route
                ON direct_route.sandbox_id = s.id
@@ -67,8 +66,7 @@ where
                AND spe.last_applied_node_id = current_route.active_node_id
              RETURNING current_route.active_node_id
          )
-         SELECT active_node_id FROM updated"
-    ))
+         SELECT active_node_id FROM updated"))
     .bind(sandbox_id.as_uuid())
     .bind(guest_port)
     .bind(route_generation)

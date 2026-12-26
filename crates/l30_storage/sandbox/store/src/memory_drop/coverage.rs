@@ -240,7 +240,7 @@ static COVERAGE_QUERY: LazyLock<String> = LazyLock::new(|| {
                 LIMIT 1
            ) stopped_disk ON {stopped_or_stopped_replacement}
            CROSS JOIN LATERAL (
-               SELECT (s.execution_generation IS NOT NULL
+               SELECT ({k8s_s}
                       AND (s.execution_active OR s.execution_pod_ip IS NOT NULL)
                ) AS execution
            ) live
@@ -323,7 +323,7 @@ static COVERAGE_QUERY: LazyLock<String> = LazyLock::new(|| {
                 OR live.execution
                 OR (s.managed_by = $2 AND {repairable})
             )
-          GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11"
+          GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11", k8s_s = pplx_space_sandbox_execution::k8s_execution!("s")
     ))
 });
 

@@ -143,11 +143,11 @@ fn capture_backups(sandbox_alias: &str, ranks: Ranks, snapshot_filter: Option<&s
                         END AS artifact_generation{retry_generation},
                         (SELECT capture_execution.execution_created_at
                            FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) capture_execution
-                          WHERE capture_execution.execution_generation IS NOT NULL AND capture_execution.id = {sandbox_alias}.id
+                          WHERE {k8s_capture_execution} AND capture_execution.id = {sandbox_alias}.id
                             AND capture_execution.execution_generation = f.generation) AS execution_created_at
                    FROM snapshots f
                   WHERE f.sandbox_id = {sandbox_alias}.id
-                    AND f.type = 'full'{extra_where}"
+                    AND f.type = 'full'{extra_where}", k8s_capture_execution = pplx_space_sandbox_execution::k8s_execution!("capture_execution")
     )
 }
 
@@ -579,6 +579,7 @@ pub(crate) fn capture_rank_where_with_ready(
     let later = capture_registered_at("rank_later");
     let before = capture_registered_at("rank_before");
     let this = capture_registered_at(snapshot_alias);
+    let k8s_rank_execution = pplx_space_sandbox_execution::k8s_execution!("rank_execution");
     let claimed = |alias: &str| {
         claimed_by.map_or_else(
             || "TRUE".to_owned(),
@@ -624,10 +625,12 @@ pub(crate) fn capture_rank_where_with_ready(
                AND CASE WHEN EXISTS (\
                         SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) rank_execution \
                         WHERE rank_execution.id = {snapshot_alias}.sandbox_id \
+                          AND {k8s_rank_execution} \
                           AND rank_execution.execution_generation = rank_later.generation) \
                     THEN NOT EXISTS (\
                         SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) rank_execution \
                         WHERE rank_execution.id = {snapshot_alias}.sandbox_id \
+                          AND {k8s_rank_execution} \
                           AND rank_execution.execution_generation = rank_later.generation \
                           AND rank_execution.execution_created_at <= {this}) \
                     ELSE {later} > {this} AND NOT EXISTS (\
