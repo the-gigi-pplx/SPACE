@@ -2976,6 +2976,88 @@ async fn a_delayed_operation_cannot_retire_a_newer_operations_scope() {
     );
 }
 
+/// A newer operation claims the scope before it repoints the durable source.
+/// If sandbox-manager restarts right after the source write, before the scope
+/// is replaced, a delayed operation that's older than that one but newer than
+/// the scope's original owner is refused and can't repoint the source back.
+#[tokio::test]
+async fn a_restart_after_the_source_write_leaves_the_delayed_older_operation_refused() {
+    let restore = InterruptedRestore::minted_by(CancelledScope::Refused, Some(attempt(5)));
+    let minted = restore.scope();
+    let durable_source = || {
+        crate::db::read::sandbox(&restore.service.db.lock().unwrap(), &restore.sandbox_id)
+            .unwrap()
+            .unwrap()
+            .restore_operation
+            .unwrap()
+            .remote_source()
+            .unwrap()
+            .clone()
+    };
+    let source_of = |operation: u8| {
+        pplx_space_artifact_model::ExactStorageUri::parse(&format!(
+            "s3://snapshots/suspend/{}/attempt-{operation}?region=us-east-1",
+            restore.sandbox_id
+        ))
+        .unwrap()
+    };
+    let persisted = durable_source();
+    let newer = source_of(7);
+    let delayed = source_of(6);
+    // Without the claim, the original owner would admit the delayed operation.
+    assert!(minted.admits_operation(Some(generation(7)), Some(attempt(1)), Some(attempt(6))));
+
+    // Operation 7 writes its source, then sandbox-manager restarts before the
+    // scope is replaced.
+    restore
+        .service
+        .claim_restore_scope_then_persist_source(
+            restore.sandbox_id.parse().unwrap(),
+            Some(generation(7)),
+            Some(attempt(1)),
+            Some(attempt(7)),
+            Some(&persisted),
+            Some(&newer),
+        )
+        .unwrap();
+    assert_eq!(durable_source(), newer);
+    let claimed = restore.scope();
+    assert_eq!(
+        (
+            claimed.transfer_scope_id,
+            claimed.operation_activation_attempt_id
+        ),
+        (minted.transfer_scope_id, Some(attempt(7)))
+    );
+
+    let refused = restore_error(
+        restore
+            .service
+            .run_cross_node_restore(CrossNodeRestoreRequest {
+                preparation_claim: None,
+                sandbox_id: &restore.sandbox_id,
+                storage_uri: Some(delayed.as_wire()),
+                execution_generation: Some(generation(7)),
+                activation_attempt_id: Some(attempt(1)),
+                operation_activation_attempt_id: Some(attempt(6)),
+                first_materialization: None,
+                recovery: None,
+                restore_artifact_as_new: None,
+                target: CrossNodeRestoreTarget::SuspendedCheckpoint,
+                staging_admission: CrossNodeRestoreStagingAdmission::Foreground,
+            })
+            .await,
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("older than the durable scope owner"),
+        "{refused:?}"
+    );
+    assert_eq!(durable_source(), newer);
+    assert_eq!(restore.scope(), claimed);
+}
+
 /// An attempt whose scope was cancelled never pulls into it again: the same
 /// attempt coming back after a restart, again and again, pulls into a fresh
 /// scope each time, which volume-manager admits, and retires the one before.

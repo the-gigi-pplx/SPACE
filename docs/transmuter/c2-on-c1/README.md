@@ -937,7 +937,15 @@ older operation, or one that sends none, leaves a newer operation's scope
 and staging alone. A newer operation that reuses a completed preparation
 records itself on the row first
 (`advance_restore_transfer_scope_operation`), so a delayed operation
-between the two can't reuse it after the newer one stops. A scope minted
+between the two can't reuse it after the newer one stops. A retry that
+repoints the interrupted restore's durable source claims the scope first,
+under the same connection guard
+(`claim_restore_scope_then_persist_source`), so a restart after the source
+write leaves the newer operation as the owner, and a delayed operation
+that's older than it but newer than the scope's first owner can't repoint
+the source back
+(`a_restart_after_the_source_write_leaves_the_delayed_older_operation_refused`).
+A scope minted
 without an operation orders by route
 alone, as before, and an older sandbox-manager ignores the column, so a
 rollback keeps the route-level ordering. volume-manager keeps its
@@ -1213,9 +1221,3 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
 - The retry bound is off by default (see above). With it on, the fused
   opens of a start or restore fall back to a standalone open, so turning it
   on costs a statement on those paths until the fused statements bind it.
-- A retry checks the scope's owner before it repoints the interrupted
-  restore's durable source, but the owner only advances when the retry
-  claims the scope after that. If sandbox-manager stops between the two, a
-  delayed older operation still admitted by the old owner can repoint the
-  source again. The base had no check there at all; claiming the scope
-  before the source write would close it.

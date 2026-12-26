@@ -1344,6 +1344,75 @@ impl SandboxManagerService {
         Ok(scope)
     }
 
+    /// Before an interrupted retry writes its source, it takes the scope's
+    /// ownership: under one connection guard, the claim comes first and the
+    /// source write second. A restart between the two, or after both and
+    /// before the scope is replaced, leaves this operation as the owner, so a
+    /// delayed older operation can't repoint the source back. The claim keeps
+    /// the scope id; `claim_and_clean_retryable_restore_transfer_scope`
+    /// replaces it later. A retry without a complete route attempt can't
+    /// claim, and only goes on if the owner admits it.
+    fn claim_restore_scope_then_persist_source(
+        &self,
+        sandbox_id: SandboxId,
+        execution_generation: Option<pplx_space_sandbox_model::ExecutionGeneration>,
+        activation_attempt_id: Option<pplx_space_sandbox_model::SandboxActivationAttemptId>,
+        operation_activation_attempt_id: Option<
+            pplx_space_sandbox_model::SandboxActivationAttemptId,
+        >,
+        persisted_source: Option<&ExactStorageUri>,
+        selected_source: Option<&ExactStorageUri>,
+    ) -> Result<(), crate::snapshot_restore::RestoreError> {
+        use crate::snapshot_restore::RestoreError;
+        let canonical_id = sandbox_id.to_string();
+        let db = self
+            .db_conn()
+            .map_err(|_| RestoreError::SandboxDatabaseMutexPoisoned)?;
+        let owner = crate::db::read::sandbox_view(&db, &canonical_id)
+            .restore_scope()
+            .scope()
+            .map_err(|source| RestoreError::AdvanceRestorePhase { source })?;
+        if let Some(owner) = owner {
+            let claimed = match (execution_generation, activation_attempt_id) {
+                (Some(execution_generation), Some(activation_attempt_id)) => {
+                    owner.admits_operation(
+                        Some(execution_generation),
+                        Some(activation_attempt_id),
+                        operation_activation_attempt_id,
+                    ) && crate::db::claim_retryable_restore_transfer_scope_if_current_or_newer(
+                        &db,
+                        &canonical_id,
+                        owner.transfer_scope_id,
+                        execution_generation,
+                        activation_attempt_id,
+                        operation_activation_attempt_id,
+                    )
+                    .map_err(|source| RestoreError::AdvanceRestorePhase { source })?
+                }
+                _ => owner.admits_operation(
+                    execution_generation,
+                    activation_attempt_id,
+                    operation_activation_attempt_id,
+                ),
+            };
+            if !claimed {
+                return Err(RestoreError::Other(format!(
+                    "restore activation attempt is older than the durable scope owner for {canonical_id}; retry"
+                )));
+            }
+        }
+        if let (Some(persisted_source), Some(selected_source)) = (persisted_source, selected_source)
+        {
+            persist_selected_interrupted_restore_source(
+                &db,
+                sandbox_id,
+                persisted_source,
+                selected_source,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Take over an interrupted restore's transfer scope, clean it, and return
     /// the new scope this attempt pulls into. `None` means a newer attempt owns
     /// the scope, or the row is no longer a retryable restore.
@@ -1669,41 +1738,14 @@ impl SandboxManagerService {
             }
         }
         if retrying_interrupted_restore {
-            let db = self
-                .db_conn()
-                .map_err(|_| crate::snapshot_restore::RestoreError::SandboxDatabaseMutexPoisoned)?;
-            // Under one connection guard with the source write, and before
-            // a published root is recovered or finalized: a delayed
-            // operation older than the scope's owner must neither repoint
-            // the newer restore's durable source nor finish its root.
-            let owner = crate::db::read::sandbox_view(&db, &canonical_id)
-                .restore_scope()
-                .scope()
-                .map_err(|source| RestoreError::AdvanceRestorePhase { source })?;
-            if !recovering_orphan_quarantine
-                && owner.is_some_and(|owner| {
-                    !owner.admits_operation(
-                        execution_generation,
-                        activation_attempt_id,
-                        operation_activation_attempt_id,
-                    )
-                })
-            {
-                return Err(RestoreError::Other(format!(
-                    "restore activation attempt is older than the durable scope owner for {canonical_id}; retry"
-                )));
-            }
-            if let (Some(persisted_source), Some(selected_source)) = (
+            self.claim_restore_scope_then_persist_source(
+                sandbox_id,
+                execution_generation,
+                activation_attempt_id,
+                operation_activation_attempt_id,
                 interrupted_restore_source.as_ref(),
                 expected_restore_source.as_ref(),
-            ) {
-                persist_selected_interrupted_restore_source(
-                    &db,
-                    sandbox_id,
-                    persisted_source,
-                    selected_source,
-                )?;
-            }
+            )?;
         }
         // Interrupted retries stage the same source selected for conflict
         // classification. Keep incoming-over-persisted precedence in the one
