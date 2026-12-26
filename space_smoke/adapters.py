@@ -1515,19 +1515,19 @@ CHECKPOINT_ANNOTATION = "space.pplx.net/checkpoint"
 STOPPED_MATERIALIZATION_CHECKPOINT = "stopped-materialization"
 RESTORE_SOURCE_NODE_ANNOTATION = "space.pplx.net/suspend-restore-source-node"
 RESTORE_STORAGE_URI_ANNOTATION = "space.pplx.net/suspend-restore-storage-uri"
-# The sandbox row holds only its current execution; a replaced execution
-# survives as an entry of replaced_generations, listed here as a retired
+# The sandbox's execution row (sandbox_execution) holds only its current
+# execution; a replaced execution survives as an entry of replaced_generations, listed here as a retired
 # `replaced` row with the pod name its generation had.
 SANDBOX_EXECUTIONS_SQL = """\
 SELECT generation, state, active, pod_name
   FROM (SELECT s.execution_generation AS generation, s.execution_state AS state,
                s.execution_active AS active, s.execution_pod_name AS pod_name
-          FROM sandboxes s
+          FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          WHERE s.id = '{sandbox_id}'
            AND s.execution_generation IS NOT NULL
         UNION ALL
         SELECT g, 'replaced', FALSE, 'space-sbx-' || REPLACE(s.id::TEXT, '-', '') || '-g' || g
-          FROM sandboxes s, UNNEST(s.replaced_generations) AS g
+          FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s, UNNEST(s.replaced_generations) AS g
          WHERE s.id = '{sandbox_id}'
            AND g IS DISTINCT FROM s.execution_generation) AS rows
  ORDER BY generation ASC;
@@ -1538,11 +1538,12 @@ RETIRE_PAUSED_SUSPEND_SQL = """\
 WITH ready AS MATERIALIZED (
     SELECT s.id
       FROM sandboxes s
+      JOIN sandbox_execution x ON x.execution_sandbox_id = s.id
      WHERE s.id = '{sandbox_id}'
        AND s.lifecycle IN ('started', 'suspending', 'paused')
-       AND s.execution_generation = {generation}
-       AND s.execution_pod_uid = '{pod_uid}'
-       AND s.execution_active
+       AND x.execution_generation = {generation}
+       AND x.execution_pod_uid = '{pod_uid}'
+       AND x.execution_active
        AND EXISTS (
            SELECT 1
              FROM snapshots sn
@@ -1552,19 +1553,23 @@ WITH ready AS MATERIALIZED (
               AND sn.state = 'ready'
               AND sn.artifact_origin = 'suspend'
               AND l.orphaned_at IS NULL)
-       FOR UPDATE OF s
+       FOR NO KEY UPDATE OF s FOR SHARE OF x
 ), slot AS (
     DELETE FROM kubernetes_pool_slots p
      USING ready
      WHERE p.reserved_sandbox_id = ready.id AND p.state IN ('bound', 'claimed')
+), execution AS (
+    UPDATE sandbox_execution x
+       SET execution_active = FALSE,
+           execution_state = 'suspended',
+           execution_pod_ip = NULL,
+           execution_terminated_at = NOW(),
+           execution_updated_at = NOW()
+      FROM ready
+     WHERE x.execution_sandbox_id = ready.id
 )
 UPDATE sandboxes s
    SET lifecycle = 'suspended',
-       execution_active = FALSE,
-       execution_state = 'suspended',
-       execution_pod_ip = NULL,
-       execution_terminated_at = NOW(),
-       execution_updated_at = NOW(),
        placement = 'unplaced',
        target_node_id = COALESCE(s.target_node_id, s.active_node_id),
        active_node_id = NULL,
@@ -9166,13 +9171,13 @@ console.log(JSON.stringify({
             require_ready()
             sandbox = _sql_uuid(sandbox_id)
             self._renew_lease(ownership, "seeding an inactive successor")
-            # The sandbox row keeps one execution; a replaced, materialized
+            # The execution row keeps one execution; a replaced, materialized
             # successor is `superseded_below_generation` plus its entry in
             # `replaced_generations`, which the backup fence reads as that row.
             resident = self._psql(
                 f"""SELECT execution_generation || '|' || COALESCE(superseded_below_generation::text, '')
-                    FROM sandboxes
-                    WHERE id = '{sandbox}' AND execution_active AND execution_pod_uid IS NOT NULL;""",
+                    FROM sandbox_execution
+                    WHERE execution_sandbox_id = '{sandbox}' AND execution_active AND execution_pod_uid IS NOT NULL;""",
                 action="read the resident execution to supersede",
             )
             if not resident:
@@ -9188,13 +9193,13 @@ console.log(JSON.stringify({
             prior_sql = "NULL" if prior is None else str(prior)
             result = self._returned_value(
                 self._psql(
-                    f"""UPDATE sandboxes
+                    f"""UPDATE sandbox_execution
                         SET superseded_below_generation = {synthetic},
                             replaced_generations = replaced_generations || {synthetic}::BIGINT
-                        WHERE id = '{sandbox}' AND execution_active AND execution_pod_uid IS NOT NULL
+                        WHERE execution_sandbox_id = '{sandbox}' AND execution_active AND execution_pod_uid IS NOT NULL
                           AND execution_generation = {synthetic - 1}
                           AND superseded_below_generation IS NOT DISTINCT FROM {prior_sql}::BIGINT
-                        RETURNING id;""",
+                        RETURNING execution_sandbox_id;""",
                     action="seed an inactive successor to refuse the resident's capture",
                 )
             )
@@ -9223,12 +9228,12 @@ console.log(JSON.stringify({
                 prior_sql = "NULL" if prior is None else str(prior)
                 removed = self._returned_value(
                     self._psql(
-                        f"""UPDATE sandboxes
+                        f"""UPDATE sandbox_execution
                             SET superseded_below_generation = {prior_sql}::BIGINT,
                                 replaced_generations = array_remove(replaced_generations, {synthetic}::BIGINT)
-                            WHERE id = '{sandbox}' AND superseded_below_generation = {synthetic}
+                            WHERE execution_sandbox_id = '{sandbox}' AND superseded_below_generation = {synthetic}
                               AND execution_generation < {synthetic}
-                            RETURNING id;""",
+                            RETURNING execution_sandbox_id;""",
                         action="remove only the synthetic inactive successor",
                     )
                 )
@@ -9237,8 +9242,8 @@ console.log(JSON.stringify({
                 if not removed and (
                     not insert_confirmed
                     or self._psql(
-                        f"""SELECT count(*) FROM sandboxes
-                            WHERE id = '{sandbox}'
+                        f"""SELECT count(*) FROM sandbox_execution
+                            WHERE execution_sandbox_id = '{sandbox}'
                               AND (superseded_below_generation = {synthetic}
                                    OR {synthetic}::BIGINT = ANY (replaced_generations));""",
                         action="verify the synthetic successor is absent",
