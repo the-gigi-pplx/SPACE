@@ -646,8 +646,8 @@ Line counts at the final head against `a229e69e8f` (added, deleted, net):
 | Test harness | 6 | 348 | 2 | +346 |
 | Migrations | 6 | 298 | 0 | +298 |
 | Build files | 22 | 201 | 14 | +187 |
-| Docs | 4 | 801 | 1 | +800 |
-| Total | 287 | 17837 | 8351 | +9486 |
+| Docs | 4 | 811 | 1 | +810 |
+| Total | 287 | 17847 | 8351 | +9496 |
 
 Production grows by about 5050 lines net: the lease module, the gate and
 the reconciler, against about 3400 lines of guards deleted. About 1400 of
@@ -811,6 +811,16 @@ just changed, which are inside the lag bound (`converging`).
   closed wake with the same key that started the sandbox, with no bump
   since, answers. A different operation, a winner that fails, or one that
   outlasts the budget leaves the 409, which a retry clears.
+- That closed-winner check is defeated by a background epoch bump. The
+  node's activation-receipt ingest is an idle write, and it bumps the epoch
+  tens of milliseconds after a restore closes. A raced wake that reads the
+  lease after that bump fails `op_key_epoch = epoch` and answers 409
+  "lease contended, retry" although its winner succeeded. This is
+  timing-dependent. It was seen on Kind on `transmuter/c2-on-c1`, which
+  inherited the check (2 of 20 concurrent connects in the happy phase of
+  `local.concurrent_restore_converges_to_one_execution`); this branch's
+  final code never ran on Kind. The fix is on `transmuter/c2-on-c1`
+  (`7d483e78fd`).
 - The worker floor is an admission check with an in-memory floor, not a
   fence at the node's mutation point. A floor lives 15 minutes past its
   sandbox's last fenced call, and a sandbox-manager restart forgets it; the
