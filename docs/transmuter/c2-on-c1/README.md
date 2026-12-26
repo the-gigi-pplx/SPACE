@@ -192,9 +192,12 @@ UPDATE sandboxes s_w SET ...
  WHERE s_w.id = s.id AND ...
 ```
 
-(`locked_sandbox!`). A child write locks only the parent in its derived
-table, with the parent columns it reads, and reads the child from the row it
-writes; it writes no parent version:
+(`locked_sandbox!`). The hot writes (the fused open-and-claim of create,
+start, restore and suspend, and the restore's completion) list the columns
+they read instead of `p.*, x.*`: a wider derived row costs plan width and a
+bigger row copy for the recheck, and buys nothing. A child write locks only
+the parent in its derived table, with the parent columns it reads, and
+reads the child from the row it writes; it writes no parent version:
 
 ```sql
 UPDATE sandbox_execution sx_w SET ...

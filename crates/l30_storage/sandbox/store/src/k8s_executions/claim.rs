@@ -158,7 +158,8 @@ static OPEN_AND_MINT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new
         "UPDATE sandboxes s_w SET ",
         crate::open_set!("s"),
         "
-          FROM (SELECT p.*, x.execution_generation
+          FROM (SELECT p.id, p.hold_reason, p.last_outcome, p.lifecycle, p.lifecycle_epoch,
+                       p.op_key, p.op_key_epoch, p.op_kind, x.execution_generation
                   FROM sandboxes p
                   JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
                  WHERE p.id = $8
@@ -269,7 +270,9 @@ where
 /// execution as it is, without writing it.
 const OPEN_MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
     "WITH s AS MATERIALIZED (
-         SELECT p.* FROM sandboxes p WHERE p.id = $8 FOR NO KEY UPDATE
+         SELECT p.id, p.hold_reason, p.last_outcome, p.lifecycle, p.lifecycle_epoch,
+                p.op_key, p.op_key_epoch, p.op_kind
+           FROM sandboxes p WHERE p.id = $8 FOR NO KEY UPDATE
      ),
      cur AS MATERIALIZED (
          SELECT o.* FROM s JOIN sandbox_execution o ON o.execution_sandbox_id = s.id
@@ -350,7 +353,8 @@ const MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
         "$5"
     ),
     "
-       FROM (SELECT p.* FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s,
+       FROM (SELECT p.id, p.hold_reason, p.lifecycle_epoch, p.op_kind
+               FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s,
             (SELECT CASE
                         WHEN o.execution_generation IS NULL THEN 1
                         ELSE GREATEST(o.execution_generation + 1, COALESCE($2::BIGINT, 0))

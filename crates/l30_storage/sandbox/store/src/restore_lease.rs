@@ -609,7 +609,9 @@ static OPEN_AND_CLAIM_USER_RESTORE_SQL: std::sync::LazyLock<String> =
                  SELECT id, lifecycle, ",
             user_restore_claimable!("sandboxes"),
             " AS claimable
-                   FROM (SELECT p.*, x.*
+                   FROM (SELECT p.id, p.current_local_artifact_kind, p.evacuation_restore_target,
+                                p.lifecycle, x.execution_active, x.execution_generation,
+                                x.execution_state, x.execution_updated_at
                            FROM sandboxes p
                            JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
                           WHERE p.id = $8
@@ -753,7 +755,8 @@ pub async fn complete_owned_user_restore(
     let query = format!(
         "UPDATE sandboxes sandboxes_w
                 SET lifecycle = 'started', placement = 'on_node'
-               FROM (SELECT p.*, x.*
+               FROM (SELECT p.id, p.hold_reason, p.lifecycle, p.lifecycle_epoch, p.managed_by,
+                            p.op_kind, x.execution_active, x.execution_pod_ip, x.execution_state
                        FROM sandboxes p
                        JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
                       WHERE p.id = $1

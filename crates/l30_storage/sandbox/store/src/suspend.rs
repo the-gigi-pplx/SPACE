@@ -179,7 +179,10 @@ static OPEN_AND_CLAIM_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
                 END, ",
         crate::open_set!("s"),
         "
-          FROM (SELECT p.*, x.* FROM sandboxes p
+          FROM (SELECT p.id, p.hold_reason, p.last_outcome, p.lifecycle, p.lifecycle_epoch,
+                       p.op_key, p.op_key_epoch, p.op_kind, x.execution_active,
+                       x.execution_generation, x.execution_pod_uid, x.execution_state
+                  FROM sandboxes p
                   JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
                  WHERE p.id = $8
                    FOR NO KEY UPDATE OF p FOR SHARE OF x) s
