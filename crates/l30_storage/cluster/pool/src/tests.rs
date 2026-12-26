@@ -3983,10 +3983,27 @@ async fn insert_execution(
     state: &str,
 ) -> TestResult {
     sqlx::query(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, state, active
-         )
-         VALUES ($1, $2, $3, 'sandboxes', $4, $5)",
+        "UPDATE sandbox_execution
+             SET execution_generation = $2,
+                 execution_pod_name = $3,
+                 execution_pod_namespace = 'sandboxes',
+                 execution_state = $4,
+                 execution_active = $5,
+                 execution_pod_uid = NULL,
+                 execution_pod_ip = NULL,
+                 execution_k8s_node_name = NULL,
+                 execution_created_at = NOW(),
+                 execution_updated_at = NOW(),
+                 execution_terminated_at = NULL,
+                 execution_activation_attempt_id = NULL,
+                 execution_activation_attempt_expires_at = NULL,
+                 execution_activation_attempt_target_state = NULL,
+                 execution_route_activation_id = NULL,
+                 execution_pod_materialized_at = NULL,
+                 execution_runtime_upgrade_operation_id = NULL,
+                 execution_runtime_upgrade_target_environment_ref = NULL,
+                 execution_runtime_upgrade_authorization_id = NULL, superseded_below_generation = CASE WHEN execution_generation IS NOT NULL AND (execution_pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL) THEN GREATEST(superseded_below_generation, execution_generation) ELSE superseded_below_generation END, stopped_residue_k8s_node_names = CASE WHEN NULLIF(BTRIM(execution_k8s_node_name), '') IS NULL THEN stopped_residue_k8s_node_names ELSE array_remove(stopped_residue_k8s_node_names, BTRIM(execution_k8s_node_name)) || BTRIM(execution_k8s_node_name) END, replaced_generations = ARRAY(SELECT g FROM UNNEST(replaced_generations || CASE WHEN execution_state = 'replaced' THEN ARRAY[execution_generation] ELSE ARRAY[]::BIGINT[] END) AS g WHERE g >= COALESCE(CASE WHEN execution_generation IS NOT NULL AND (execution_pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL) THEN GREATEST(superseded_below_generation, execution_generation) ELSE superseded_below_generation END, 0) ORDER BY g)
+             WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))",
     )
     .bind(sandbox_id)
     .bind(generation)
@@ -4138,7 +4155,7 @@ async fn orphan_candidate_still_unowned_checks_both_tables() -> TestResult {
             .store
             .orphan_candidate_still_unowned(Uuid::now_v7(), live_sandbox, live_pod)
             .await?,
-        "a matching active sandbox_k8s_executions row means owned"
+        "a matching active execution means owned"
     );
     // (d) a suspended (active=FALSE) execution → unowned (collectable).
     assert!(

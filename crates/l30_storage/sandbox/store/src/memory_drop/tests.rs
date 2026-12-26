@@ -53,11 +53,27 @@ impl Fixture {
         .execute(pool)
         .await?;
         sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name,
-                 state, active, terminated_at)
-             VALUES ($1, 1, $2, 'space-sandboxes', $3, 'terminated', FALSE,
-                     NOW() - INTERVAL '1 hour')"
+            "UPDATE sandbox_execution
+                SET execution_generation = 1,
+                    execution_pod_name = $2,
+                    execution_pod_namespace = 'space-sandboxes',
+                    execution_k8s_node_name = $3,
+                    execution_state = 'terminated',
+                    execution_active = FALSE,
+                    execution_terminated_at = NOW() - INTERVAL '1 hour',
+                    execution_pod_uid = NULL,
+                    execution_pod_ip = NULL,
+                    execution_created_at = NOW(),
+                    execution_updated_at = NOW(),
+                    execution_activation_attempt_id = NULL,
+                    execution_activation_attempt_expires_at = NULL,
+                    execution_activation_attempt_target_state = NULL,
+                    execution_route_activation_id = NULL,
+                    execution_pod_materialized_at = NULL,
+                    execution_runtime_upgrade_operation_id = NULL,
+                    execution_runtime_upgrade_target_environment_ref = NULL,
+                    execution_runtime_upgrade_authorization_id = NULL
+                WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
         ))
         .bind(sandbox_id)
         .bind(format!("sbx-{sandbox_id}"))
@@ -299,8 +315,8 @@ const DISQUALIFIERS: &[(&str, MemoryDropRefusal, &str)] = &[
     (
         "active execution",
         MemoryDropRefusal::Placed,
-        "UPDATE sandbox_k8s_executions SET active = TRUE, terminated_at = NULL
-          WHERE sandbox_id = $1 AND $2::UUID IS NOT NULL",
+        "UPDATE sandbox_execution SET execution_active = TRUE, execution_terminated_at = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND $2::UUID IS NOT NULL)",
     ),
     (
         "active node",
@@ -353,16 +369,17 @@ const DISQUALIFIERS: &[(&str, MemoryDropRefusal, &str)] = &[
              RETURNING id
          )
          INSERT INTO node_k8s (node_id, k8s_node_name)
-         SELECT node.id, ske.k8s_node_name
-           FROM node, sandbox_k8s_executions ske
-          WHERE ske.sandbox_id = $1 AND $2::UUID IS NOT NULL",
+         SELECT node.id, ske.execution_k8s_node_name
+           FROM node, sandbox_execution ske
+          WHERE ske.execution_sandbox_id = $1 AND ske.execution_pod_name IS NOT NULL
+            AND $2::UUID IS NOT NULL",
     ),
     // No node in the history means nothing to prove gone.
     (
         "executions name no node",
         MemoryDropRefusal::NodeNotGone,
-        "UPDATE sandbox_k8s_executions SET k8s_node_name = NULL
-          WHERE sandbox_id = $1 AND $2::UUID IS NOT NULL",
+        "UPDATE sandbox_execution SET execution_k8s_node_name = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND $2::UUID IS NOT NULL)",
     ),
 ];
 
@@ -444,16 +461,16 @@ async fn only_the_newest_execution_node_counts() -> TestResult {
     };
     let fixture = Fixture::insert(&db.pool).await?;
     // An older execution ran on a node that's still up; the newest didn't.
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name,
-             state, active, terminated_at)
-         VALUES ($1, 0, 'sbx-old', 'space-sandboxes', 'worker-live',
-                 'terminated', FALSE, NOW() - INTERVAL '1 day')"
+    // A claim of the newest leaves the older one's node as residue.
+    let seeded = sqlx::query(sql!(
+        "UPDATE sandbox_execution
+            SET stopped_residue_k8s_node_names = ARRAY['worker-live']
+          WHERE execution_sandbox_id = $1"
     ))
     .bind(fixture.sandbox_id)
     .execute(&db.pool)
     .await?;
+    assert_eq!(seeded.rows_affected(), 1);
     insert_node(&db.pool, NodeId::new(), "worker-live").await?;
 
     assert!(fixture.read(&db.pool).await?.is_some());
@@ -1114,7 +1131,7 @@ async fn seal_requires_read_committed_and_observes_active_claim_after_row_lock_w
     rr_tx.rollback().await?;
 
     // Open claim -> seal: a concurrent execution claim locks `sandboxes`
-    // `FOR UPDATE` and inserts an active `sandbox_k8s_executions` row without
+    // `FOR UPDATE` and inserts an active `sandbox_execution` row without
     // modifying `sandboxes`. `seal` blocks on the row lock and must re-evaluate
     // `{UNPLACED}` on a fresh post-lock `READ COMMITTED` command snapshot.
     let mut claim_tx = db.pool.begin().await?;
@@ -1122,11 +1139,27 @@ async fn seal_requires_read_committed_and_observes_active_claim_after_row_lock_w
         .fetch_one(&mut *claim_tx)
         .await?;
     assert!(crate::row_locks::lock_exists(&mut *claim_tx, fixture.sandbox_id).await?);
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, state, active)
-         VALUES ($1, 2, $2, 'space-sandboxes', 'creating', TRUE)"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = 2,
+                execution_pod_name = $2,
+                execution_pod_namespace = 'space-sandboxes',
+                execution_state = 'creating',
+                execution_active = TRUE,
+                execution_pod_uid = NULL,
+                execution_pod_ip = NULL,
+                execution_k8s_node_name = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (2))"))
     .bind(fixture.sandbox_id)
     .bind(format!("sbx-{}-g2", fixture.sandbox_id))
     .execute(&mut *claim_tx)
@@ -1202,11 +1235,27 @@ async fn commit_refuses_when_an_active_execution_exists() -> TestResult {
     // replica without the execution-claim seal check inserted an active
     // execution while the copy ran, `commit` must refuse rather than re-pinning
     // an executing sandbox to a disk-only artifact.
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, state, active)
-         VALUES ($1, 2, $2, 'space-sandboxes', 'creating', TRUE)"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = 2,
+                execution_pod_name = $2,
+                execution_pod_namespace = 'space-sandboxes',
+                execution_state = 'creating',
+                execution_active = TRUE,
+                execution_pod_uid = NULL,
+                execution_pod_ip = NULL,
+                execution_k8s_node_name = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (2))"))
     .bind(fixture.sandbox_id)
     .bind(format!("sbx-{}-g2", fixture.sandbox_id))
     .execute(&db.pool)

@@ -61,7 +61,7 @@ enum ProducerMode {
     /// Producer contract W1: `lifecycle = 'restoring'` under the epoch W0 opened,
     /// plus `record_dispatch`.
     W1,
-    /// Producer contract W1 + W2: W1 plus retiring active `sandbox_k8s_executions`.
+    /// Producer contract W1 + W2: W1 plus retiring the active execution.
     W1W2,
 }
 
@@ -207,9 +207,27 @@ pub(super) async fn seed_snap(
 
 async fn seed_exec(p: &PgPool, id: SandboxId, state: &str, ip: Option<&str>) -> TestResult {
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-         active, state, pod_ip, updated_at)
-         VALUES ($1, 1, $4, 'ns', 'uid-1', TRUE, $2, $3::inet, NOW() - INTERVAL '1 hour')"
+        "UPDATE sandbox_execution
+         SET execution_generation = 1,
+             execution_pod_name = $4,
+             execution_pod_namespace = 'ns',
+             execution_pod_uid = 'uid-1',
+             execution_active = TRUE,
+             execution_state = $2,
+             execution_pod_ip = $3::inet,
+             execution_updated_at = NOW() - INTERVAL '1 hour',
+             execution_k8s_node_name = NULL,
+             execution_created_at = NOW(),
+             execution_terminated_at = NULL,
+             execution_activation_attempt_id = NULL,
+             execution_activation_attempt_expires_at = NULL,
+             execution_activation_attempt_target_state = NULL,
+             execution_route_activation_id = NULL,
+             execution_pod_materialized_at = NULL,
+             execution_runtime_upgrade_operation_id = NULL,
+             execution_runtime_upgrade_target_environment_ref = NULL,
+             execution_runtime_upgrade_authorization_id = NULL
+         WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
     ))
     .bind(id)
     .bind(state)
@@ -244,7 +262,7 @@ pub(super) async fn seed_unrelated(p: &PgPool, node: NodeId, count: i32) -> Test
     .execute(p)
     .await?;
     sqlx::query(sql!(
-        "VACUUM ANALYZE sandboxes, sandbox_runtime_upgrade_dispatches, sandbox_k8s_executions, snapshots, snapshot_storage_locations"
+        "VACUUM ANALYZE sandboxes, sandbox_runtime_upgrade_dispatches, sandbox_execution, snapshots, snapshot_storage_locations"
     ))
     .execute(p)
     .await?;
@@ -461,9 +479,9 @@ where
     }
     if matches!(spec.mode, ProducerMode::W1W2) {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET active = FALSE, state = 'deleted'
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+                SET execution_active = FALSE, execution_state = 'deleted'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(id)
         .execute(&mut *t1)

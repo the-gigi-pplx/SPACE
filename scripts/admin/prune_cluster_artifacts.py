@@ -33,6 +33,16 @@ SANDBOX_MANAGER_LABEL = "app.kubernetes.io/component=sandbox-manager"
 SANDBOX_ID_METADATA_KEY = "space.pplx.net/sandbox-id"
 SBXMGR_BIN = "/opt/space/bin/space-sbxmgr"
 T = TypeVar("T")
+# Each sandbox's current Kubernetes execution under the old execution
+# table's column names. The schema keeps one execution per sandbox and no
+# history, so no generation is ever older than its sandbox's latest.
+EXECUTIONS_SQL = (
+    "(SELECT execution_sandbox_id AS sandbox_id, execution_generation AS generation,"
+    " execution_pod_name AS pod_name, execution_state AS state,"
+    " execution_active AS active, execution_created_at AS created_at,"
+    " execution_updated_at AS updated_at"
+    " FROM sandbox_execution WHERE execution_pod_name IS NOT NULL)"
+)
 
 
 @dataclass(frozen=True)
@@ -717,7 +727,7 @@ def old_generation_rows(args: argparse.Namespace) -> list[dict[str, str]]:
     query = f"""
 WITH latest AS (
     SELECT sandbox_id, MAX(generation) AS latest_generation
-    FROM sandbox_k8s_executions
+    FROM {EXECUTIONS_SQL} latest_source
     GROUP BY sandbox_id
 )
 SELECT e.sandbox_id::text AS sandbox_id,
@@ -727,7 +737,7 @@ SELECT e.sandbox_id::text AS sandbox_id,
        e.active::text AS active,
        e.created_at::text AS created_at,
        e.updated_at::text AS updated_at
-FROM sandbox_k8s_executions e
+FROM {EXECUTIONS_SQL} e
 JOIN latest l USING (sandbox_id)
 WHERE e.generation < l.latest_generation
   AND e.active = false
@@ -794,6 +804,9 @@ def delete_old_generation_batch(
     batch: list[OldGenerationCandidate],
 ) -> list[dict[str, str]]:
     values = values_uuid_generation(batch)
+    # The schema keeps only each sandbox's current execution, which is never
+    # older than its latest, so there's no row to delete: a batch reports
+    # nothing deleted.
     script = f"""
 BEGIN;
 CREATE TEMP TABLE requested_old_generations (
@@ -810,17 +823,17 @@ CREATE TEMP TABLE deleted_old_generations (
     pod_name text NOT NULL
 ) ON COMMIT DROP;
 WITH deleted AS (
-    DELETE FROM sandbox_k8s_executions e
-    USING requested_old_generations r
-    WHERE e.sandbox_id = r.sandbox_id
-      AND e.generation = r.generation
-      AND e.active = false
+    SELECT e.sandbox_id::text, e.generation, e.pod_name
+    FROM {EXECUTIONS_SQL} e
+    JOIN requested_old_generations r
+      ON e.sandbox_id = r.sandbox_id
+     AND e.generation = r.generation
+    WHERE e.active = false
       AND e.generation < (
           SELECT MAX(generation)
-          FROM sandbox_k8s_executions
-          WHERE sandbox_id = e.sandbox_id
+          FROM {EXECUTIONS_SQL} latest
+          WHERE latest.sandbox_id = e.sandbox_id
       )
-    RETURNING e.sandbox_id::text, e.generation, e.pod_name
 )
 INSERT INTO deleted_old_generations
 SELECT sandbox_id, generation, pod_name FROM deleted;
@@ -987,7 +1000,7 @@ WITH ready_full AS (
       AND sn.type = 'full'
       AND NOT EXISTS (
           SELECT 1
-          FROM sandbox_k8s_executions e
+          FROM {EXECUTIONS_SQL} e
           WHERE e.sandbox_id = s.id
             AND e.active = true
       )
@@ -1231,7 +1244,7 @@ WITH ready_full AS (
       AND sn.type = 'full'
       AND NOT EXISTS (
           SELECT 1
-          FROM sandbox_k8s_executions e
+          FROM {EXECUTIONS_SQL} e
           WHERE e.sandbox_id = s.id
             AND e.active = true
       )
@@ -1297,7 +1310,7 @@ WITH orphaned (
     WHERE ssl.snapshot_id = selected.id
       AND NOT EXISTS (
           SELECT 1
-          FROM sandbox_k8s_executions e
+          FROM {EXECUTIONS_SQL} e
           WHERE e.sandbox_id = selected.sandbox_id
             AND e.active = true
       )
@@ -1328,7 +1341,7 @@ WITH deleted (sandbox_id, snapshot_id, snapshot_timestamp) AS (
     WHERE sn.id = selected.id
       AND NOT EXISTS (
           SELECT 1
-          FROM sandbox_k8s_executions e
+          FROM {EXECUTIONS_SQL} e
           WHERE e.sandbox_id = selected.sandbox_id
             AND e.active = true
       )
@@ -1510,12 +1523,12 @@ SELECT s.id::text AS sandbox_id,
        COALESCE(target_nk.k8s_node_name, '') AS target_k8s_node_name,
        (
            SELECT COUNT(*)::text
-           FROM sandbox_k8s_executions e
+           FROM {EXECUTIONS_SQL} e
            WHERE e.sandbox_id = s.id
        ) AS execution_rows,
        COALESCE((
            SELECT STRING_AGG(e.pod_name, ',' ORDER BY e.generation)
-           FROM sandbox_k8s_executions e
+           FROM {EXECUTIONS_SQL} e
            WHERE e.sandbox_id = s.id
        ), '') AS execution_pod_names,
        (
@@ -2799,17 +2812,17 @@ def run_superseded_templates(args: argparse.Namespace) -> int:
 
 
 def current_generation_pod_refs(args: argparse.Namespace) -> dict[str, PodReference]:
-    query = """
+    query = f"""
 WITH latest AS (
     SELECT sandbox_id, MAX(generation) AS generation
-    FROM sandbox_k8s_executions
+    FROM {EXECUTIONS_SQL} latest_source
     GROUP BY sandbox_id
 )
 SELECT e.pod_name,
        e.sandbox_id::text AS sandbox_id,
        e.generation::text AS generation,
        e.active::text AS active
-FROM sandbox_k8s_executions e
+FROM {EXECUTIONS_SQL} e
 JOIN latest
   ON latest.sandbox_id = e.sandbox_id
  AND latest.generation = e.generation
@@ -2969,7 +2982,7 @@ def run_stale_pods(args: argparse.Namespace) -> int:
 def scan_database_totals(args: argparse.Namespace, cutoff: str) -> dict[str, str]:
     query = f"""
 SELECT (SELECT COUNT(*) FROM sandboxes)::text AS total_sandboxes,
-       (SELECT COUNT(*) FROM sandbox_k8s_executions)::text AS total_execution_rows,
+       (SELECT COUNT(*) FROM {EXECUTIONS_SQL} all_executions)::text AS total_execution_rows,
        (SELECT COUNT(*) FROM templates)::text AS total_templates,
        (SELECT COUNT(*) FROM template_releases)::text AS total_template_releases,
        (SELECT COUNT(*) FROM template_release_storage_locations)::text AS total_template_storage_locations,
@@ -3296,7 +3309,7 @@ def run_scan(args: argparse.Namespace) -> int:
                 "selected": selected_dict(old_execution_eligible, args)["selected"],
                 "decisions": dict(old_execution_decisions),
                 "s3_reclaim": "none",
-                "oldest_order": "sandbox_k8s_executions.created_at, sandbox_id, generation",
+                "oldest_order": "sandbox_execution.execution_created_at, sandbox_id, generation",
             },
             "dormant_sandboxes": {
                 "total": int(totals.get("total_sandboxes", "0") or 0),
@@ -3406,12 +3419,12 @@ def run_verify(args: argparse.Namespace) -> int:
     query = f"""
 WITH latest AS (
     SELECT sandbox_id, MAX(generation) AS latest_generation
-    FROM sandbox_k8s_executions
+    FROM {EXECUTIONS_SQL} latest_source
     GROUP BY sandbox_id
 ),
 old_generations AS (
     SELECT e.*
-    FROM sandbox_k8s_executions e
+    FROM {EXECUTIONS_SQL} e
     JOIN latest l USING (sandbox_id)
     WHERE e.generation < l.latest_generation
       AND e.active = false
@@ -3503,7 +3516,7 @@ superseded_template_candidates AS (
       ){superseded_template_shared_artifact_guard_sql("r")}
 )
 SELECT (SELECT COUNT(*) FROM sandboxes)::text AS total_sandboxes,
-       (SELECT COUNT(*) FROM sandbox_k8s_executions)::text AS total_execution_rows,
+       (SELECT COUNT(*) FROM {EXECUTIONS_SQL} all_executions)::text AS total_execution_rows,
        (SELECT COUNT(*) FROM old_generations)::text AS old_generation_rows,
        (SELECT COUNT(*) FROM old_sandboxes)::text AS db_old_sandbox_candidates,
        (SELECT COUNT(*) FROM old_snapshot_generations)::text AS old_snapshot_generation_rows,

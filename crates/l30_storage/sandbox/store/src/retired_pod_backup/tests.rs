@@ -31,10 +31,13 @@ async fn suspended_with_backup(pool: &PgPool) -> TestResult<SandboxId> {
                      NOW() - INTERVAL '50 minutes')
              RETURNING id
          ), execution AS (
-             INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace,
-                                                 pod_uid, state, active, created_at, terminated_at)
+             INSERT INTO sandbox_execution (execution_sandbox_id, execution_generation,
+                                            execution_pod_name, execution_pod_namespace,
+                                            execution_pod_uid, execution_state, execution_active,
+                                            execution_created_at, execution_updated_at,
+                                            execution_terminated_at)
              SELECT id, 1, 'pod-g1', 'space', $6, 'suspended', FALSE,
-                    NOW() - INTERVAL '70 minutes', NOW() - INTERVAL '39 minutes'
+                    NOW() - INTERVAL '70 minutes', NOW(), NOW() - INTERVAL '39 minutes'
                FROM sandbox
          ), snapshot AS (
              INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
@@ -101,8 +104,11 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
     };
     let captured = "(SELECT local_artifact_id FROM snapshots WHERE sandbox_id = $1)";
     let sandbox = |set: &str| format!("UPDATE sandboxes SET {set} WHERE id = $1");
-    let execution =
-        |set: &str| format!("UPDATE sandbox_k8s_executions SET {set} WHERE sandbox_id = $1");
+    let execution = |set: &str| {
+        format!(
+            "UPDATE sandbox_execution SET {set} WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
+        )
+    };
     let snapshot = |set: &str| format!("UPDATE snapshots SET {set} WHERE sandbox_id = $1");
     let operation = |target: &str, state: &str| {
         format!(
@@ -172,14 +178,32 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
             true,
         ),
         // The execution didn't end in this suspend.
-        ("active execution", execution("active = TRUE"), false),
-        ("replaced execution", execution("state = 'replaced'"), false),
-        ("no recorded pod", execution("pod_uid = NULL"), false),
+        ("active execution", execution("execution_active = TRUE"), false),
+        ("replaced execution", execution("execution_state = 'replaced'"), false),
+        ("no recorded pod", execution("execution_pod_uid = NULL"), false),
         (
             "newer execution",
-            "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace,
-                                                 state, active)
-             VALUES ($1, 2, 'pod-g2', 'space', 'replaced', FALSE)"
+            concat!("UPDATE sandbox_execution
+                                                 SET execution_generation = 2,
+                                                     execution_pod_name = 'pod-g2',
+                                                     execution_pod_namespace = 'space',
+                                                     execution_state = 'replaced',
+                                                     execution_active = FALSE,
+                                                     execution_pod_uid = NULL,
+                                                     execution_pod_ip = NULL,
+                                                     execution_k8s_node_name = NULL,
+                                                     execution_created_at = NOW(),
+                                                     execution_updated_at = NOW(),
+                                                     execution_terminated_at = NULL,
+                                                     execution_activation_attempt_id = NULL,
+                                                     execution_activation_attempt_expires_at = NULL,
+                                                     execution_activation_attempt_target_state = NULL,
+                                                     execution_route_activation_id = NULL,
+                                                     execution_pod_materialized_at = NULL,
+                                                     execution_runtime_upgrade_operation_id = NULL,
+                                                     execution_runtime_upgrade_target_environment_ref = NULL,
+                                                     execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+                                                 WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (2))")
                 .to_owned(),
             false,
         ),
@@ -257,7 +281,7 @@ async fn a_retired_pod_is_backed_up_only_by_the_capture_its_wake_loads() -> Test
             sandbox("placement_changed_at = NOW()"),
             false,
         ),
-        ("execution after", execution("created_at = NOW()"), false),
+        ("execution after", execution("execution_created_at = NOW()"), false),
         // Another capture that could be newer.
         (
             "newer upload",
@@ -347,9 +371,11 @@ async fn the_evidence_query_reads_only_its_own_sandbox() -> TestResult {
              SELECT gen_random_uuid(), $1, $2, $3, 'suspended', 1 FROM generate_series(1, $4)
              RETURNING id
          ), executions AS (
-             INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace,
-                                                 state, active)
-             SELECT id, 1, 'pod-' || id, 'space', 'suspended', FALSE FROM others
+             INSERT INTO sandbox_execution (execution_sandbox_id, execution_generation,
+                                            execution_pod_name, execution_pod_namespace,
+                                            execution_state, execution_active,
+                                            execution_created_at, execution_updated_at)
+             SELECT id, 1, 'pod-' || id, 'space', 'suspended', FALSE, NOW(), NOW() FROM others
          ), backups AS (
              INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, local_artifact_id,
                                     artifact_kind, artifact_origin, org_id)
@@ -377,7 +403,7 @@ async fn the_evidence_query_reads_only_its_own_sandbox() -> TestResult {
     .execute(pool)
     .await?;
     sqlx::query(sql!(
-        "VACUUM (ANALYZE) sandboxes, sandbox_k8s_executions, snapshots, snapshot_storage_locations,
+        "VACUUM (ANALYZE) sandboxes, sandbox_execution, snapshots, snapshot_storage_locations,
                            public_operations, node_local_backup_pending"
     ))
     .execute(pool)

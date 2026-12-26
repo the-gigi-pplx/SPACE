@@ -908,7 +908,7 @@ async fn redrive_cross_node_fences_predecessor_upgrade_mismatch_and_refused_meta
 
     let reset_creating = || async {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = NULL, pod_ip = NULL, state = 'creating' WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution SET execution_pod_uid = NULL, execution_pod_ip = NULL, execution_state = 'creating' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sid)
         .execute(&db.pool)

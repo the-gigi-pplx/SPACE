@@ -38,11 +38,27 @@ async fn seed_droppable_suspended_sandbox(
     .await?;
 
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name,
-             state, active, terminated_at)
-         VALUES ($1, 1, $2, 'space-sandboxes', $3, 'terminated', FALSE,
-                 NOW() - INTERVAL '1 hour')"
+        "UPDATE sandbox_execution
+            SET execution_generation = 1,
+                execution_pod_name = $2,
+                execution_pod_namespace = 'space-sandboxes',
+                execution_k8s_node_name = $3,
+                execution_state = 'terminated',
+                execution_active = FALSE,
+                execution_terminated_at = NOW() - INTERVAL '1 hour',
+                execution_pod_uid = NULL,
+                execution_pod_ip = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
     ))
     .bind(sandbox_id)
     .bind(format!("sbx-{sandbox_id}-g1"))
@@ -82,7 +98,7 @@ async fn seed_droppable_suspended_sandbox(
 
 async fn active_execution_count(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        "SELECT COUNT(*) FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .fetch_one(pool)

@@ -52,13 +52,27 @@ pub(crate) async fn insert_execution(
     // The execution lives on the sandbox row, which is its id.
     let id = sandbox_id.as_uuid();
     let pod_name = format!("sbx-test-{id}-g{generation}");
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-             state, active, terminated_at)
-         VALUES ($1, $2, $3, 'space-sandboxes', $4, '10.0.0.5'::INET,
-                 $5, $6, CASE WHEN $6 THEN NULL ELSE NOW() - INTERVAL '1 day' END)"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = $2,
+                execution_pod_name = $3,
+                execution_pod_namespace = 'space-sandboxes',
+                execution_pod_uid = $4,
+                execution_pod_ip = '10.0.0.5'::INET,
+                execution_state = $5,
+                execution_active = $6,
+                execution_terminated_at = CASE WHEN $6 THEN NULL ELSE NOW() - INTERVAL '1 day' END,
+                execution_k8s_node_name = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))"))
     .bind(sandbox_id)
     .bind(generation)
     .bind(&pod_name)
@@ -84,7 +98,7 @@ pub(crate) async fn execution_version(pool: &PgPool, id: Uuid) -> TestResult<Str
 /// The execution row's `active` and `state`, as stored.
 pub(crate) async fn execution_state(pool: &PgPool, id: Uuid) -> TestResult<(bool, String)> {
     Ok(sqlx::query_as(sql!(
-        "SELECT active, state FROM sandbox_k8s_executions WHERE id = $1"
+        "SELECT execution_active, execution_state FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(id)
     .fetch_one(pool)
@@ -96,7 +110,7 @@ pub(crate) async fn execution_state(pool: &PgPool, id: Uuid) -> TestResult<(bool
 pub(crate) async fn execution_key_share_blocked(pool: &PgPool, id: Uuid) -> TestResult<bool> {
     let mut probe = pool.begin().await?;
     let result = sqlx::query(sql!(
-        "SELECT 1 FROM sandbox_k8s_executions WHERE id = $1 FOR KEY SHARE NOWAIT"
+        "SELECT 1 FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1) FOR KEY SHARE NOWAIT"
     ))
     .bind(id)
     .fetch_optional(&mut *probe)
@@ -110,7 +124,9 @@ pub(crate) async fn execution_key_share_blocked(pool: &PgPool, id: Uuid) -> Test
 pub(crate) async fn execution_no_key_update_blocked(pool: &PgPool, id: Uuid) -> TestResult<bool> {
     let mut probe = pool.begin().await?;
     let result = sqlx::query(sql!(
-        "SELECT 1 FROM sandbox_k8s_executions WHERE id = $1 FOR NO KEY UPDATE NOWAIT"
+        "SELECT 1 FROM sandbox_execution
+          WHERE execution_sandbox_id = $1 AND execution_pod_name IS NOT NULL
+            FOR NO KEY UPDATE NOWAIT"
     ))
     .bind(id)
     .fetch_optional(&mut *probe)
@@ -125,7 +141,7 @@ pub(crate) async fn execution_no_key_update_blocked(pool: &PgPool, id: Uuid) -> 
 pub(crate) async fn execution_share_blocked(pool: &PgPool, id: Uuid) -> TestResult<bool> {
     let mut probe = pool.begin().await?;
     let result = sqlx::query(sql!(
-        "SELECT 1 FROM sandbox_k8s_executions WHERE id = $1 FOR SHARE NOWAIT"
+        "SELECT 1 FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1) FOR SHARE NOWAIT"
     ))
     .bind(id)
     .fetch_optional(&mut *probe)
@@ -156,7 +172,7 @@ pub(crate) async fn hold_execution(
 ) -> TestResult<sqlx::Transaction<'static, sqlx::Postgres>> {
     let mut holder = pool.begin().await?;
     sqlx::query(sql!(
-        "SELECT 1 FROM sandbox_k8s_executions WHERE id = $1 FOR UPDATE"
+        "SELECT 1 FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1) FOR UPDATE"
     ))
     .bind(id)
     .fetch_one(&mut *holder)

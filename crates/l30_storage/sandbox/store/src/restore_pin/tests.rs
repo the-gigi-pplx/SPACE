@@ -59,7 +59,7 @@ impl<'a> H<'a> {
 
     async fn k8s(&self, sb: SandboxId, host: Option<&str>, st: &str, act: bool) -> TestResult {
         let ip = act && st == "starting";
-        sqlx::query(sql!("INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active, pod_ip) VALUES ($1, 1, $5, 'ns', $2, $3, $4, CASE WHEN $6 THEN '10.0.0.2'::INET END)"))
+        sqlx::query(sql!("UPDATE sandbox_execution SET execution_generation = 1, execution_pod_name = $5, execution_pod_namespace = 'ns', execution_k8s_node_name = $2, execution_state = $3, execution_active = $4, execution_pod_ip = CASE WHEN $6 THEN '10.0.0.2'::INET END, execution_pod_uid = NULL, execution_created_at = NOW(), execution_updated_at = NOW(), execution_terminated_at = NULL, execution_activation_attempt_id = NULL, execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL, execution_route_activation_id = NULL, execution_pod_materialized_at = NULL, execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL, execution_runtime_upgrade_authorization_id = NULL WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"))
             .bind(sb)
             .bind(host)
             .bind(st)
@@ -206,7 +206,7 @@ async fn pinnable_captures_and_guarded_pin_cover_unordered_outranked_and_restori
     );
 
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'failed' WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_active = FALSE, execution_state = 'failed' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(rest)
     .execute(h.0)
@@ -295,7 +295,7 @@ async fn restore_node_resolution_and_cas_guard_cover_k8s_and_direct_workers() ->
         .await?;
     crate::row_locks::lock_id(&mut *claim, lock_sb).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = $2, activation_attempt_expires_at = NOW() + INTERVAL '5 minutes' WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution SET execution_activation_attempt_id = $2, execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(lock_sb)
     .bind(Uuid::now_v7())

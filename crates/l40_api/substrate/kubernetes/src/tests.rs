@@ -3308,10 +3308,10 @@ mod kubernetes_tests {
         .await?;
         assert!(recorded, "owner B pod metadata must be recorded");
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET state = 'running'
-              WHERE sandbox_id = $1
-                AND generation = 2"
+            "UPDATE sandbox_execution
+                SET execution_state = 'running'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1
+                AND execution_generation = 2)"
         ))
         .bind(sandbox_id)
         .execute(&mut *tx)
@@ -3341,11 +3341,11 @@ mod kubernetes_tests {
         assert_eq!(joined.binding.execution_object_id, "space-sbx-winner");
 
         let exec_state: String = sqlx::query_scalar(sql!(
-            "SELECT state
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1
-                AND generation = 2
-                AND active"
+            "SELECT execution_state
+               FROM sandbox_execution
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1
+                AND execution_generation = 2
+                AND execution_active)"
         ))
         .bind(sandbox_id)
         .fetch_one(&pool)
@@ -3373,11 +3373,11 @@ mod kubernetes_tests {
         );
 
         let exec_state_after: String = sqlx::query_scalar(sql!(
-            "SELECT state
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1
-                AND generation = 2
-                AND active"
+            "SELECT execution_state
+               FROM sandbox_execution
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1
+                AND execution_generation = 2
+                AND execution_active)"
         ))
         .bind(sandbox_id)
         .fetch_one(&pool)
@@ -6202,10 +6202,10 @@ mod kubernetes_tests {
         .await?;
         claim_test_started_recovery(&pool, sandbox_id, 1).await?;
         let owner_updated_at: OffsetDateTime = sqlx::query_scalar(
-            "UPDATE sandbox_k8s_executions
-             SET updated_at = NOW() - make_interval(secs => $2)
-             WHERE sandbox_id = $1 AND generation = 1 AND active
-             RETURNING updated_at",
+            "UPDATE sandbox_execution
+             SET execution_updated_at = NOW() - make_interval(secs => $2)
+             WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1 AND execution_active)
+             RETURNING execution_updated_at",
         )
         .bind(sandbox_id)
         .bind(i64::try_from(
@@ -15898,7 +15898,7 @@ mod kubernetes_tests {
 
     /// The name-only fence's whole job is cleaning up rows whose pod is gone —
     /// and the common shape of that is a reflector that already dropped the
-    /// pod while `sandbox_k8s_executions.pod_uid` still holds its identity.
+    /// pod while `sandbox_execution.execution_pod_uid` still holds its identity.
     /// The release CAS has to match the row *as it is*, not as the delete
     /// fence describes it: guarding on the fence's absent UID would require
     /// `pod_uid IS NULL`, claim nothing, and defer this row forever.

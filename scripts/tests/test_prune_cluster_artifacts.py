@@ -304,9 +304,14 @@ CREATE TABLE snapshot_storage_locations (
     orphaned_at timestamptz,
     storage_connection_string text NOT NULL
 );
-CREATE TABLE sandbox_k8s_executions (
-    sandbox_id uuid NOT NULL,
-    active boolean NOT NULL
+CREATE TABLE sandbox_execution (
+    execution_sandbox_id uuid NOT NULL,
+    execution_generation bigint,
+    execution_pod_name text,
+    execution_state text,
+    execution_active boolean NOT NULL,
+    execution_created_at timestamptz,
+    execution_updated_at timestamptz
 );
 """
     )
@@ -520,7 +525,9 @@ def execute_snapshot_mutation_with_activation_race(
     assert found
     runner.execute_script(before_mutation)
     runner.execute(
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, active) VALUES (%s, true)",
+        "INSERT INTO sandbox_execution (execution_sandbox_id, execution_generation,"
+        " execution_pod_name, execution_state, execution_active)"
+        " VALUES (%s, 1, 'space-sbx-two', 'running', true)",
         (SANDBOX_TWO,),
     )
 
@@ -656,12 +663,12 @@ class PruneClusterArtifactsTests(unittest.TestCase):
             prune.snapshot_generation_candidate_rows(args)
 
         query = queries[0]
-        self.assertIn("FROM sandbox_k8s_executions e", query)
+        self.assertIn("FROM {} e".format(prune.EXECUTIONS_SQL), query)
         self.assertIn("e.sandbox_id = s.id", query)
         self.assertIn("e.active = true", query)
         # The guard belongs in ready_full so active sandboxes never rank at all.
         self.assertLess(
-            query.index("sandbox_k8s_executions e"),
+            query.index("{} e".format(prune.EXECUTIONS_SQL)),
             query.index("ranked AS"),
         )
 
@@ -689,12 +696,12 @@ class PruneClusterArtifactsTests(unittest.TestCase):
             )
 
         script = scripts[0]
-        self.assertIn("FROM sandbox_k8s_executions e", script)
+        self.assertIn("FROM {} e".format(prune.EXECUTIONS_SQL), script)
         self.assertIn("e.sandbox_id = s.id", script)
         self.assertIn("e.active = true", script)
         # Guard sits inside ready_full, before selected_snapshots is populated.
         self.assertLess(
-            script.index("sandbox_k8s_executions e"),
+            script.index("{} e".format(prune.EXECUTIONS_SQL)),
             script.index("INSERT INTO selected_snapshots"),
         )
 

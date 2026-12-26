@@ -1254,7 +1254,7 @@ async fn a_rolled_back_resume_retires_its_execution_when_retirement_is_on() -> R
     // The suspend retired the old execution, so the restore creates its own;
     // a revert never retires an execution a claim reused.
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_active = FALSE WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(sandbox_id)
     .execute(&db.pool)
@@ -1281,7 +1281,7 @@ async fn a_rolled_back_resume_retires_its_execution_when_retirement_is_on() -> R
             .await?;
     assert_eq!(lifecycle, SandboxLifecycle::Suspended.as_str());
     let active: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        "SELECT COUNT(*) FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .fetch_one(&db.pool)
@@ -1320,7 +1320,7 @@ async fn a_joiner_doesnt_settle_on_a_pod_its_owner_hasnt_created(
         let (db, sandbox_id, substrate, cluster) = start_subject("stopped", false).await?;
         let pool = db.pool.clone();
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET active = TRUE WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_active = TRUE WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sandbox_id)
         .execute(&pool)
@@ -1335,15 +1335,15 @@ async fn a_joiner_doesnt_settle_on_a_pod_its_owner_hasnt_created(
     // restore needs as its source, so without the pod the wait would read
     // the node's report as the pod's create refused.
     let owner: uuid::Uuid = sqlx::query_scalar(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = attempt.id,
-                activation_attempt_target_state = 'started',
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
-                state = 'creating', pod_uid = NULL, pod_ip = NULL,
-                k8s_node_name = CASE WHEN $2 THEN k8s_node_name END
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = attempt.id,
+                execution_activation_attempt_target_state = 'started',
+                execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                execution_state = 'creating', execution_pod_uid = NULL, execution_pod_ip = NULL,
+                execution_k8s_node_name = CASE WHEN $2 THEN execution_k8s_node_name END
            FROM (SELECT gen_random_uuid() AS id) attempt
-          WHERE sandbox_id = $1 AND active
-      RETURNING activation_attempt_id"
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)
+      RETURNING execution_activation_attempt_id"
     ))
     .bind(sandbox_id)
     .bind(restores)
@@ -1368,10 +1368,11 @@ async fn a_joiner_doesnt_settle_on_a_pod_its_owner_hasnt_created(
     assert!(wakes(&cluster).is_empty(), "{:?}", wakes(&cluster));
     let (lifecycle, attempt, active): (String, Option<uuid::Uuid>, Option<bool>) =
         sqlx::query_as(sql!(
-            "SELECT s.lifecycle, e.activation_attempt_id, e.active
+            "SELECT s.lifecycle, e.execution_activation_attempt_id, e.execution_active
                FROM sandboxes s
-               LEFT JOIN sandbox_k8s_executions e
-                      ON e.sandbox_id = s.id AND e.activation_attempt_id IS NOT NULL
+               LEFT JOIN sandbox_execution e
+                      ON e.execution_sandbox_id = s.id AND e.execution_pod_name IS NOT NULL
+                     AND e.execution_activation_attempt_id IS NOT NULL
               WHERE s.id = $1"
         ))
         .bind(sandbox_id)
@@ -1518,10 +1519,12 @@ async fn a_materialization_failing_after_its_upgrade_pod_was_created_isnt_clean(
     assert!(wakes(&cluster).is_empty(), "{:?}", wakes(&cluster));
     let (lifecycle, attempt_live): (String, bool) = sqlx::query_as(sql!(
         "SELECT s.lifecycle,
-                COALESCE(e.activation_attempt_id IS NOT NULL
-                         AND e.activation_attempt_expires_at > NOW(), FALSE)
+                COALESCE(e.execution_activation_attempt_id IS NOT NULL
+                         AND e.execution_activation_attempt_expires_at > NOW(), FALSE)
            FROM sandboxes s
-           LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+           LEFT JOIN sandbox_execution e
+                  ON e.execution_sandbox_id = s.id AND e.execution_pod_name IS NOT NULL
+                 AND e.execution_active
           WHERE s.id = $1"
     ))
     .bind(sandbox_id)
@@ -1575,7 +1578,8 @@ async fn a_redrive_failing_after_its_upgrade_successor_was_sent_keeps_it(
     // An earlier attempt of the restore created the source-pinned pod and
     // persisted its UID, and the scheduler then found the source full.
     sqlx::raw_sql(sql!(
-        "UPDATE sandbox_k8s_executions SET state = 'created', pod_ip = NULL;
+        "UPDATE sandbox_execution SET execution_state = 'created', execution_pod_ip = NULL
+          WHERE execution_pod_name IS NOT NULL;
          UPDATE sandboxes SET lifecycle = 'restoring';"
     ))
     .execute(&db.pool)
@@ -1707,8 +1711,8 @@ async fn a_redrive_failing_after_its_upgrade_successor_was_sent_keeps_it(
         "the pinned predecessor is the pod kept"
     );
     let claim_row: Option<(String, bool)> = sqlx::query_as(sql!(
-        "SELECT state, active FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
+        "SELECT execution_state, execution_active FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
     ))
     .bind(sandbox_id)
     .bind(claim.row.generation)
@@ -1725,9 +1729,9 @@ async fn live_claim(
     sandbox_id: SandboxId,
 ) -> Result<Option<(uuid::Uuid, bool)>, BoxError> {
     Ok(sqlx::query_as(sql!(
-        "SELECT activation_attempt_id, activation_attempt_expires_at > NOW()
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND active AND activation_attempt_id IS NOT NULL"
+        "SELECT execution_activation_attempt_id, execution_activation_attempt_expires_at > NOW()
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active AND execution_activation_attempt_id IS NOT NULL)"
     ))
     .bind(sandbox_id)
     .fetch_optional(pool)
@@ -1823,9 +1827,9 @@ async fn a_settled_refusal_deletes_its_pod_and_the_retry_gets_a_new_one(
     if restores {
         // A user restore claims only once the old execution has gone quiet.
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET updated_at = NOW() - INTERVAL '1 hour'
-              WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution
+                SET execution_updated_at = NOW() - INTERVAL '1 hour'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sandbox_id)
         .execute(&pool)
@@ -2115,9 +2119,9 @@ async fn an_access_join_settles_its_owners_upgrade(
             assert_eq!(cluster.pods.deletes.load(Ordering::SeqCst), 0);
 
             sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions
-                    SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-                  WHERE sandbox_id = $1"
+                "UPDATE sandbox_execution
+                    SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+                  WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
             ))
             .bind(sandbox_id)
             .execute(&pool)

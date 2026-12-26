@@ -60,11 +60,11 @@ async fn read_executions(
     sandbox_id: SandboxId,
 ) -> TestResult<Vec<ExecutionColumns>> {
     Ok(sqlx::query_as::<_, ExecutionColumns>(sql!(
-        "SELECT generation, pod_name, pod_namespace, pod_uid, host(pod_ip), k8s_node_name,
-                state, active, route_activation_id, pod_materialized_at IS NOT NULL
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1
-          ORDER BY generation"
+        "SELECT execution_generation, execution_pod_name, execution_pod_namespace, execution_pod_uid, host(execution_pod_ip), execution_k8s_node_name,
+                execution_state, execution_active, execution_route_activation_id, execution_pod_materialized_at IS NOT NULL
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)
+          ORDER BY execution_generation"
     ))
     .bind(sandbox_id)
     .fetch_all(pool)

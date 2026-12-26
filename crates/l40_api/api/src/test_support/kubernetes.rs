@@ -2,7 +2,7 @@
 //! scripted apiserver, a live sandbox's execution row and pod, and a
 //! node-api simulator registered as a Kubernetes worker node.
 //!
-//! A live sandbox is an active `sandbox_k8s_executions` row plus the Running
+//! A live sandbox is an active `sandbox_execution` row plus the Running
 //! pod that both the substrate's reflector and the scripted apiserver hold
 //! for it, at the loopback address the simulator listens on; the worker
 //! node's node-api pod points at the same simulator.

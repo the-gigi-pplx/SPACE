@@ -554,7 +554,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                     if let ReadinessFailure::LockContention = failure {
                         let mut lock = lock_pool.begin().await.expect("begin the table lock");
                         sqlx::query(sql!(
-                            "LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE"
+                            "LOCK TABLE sandbox_execution IN ACCESS EXCLUSIVE MODE"
                         ))
                         .execute(&mut *lock)
                         .await
@@ -585,7 +585,7 @@ async fn create_readiness_failure_keeps_or_releases_only_what_its_arm_owns(
                             state.readiness_failed.store(true, Ordering::SeqCst);
                             let mut lock = lock_pool.begin().await.expect("begin the table lock");
                             sqlx::query(sql!(
-                                "LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE"
+                                "LOCK TABLE sandbox_execution IN ACCESS EXCLUSIVE MODE"
                             ))
                             .execute(&mut *lock)
                             .await

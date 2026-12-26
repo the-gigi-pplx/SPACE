@@ -211,13 +211,19 @@ async fn seed_mixed_fleet_range(
              INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string, orphaned_at)
              SELECT id, 's3://synthetic-plan/' || id, NULL FROM ins_sn WHERE type = 'full' AND state = 'ready'
          )
-         INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active, pod_ip)
-         SELECT ('01940000-0000-7000-8000-' || lpad(to_hex(g::bigint), 12, '0'))::uuid,
-                gen, 'pod-' || g || '-' || gen, 'synthetic',
-                (g % 50 = 49 AND (g / 50) % 4 = 2 AND gen = 2), NULL
-           FROM generate_series($2, $3) AS g
-           CROSS JOIN LATERAL generate_series(1, CASE WHEN g % 50 >= 48 THEN 2 ELSE 1 END) AS gen
-          WHERE NOT (g % 50 IN (43, 46, 47) OR (g % 50 = 49 AND (g / 50) % 4 = 0))"
+         UPDATE sandbox_execution x
+            SET execution_generation = e.gen, execution_pod_name = 'pod-' || e.g || '-' || e.gen,
+                execution_pod_namespace = 'synthetic', execution_state = 'creating',
+                execution_active = e.ac, execution_pod_ip = NULL,
+                execution_created_at = NOW(), execution_updated_at = NOW()
+           FROM (SELECT DISTINCT ON (g) g,
+                        ('01940000-0000-7000-8000-' || lpad(to_hex(g::bigint), 12, '0'))::uuid AS sb,
+                        gen, (g % 50 = 49 AND (g / 50) % 4 = 2 AND gen = 2) AS ac
+                   FROM generate_series($2, $3) AS g
+                   CROSS JOIN LATERAL generate_series(1, CASE WHEN g % 50 >= 48 THEN 2 ELSE 1 END) AS gen
+                  WHERE NOT (g % 50 IN (43, 46, 47) OR (g % 50 = 49 AND (g / 50) % 4 = 0))
+                  ORDER BY g, gen DESC) AS e
+          WHERE x.execution_sandbox_id = e.sb"
     );
     run_seed_pair(pool, node, (first, last), sb_sql, dep_sql).await
 }
@@ -305,13 +311,20 @@ async fn seed_skewed_fleet_range(
                          THEN TIMESTAMPTZ '2026-01-02 03:00:00+00' END
                FROM ins_sn WHERE type = 'full' AND state = 'ready'
          )
-         INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active, pod_ip)
-         SELECT ('01940010-0000-7000-8000-' || lpad(to_hex(g::bigint), 12, '0'))::uuid,
-                gen, 'pod-' || g || '-' || gen, 'synthetic', (g BETWEEN 211 AND 220 AND gen = 3), NULL
-           FROM generate_series($2, $3) AS g
-           CROSS JOIN LATERAL generate_series(1, CASE WHEN g <= 240 THEN 3 ELSE 1 END) AS gen
-          WHERE (g <= 240 OR g % 2 = 0)
-            AND NOT (((g <= 160 OR g > 240) AND g % 10 = 0) OR g BETWEEN 161 AND 164 OR g BETWEEN 181 AND 195)"
+         UPDATE sandbox_execution x
+            SET execution_generation = e.gen, execution_pod_name = 'pod-' || e.g || '-' || e.gen,
+                execution_pod_namespace = 'synthetic', execution_state = 'creating',
+                execution_active = e.ac, execution_pod_ip = NULL,
+                execution_created_at = NOW(), execution_updated_at = NOW()
+           FROM (SELECT DISTINCT ON (g) g,
+                        ('01940010-0000-7000-8000-' || lpad(to_hex(g::bigint), 12, '0'))::uuid AS sb,
+                        gen, (g BETWEEN 211 AND 220 AND gen = 3) AS ac
+                   FROM generate_series($2, $3) AS g
+                   CROSS JOIN LATERAL generate_series(1, CASE WHEN g <= 240 THEN 3 ELSE 1 END) AS gen
+                  WHERE (g <= 240 OR g % 2 = 0)
+                    AND NOT (((g <= 160 OR g > 240) AND g % 10 = 0) OR g BETWEEN 161 AND 164 OR g BETWEEN 181 AND 195)
+                  ORDER BY g, gen DESC) AS e
+          WHERE x.execution_sandbox_id = e.sb"
     );
     run_seed_pair(pool, node, (first, last), sb_sql, dep_sql).await
 }

@@ -1,4 +1,4 @@
-//! Writes of `sandboxes` and `sandbox_k8s_executions` rows for tests: raw
+//! Writes of `sandboxes` and `sandbox_execution` rows for tests: raw
 //! writes, for the states that are real but that no store verb can put a row
 //! into from a test, and the verb compositions below that two crates' tests
 //! share.

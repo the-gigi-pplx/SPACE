@@ -63,7 +63,7 @@ async fn seed(
     let execution = insert_execution(pool, sandbox_id, 4, "running", true, None).await?;
     let attempt = SandboxActivationAttemptId::from_uuid(Uuid::now_v7());
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = $2 WHERE id = $1"
+        "UPDATE sandbox_execution SET execution_activation_attempt_id = $2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(execution.id)
     .bind(attempt)
@@ -111,9 +111,9 @@ async fn lock_activation_rollback_candidates_locks_the_sandbox_and_its_fenced_ex
         seed(pool, node_id, "starting").await?;
     let (retired, retired_execution, retired_attempt) = seed(pool, node_id, "starting").await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'replaced', terminated_at = NOW()
-          WHERE id = $1"
+        "UPDATE sandbox_execution
+            SET execution_active = FALSE, execution_state = 'replaced', execution_terminated_at = NOW()
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(retired_execution.id)
     .execute(pool)
@@ -244,12 +244,12 @@ async fn a_candidate_is_a_stay_stopped_upgrade_only_with_its_record_and_target()
     ] {
         let (sandbox_id, execution, attempt) = seed(pool, node_id, "stopped").await?;
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET activation_attempt_target_state = $2,
-                    runtime_upgrade_operation_id = CASE WHEN $3 THEN $4 END,
-                    runtime_upgrade_target_environment_ref = CASE WHEN $3 THEN $5 END,
-                    runtime_upgrade_authorization_id = CASE WHEN $3 THEN $6 END
-              WHERE id = $1"
+            "UPDATE sandbox_execution
+                SET execution_activation_attempt_target_state = $2,
+                    execution_runtime_upgrade_operation_id = CASE WHEN $3 THEN $4 END,
+                    execution_runtime_upgrade_target_environment_ref = CASE WHEN $3 THEN $5 END,
+                    execution_runtime_upgrade_authorization_id = CASE WHEN $3 THEN $6 END
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(execution.id)
         .bind(claim_target)

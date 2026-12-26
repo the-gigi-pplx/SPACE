@@ -80,12 +80,28 @@ pub(super) async fn insert_execution(
     age_secs: i64,
 ) -> TestResult<Uuid> {
     Ok(sqlx::query_scalar(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active,
-             updated_at)
-         VALUES ($1, 1, $2, 'sandboxes', $3, $4, TRUE,
-                 NOW() - make_interval(secs => $5::BIGINT))
-         RETURNING id"
+        "UPDATE sandbox_execution
+            SET execution_generation = 1,
+                execution_pod_name = $2,
+                execution_pod_namespace = 'sandboxes',
+                execution_k8s_node_name = $3,
+                execution_state = $4,
+                execution_active = TRUE,
+                execution_updated_at = NOW() - make_interval(secs => $5::BIGINT),
+                execution_pod_uid = NULL,
+                execution_pod_ip = NULL,
+                execution_created_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))
+         RETURNING execution_sandbox_id"
     ))
     .bind(id)
     .bind(format!("space-sbx-{}", id.as_uuid().simple()))
@@ -111,7 +127,7 @@ pub(super) async fn placement(pool: &PgPool, id: SandboxId) -> TestResult<Placem
 
 pub(super) async fn execution_active(pool: &PgPool, execution_id: Uuid) -> TestResult<bool> {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT active FROM sandbox_k8s_executions WHERE id = $1"
+        "SELECT execution_active FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(execution_id)
     .fetch_one(pool)
@@ -167,7 +183,7 @@ async fn node_references_and_the_fragment_read_the_same_guards() -> TestResult {
         assert!(nameless.executions.is_empty(), "{case}");
         // Each id fills its own execution, so clear them for the next case.
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET active = FALSE WHERE k8s_node_name = $1"
+            "UPDATE sandbox_execution SET execution_active = FALSE WHERE execution_pod_name IS NOT NULL AND (execution_k8s_node_name = $1)"
         ))
         .bind(NODE_NAME)
         .execute(pool)

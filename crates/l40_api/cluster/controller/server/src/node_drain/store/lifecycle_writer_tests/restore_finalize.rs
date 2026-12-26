@@ -841,9 +841,9 @@ async fn a_re_placement_retried_after_its_lease_expires_stays_a_stopped_re_place
         describe(&first)
     );
     let expired = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active AND activation_attempt_id IS NOT NULL"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active AND execution_activation_attempt_id IS NOT NULL)"
     ))
     .bind(sandbox_id)
     .execute(pool)

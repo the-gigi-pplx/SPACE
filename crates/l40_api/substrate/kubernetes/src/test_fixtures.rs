@@ -2091,7 +2091,7 @@ pub mod adapter_characterization_tests {
     /// of reaching whatever listens on this host's loopback.
     pub const UNDIALED_POD_IP: &str = "192.0.2.1";
 
-    /// The columns these tests vary on an active `sandbox_k8s_executions` row.
+    /// The columns these tests vary on an active `sandbox_execution` row.
     pub struct ExecutionSeed<'a> {
         pub generation: i64,
         pub pod_name: &'a str,

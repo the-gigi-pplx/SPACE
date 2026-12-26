@@ -2037,7 +2037,7 @@ class SandboxPodPlacement:
     """Where a sandbox's execution pod is bound right now.
 
     `execution_generation` is the pod's `space.pplx.net/execution-generation`
-    annotation — the generation of the `sandbox_k8s_executions` row the pod
+    annotation — the generation of the `sandbox_execution` row the pod
     runs, so the two can be joined.
     """
 
@@ -2462,7 +2462,8 @@ class DrainV2Control(KindWorkerControl, WarmPoolObserver, Protocol):
         ...
 
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
-        """The sandbox's `sandbox_k8s_executions` rows, oldest generation first."""
+        """The sandbox's executions, oldest generation first: its replaced
+        generations, then its current `sandbox_execution` row."""
         ...
 
     def restore_source_pin_in_processes(self) -> dict[str, dict[str, dict[str, str | None]]]:
@@ -2714,7 +2715,8 @@ class RestorePodRead(Protocol):
         ...
 
     def sandbox_executions(self, sandbox_id: str) -> list[ExecutionRow]:
-        """The sandbox's `sandbox_k8s_executions` rows."""
+        """The sandbox's executions: its replaced generations and its current
+        `sandbox_execution` row."""
         ...
 
     def sandbox_manager_log(
@@ -2812,7 +2814,7 @@ class ConcurrentRestoreControl(Protocol):
     the forced failure has a named, compensated, kind-only substitute (a
     namespace ResourceQuota pinned at the current pod count, so pod POSTs
     are rejected at admission); the counters are the API's own
-    `sandbox_k8s_executions` rows plus the pods by label; and the same quota
+    execution rows (`sandbox_execution`) plus the pods by label; and the same quota
     holds a restore open for the teardown fence, since callers keep
     re-claiming while POSTs are refused. Cordoning every sandbox worker is
     NOT a stand-in for the POST delay: the API's placement admission then

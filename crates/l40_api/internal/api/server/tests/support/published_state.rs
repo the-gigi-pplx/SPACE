@@ -75,11 +75,27 @@ pub(super) async fn insert_k8s_execution(
 ) -> TestResult {
     let pod_name = format!("space-sbx-{}-g{generation}", sandbox_id.as_uuid().simple());
     sqlx::query(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-             pod_ip, state, active
-         )
-         VALUES ($1, $2, $3, 'sandboxes', $4, $5::INET, $6, TRUE)",
+        concat!("UPDATE sandbox_execution
+             SET execution_generation = $2,
+                 execution_pod_name = $3,
+                 execution_pod_namespace = 'sandboxes',
+                 execution_pod_uid = $4,
+                 execution_pod_ip = $5::INET,
+                 execution_state = $6,
+                 execution_active = TRUE,
+                 execution_k8s_node_name = NULL,
+                 execution_created_at = NOW(),
+                 execution_updated_at = NOW(),
+                 execution_terminated_at = NULL,
+                 execution_activation_attempt_id = NULL,
+                 execution_activation_attempt_expires_at = NULL,
+                 execution_activation_attempt_target_state = NULL,
+                 execution_route_activation_id = NULL,
+                 execution_pod_materialized_at = NULL,
+                 execution_runtime_upgrade_operation_id = NULL,
+                 execution_runtime_upgrade_target_environment_ref = NULL,
+                 execution_runtime_upgrade_authorization_id = NULL, ", pplx_space_sandbox_store::execution_replacement_set!("TRUE"), "
+             WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))"),
     )
     .bind(sandbox_id)
     .bind(generation)

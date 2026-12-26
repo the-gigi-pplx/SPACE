@@ -760,7 +760,7 @@ async fn pod_ip_wait_arbitrates_refusal_boundaries(
         }
         let mut tx = db.pool.begin().await?;
         sqlx::query(sql!(
-            "LOCK TABLE sandbox_k8s_executions IN ACCESS EXCLUSIVE MODE"
+            "LOCK TABLE sandbox_execution IN ACCESS EXCLUSIVE MODE"
         ))
         .execute(&mut *tx)
         .await?;

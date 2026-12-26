@@ -255,8 +255,8 @@ async fn restore_claim_cutoff_and_clock_skew_guards() -> TestResult {
 async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
     let (ok, bad) = ("ready", "failed");
     let q_pin = sql! { "UPDATE sandboxes SET current_local_artifact_id=$2,current_local_artifact_kind='full',current_local_artifact_origin='suspend' WHERE id=$1" };
-    let q_exec = sql! { "INSERT INTO sandbox_k8s_executions(sandbox_id,generation,pod_name,pod_namespace,state,pod_ip)VALUES($1,1,'pod-'||$1::TEXT,'n','running','10.0.0.1'::inet)" };
-    let q_inact = sql! { "UPDATE sandbox_k8s_executions SET active=FALSE WHERE sandbox_id=$1" };
+    let q_exec = sql! { "UPDATE sandbox_execution SET execution_generation = 1, execution_pod_name = 'pod-'||$1::TEXT, execution_pod_namespace = 'n', execution_state = 'running', execution_pod_ip = '10.0.0.1'::inet, execution_pod_uid = NULL, execution_k8s_node_name = NULL, execution_active = TRUE, execution_created_at = NOW(), execution_updated_at = NOW(), execution_terminated_at = NULL, execution_activation_attempt_id = NULL, execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL, execution_route_activation_id = NULL, execution_pod_materialized_at = NULL, execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL, execution_runtime_upgrade_authorization_id = NULL WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))" };
+    let q_inact = sql! { "UPDATE sandbox_execution SET execution_active=FALSE WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id=$1)" };
     let q_dsn = sql! { "WITH d AS (DELETE FROM snapshot_storage_locations WHERE snapshot_id IN (SELECT id FROM snapshots WHERE sandbox_id=$1 AND generation<=$2)) DELETE FROM snapshots WHERE sandbox_id=$1 AND generation<=$2" };
     let q_art = sql! { "UPDATE snapshots SET local_artifact_id=$2 WHERE id=$1" };
     let q_ok = sql! { "WITH u AS (UPDATE snapshots SET state='ready' WHERE id=$1) INSERT INTO snapshot_storage_locations(snapshot_id,storage_connection_string,org_id) VALUES ($1,$2,$3)" };
@@ -598,8 +598,8 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
     };
     let (pool, ok, bad) = (&db.pool, "ready", "failed");
     let q_pin = sql! { "UPDATE sandboxes SET current_local_artifact_id=$2,current_local_artifact_kind='full',current_local_artifact_origin='suspend' WHERE id=$1" };
-    let q_exec = sql! { "INSERT INTO sandbox_k8s_executions(sandbox_id,generation,pod_name,pod_namespace,state,pod_ip)VALUES($1,1,'pod-'||$1::TEXT,'n','running','10.0.0.1'::inet)" };
-    let q_inact = sql! { "UPDATE sandbox_k8s_executions SET active=FALSE WHERE sandbox_id=$1" };
+    let q_exec = sql! { "UPDATE sandbox_execution SET execution_generation = 1, execution_pod_name = 'pod-'||$1::TEXT, execution_pod_namespace = 'n', execution_state = 'running', execution_pod_ip = '10.0.0.1'::inet, execution_pod_uid = NULL, execution_k8s_node_name = NULL, execution_active = TRUE, execution_created_at = NOW(), execution_updated_at = NOW(), execution_terminated_at = NULL, execution_activation_attempt_id = NULL, execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL, execution_route_activation_id = NULL, execution_pod_materialized_at = NULL, execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL, execution_runtime_upgrade_authorization_id = NULL WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))" };
+    let q_inact = sql! { "UPDATE sandbox_execution SET execution_active=FALSE WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id=$1)" };
     let q_art = sql! { "UPDATE snapshots SET local_artifact_id=$2 WHERE id=$1" };
     let q_lca =
         sql! { "UPDATE sandboxes SET lifecycle_changed_at=NOW()-INTERVAL '20s' WHERE id=$1" };
@@ -749,7 +749,7 @@ async fn lifecycle_writers_and_pod_less_mixed_reader_guards() -> TestResult {
         dr::adopt_remote_snapshot_for_drain(pool, m, nid, dur).await? == 0
             && !pr_has(pool, m5, m).await?
     );
-    let q_qs = sql! { "WITH a AS (INSERT INTO sandbox_k8s_executions(sandbox_id,generation,pod_name,pod_namespace)VALUES($1,1,'p','n')) INSERT INTO sandbox_quarantine_state(sandbox_id,quarantine_id,entered_from_lifecycle,source,reason_code,next_action)VALUES($1,space_uuid_v7(),'restoring','sbx_manager','r','n') RETURNING quarantine_id" };
+    let q_qs = sql! { "WITH a AS (UPDATE sandbox_execution SET execution_generation=1,execution_pod_name='p',execution_pod_namespace='n',execution_state='creating',execution_active=TRUE,execution_created_at=NOW(),execution_updated_at=NOW() WHERE execution_sandbox_id=$1) INSERT INTO sandbox_quarantine_state(sandbox_id,quarantine_id,entered_from_lifecycle,source,reason_code,next_action)VALUES($1,space_uuid_v7(),'restoring','sbx_manager','r','n') RETURNING quarantine_id" };
     let qid: Uuid = sqlx::query_scalar(q_qs).bind(m).fetch_one(pool).await?;
     set_lc(pool, m, "quarantined").await?;
     let qp_in = serde_json::json!([{"sandbox_id": m.as_uuid(), "published_lifecycle": "suspended", "transition_receipt_id": qid, "transition_receipt_kind": "quarantine_recovery", "transition_receipt_target_state": "suspended", "transition_receipt_execution_generation": 1, "transition_receipt_reason_code": "r", "transition_receipt_recovery_policy": "exact_or_pre_quarantine_suspend_artifact", "current_local_artifact_id": m5_art, "current_local_artifact_kind": "full", "current_local_artifact_origin": "suspend"}]);
@@ -887,10 +887,27 @@ async fn ready_suspend_projection_rechecks_capture_order_after_lock() -> TestRes
         .bind(nid)
         .execute(pool)
         .await?;
-    let q_execution = sql! {
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active)
-         VALUES ($1, 5, 'pod-capture-race', 'default', TRUE)"
-    };
+    let q_execution = pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+         SET execution_generation = 5,
+             execution_pod_name = 'pod-capture-race',
+             execution_pod_namespace = 'default',
+             execution_active = TRUE,
+             execution_pod_uid = NULL,
+             execution_pod_ip = NULL,
+             execution_k8s_node_name = NULL,
+             execution_state = 'creating',
+             execution_created_at = NOW(),
+             execution_updated_at = NOW(),
+             execution_terminated_at = NULL,
+             execution_activation_attempt_id = NULL,
+             execution_activation_attempt_expires_at = NULL,
+             execution_activation_attempt_target_state = NULL,
+             execution_route_activation_id = NULL,
+             execution_pod_materialized_at = NULL,
+             execution_runtime_upgrade_operation_id = NULL,
+             execution_runtime_upgrade_target_environment_ref = NULL,
+             execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+         WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (5))");
     sqlx::query(q_execution).bind(id).execute(pool).await?;
     let uri = format!("s3://t/cap-a-{id}");
     let (sn_a, _, art_a) = ins_snap(pool, id, Snap::S(5, -60.0, "ready", Some(&uri))).await?;

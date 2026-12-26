@@ -265,11 +265,11 @@ async fn assert_released(activated: &Activated, activation: Activation) -> Resul
             .fetch_one(pool)
             .await?;
             let executions: (i64, i64, i64) = sqlx::query_as(sql!(
-                "SELECT COUNT(*) FILTER (WHERE active),
-                        COUNT(*) FILTER (WHERE runtime_upgrade_operation_id IS NOT NULL),
-                        COUNT(*) FILTER (WHERE activation_attempt_id IS NOT NULL)
-                   FROM sandbox_k8s_executions
-                  WHERE sandbox_id = $1"
+                "SELECT COUNT(*) FILTER (WHERE execution_active),
+                        COUNT(*) FILTER (WHERE execution_runtime_upgrade_operation_id IS NOT NULL),
+                        COUNT(*) FILTER (WHERE execution_activation_attempt_id IS NOT NULL)
+                   FROM sandbox_execution
+                  WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
             ))
             .bind(activated.sandbox_id)
             .fetch_one(pool)

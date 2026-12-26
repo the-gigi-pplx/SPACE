@@ -210,10 +210,12 @@ def db_asserts_for_encrypted(sandbox_id: str) -> None:
     step("encrypted: volume-DEK wrap row minted", wrap == "1", f"got {wrap!r} rows")
 
     executions = bastion_select(
-        "SELECT COALESCE(string_agg(format('%s|%s|%s|%s', generation, pod_name, state, "
-        "CASE WHEN active THEN 't' ELSE 'f' END), "
-        "',' ORDER BY generation), '') "
-        f"FROM sandbox_k8s_executions WHERE sandbox_id = '{sid}'"
+        "SELECT COALESCE(string_agg(format('%s|%s|%s|%s', execution_generation, "
+        "execution_pod_name, execution_state, "
+        "CASE WHEN execution_active THEN 't' ELSE 'f' END), "
+        "',' ORDER BY execution_generation), '') "
+        "FROM sandbox_execution WHERE execution_pod_name IS NOT NULL "
+        f"AND execution_sandbox_id = '{sid}'"
     )
     execution_rows = parse_execution_rows(executions)
     step(

@@ -111,7 +111,7 @@ mod inlined {
         let (rk, cp) = (capture_rank(sn), capture_registered_at(sn));
         let (dc, bc) = (capture_registered_at("dom"), capture_registered_at("dom_b"));
         let fol = format!(
-            "CASE WHEN EXISTS (SELECT 1 FROM sandbox_k8s_executions dom_ex WHERE dom_ex.sandbox_id = {sb}.id AND dom_ex.generation = dom.generation) THEN NOT EXISTS (SELECT 1 FROM sandbox_k8s_executions dom_ex WHERE dom_ex.sandbox_id = {sb}.id AND dom_ex.generation = dom.generation AND dom_ex.created_at <= {cp}) ELSE {dc} > {cp} AND NOT EXISTS (SELECT 1 FROM snapshots dom_b WHERE dom_b.sandbox_id = {sb}.id AND dom_b.type = 'full' AND dom_b.generation >= dom.generation AND {bc} <= {cp}) END"
+            "CASE WHEN EXISTS (SELECT 1 FROM sandbox_execution dom_ex WHERE dom_ex.execution_sandbox_id = {sb}.id AND dom_ex.execution_generation = dom.generation) THEN NOT EXISTS (SELECT 1 FROM sandbox_execution dom_ex WHERE dom_ex.execution_sandbox_id = {sb}.id AND dom_ex.execution_generation = dom.generation AND dom_ex.execution_created_at <= {cp}) ELSE {dc} > {cp} AND NOT EXISTS (SELECT 1 FROM snapshots dom_b WHERE dom_b.sandbox_id = {sb}.id AND dom_b.type = 'full' AND dom_b.generation >= dom.generation AND {bc} <= {cp}) END"
         );
         let out = format!(
             "EXISTS (SELECT 1 FROM snapshots dom WHERE dom.sandbox_id = {sb}.id AND dom.type = 'full' AND dom.generation IS NOT NULL AND dom.state <> 'failed' AND (dom.generation > {rk} OR ({rk} IS NULL AND {fol})))"
@@ -409,8 +409,8 @@ async fn insert_decision_cases(pool: &PgPool) -> TestResult<Vec<Uuid>> {
          ins_sn AS (INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, generation, local_artifact_id, artifact_kind, artifact_origin, artifact_snapshot_name, source_node_id, size_bytes) \
            SELECT sn.sid, sb.id, 'full', sn.st, NOW() + sn.m * INTERVAL '1 minute', sn.g, arts.arr[sn.art_ix], CASE WHEN sn.orig IS NOT NULL THEN 'full' END, sn.orig, CASE WHEN sn.orig = 'snapshot' THEN 'named' END, $1::UUID, sn.slot FROM sn_spec sn JOIN sb_spec sb ON sb.k = sn.k CROSS JOIN arts), \
          ins_loc AS (INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string) SELECT space_uuid_v7(), sid, 's3://space-test/durable' FROM sn_spec WHERE has_loc), \
-         ins_ex AS (INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active, pod_ip, created_at) \
-           SELECT sb.id, ex.g, 'decision-' || space_uuid_v7(), 'default', ex.act, ex.ip, NOW() + ex.cm * INTERVAL '1 minute' FROM sb_spec sb JOIN (VALUES (1::BIGINT, 2::BIGINT, TRUE, NULL::INET, -16), (2, 2, TRUE, NULL::INET, -16), (3, 2, TRUE, NULL::INET, -16), (4, 1, FALSE, NULL::INET, -25), (5, 2, TRUE, '10.0.0.2'::INET, -25), (7, 2, FALSE, NULL::INET, -25), (8, 1, TRUE, NULL::INET, -15), (9, 1, TRUE, NULL::INET, -25), (10, 1, FALSE, NULL::INET, -25), (10, 3, FALSE, NULL::INET, -12), (11, 1, FALSE, NULL::INET, -30), (11, 2, FALSE, NULL::INET, -22), (11, 3, FALSE, NULL::INET, -26), (12, 1, FALSE, NULL::INET, -30), (12, 2, FALSE, NULL::INET, -22), (12, 3, FALSE, NULL::INET, -26), (13, 1, TRUE, NULL::INET, -16), (14, 1, TRUE, NULL::INET, -16), (15, 1, TRUE, NULL::INET, -16), (16, 2, TRUE, NULL::INET, -16)) AS ex(k, g, act, ip, cm) ON ex.k = sb.k) \
+         ins_ex AS (INSERT INTO sandbox_execution (execution_sandbox_id, execution_generation, execution_pod_name, execution_pod_namespace, execution_active, execution_pod_ip, execution_created_at, execution_state, execution_updated_at) \
+           SELECT DISTINCT ON (sb.id) sb.id, ex.g, 'decision-' || space_uuid_v7(), 'default', ex.act, ex.ip, NOW() + ex.cm * INTERVAL '1 minute', 'creating', NOW() FROM sb_spec sb JOIN (VALUES (1::BIGINT, 2::BIGINT, TRUE, NULL::INET, -16), (2, 2, TRUE, NULL::INET, -16), (3, 2, TRUE, NULL::INET, -16), (4, 1, FALSE, NULL::INET, -25), (5, 2, TRUE, '10.0.0.2'::INET, -25), (7, 2, FALSE, NULL::INET, -25), (8, 1, TRUE, NULL::INET, -15), (9, 1, TRUE, NULL::INET, -25), (10, 1, FALSE, NULL::INET, -25), (10, 3, FALSE, NULL::INET, -12), (11, 1, FALSE, NULL::INET, -30), (11, 2, FALSE, NULL::INET, -22), (11, 3, FALSE, NULL::INET, -26), (12, 1, FALSE, NULL::INET, -30), (12, 2, FALSE, NULL::INET, -22), (12, 3, FALSE, NULL::INET, -26), (13, 1, TRUE, NULL::INET, -16), (14, 1, TRUE, NULL::INET, -16), (15, 1, TRUE, NULL::INET, -16), (16, 2, TRUE, NULL::INET, -16)) AS ex(k, g, act, ip, cm) ON ex.k = sb.k ORDER BY sb.id, ex.g DESC) \
          SELECT id FROM ins_sb"
     ))
     .bind(node_id)
@@ -449,10 +449,10 @@ async fn insert_histories(pool: &PgPool) -> TestResult<(NodeId, Vec<Uuid>)> {
          ins_sn AS (INSERT INTO snapshots (id, sandbox_id, type, state, timestamp, generation, local_artifact_id, artifact_kind, artifact_origin, artifact_snapshot_name, source_node_id) \
            SELECT sid, sb, ty, st, TIMESTAMPTZ '2026-01-01 00:00:00+00' + m * INTERVAL '1 minute', g, art, kd, orig, CASE WHEN orig = 'snapshot' THEN 'named' END, src FROM sn_rows RETURNING id), \
          ins_loc AS (INSERT INTO snapshot_storage_locations (id, snapshot_id, storage_connection_string, orphaned_at) SELECT space_uuid_v7(), sid, 's3://space-test/durable', CASE WHEN orph THEN NOW() END FROM sn_rows WHERE has_loc), \
-         ins_ex AS (INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active, created_at) \
-           SELECT r.id, g, 'equivalence-' || space_uuid_v7(), 'default', r.active_gen IS NOT DISTINCT FROM g AND r.active_gen IS NOT NULL, \
+         ins_ex AS (INSERT INTO sandbox_execution (execution_sandbox_id, execution_generation, execution_pod_name, execution_pod_namespace, execution_active, execution_state, execution_updated_at, execution_created_at) \
+           SELECT DISTINCT ON (r.id) r.id, g, 'equivalence-' || space_uuid_v7(), 'default', r.active_gen IS NOT DISTINCT FROM g AND r.active_gen IS NOT NULL, 'creating', NOW(), \
                   TIMESTAMPTZ '2026-01-01 00:00:00+00' + (CASE WHEN r.i <= 0 THEN (CASE WHEN g = 2 THEN 3 ELSE 5 END) ELSE ((hashint8extended(r.i * 10 + g, 40) & 1048575) % 12)::INT END) * INTERVAL '1 minute' \
-             FROM sb_rows r CROSS JOIN generate_series(1::BIGINT, 4::BIGINT) AS g WHERE (r.i = -1 AND g = 2) OR (r.i = 0 AND g IN (2, 3)) OR (r.i > 0 AND (r.active_gen = g OR (hashint8extended(r.i * 10 + g, 41) & 1048575) % 100 < 40))) \
+             FROM sb_rows r CROSS JOIN generate_series(1::BIGINT, 4::BIGINT) AS g WHERE (r.i = -1 AND g = 2) OR (r.i = 0 AND g IN (2, 3)) OR (r.i > 0 AND (r.active_gen = g OR (hashint8extended(r.i * 10 + g, 41) & 1048575) % 100 < 40)) ORDER BY r.id, g DESC) \
          SELECT id FROM ins_sb"
     ))
     .bind(node_id)

@@ -997,7 +997,7 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
         assert_eq!(step_post!(), (pub_ip(ip_s), 8, exp_row(u, Some(ip_s))));
     }
     let cq = pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_k8s_executions SET state = 'creating', pod_uid = NULL, pod_ip = NULL, updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_state = 'creating', execution_pod_uid = NULL, execution_pod_ip = NULL, execution_updated_at = execution_updated_at + INTERVAL '1 ms' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     );
     sqlx::query(cq).bind(sbx).execute(&db.pool).await?;
     let mut stale_c = running_pod("new-uid-4", "10.0.8.11", Some("42"));
@@ -1183,11 +1183,11 @@ async fn setup_claimed_k8s_create_execution(
     insert_running_k8s_execution(pool, sandbox_id, 1, pod_name, pod_uid, None, true).await?;
     let attempt_id = SandboxActivationAttemptId::new();
     let updated_at: time::OffsetDateTime = sqlx::query_scalar(
-        "UPDATE sandbox_k8s_executions \
-         SET activation_attempt_id = $1, \
-             activation_attempt_expires_at = NOW() + INTERVAL '5 minutes' \
-         WHERE sandbox_id = $2 AND generation = 1 \
-         RETURNING updated_at",
+        "UPDATE sandbox_execution \
+         SET execution_activation_attempt_id = $1, \
+             execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes' \
+         WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $2 AND execution_generation = 1) \
+         RETURNING execution_updated_at",
     )
     .bind(attempt_id.as_uuid())
     .bind(sandbox_id.as_uuid())

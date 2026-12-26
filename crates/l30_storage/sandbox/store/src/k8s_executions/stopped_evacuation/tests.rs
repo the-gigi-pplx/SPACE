@@ -73,12 +73,27 @@ async fn seed_exec(
     // The execution lives on the sandbox row, which is its id.
     let exec_id = sb.as_uuid();
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, state, active,
-             activation_attempt_id, activation_attempt_target_state, activation_attempt_expires_at,
-             runtime_upgrade_operation_id, runtime_upgrade_target_environment_ref, runtime_upgrade_authorization_id)
-         VALUES ($1, 1, $2, 'space-sandboxes', 'creating', TRUE, $3, $4,
-                 CASE WHEN $5 THEN NOW() + INTERVAL '1 hour' ELSE NOW() - INTERVAL '1 hour' END, $6, $7, $8)"
+        "UPDATE sandbox_execution
+            SET execution_generation = 1,
+                execution_pod_name = $2,
+                execution_pod_namespace = 'space-sandboxes',
+                execution_state = 'creating',
+                execution_active = TRUE,
+                execution_activation_attempt_id = $3,
+                execution_activation_attempt_target_state = $4,
+                execution_activation_attempt_expires_at = CASE WHEN $5 THEN NOW() + INTERVAL '1 hour' ELSE NOW() - INTERVAL '1 hour' END,
+                execution_runtime_upgrade_operation_id = $6,
+                execution_runtime_upgrade_target_environment_ref = $7,
+                execution_runtime_upgrade_authorization_id = $8,
+                execution_pod_uid = NULL,
+                execution_pod_ip = NULL,
+                execution_k8s_node_name = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
     ))
     .bind(sb).bind(format!("sbx-{}-1", sb.as_uuid()))
     .bind(holder).bind(target).bind(live).bind(op).bind(op.map(|_| TARGET)).bind(op.map(|_| AUTH))

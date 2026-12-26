@@ -122,12 +122,28 @@ async fn no_copy(pool: &PgPool, node: NodeId) -> TestResult<SandboxId> {
 }
 
 async fn execution_on(pool: &PgPool, id: SandboxId, node_name: &str) -> TestResult<Uuid> {
-    Ok(sqlx::query_scalar(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-         VALUES ($1, 7, $2, 'sandboxes', $3, 'suspended', TRUE)
-         RETURNING id"
-    ))
+    Ok(sqlx::query_scalar(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = 7,
+                execution_pod_name = $2,
+                execution_pod_namespace = 'sandboxes',
+                execution_k8s_node_name = $3,
+                execution_state = 'suspended',
+                execution_active = TRUE,
+                execution_pod_uid = NULL,
+                execution_pod_ip = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (7))
+         RETURNING execution_sandbox_id"))
     .bind(id)
     .bind(format!("space-sbx-{}-other", id.as_uuid().simple()))
     .bind(node_name)
@@ -189,8 +205,8 @@ async fn table_digest(pool: &PgPool) -> TestResult<(String, String)> {
     Ok(sqlx::query_as(sql!(
         "SELECT (SELECT md5(COALESCE(string_agg(s::TEXT, ',' ORDER BY s.id), ''))
                    FROM sandboxes s),
-                (SELECT md5(COALESCE(string_agg(e::TEXT, ',' ORDER BY e.id), ''))
-                   FROM sandbox_k8s_executions e)"
+                (SELECT md5(COALESCE(string_agg(e::TEXT, ',' ORDER BY e.execution_sandbox_id), ''))
+                   FROM sandbox_execution e)"
     ))
     .fetch_one(pool)
     .await?)
@@ -322,11 +338,11 @@ async fn a_batch_releases_only_the_rows_a_wake_restores_elsewhere() -> TestResul
     let (activating, _) = proven(pool, node).await?;
     let live_activation = insert_execution(pool, activating, "suspended", 0).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                activation_attempt_expires_at = NOW() + INTERVAL '1 minute',
-                activation_attempt_target_state = 'running'
-          WHERE id = $1"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = $2,
+                execution_activation_attempt_expires_at = NOW() + INTERVAL '1 minute',
+                execution_activation_attempt_target_state = 'running'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(live_activation)
     .bind(Uuid::now_v7())
@@ -453,11 +469,11 @@ async fn an_expired_activation_attempt_no_longer_holds_the_row() -> TestResult {
     let (id, _) = proven(pool, node).await?;
     let execution = insert_execution(pool, id, "suspended", 0).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                activation_attempt_expires_at = NOW() - INTERVAL '1 minute',
-                activation_attempt_target_state = 'running'
-          WHERE id = $1"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = $2,
+                execution_activation_attempt_expires_at = NOW() - INTERVAL '1 minute',
+                execution_activation_attempt_target_state = 'running'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(execution)
     .bind(Uuid::now_v7())
@@ -1070,11 +1086,17 @@ pub(crate) async fn seed_pin_shape(pool: &PgPool, node: NodeId, other: NodeId) -
     .execute(pool)
     .await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-         SELECT id, 1, 'space-sbx-' || replace(id::TEXT, '-', ''), 'sandboxes', $2, 'suspended',
-                TRUE
-           FROM sandboxes WHERE target_node_id = $1 OR active_node_id = $1"
+        "UPDATE sandbox_execution e
+            SET execution_generation = 1,
+                execution_pod_name = 'space-sbx-' || replace(s.id::TEXT, '-', ''),
+                execution_pod_namespace = 'sandboxes',
+                execution_k8s_node_name = $2,
+                execution_state = 'suspended',
+                execution_active = TRUE,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW()
+           FROM sandboxes s
+          WHERE e.execution_sandbox_id = s.id AND (s.target_node_id = $1 OR s.active_node_id = $1)"
     ))
     .bind(node)
     .bind(NODE_NAME)
@@ -1094,10 +1116,12 @@ pub(crate) async fn seed_pin_shape(pool: &PgPool, node: NodeId, other: NodeId) -
                    FROM generate_series(1, $4)
                  RETURNING id
              )
-             INSERT INTO sandbox_k8s_executions
-                (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
+             INSERT INTO sandbox_execution
+                (execution_sandbox_id, execution_generation, execution_pod_name,
+                 execution_pod_namespace, execution_k8s_node_name, execution_state,
+                 execution_active, execution_created_at, execution_updated_at)
              SELECT id, 1, 'space-sbx-' || replace(id::TEXT, '-', ''), 'sandboxes', $5,
-                    'running', TRUE
+                    'running', TRUE, NOW(), NOW()
                FROM started"
         ))
         .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
@@ -1112,7 +1136,7 @@ pub(crate) async fn seed_pin_shape(pool: &PgPool, node: NodeId, other: NodeId) -
         "sandboxes",
         "snapshots",
         "snapshot_storage_locations",
-        "sandbox_k8s_executions",
+        "sandbox_execution",
     ] {
         sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE {table}")))
             .execute(pool)
@@ -1450,9 +1474,11 @@ async fn preview_node_references_preserves_fence_holders_from_the_cursor() -> Te
                FROM UNNEST($5::UUID[]) WITH ORDINALITY AS ids(id, n)
              RETURNING id, active_node_id, target_node_id
          )
-         INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-         SELECT id, 1, 'space-sbx-' || id, 'sandboxes', $7, 'suspended', TRUE
+         INSERT INTO sandbox_execution
+             (execution_sandbox_id, execution_generation, execution_pod_name,
+              execution_pod_namespace, execution_k8s_node_name, execution_state,
+              execution_active, execution_created_at, execution_updated_at)
+         SELECT id, 1, 'space-sbx-' || id, 'sandboxes', $7, 'suspended', TRUE, NOW(), NOW()
            FROM holders WHERE active_node_id IS NULL AND target_node_id IS NULL"
     ))
     .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
@@ -1469,11 +1495,11 @@ async fn preview_node_references_preserves_fence_holders_from_the_cursor() -> Te
     let (execution_only, _) = proven(pool, other).await?;
     let source = insert_execution(pool, execution_only, "suspended", 0).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
-                activation_attempt_target_state = 'running'
-          WHERE id = $1"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = $2,
+                execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                execution_activation_attempt_target_state = 'running'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(source)
     .bind(Uuid::now_v7())
@@ -1484,7 +1510,7 @@ async fn preview_node_references_preserves_fence_holders_from_the_cursor() -> Te
     let other_execution = execution_on(pool, target, "other-worker").await?;
     let unnamed = insert_execution(pool, stopped, "suspended", 0).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET k8s_node_name = NULL WHERE id = $1"
+        "UPDATE sandbox_execution SET execution_k8s_node_name = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(unnamed)
     .execute(pool)

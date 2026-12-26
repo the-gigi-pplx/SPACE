@@ -16,7 +16,7 @@ macro_rules! step { [$($t:tt)*] => {{ $($t)* }}; }
 macro_rules! exec_ts {
     ($p:expr, $s:expr) => {
         sqlx::query_scalar::<_, time::OffsetDateTime>(sql!(
-            "SELECT updated_at FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+            "SELECT execution_updated_at AS updated_at FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind($s)
         .fetch_one($p)
@@ -75,15 +75,28 @@ async fn insert_execution(
     active: bool,
     fence: &Fence,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, state, active,
-             pod_uid, activation_attempt_id, activation_attempt_target_state,
-             route_activation_id, activation_attempt_expires_at)
-         VALUES ($1, $2, $3, 'space-sandboxes', $4, $5, $6, $7, $8, $9,
-                 CASE WHEN $10 THEN NOW() + INTERVAL '1 hour'
-                      WHEN NOT $10 THEN NOW() - INTERVAL '1 hour' END)"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = $2,
+                execution_pod_name = $3,
+                execution_pod_namespace = 'space-sandboxes',
+                execution_state = $4,
+                execution_active = $5,
+                execution_pod_uid = $6,
+                execution_activation_attempt_id = $7,
+                execution_activation_attempt_target_state = $8,
+                execution_route_activation_id = $9,
+                execution_activation_attempt_expires_at = CASE WHEN $10 THEN NOW() + INTERVAL '1 hour'
+                      WHEN NOT $10 THEN NOW() - INTERVAL '1 hour' END,
+                execution_pod_ip = NULL,
+                execution_k8s_node_name = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))"))
     .bind(sandbox_id)
     .bind(generation)
     .bind(format!("sbx-{}-{generation}", sandbox_id.as_uuid()))
@@ -101,11 +114,11 @@ async fn insert_execution(
 
 async fn read_fence(pool: &PgPool, sandbox_id: SandboxId, generation: i64) -> TestResult<Fence> {
     Ok(sqlx::query_as::<_, Fence>(sql!(
-        "SELECT state, pod_uid, activation_attempt_id, activation_attempt_target_state,
-                route_activation_id,
-                activation_attempt_expires_at > NOW() AS lease_live
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
+        "SELECT execution_state AS state, execution_pod_uid AS pod_uid, execution_activation_attempt_id AS activation_attempt_id, execution_activation_attempt_target_state AS activation_attempt_target_state,
+                execution_route_activation_id AS route_activation_id,
+                execution_activation_attempt_expires_at > NOW() AS lease_live
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -561,8 +574,8 @@ async fn key_share_blocked(
 ) -> TestResult<bool> {
     let mut probe = pool.begin().await?;
     let result = sqlx::query(sql!(
-        "SELECT 1 FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2
+        "SELECT 1 FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)
           FOR KEY SHARE NOWAIT"
     ))
     .bind(sandbox_id)
@@ -662,6 +675,6 @@ async fn locking_the_attempt_owner_holds_the_active_generation_until_the_transac
     let mut tx = pool.begin().await?;
     let locked = lock_attempt_owner(&mut *tx, expired, 1).await?;
     assert_eq!(locked.map(|owner| owner.lease_remaining_secs), Some(0.0));
-    step![sqlx::query(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() + INTERVAL '15 milliseconds' WHERE sandbox_id = $1 AND generation = 1")).bind(expired).execute(&mut *tx).await?; let (wait_q, dl) = (sql!("SELECT NOW() < activation_attempt_expires_at, clock_timestamp() >= activation_attempt_expires_at FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"), std::time::Instant::now() + std::time::Duration::from_secs(2)); let live = loop { let (l, past): (bool, bool) = sqlx::query_as(wait_q).bind(expired).fetch_one(&mut *tx).await?; assert!(past || std::time::Instant::now() < dl); if past { break l; } tokio::time::sleep(std::time::Duration::from_millis(2)).await; }; let locked = lock_attempt_owner(&mut *tx, expired, 1).await?; tx.rollback().await?; assert!(live && locked.map(|o| o.lease_remaining_secs) == Some(0.0));];
+    step![sqlx::query(sql!("UPDATE sandbox_execution SET execution_activation_attempt_expires_at = NOW() + INTERVAL '15 milliseconds' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)")).bind(expired).execute(&mut *tx).await?; let (wait_q, dl) = (sql!("SELECT NOW() < execution_activation_attempt_expires_at, clock_timestamp() >= execution_activation_attempt_expires_at FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)"), std::time::Instant::now() + std::time::Duration::from_secs(2)); let live = loop { let (l, past): (bool, bool) = sqlx::query_as(wait_q).bind(expired).fetch_one(&mut *tx).await?; assert!(past || std::time::Instant::now() < dl); if past { break l; } tokio::time::sleep(std::time::Duration::from_millis(2)).await; }; let locked = lock_attempt_owner(&mut *tx, expired, 1).await?; tx.rollback().await?; assert!(live && locked.map(|o| o.lease_remaining_secs) == Some(0.0));];
     Ok(())
 }

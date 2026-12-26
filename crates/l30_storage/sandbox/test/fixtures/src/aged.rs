@@ -84,9 +84,9 @@ pub async fn execution_idle_past_ownership_ttl(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '301 seconds'
-          WHERE sandbox_id = $1 AND generation = $2"
+            "UPDATE sandbox_execution
+            SET execution_updated_at = NOW() - INTERVAL '301 seconds'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -111,9 +111,9 @@ pub async fn executions_idle_for_an_hour(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution
+            SET execution_updated_at = NOW() - INTERVAL '1 hour'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -133,9 +133,9 @@ pub async fn active_execution_claimed_ten_minutes_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET created_at = NOW() - INTERVAL '10 minutes'
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+                SET execution_created_at = NOW() - INTERVAL '10 minutes'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -362,10 +362,10 @@ pub async fn restore_execution_interrupted_ten_minutes_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET created_at = NOW() - INTERVAL '10 minutes',
-                updated_at = NOW() - INTERVAL '10 minutes'
-          WHERE sandbox_id = $1 AND generation = 2"
+            "UPDATE sandbox_execution
+            SET execution_created_at = NOW() - INTERVAL '10 minutes',
+                execution_updated_at = NOW() - INTERVAL '10 minutes'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -983,12 +983,32 @@ pub async fn execution_written_an_hour_ago(
     execution: HourOldExecution<'_>,
 ) -> Result<(), DbError> {
     wrote_a_row(
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-             state, active, created_at, updated_at)
-         VALUES ($1, $2, $3, 'sandboxes', $4, $5, $6,
-                 NOW() - INTERVAL '1 hour', NOW() - INTERVAL '1 hour')"
+        sqlx::query(pplx_space_sql_locator::sql_concat!(
+            "UPDATE sandbox_execution
+            SET execution_generation = $2,
+                execution_pod_name = $3,
+                execution_pod_namespace = 'sandboxes',
+                execution_pod_uid = $4,
+                execution_state = $5,
+                execution_active = $6,
+                execution_created_at = NOW() - INTERVAL '1 hour',
+                execution_updated_at = NOW() - INTERVAL '1 hour',
+                execution_pod_ip = NULL,
+                execution_k8s_node_name = NULL,
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL,
+                ",
+            pplx_space_sandbox_store::execution_replacement_set!("TRUE"),
+            "
+            WHERE execution_sandbox_id = $1
+              AND (execution_generation IS NULL OR execution_generation < $2)"
         ))
         .bind(sandbox_id)
         .bind(execution.generation)
@@ -1015,9 +1035,9 @@ pub async fn executions_idle_for(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET updated_at = NOW() - make_interval(secs => $2::BIGINT)
-              WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution
+                SET execution_updated_at = NOW() - make_interval(secs => $2::BIGINT)
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(age))
@@ -1040,10 +1060,10 @@ pub async fn active_execution_idle_for(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - make_interval(secs => $2::BIGINT)
-          WHERE sandbox_id = $1
-            AND active"
+            "UPDATE sandbox_execution
+            SET execution_updated_at = NOW() - make_interval(secs => $2::BIGINT)
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1
+            AND execution_active)"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(age))
@@ -1066,9 +1086,9 @@ pub async fn second_generation_idle_for(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - make_interval(secs => $2::BIGINT)
-          WHERE sandbox_id = $1 AND generation = 2"
+            "UPDATE sandbox_execution
+            SET execution_updated_at = NOW() - make_interval(secs => $2::BIGINT)
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(age))
@@ -1092,9 +1112,9 @@ pub async fn execution_created_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                    SET created_at = NOW() - make_interval(secs => $3::BIGINT)
-                  WHERE sandbox_id = $1 AND generation = $2"
+            "UPDATE sandbox_execution
+                    SET execution_created_at = NOW() - make_interval(secs => $3::BIGINT)
+                  WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -1121,10 +1141,10 @@ pub async fn execution_created_and_idle_for(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET created_at = NOW() - make_interval(secs => $3::BIGINT + 60),
-                updated_at = NOW() - make_interval(secs => $3::BIGINT)
-          WHERE sandbox_id = $1 AND generation = $2"
+            "UPDATE sandbox_execution
+            SET execution_created_at = NOW() - make_interval(secs => $3::BIGINT + 60),
+                execution_updated_at = NOW() - make_interval(secs => $3::BIGINT)
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -1147,8 +1167,8 @@ pub async fn executions_created_an_hour_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET created_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_created_at = NOW() - INTERVAL '1 hour'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1172,9 +1192,9 @@ pub async fn activation_attempt_ended_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - make_interval(secs => $2::BIGINT)
-          WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - make_interval(secs => $2::BIGINT)
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(age))
@@ -1195,9 +1215,9 @@ pub async fn activation_attempt_lapsed_an_hour_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 hour'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1220,10 +1240,10 @@ pub async fn activation_attempts_lapsed_and_idle_an_hour(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 hour',
-                updated_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 hour',
+                execution_updated_at = NOW() - INTERVAL '1 hour'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1244,9 +1264,9 @@ pub async fn active_execution_idle_past_ownership_ttl(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '301 seconds'
-          WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+            SET execution_updated_at = NOW() - INTERVAL '301 seconds'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1268,9 +1288,9 @@ pub async fn active_execution_idle_290_seconds(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '290 seconds'
-          WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+            SET execution_updated_at = NOW() - INTERVAL '290 seconds'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1293,10 +1313,10 @@ pub async fn active_execution_idle_six_minutes_with_activation_lapsed(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET updated_at = NOW() - INTERVAL '6 minutes',
-                    activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+                SET execution_updated_at = NOW() - INTERVAL '6 minutes',
+                    execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1319,9 +1339,9 @@ pub async fn active_execution_last_written_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-         SET updated_at = NOW() - make_interval(secs => $2)
-         WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+         SET execution_updated_at = NOW() - make_interval(secs => $2)
+         WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(age))
@@ -1345,9 +1365,9 @@ pub async fn execution_last_written_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-         SET updated_at = NOW() - make_interval(secs => $2)
-         WHERE sandbox_id = $1 AND generation = $3 AND active"
+            "UPDATE sandbox_execution
+         SET execution_updated_at = NOW() - make_interval(secs => $2)
+         WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $3 AND execution_active)"
         ))
         .bind(sandbox_id)
         .bind(whole_secs(age))
@@ -1370,7 +1390,7 @@ pub async fn activation_attempts_lapsed_a_second_ago(
     sandbox_id: SandboxId,
 ) -> Result<(), DbError> {
     wrote_a_row(
-        sqlx::query(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1"))
+        sqlx::query(sql!("UPDATE sandbox_execution SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
         .await?,
@@ -1392,9 +1412,9 @@ pub async fn activation_attempt_lapsed_a_second_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -1416,9 +1436,9 @@ pub async fn execution_activation_lapsed_a_second_ago(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND generation = $2 AND active"
+            "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2 AND execution_active)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -1442,7 +1462,7 @@ pub async fn active_execution_last_updated_at(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET updated_at = $2 WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution SET execution_updated_at = $2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .bind(at)
@@ -1716,12 +1736,12 @@ pub async fn executions_created_around_lifecycle_change(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET
-                    created_at = (
+            "UPDATE sandbox_execution SET
+                    execution_created_at = (
                         SELECT lifecycle_changed_at + make_interval(secs => $2)
                         FROM sandboxes WHERE id = $1
                     )
-                 WHERE sandbox_id = $1"
+                 WHERE execution_sandbox_id = $1 AND execution_pod_name IS NOT NULL"
         ))
         .bind(sandbox_id)
         .bind(offset_secs)
@@ -1744,10 +1764,10 @@ pub async fn executions_claimed_and_idle_ten_minutes(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET created_at = NOW() - INTERVAL '10 minutes',
-                    updated_at = NOW() - INTERVAL '10 minutes'
-              WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution
+                SET execution_created_at = NOW() - INTERVAL '10 minutes',
+                    execution_updated_at = NOW() - INTERVAL '10 minutes'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())

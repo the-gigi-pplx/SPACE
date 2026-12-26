@@ -346,7 +346,7 @@ async fn rejected_admission_blocks_pod_recreation_for_started_sandbox_with_lost_
     let db = pplx_space_db_test_fixtures::pg_test_db().await?;
     let pool = db.pool.clone();
     let sandbox_id = SandboxId::new();
-    // No sandbox_k8s_executions row → `resolve_pod_ip` misses → recovery.
+    // No sandbox_execution row → `resolve_pod_ip` misses → recovery.
     insert_unplaced_k8s_sandbox(&pool, sandbox_id, "started").await?;
 
     let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));

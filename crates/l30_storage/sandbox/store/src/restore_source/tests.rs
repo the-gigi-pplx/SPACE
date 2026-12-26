@@ -158,10 +158,27 @@ async fn capture_generation_unordered_refusal_and_named_exclusion_across_modes()
         h.rd(csb, s_art, Some(5), 40).await?;
         let mut want_id = h.rd(csb, u_art, None, 30).await?;
         if let Some(m) = exec_mins {
-            sqlx::query(sql!(
-                "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, state, active, created_at)
-                 VALUES ($1, 6, $3, 'ns', 'terminated', FALSE, NOW() - make_interval(mins => $2::INT))"
-            ))
+            sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+                 SET execution_generation = 6,
+                     execution_pod_name = $3,
+                     execution_pod_namespace = 'ns',
+                     execution_state = 'terminated',
+                     execution_active = FALSE,
+                     execution_created_at = NOW() - make_interval(mins => $2::INT),
+                     execution_pod_uid = NULL,
+                     execution_pod_ip = NULL,
+                     execution_k8s_node_name = NULL,
+                     execution_updated_at = NOW(),
+                     execution_terminated_at = NULL,
+                     execution_activation_attempt_id = NULL,
+                     execution_activation_attempt_expires_at = NULL,
+                     execution_activation_attempt_target_state = NULL,
+                     execution_route_activation_id = NULL,
+                     execution_pod_materialized_at = NULL,
+                     execution_runtime_upgrade_operation_id = NULL,
+                     execution_runtime_upgrade_target_environment_ref = NULL,
+                     execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+                 WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (6))"))
             .bind(csb)
             .bind(m)
             .bind(format!("p6-{csb}"))
@@ -682,10 +699,27 @@ async fn retry_window_fences_pre_relocation_reuploads_and_preserves_markerless_a
     let legacy = h
         .bk(markerless_sb, (None, "suspend", "ready", None, 20))
         .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, state, active, created_at)
-         VALUES ($1, 2, $2, 'ns', 'terminated', FALSE, NOW() - INTERVAL '5 minutes')"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+         SET execution_generation = 2,
+             execution_pod_name = $2,
+             execution_pod_namespace = 'ns',
+             execution_state = 'terminated',
+             execution_active = FALSE,
+             execution_created_at = NOW() - INTERVAL '5 minutes',
+             execution_pod_uid = NULL,
+             execution_pod_ip = NULL,
+             execution_k8s_node_name = NULL,
+             execution_updated_at = NOW(),
+             execution_terminated_at = NULL,
+             execution_activation_attempt_id = NULL,
+             execution_activation_attempt_expires_at = NULL,
+             execution_activation_attempt_target_state = NULL,
+             execution_route_activation_id = NULL,
+             execution_pod_materialized_at = NULL,
+             execution_runtime_upgrade_operation_id = NULL,
+             execution_runtime_upgrade_target_environment_ref = NULL,
+             execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+         WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (2))"))
     .bind(markerless_sb)
     .bind(format!("p2-{markerless_sb}"))
     .execute(h.0)

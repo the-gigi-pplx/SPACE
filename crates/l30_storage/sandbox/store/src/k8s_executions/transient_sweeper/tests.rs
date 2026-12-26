@@ -48,9 +48,9 @@ async fn retire_reverted_restore_execution_fences_on_the_recorded_identity() -> 
     let route = SandboxActivationAttemptId::from_uuid(Uuid::now_v7());
     let other = SandboxActivationAttemptId::from_uuid(Uuid::now_v7());
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2, route_activation_id = $3
-          WHERE id = $1"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = $2, execution_route_activation_id = $3
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(execution.id)
     .bind(attempt)

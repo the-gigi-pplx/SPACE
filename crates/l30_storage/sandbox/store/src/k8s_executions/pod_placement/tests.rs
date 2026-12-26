@@ -38,13 +38,27 @@ async fn insert_execution(
     pod_uid: Option<&str>,
     route_activation_id: Option<SandboxActivationAttemptId>,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-             state, active, route_activation_id, updated_at)
-         VALUES ($1, $2, 'pod-' || $1::TEXT || '-' || $2::TEXT, 'sandboxes', $3,
-                 '10.1.0.7', $4, $5, $6, NOW() - INTERVAL '1 hour')"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = $2,
+                execution_pod_name = 'pod-' || $1::TEXT || '-' || $2::TEXT,
+                execution_pod_namespace = 'sandboxes',
+                execution_pod_uid = $3,
+                execution_pod_ip = '10.1.0.7',
+                execution_state = $4,
+                execution_active = $5,
+                execution_route_activation_id = $6,
+                execution_updated_at = NOW() - INTERVAL '1 hour',
+                execution_k8s_node_name = NULL,
+                execution_created_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))"))
     .bind(sandbox_id)
     .bind(generation)
     .bind(pod_uid)
@@ -76,9 +90,9 @@ async fn read_execution(
     generation: i64,
 ) -> TestResult<ExecutionColumns> {
     Ok(sqlx::query_as::<_, ExecutionColumns>(sql!(
-        "SELECT state, pod_uid, host(pod_ip), pod_materialized_at IS NOT NULL, updated_at
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
+        "SELECT execution_state, execution_pod_uid, host(execution_pod_ip), execution_pod_materialized_at IS NOT NULL, execution_updated_at
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -102,7 +116,7 @@ async fn row_version(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<String>
 async fn no_execution(pool: &PgPool, sandbox_id: SandboxId, generation: i64) -> TestResult<bool> {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT NOT EXISTS (
-             SELECT 1 FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = $2
+             SELECT 1 FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)
          )"
     ))
     .bind(sandbox_id)
@@ -200,7 +214,7 @@ async fn refresh_selected_route_pod_ip_writes_only_under_the_whole_route() -> Te
     insert_execution(pool, unpublished, 1, "created", true, Some("uid-c"), None).await?;
     let attempt = SandboxActivationAttemptId::new();
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = $2 WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_activation_attempt_id = $2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(unpublished)
     .bind(attempt)
@@ -229,8 +243,8 @@ async fn record_confirmed_pod_ip_takes_only_an_unaddressed_created_row_of_the_po
     insert_execution(pool, sandbox, 1, "forgotten", false, Some("uid-old"), None).await?;
     insert_execution(pool, sandbox, 2, "created", true, Some("uid-a"), None).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_ip = NULL
-          WHERE sandbox_id = $1 AND generation = 2"
+        "UPDATE sandbox_execution SET execution_pod_ip = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"
     ))
     .bind(sandbox)
     .execute(pool)
@@ -284,8 +298,8 @@ async fn record_confirmed_pod_ip_takes_only_an_unaddressed_created_row_of_the_po
     )
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_ip = NULL
-          WHERE sandbox_id = $1 AND generation = 1"
+        "UPDATE sandbox_execution SET execution_pod_ip = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)"
     ))
     .bind(unaddressed_recovering)
     .execute(pool)
@@ -341,7 +355,7 @@ async fn claim_pod_materialization_claims_only_the_active_generation() -> TestRe
     assert!(materialized, "the cleared UID leaves its stamp");
     assert!(updated_at > before.4);
     macro_rules! step { [$($t:tt)*] => { $($t)* }; }
-    step![macro_rules! ok { [$($e:expr);+ $(;)?] => { $(assert!($e);)+ }; } type Id = Option<SandboxActivationAttemptId>; type AttRow = (Id, Option<time::OffsetDateTime>, Option<String>); let mut tx = pool.begin().await?; assert!(claim_pod_materialization(&mut *tx, sandbox, 2, None).await?); tx.commit().await?; assert!(read_execution(pool, sandbox, 2).await?.4 > updated_at); let (r_sql, s_sql) = (sql!("SELECT activation_attempt_id, activation_attempt_expires_at, activation_attempt_target_state FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"), sql!("UPDATE sandbox_k8s_executions SET activation_attempt_id = $2, activation_attempt_expires_at = clock_timestamp() + ($3 * INTERVAL '1s'), activation_attempt_target_state = CASE WHEN $2 IS NULL THEN NULL ELSE 'started' END WHERE sandbox_id = $1 AND generation = 1")); let (claim_tx, read_att, set_att) = (|s: SandboxId, r: Id| async move { let mut tx = pool.begin().await?; let ok = claim_pod_materialization(&mut *tx, s, 1, r).await?; tx.commit().await.map(|()| ok) }, |s: SandboxId| sqlx::query_as::<_, AttRow>(r_sql).bind(s).fetch_one(pool), |s, id: Id, sc: f64| sqlx::query(s_sql).bind(s).bind(id).bind(sc).execute(pool)); let (s, att, su, ld) = (insert_sandbox(pool).await?, SandboxActivationAttemptId::new(), insert_sandbox(pool).await?, insert_sandbox(pool).await?); insert_execution(pool, s, 1, "creating", true, None, Some(att)).await?; set_att(s, Some(att), 300.0).await?; let (exp, b_sup, st) = (read_att(s).await?, read_execution(pool, s, 1).await?, Some("started".into())); ok![exp.0 == Some(att); exp.1.is_some(); exp.2 == st; claim_tx(s, Some(att)).await?; read_att(s).await? == exp; claim_tx(s, None).await?; read_att(s).await? == exp; !claim_tx(s, Some(SandboxActivationAttemptId::new())).await?; read_att(s).await? == exp; read_execution(pool, s, 1).await?.1 == b_sup.1]; insert_execution(pool, su, 1, "creating", true, None, None).await?; set_att(su, Some(att), -1.0).await?; let (orig_exp, newer) = (read_att(su).await?.1, SandboxActivationAttemptId::new_after(att).expect("uuid space")); ok![orig_exp.is_some(); claim_tx(su, None).await?; read_att(su).await? == (Some(att), orig_exp, st.clone())]; for (held, keep) in [(Some(att), false), (None, false), (Some(newer), true)] { let sbx = insert_sandbox(pool).await?; insert_execution(pool, sbx, 1, "running", true, Some("uid-r"), Some(att)).await?; set_att(sbx, held, -1.0).await?; let want = if keep { (held, read_att(sbx).await?.1, st.clone()) } else { Default::default() }; ok![claim_tx(sbx, None).await?; read_att(sbx).await? == want]; } insert_execution(pool, ld, 1, "creating", true, Some("\t\n"), Some(att)).await?; let (ws, mut tx, dl) = (crate::k8s_executions::active_execution(pool, ld, 300).await?.unwrap(), pool.begin().await?, std::time::Instant::now() + std::time::Duration::from_secs(2)); sqlx::query(sql!("UPDATE sandbox_k8s_executions SET pod_uid = 'uid-b', activation_attempt_id = $2, activation_attempt_target_state = 'started', activation_attempt_expires_at = NOW() + INTERVAL '15 milliseconds' WHERE sandbox_id = $1 AND generation = 1")).bind(ld).bind(att).execute(&mut *tx).await?; let wait_q = sql!("SELECT NOW() < activation_attempt_expires_at, clock_timestamp() >= activation_attempt_expires_at, activation_attempt_id = $2 AND activation_attempt_target_state = 'started' FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1"); let live = loop { let (l, past, sd): (bool, bool, bool) = sqlx::query_as(wait_q).bind(ld).bind(att).fetch_one(&mut *tx).await?; assert!(sd && (past || std::time::Instant::now() < dl)); if past { break l; } tokio::time::sleep(std::time::Duration::from_millis(2)).await; }; ok![ws.pod_uid.is_none(); !ws.pod_materialized; live; claim_pod_materialization(&mut *tx, ld, 1, None).await?]; tx.commit().await?; assert_eq!(sqlx::query_as::<_, (Id, Option<String>, bool, bool)>(sql!("SELECT activation_attempt_id, activation_attempt_target_state, activation_attempt_expires_at <= updated_at, pod_materialized_at = updated_at FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 1")).bind(ld).fetch_one(pool).await?, (None, None, true, true));];
+    step![macro_rules! ok { [$($e:expr);+ $(;)?] => { $(assert!($e);)+ }; } type Id = Option<SandboxActivationAttemptId>; type AttRow = (Id, Option<time::OffsetDateTime>, Option<String>); let mut tx = pool.begin().await?; assert!(claim_pod_materialization(&mut *tx, sandbox, 2, None).await?); tx.commit().await?; assert!(read_execution(pool, sandbox, 2).await?.4 > updated_at); let (r_sql, s_sql) = (sql!("SELECT execution_activation_attempt_id, execution_activation_attempt_expires_at, execution_activation_attempt_target_state FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)"), sql!("UPDATE sandbox_execution SET execution_activation_attempt_id = $2, execution_activation_attempt_expires_at = clock_timestamp() + ($3 * INTERVAL '1s'), execution_activation_attempt_target_state = CASE WHEN $2 IS NULL THEN NULL ELSE 'started' END WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)")); let (claim_tx, read_att, set_att) = (|s: SandboxId, r: Id| async move { let mut tx = pool.begin().await?; let ok = claim_pod_materialization(&mut *tx, s, 1, r).await?; tx.commit().await.map(|()| ok) }, |s: SandboxId| sqlx::query_as::<_, AttRow>(r_sql).bind(s).fetch_one(pool), |s, id: Id, sc: f64| sqlx::query(s_sql).bind(s).bind(id).bind(sc).execute(pool)); let (s, att, su, ld) = (insert_sandbox(pool).await?, SandboxActivationAttemptId::new(), insert_sandbox(pool).await?, insert_sandbox(pool).await?); insert_execution(pool, s, 1, "creating", true, None, Some(att)).await?; set_att(s, Some(att), 300.0).await?; let (exp, b_sup, st) = (read_att(s).await?, read_execution(pool, s, 1).await?, Some("started".into())); ok![exp.0 == Some(att); exp.1.is_some(); exp.2 == st; claim_tx(s, Some(att)).await?; read_att(s).await? == exp; claim_tx(s, None).await?; read_att(s).await? == exp; !claim_tx(s, Some(SandboxActivationAttemptId::new())).await?; read_att(s).await? == exp; read_execution(pool, s, 1).await?.1 == b_sup.1]; insert_execution(pool, su, 1, "creating", true, None, None).await?; set_att(su, Some(att), -1.0).await?; let (orig_exp, newer) = (read_att(su).await?.1, SandboxActivationAttemptId::new_after(att).expect("uuid space")); ok![orig_exp.is_some(); claim_tx(su, None).await?; read_att(su).await? == (Some(att), orig_exp, st.clone())]; for (held, keep) in [(Some(att), false), (None, false), (Some(newer), true)] { let sbx = insert_sandbox(pool).await?; insert_execution(pool, sbx, 1, "running", true, Some("uid-r"), Some(att)).await?; set_att(sbx, held, -1.0).await?; let want = if keep { (held, read_att(sbx).await?.1, st.clone()) } else { Default::default() }; ok![claim_tx(sbx, None).await?; read_att(sbx).await? == want]; } insert_execution(pool, ld, 1, "creating", true, Some("\t\n"), Some(att)).await?; let (ws, mut tx, dl) = (crate::k8s_executions::active_execution(pool, ld, 300).await?.unwrap(), pool.begin().await?, std::time::Instant::now() + std::time::Duration::from_secs(2)); sqlx::query(sql!("UPDATE sandbox_execution SET execution_pod_uid = 'uid-b', execution_activation_attempt_id = $2, execution_activation_attempt_target_state = 'started', execution_activation_attempt_expires_at = NOW() + INTERVAL '15 milliseconds' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)")).bind(ld).bind(att).execute(&mut *tx).await?; let wait_q = sql!("SELECT NOW() < execution_activation_attempt_expires_at, clock_timestamp() >= execution_activation_attempt_expires_at, execution_activation_attempt_id = $2 AND execution_activation_attempt_target_state = 'started' FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)"); let live = loop { let (l, past, sd): (bool, bool, bool) = sqlx::query_as(wait_q).bind(ld).bind(att).fetch_one(&mut *tx).await?; assert!(sd && (past || std::time::Instant::now() < dl)); if past { break l; } tokio::time::sleep(std::time::Duration::from_millis(2)).await; }; ok![ws.pod_uid.is_none(); !ws.pod_materialized; live; claim_pod_materialization(&mut *tx, ld, 1, None).await?]; tx.commit().await?; assert_eq!(sqlx::query_as::<_, (Id, Option<String>, bool, bool)>(sql!("SELECT execution_activation_attempt_id, execution_activation_attempt_target_state, execution_activation_attempt_expires_at <= execution_updated_at, execution_pod_materialized_at = execution_updated_at FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)")).bind(ld).fetch_one(pool).await?, (None, None, true, true));];
 
     // A `recovering` row keeps its state; one that never had a pod gets no
     // stamp.

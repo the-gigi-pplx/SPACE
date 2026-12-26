@@ -1120,7 +1120,7 @@ pub(crate) async fn seed_sandbox_on_e0(
     insert_running_k8s_execution(pool, sandbox_id, 1, &pod_name, "uid-stopped", None, false)
         .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET k8s_node_name = $2 WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_k8s_node_name = $2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(sandbox_id)
     .bind(WORKER_NODE)

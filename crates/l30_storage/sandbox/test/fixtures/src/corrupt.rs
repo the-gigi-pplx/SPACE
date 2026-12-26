@@ -105,7 +105,7 @@ pub async fn execution_generation_rewritten_in_place(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET generation = 2 WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_generation = 2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())

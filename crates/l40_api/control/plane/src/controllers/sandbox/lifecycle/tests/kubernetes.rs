@@ -603,7 +603,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
         (sbx_ret, "uid-ret", None),
     ] {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = $2, activation_attempt_id = $3, route_activation_id = $3 WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_pod_uid = $2, execution_activation_attempt_id = $3, execution_route_activation_id = $3 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(id.as_uuid())
         .bind(uid)
@@ -619,7 +619,7 @@ async fn rollback_created_sandbox_fenced_restores_failed_on_error_or_cancellatio
              ELSE NULL; END CASE; END IF; RETURN NEW; END; $$;
          CREATE TRIGGER trg_fail_k8s_exec_retire_once BEFORE UPDATE ON sandbox_execution FOR EACH ROW EXECUTE FUNCTION fail_k8s_exec_retire_once();
          CREATE FUNCTION complete_att_on_settle() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN IF (SELECT is_called FROM _retire_seq) AND NEW.lifecycle = 'deleting' THEN UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL, route_activation_id = CASE WHEN pod_name = 'sbx-sup-pod' THEN '01950000-0000-7000-8000-000000000088'::uuid ELSE route_activation_id END WHERE sandbox_id = NEW.id AND activation_attempt_id IS NOT NULL; END IF; RETURN NULL; END; $$;
+         BEGIN IF (SELECT is_called FROM _retire_seq) AND NEW.lifecycle = 'deleting' THEN UPDATE sandbox_execution SET execution_activation_attempt_id = NULL, execution_route_activation_id = CASE WHEN execution_pod_name = 'sbx-sup-pod' THEN '01950000-0000-7000-8000-000000000088'::uuid ELSE execution_route_activation_id END WHERE execution_sandbox_id = NEW.id AND execution_activation_attempt_id IS NOT NULL; END IF; RETURN NULL; END; $$;
          CREATE CONSTRAINT TRIGGER trg_complete_att_on_settle AFTER UPDATE ON sandboxes DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION complete_att_on_settle();"
     ))
     .execute(&pool)

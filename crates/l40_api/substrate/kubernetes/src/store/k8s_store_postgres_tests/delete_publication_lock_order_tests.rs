@@ -129,8 +129,8 @@ async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestRe
 }
 
 /// With `ActivationClientAttribution::Disabled`, `backfill_missing_pod_uid` locks
-/// only `sandbox_k8s_executions` while `forget_missing_pod_tracking_if_unchanged`
-/// locks `sandboxes` then `sandbox_k8s_executions` (`lock_tracked_pod_in`).
+/// only `sandbox_execution` while `forget_missing_pod_tracking_if_unchanged`
+/// locks `sandboxes` then `sandbox_execution` (`lock_tracked_pod_in`).
 /// Stale missing-pod cleanup must serialize on the execution row `FOR UPDATE`
 /// lock and refuse retirement once `pod_uid` is backfilled.
 #[tokio::test]

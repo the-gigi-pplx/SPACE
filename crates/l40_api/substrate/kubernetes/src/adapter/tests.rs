@@ -915,7 +915,7 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
     );
     assert!(pod_creates.lock().unwrap().is_empty());
     let active_on_fenced: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        "SELECT COUNT(*) FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .fetch_one(pool)
@@ -975,7 +975,7 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
         "wake-on-access of a re-fetched suspended row must claim it"
     );
     let active_on_control: i64 = sqlx::query_scalar(sql!(
-        "SELECT COUNT(*) FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        "SELECT COUNT(*) FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(unsealed_id)
     .fetch_one(pool)

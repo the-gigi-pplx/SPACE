@@ -59,8 +59,9 @@ static REFERENCE_SANDBOX_POPULATION_QUERY: LazyLock<String> = LazyLock::new(|| {
                          AND (sos.status IS DISTINCT FROM 'failed'
                               OR sos.pid IS NOT NULL OR sb.active_node_id IS NOT NULL)))
          CROSS JOIN LATERAL (
-             SELECT EXISTS (SELECT 1 FROM sandbox_k8s_executions e
-                             WHERE e.sandbox_id = sb.id AND (e.active OR e.pod_ip IS NOT NULL)) AS execution
+             SELECT EXISTS (SELECT 1 FROM sandbox_execution e
+                             WHERE e.execution_sandbox_id = sb.id AND e.execution_pod_name IS NOT NULL
+                               AND (e.execution_active OR e.execution_pod_ip IS NOT NULL)) AS execution
          ) live
          LEFT JOIN LATERAL (
              SELECT sn.id, sn.execution_metadata FROM snapshots sn
@@ -267,11 +268,19 @@ async fn seed_cases(tx: &mut Tx<'_>, node: NodeId, cases: &[Case<'_>]) -> TestRe
                FROM jsonb_array_elements($2::jsonb -> 'obs') AS e
          ),
          ins_exs AS (
-             INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, active, pod_ip)
-             SELECT (e ->> 'sb')::uuid, (e ->> 'gn')::int8,
-                    'pod-' || (e ->> 'sb') || '-' || (e ->> 'gn'), 'synthetic',
-                    (e ->> 'ac')::bool, (e ->> 'ip')::inet
-               FROM jsonb_array_elements($2::jsonb -> 'exs') AS e
+             -- A sandbox's highest generation is its current execution.
+             UPDATE sandbox_execution x
+                SET execution_generation = e.gn,
+                    execution_pod_name = 'pod-' || e.sb || '-' || e.gn,
+                    execution_pod_namespace = 'synthetic', execution_state = 'creating',
+                    execution_active = e.ac, execution_pod_ip = e.ip,
+                    execution_created_at = NOW(), execution_updated_at = NOW()
+               FROM (SELECT DISTINCT ON ((j ->> 'sb')::uuid) (j ->> 'sb')::uuid AS sb,
+                            (j ->> 'gn')::int8 AS gn, (j ->> 'ac')::bool AS ac,
+                            (j ->> 'ip')::inet AS ip
+                       FROM jsonb_array_elements($2::jsonb -> 'exs') AS j
+                      ORDER BY (j ->> 'sb')::uuid, (j ->> 'gn')::int8 DESC) AS e
+              WHERE x.execution_sandbox_id = e.sb
          ),
          src_sn AS (
              SELECT (e ->> 'id')::uuid AS id, (e ->> 'sb')::uuid AS sb, e ->> 'kd' AS kd,

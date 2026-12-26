@@ -1,10 +1,9 @@
-//! `sandbox_k8s_executions` rows: [`seed_execution`], and `force_execution`
+//! `sandbox_execution` rows: [`seed_execution`], and `force_execution`
 //! for this crate's own tests.
 
 use std::net::IpAddr;
 
 use pplx_space_sandbox_model::SandboxId;
-use pplx_space_sql_locator::sql;
 use uuid::Uuid;
 
 use crate::{DbError, DbTime, Executor};
@@ -53,7 +52,10 @@ impl Default for ExecutionSeed {
 }
 
 /// Make the execution `seed` describes the current one of `sandbox_id` and
-/// return its id, which is the sandbox's.
+/// return its id, which is the sandbox's. A current execution it replaces
+/// leaves its node in the stopped residue and, if it had a pod, the
+/// supersession floor, as a claim records them; a generation that isn't
+/// newer than the current one is an error.
 ///
 /// Stands in for an execution no store verb can create from a test in that
 /// state: one created or last updated long ago (time passing), one a crash
@@ -69,19 +71,33 @@ pub async fn seed_execution(
     let pod_name = seed
         .pod_name
         .unwrap_or_else(|| format!("sbx-fixture-{sandbox_id}-g{}", seed.generation));
-    let id = sqlx::query_scalar::<_, Uuid>(sql!(
-        "INSERT INTO sandbox_k8s_executions (
-             sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-             pod_ip, k8s_node_name, state, active,
-             created_at, updated_at, terminated_at
-         )
-         VALUES (
-             $1, $2, $3, $4, $5, $6::INET, $7, $8, $9,
-             NOW() + $10::BIGINT * INTERVAL '1 microsecond',
-             NOW() + $11::BIGINT * INTERVAL '1 microsecond',
-             NOW() + $12::BIGINT * INTERVAL '1 microsecond'
-         )
-         RETURNING id"
+    let id = sqlx::query_scalar::<_, Uuid>(pplx_space_sql_locator::sql_concat!(
+        "UPDATE sandbox_execution
+             SET execution_generation = $2,
+                 execution_pod_name = $3,
+                 execution_pod_namespace = $4,
+                 execution_pod_uid = $5,
+                 execution_pod_ip = $6::INET,
+                 execution_k8s_node_name = $7,
+                 execution_state = $8,
+                 execution_active = $9,
+                 execution_created_at = NOW() + $10::BIGINT * INTERVAL '1 microsecond',
+                 execution_updated_at = NOW() + $11::BIGINT * INTERVAL '1 microsecond',
+                 execution_terminated_at = NOW() + $12::BIGINT * INTERVAL '1 microsecond',
+                 execution_activation_attempt_id = NULL,
+                 execution_activation_attempt_expires_at = NULL,
+                 execution_activation_attempt_target_state = NULL,
+                 execution_route_activation_id = NULL,
+                 execution_pod_materialized_at = NULL,
+                 execution_runtime_upgrade_operation_id = NULL,
+                 execution_runtime_upgrade_target_environment_ref = NULL,
+                 execution_runtime_upgrade_authorization_id = NULL,
+                 ",
+        pplx_space_sandbox_store::execution_replacement_set!("TRUE"),
+        "
+             WHERE execution_sandbox_id = $1
+               AND (execution_generation IS NULL OR execution_generation < $2)
+         RETURNING execution_sandbox_id"
     ))
     .bind(sandbox_id)
     .bind(seed.generation)
@@ -137,28 +153,28 @@ pub(crate) async fn force_execution(
     generation: i64,
     force: ExecutionForce,
 ) -> Result<(), DbError> {
-    sqlx::query_scalar::<_, Uuid>(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = COALESCE($3, state),
-                active = COALESCE($4, active),
-                pod_uid = CASE WHEN $5 THEN $6 ELSE pod_uid END,
-                pod_ip = CASE WHEN $7 THEN $8::INET ELSE pod_ip END,
-                k8s_node_name = CASE WHEN $9 THEN $10 ELSE k8s_node_name END,
-                created_at = COALESCE(
+    sqlx::query_scalar::<_, Uuid>(pplx_space_sql_locator::sql!(
+        "UPDATE sandbox_execution
+            SET execution_state = COALESCE($3, execution_state),
+                execution_active = COALESCE($4, execution_active),
+                execution_pod_uid = CASE WHEN $5 THEN $6 ELSE execution_pod_uid END,
+                execution_pod_ip = CASE WHEN $7 THEN $8::INET ELSE execution_pod_ip END,
+                execution_k8s_node_name = CASE WHEN $9 THEN $10 ELSE execution_k8s_node_name END,
+                execution_created_at = COALESCE(
                     NOW() + $11::BIGINT * INTERVAL '1 microsecond',
-                    created_at
+                    execution_created_at
                 ),
-                updated_at = COALESCE(
+                execution_updated_at = COALESCE(
                     NOW() + $12::BIGINT * INTERVAL '1 microsecond',
-                    updated_at
+                    execution_updated_at
                 ),
-                terminated_at = CASE
+                execution_terminated_at = CASE
                     WHEN $13 THEN NOW() + $14::BIGINT * INTERVAL '1 microsecond'
-                    ELSE terminated_at
+                    ELSE execution_terminated_at
                 END
-          WHERE sandbox_id = $1
-            AND generation = $2
-          RETURNING id"
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1
+            AND execution_generation = $2)
+          RETURNING execution_sandbox_id"
     ))
     .bind(sandbox_id)
     .bind(generation)

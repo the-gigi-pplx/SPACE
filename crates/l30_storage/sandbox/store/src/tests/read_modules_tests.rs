@@ -44,12 +44,27 @@ async fn insert_execution(
     state: &str,
     active: bool,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-             k8s_node_name, state, active)
-         VALUES ($1, $2, 'pod-' || $2::TEXT, 'sandboxes', $3, '10.1.0.7', $4, $5, $6)"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = $2,
+                execution_pod_name = 'pod-' || $2::TEXT,
+                execution_pod_namespace = 'sandboxes',
+                execution_pod_uid = $3,
+                execution_pod_ip = '10.1.0.7',
+                execution_k8s_node_name = $4,
+                execution_state = $5,
+                execution_active = $6,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))"))
     .bind(sandbox_id)
     .bind(generation)
     .bind(pod_uid)
@@ -209,9 +224,9 @@ async fn debug_executions_read_activation_ids() -> TestResult {
     let attempt = SandboxActivationAttemptId::new();
     let route = SandboxActivationAttemptId::new();
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $3, route_activation_id = $4
-          WHERE sandbox_id = $1 AND generation = $2"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = $3, execution_route_activation_id = $4
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
     ))
     .bind(id)
     .bind(2_i64)

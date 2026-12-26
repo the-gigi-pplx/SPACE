@@ -47,7 +47,7 @@ async fn a_settled_pod_is_never_a_later_attempts_owner_pod(
     assert!(!cluster.pods.exists(), "the settled pod is still there");
     let settled_uid = cluster.pods.created_uids()[0].clone();
     let recorded: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT pod_uid FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        "SELECT execution_pod_uid FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .fetch_one(&pool)
@@ -56,11 +56,11 @@ async fn a_settled_pod_is_never_a_later_attempts_owner_pod(
 
     // A later attempt claims the execution and hasn't created its pod yet.
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = gen_random_uuid(),
-                activation_attempt_target_state = 'started',
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = gen_random_uuid(),
+                execution_activation_attempt_target_state = 'started',
+                execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -664,9 +664,9 @@ async fn a_settled_pod_on_a_legacy_execution_keeps_it_claimable() -> Result<(), 
     let (db, sandbox_id, mut substrate, cluster) = start_subject("stopped", false).await?;
     let pool = db.pool.clone();
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = TRUE, state = 'created', route_activation_id = NULL
-          WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution
+            SET execution_active = TRUE, execution_state = 'created', execution_route_activation_id = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -726,9 +726,9 @@ async fn a_stale_upgrade_pod_that_cant_be_deleted_keeps_the_claim() -> Result<()
     }
     cluster.pods.end_container();
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -779,9 +779,9 @@ async fn a_cached_stale_upgrade_pod_that_cant_be_deleted_keeps_the_claim() -> Re
     }
     cluster.pods.end_container();
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -854,10 +854,10 @@ async fn a_kept_restore_pod_settles_on_the_upgrade_it_carries() -> Result<(), Bo
     .execute(&pool)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second',
-                updated_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second',
+                execution_updated_at = NOW() - INTERVAL '1 hour'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -934,10 +934,10 @@ async fn a_kept_restore_pod_settles_even_once_the_sandbox_is_stranded(
     .execute(&pool)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second',
-                updated_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second',
+                execution_updated_at = NOW() - INTERVAL '1 hour'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -945,9 +945,9 @@ async fn a_kept_restore_pod_settles_even_once_the_sandbox_is_stranded(
     if record != PodRecord::Persisted {
         // The earlier resume's persist failed after its create.
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET pod_uid = NULL, pod_ip = NULL, state = 'creating'
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+                SET execution_pod_uid = NULL, execution_pod_ip = NULL, execution_state = 'creating'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(&pool)
@@ -1000,7 +1000,7 @@ async fn a_kept_restore_pod_settles_even_once_the_sandbox_is_stranded(
             "{error:?}"
         );
         let recorded: Option<String> = sqlx::query_scalar(sql!(
-            "SELECT pod_uid FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+            "SELECT execution_pod_uid FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .fetch_one(&pool)
@@ -1145,10 +1145,10 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
     .execute(&pool)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second',
-                updated_at = NOW() - INTERVAL '1 hour'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second',
+                execution_updated_at = NOW() - INTERVAL '1 hour'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1273,8 +1273,8 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
     };
     if state == KeptPodState::Unschedulable {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET state = 'created', pod_ip = NULL, k8s_node_name = NULL
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution SET execution_state = 'created', execution_pod_ip = NULL, execution_k8s_node_name = NULL
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(&pool)
@@ -1282,11 +1282,11 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
     }
     if state == KeptPodState::DeletingUnrecorded {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET state = 'creating',
-                    pod_uid = NULL,
-                    pod_ip = NULL
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+                SET execution_state = 'creating',
+                    execution_pod_uid = NULL,
+                    execution_pod_ip = NULL
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(&pool)
@@ -1310,8 +1310,8 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
         // a few reads first, enough for the takeover's own and at least one
         // look of its wait.
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET k8s_node_name = NULL
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution SET execution_k8s_node_name = NULL
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(&pool)
@@ -1347,8 +1347,8 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
         .execute(&pool)
         .await?;
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET updated_at = updated_at
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution SET execution_updated_at = execution_updated_at
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(sandbox_id)
         .execute(&pool)
@@ -1446,7 +1446,7 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
             assert_eq!(cluster.pods.deletes.load(Ordering::SeqCst), 0, "{error:?}");
             // The takeover doesn't adopt the plain pod as its execution's.
             let recorded: Option<String> = sqlx::query_scalar(sql!(
-                "SELECT pod_uid FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+                "SELECT execution_pod_uid FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
             ))
             .bind(sandbox_id)
             .fetch_one(&pool)
@@ -1486,8 +1486,8 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
             if matches!(report, Report::Absent) {
                 assert!(wakes(&cluster).is_empty(), "{:?}", wakes(&cluster));
                 sqlx::query(sql!(
-                    "UPDATE sandbox_k8s_executions SET updated_at = NOW() - INTERVAL '1 hour'
-                      WHERE sandbox_id = $1 AND active"
+                    "UPDATE sandbox_execution SET execution_updated_at = NOW() - INTERVAL '1 hour'
+                      WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
                 ))
                 .bind(sandbox_id)
                 .execute(&pool)
@@ -1727,11 +1727,11 @@ async fn a_resume_hydrates_the_successor_not_a_cached_predecessor() -> Result<()
     .execute(&pool)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second',
-                updated_at = NOW() - INTERVAL '1 hour',
-                pod_uid = NULL, pod_ip = NULL, state = 'creating'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second',
+                execution_updated_at = NOW() - INTERVAL '1 hour',
+                execution_pod_uid = NULL, execution_pod_ip = NULL, execution_state = 'creating'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1754,7 +1754,7 @@ async fn a_resume_hydrates_the_successor_not_a_cached_predecessor() -> Result<()
     );
 
     let recorded: Option<String> = sqlx::query_scalar(sql!(
-        "SELECT pod_uid FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+        "SELECT execution_pod_uid FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .fetch_one(&pool)
@@ -1809,11 +1809,11 @@ async fn a_stranded_resume_never_settles_on_a_pod_its_execution_doesnt_own(
     .execute(&pool)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_expires_at = NOW() - INTERVAL '1 second',
-                updated_at = NOW() - INTERVAL '1 hour',
-                pod_uid = NULL, pod_ip = NULL, state = $2
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second',
+                execution_updated_at = NOW() - INTERVAL '1 hour',
+                execution_pod_uid = NULL, execution_pod_ip = NULL, execution_state = $2
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .bind(match foreign {
@@ -1924,11 +1924,11 @@ async fn a_joiner_never_takes_a_cached_earlier_pod_for_its_owners() -> Result<()
     *cluster.pods.pod.lock().unwrap() = None;
     cluster.node.report(Report::RolledBack);
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = gen_random_uuid(),
-                activation_attempt_target_state = 'started',
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = gen_random_uuid(),
+                execution_activation_attempt_target_state = 'started',
+                execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -1968,11 +1968,11 @@ async fn an_uncached_unpersisted_plain_pod_is_replaced_for_an_upgrade() -> Resul
     let _ = start_within(&substrate, sandbox_id, Duration::from_millis(200)).await;
     let plain_uid = cluster.pods.current_uid().expect("the plain pod");
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'creating',
-                pod_uid = NULL,
-                activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_state = 'creating',
+                execution_pod_uid = NULL,
+                execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -2018,10 +2018,10 @@ async fn a_resume_replaces_an_uncached_unpersisted_plain_pod() -> Result<(), Box
     // The abandoned restore's execution and its activation attempt fence the
     // row until their windows pass; only then can a resume take it over.
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET updated_at = NOW() - INTERVAL '10 minutes',
-                activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_updated_at = NOW() - INTERVAL '10 minutes',
+                execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(&pool)
@@ -2081,17 +2081,17 @@ async fn a_joined_start_refuses_a_predecessor_pod_its_owner_may_replace(
     ))
     .await?;
     run(sql!(
-        "UPDATE sandbox_k8s_executions SET created_at = NOW() - INTERVAL '1 minute'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution SET execution_created_at = NOW() - INTERVAL '1 minute'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .await?;
     cluster.node.wakes.lock().unwrap().clear();
 
     let claim = sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = gen_random_uuid(),
-            activation_attempt_target_state = 'started',
-            activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution SET execution_activation_attempt_id = gen_random_uuid(),
+            execution_activation_attempt_target_state = 'started',
+            execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     );
     run(claim).await?;
 
@@ -2114,9 +2114,9 @@ async fn a_joined_start_refuses_a_predecessor_pod_its_owner_may_replace(
     assert!(wakes(&cluster).is_empty(), "{:?}", wakes(&cluster));
 
     run(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL,
-            activation_attempt_target_state = NULL, activation_attempt_expires_at = NULL
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution SET execution_activation_attempt_id = NULL,
+            execution_activation_attempt_target_state = NULL, execution_activation_attempt_expires_at = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .await?;
     let mut owner = cluster.substrate_caching_the_pod(&pool);

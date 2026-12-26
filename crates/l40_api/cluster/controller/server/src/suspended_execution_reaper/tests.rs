@@ -640,7 +640,7 @@ mod postgres_backed {
         generation: i64,
         execution_state: &'static str,
         execution_active: bool,
-        /// `sandbox_k8s_executions.created_at = NOW() - this`.
+        /// `sandbox_execution.created_at = NOW() - this`.
         execution_age_secs: i64,
         pod_uid: Option<&'static str>,
         pod_ip: Option<&'static str>,

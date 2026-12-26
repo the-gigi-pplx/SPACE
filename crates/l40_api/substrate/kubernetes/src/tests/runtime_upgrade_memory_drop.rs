@@ -201,9 +201,12 @@ async fn seed_sandbox_on_env(
              VALUES ($1, $2, 'full', 'ready', 9000, NOW() - INTERVAL '10 minutes', $3, 'full',
                  'suspend', 'firecracker', '1.15.1', 'firecracker-snapshot', '9.0.0', $4)),
          loc AS (INSERT INTO snapshot_storage_locations (snapshot_id, storage_connection_string) VALUES ($1, $5)),
-         exec AS (INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace,
-             pod_uid, k8s_node_name, state, active, updated_at)
-             VALUES ($2, 1, $7, 'space', $6, 'gone-e0-node', 'terminated', FALSE, NOW() - INTERVAL '1 hour'))
+         exec AS (UPDATE sandbox_execution SET execution_generation = 1, execution_pod_name = $7,
+             execution_pod_namespace = 'space', execution_pod_uid = $6,
+             execution_k8s_node_name = 'gone-e0-node', execution_state = 'terminated',
+             execution_active = FALSE, execution_created_at = NOW(),
+             execution_updated_at = NOW() - INTERVAL '1 hour'
+             WHERE execution_sandbox_id = $2)
          UPDATE sandboxes SET current_local_artifact_id = $3, current_local_artifact_kind = 'full',
              current_local_artifact_origin = 'suspend', placement_changed_at = NOW() - INTERVAL '1 hour',
              lifecycle_changed_at = NOW() - INTERVAL '10 minutes' WHERE id = $2"
@@ -505,18 +508,47 @@ async fn restore_of_retired_memory_drops_inline_and_handles_failures_and_policy_
     sqlx::query(sql!("ROLLBACK")).execute(&mut p_conn).await?;
     for keep_active_exec in [true, false] {
         if keep_active_exec {
-            sqlx::query(sql!(
-                "INSERT INTO sandbox_k8s_executions (
-                     sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active, updated_at
-                 ) VALUES ($1, 2, $2, 'space', 'uid-g2', 'recovering', TRUE, NOW() - INTERVAL '10 minutes')"
-            ))
+            sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+                     SET execution_generation = 2,
+                         execution_pod_name = $2,
+                         execution_pod_namespace = 'space',
+                         execution_pod_uid = 'uid-g2',
+                         execution_state = 'recovering',
+                         execution_active = TRUE,
+                         execution_updated_at = NOW() - INTERVAL '10 minutes',
+                         execution_pod_ip = NULL,
+                         execution_k8s_node_name = NULL,
+                         execution_created_at = NOW(),
+                         execution_terminated_at = NULL,
+                         execution_activation_attempt_id = NULL,
+                         execution_activation_attempt_expires_at = NULL,
+                         execution_activation_attempt_target_state = NULL,
+                         execution_route_activation_id = NULL,
+                         execution_pod_materialized_at = NULL,
+                         execution_runtime_upgrade_operation_id = NULL,
+                         execution_runtime_upgrade_target_environment_ref = NULL,
+                         execution_runtime_upgrade_authorization_id = NULL, ", pplx_space_sandbox_store::execution_replacement_set!("TRUE"), "
+                     WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (2))"))
             .bind(id)
             .bind(&g2_pod_name)
             .execute(&db.pool)
             .await?;
         } else {
             sqlx::query(sql!(
-                "DELETE FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 2"
+                "UPDATE sandbox_execution
+                    SET execution_generation = NULL, execution_active = FALSE,
+                        execution_pod_name = NULL, execution_pod_namespace = NULL,
+                        execution_pod_uid = NULL, execution_pod_ip = NULL,
+                        execution_k8s_node_name = NULL, execution_state = NULL,
+                        execution_created_at = NULL, execution_updated_at = NULL,
+                        execution_terminated_at = NULL, execution_activation_attempt_id = NULL,
+                        execution_activation_attempt_expires_at = NULL,
+                        execution_activation_attempt_target_state = NULL,
+                        execution_route_activation_id = NULL, execution_pod_materialized_at = NULL,
+                        execution_runtime_upgrade_operation_id = NULL,
+                        execution_runtime_upgrade_target_environment_ref = NULL,
+                        execution_runtime_upgrade_authorization_id = NULL
+                  WHERE execution_sandbox_id = $1 AND execution_generation = 2"
             ))
             .bind(id)
             .execute(&db.pool)

@@ -4,7 +4,7 @@ The compose hammer fired gated `connect` callers at three API processes and
 read a stub apiserver's counters. This module is its kind form: the callers
 are threads over the public route spread over the API's replicas, at least
 two and held at their standing count for the scenario, the counters are the
-API's own `sandbox_k8s_executions` rows and the sandbox's pods by label, and
+API's own execution rows (`sandbox_execution`) and the sandbox's pods by label, and
 the windows are a namespace pod-count quota.
 Every fault is a named kind-only operation with its compensation armed before
 dispatch; the control surface is [`ConcurrentRestoreControl`].
@@ -85,7 +85,7 @@ class ConcurrentRestoreAssertions:
     and read a stub apiserver's counters. Here the callers are threads over
     the public route spread over the API's replicas, at least two and held
     at their standing count for the scenario, the counters are the API's own
-    `sandbox_k8s_executions` rows and the pods by label, the forced
+    execution rows (`sandbox_execution`) and the pods by label, the forced
     first-POST failure is a namespace pod-count quota (the POST is refused at
     admission), and the mid-restore window is the real restore's own: from
     the `creating` claim row until the pod runs.

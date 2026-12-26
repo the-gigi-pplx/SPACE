@@ -206,7 +206,7 @@ async fn fenced_create_placement_finalize_and_unclaimed_delete_guard_concurrent_
     crate::k8s_executions::claim::insert_creating_claim(pool, k8s_id, 1, "sbx-g1", "space").await?;
     assert!(!del_uncl(k8s_id, None).await? && row_exists(pool, claimed_k8s).await?);
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_active = FALSE WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(claimed_k8s)
     .execute(pool)
@@ -230,7 +230,7 @@ async fn fenced_create_placement_finalize_and_unclaimed_delete_guard_concurrent_
     for (lc, pod) in [("started", "sbx-started"), ("suspended", "sbx-suspended")] {
         let (conv, conv_id) = seed_sbx(pool, lc).await?;
         sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, state, active) VALUES ($1, 1, $2, 'space', 'terminated', FALSE)"
+            "UPDATE sandbox_execution SET execution_generation = 1, execution_pod_name = $2, execution_pod_namespace = 'space', execution_state = 'terminated', execution_active = FALSE, execution_pod_uid = NULL, execution_pod_ip = NULL, execution_k8s_node_name = NULL, execution_created_at = NOW(), execution_updated_at = NOW(), execution_terminated_at = NULL, execution_activation_attempt_id = NULL, execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL, execution_route_activation_id = NULL, execution_pod_materialized_at = NULL, execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL, execution_runtime_upgrade_authorization_id = NULL WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
         ))
         .bind(conv)
         .bind(pod)
@@ -346,7 +346,7 @@ async fn create_rollback_claim_and_owned_delete_guard_witnesses_and_aborted_xact
         .await?;
     assert!(!delete_owned(owned_id, matching_fence).await?);
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'forgotten', generation = 2 WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_active = FALSE, execution_state = 'forgotten', execution_generation = 2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(owned)
     .execute(pool)

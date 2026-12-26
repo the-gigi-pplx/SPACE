@@ -789,7 +789,9 @@ async fn teardown_settled_keeps_only_tracked_deleting_pod_while_ip_resolution_dr
     let r1 = store.active_execution_status(sbx).await?.unwrap();
     assert!(!r1.pod_node_placed && r1.k8s_node_name.is_none());
     use pplx_space_sql_locator::sql;
-    let cq = sql!("UPDATE sandbox_k8s_executions SET pod_uid = NULL WHERE sandbox_id = $1");
+    let cq = sql!(
+        "UPDATE sandbox_execution SET execution_pod_uid = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
+    );
     sqlx::query(cq).bind(sbx).execute(&db.pool).await?;
     set_live(&mut feed, deleting);
     assert_eq!(inst_ip().await?, ip77);
@@ -880,7 +882,7 @@ async fn settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses() -> 
             if cur_ph == 5 {
                 ph.store(6, Ordering::SeqCst);
                 let cq = sql!(
-                    "UPDATE sandbox_k8s_executions SET state = 'creating', pod_uid = NULL, pod_ip = NULL, updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"
+                    "UPDATE sandbox_execution SET execution_state = 'creating', execution_pod_uid = NULL, execution_pod_ip = NULL, execution_updated_at = execution_updated_at + INTERVAL '1 ms' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
                 );
                 sqlx::query(cq).bind(sbx2).execute(&p2).await.unwrap();
                 return pod_reply(&p99);
@@ -892,7 +894,7 @@ async fn settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses() -> 
                 p99 = bp;
             }
             let q = sql!(
-                "UPDATE sandbox_k8s_executions SET updated_at = updated_at + INTERVAL '1 ms' WHERE sandbox_id = $1"
+                "UPDATE sandbox_execution SET execution_updated_at = execution_updated_at + INTERVAL '1 ms' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
             );
             sqlx::query(q).bind(sbx2).execute(&p2).await.unwrap();
             pod_reply(&p99)
@@ -903,7 +905,7 @@ async fn settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses() -> 
     sub2.budgets.reflector_wait = Duration::from_millis(5);
     assert_eq!(sub2.resolve_pod_ip_settled(sbx2).await?, None);
     let rq = sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = NULL, pod_ip = NULL WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_pod_uid = NULL, execution_pod_ip = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     );
     for (p, exp_ip) in [(1, "10.244.0.55"), (2, "10.244.0.56")] {
         sqlx::query(rq).bind(sbx2).execute(&db2.pool).await?;
@@ -936,7 +938,9 @@ async fn settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses() -> 
         rem(Disp::RetryDuplicatesExecution).await,
         Err(SubstrateError::Failed { .. })
     ));
-    let ci = sql!("UPDATE sandbox_k8s_executions SET pod_ip = NULL WHERE sandbox_id = $1");
+    let ci = sql!(
+        "UPDATE sandbox_execution SET execution_pod_ip = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
+    );
     sqlx::query(ci).bind(sbx2).execute(&db2.pool).await?;
     ph.store(5, Ordering::SeqCst);
     assert_eq!(sub2.resolve_pod_ip_settled(sbx2).await?, None);

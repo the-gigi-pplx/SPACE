@@ -965,9 +965,9 @@ async fn claim_execution(pool: &PgPool, id: SandboxId) -> Result<i64, DbError> {
     let row = claim::insert_creating_claim(&mut *tx, id, generation, &pod, "space").await?;
     assert!(row.is_some(), "generation {generation} inserts");
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'replaced', terminated_at = now()
-          WHERE sandbox_id = $1 AND generation = $2"
+        "UPDATE sandbox_execution
+            SET execution_active = FALSE, execution_state = 'replaced', execution_terminated_at = now()
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
     ))
     .bind(id)
     .bind(generation)
@@ -1200,9 +1200,9 @@ async fn a_takeover_jumps_past_a_mint_it_waited_out() -> TestResult {
     let row = claim::insert_creating_claim(&mut *tx, id, second, &pod, "space").await?;
     assert!(row.is_some(), "generation {second} inserts");
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'replaced', terminated_at = now()
-          WHERE sandbox_id = $1 AND generation = $2"
+        "UPDATE sandbox_execution
+            SET execution_active = FALSE, execution_state = 'replaced', execution_terminated_at = now()
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
     ))
     .bind(id)
     .bind(second)
@@ -1332,10 +1332,10 @@ async fn a_sandboxs_first_execution_is_generation_one_whatever_the_epoch() -> Te
 #[test]
 fn an_idle_write_keeps_the_filter_whole_and_bumps_in_its_own_set() {
     // Arrange.
-    let statement = "/*here*/ WITH gone AS (UPDATE sandbox_k8s_executions SET active = FALSE \
-                     WHERE sandbox_id = $1 RETURNING sandbox_id) \
+    let statement = "/*here*/ WITH gone AS (UPDATE sandbox_execution SET execution_active = FALSE \
+                     WHERE execution_sandbox_id = $1 RETURNING execution_sandbox_id) \
                      UPDATE sandboxes s SET lifecycle = 'failed' \
-                     WHERE s.id = (SELECT sandbox_id FROM gone WHERE TRUE) \
+                     WHERE s.id = (SELECT execution_sandbox_id FROM gone WHERE TRUE) \
                      OR s.lifecycle = 'deleting' -- don't (care)\n\
                      RETURNING s.id";
 
@@ -1345,7 +1345,7 @@ fn an_idle_write_keeps_the_filter_whole_and_bumps_in_its_own_set() {
     // Assert.
     assert!(
         rewritten.starts_with(
-            "/*here*/ WITH gone AS (UPDATE sandbox_k8s_executions SET active = FALSE "
+            "/*here*/ WITH gone AS (UPDATE sandbox_execution SET execution_active = FALSE WHERE execution_sandbox_id = $1 "
         ),
         "{rewritten}"
     );
@@ -1359,7 +1359,7 @@ fn an_idle_write_keeps_the_filter_whole_and_bumps_in_its_own_set() {
     );
     assert!(
         rewritten.contains(
-            "WHERE ( s.id = (SELECT sandbox_id FROM gone WHERE TRUE) OR s.lifecycle = 'deleting' -- don't (care)\n\n) \
+            "WHERE ( s.id = (SELECT execution_sandbox_id FROM gone WHERE TRUE) OR s.lifecycle = 'deleting' -- don't (care)\n\n) \
              AND s.op_kind IS NULL AND s.hold_reason IS NULL\n"
         ),
         "{rewritten}"

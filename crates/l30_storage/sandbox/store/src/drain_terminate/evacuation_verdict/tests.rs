@@ -809,9 +809,27 @@ async fn full_snapshot(
 /// An active execution of the row on the node named `node_name`, or on none.
 async fn insert_execution(pool: &PgPool, id: SandboxId, node_name: Option<&str>) -> TestResult {
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-         VALUES ($1, 1, $2, 'sandboxes', $3, 'creating', TRUE)"
+        "UPDATE sandbox_execution
+            SET execution_generation = 1,
+                execution_pod_name = $2,
+                execution_pod_namespace = 'sandboxes',
+                execution_k8s_node_name = $3,
+                execution_state = 'creating',
+                execution_active = TRUE,
+                execution_pod_uid = NULL,
+                execution_pod_ip = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
     ))
     .bind(id)
     .bind(format!("space-sbx-{}", id.as_uuid().simple()))
@@ -1330,7 +1348,7 @@ async fn only_an_execution_on_a_named_other_node_moves_a_running_row_on() -> Tes
             ),
         ] {
             sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET k8s_node_name = $2 WHERE sandbox_id = $1"
+                "UPDATE sandbox_execution SET execution_k8s_node_name = $2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
             ))
             .bind(id)
             .bind(name)
@@ -1476,12 +1494,27 @@ async fn execution(
     active: bool,
     age_secs: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active,
-             updated_at)
-         VALUES ($1, $2, $3, 'sandboxes', $4, $5, $6, NOW() - make_interval(secs => $7::BIGINT))"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = $2,
+                execution_pod_name = $3,
+                execution_pod_namespace = 'sandboxes',
+                execution_k8s_node_name = $4,
+                execution_state = $5,
+                execution_active = $6,
+                execution_updated_at = NOW() - make_interval(secs => $7::BIGINT),
+                execution_pod_uid = NULL,
+                execution_pod_ip = NULL,
+                execution_created_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))"))
     .bind(id)
     .bind(generation)
     .bind(format!("space-sbx-{}-g{generation}", id.as_uuid().simple()))
@@ -1523,7 +1556,7 @@ async fn images(pool: &PgPool, ids: &[SandboxId]) -> TestResult<String> {
         "SELECT COALESCE(string_agg(image, '|' ORDER BY image), '') FROM (
              SELECT to_jsonb(s)::TEXT AS image FROM sandboxes s WHERE s.id = ANY($1)
              UNION ALL
-             SELECT to_jsonb(e)::TEXT FROM sandbox_k8s_executions e WHERE e.sandbox_id = ANY($1)
+             SELECT to_jsonb(e)::TEXT FROM sandbox_execution e WHERE e.execution_sandbox_id = ANY($1)
              UNION ALL
              SELECT to_jsonb(sn)::TEXT FROM snapshots sn WHERE sn.sandbox_id = ANY($1)
              UNION ALL
@@ -1985,8 +2018,8 @@ async fn placement(pool: &PgPool, id: SandboxId) -> TestResult<Placed> {
 /// Every execution row of the sandbox, as text.
 async fn executions(pool: &PgPool, id: SandboxId) -> TestResult<String> {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT COALESCE(string_agg(to_jsonb(e)::TEXT, '|' ORDER BY e.generation), '')
-           FROM sandbox_k8s_executions e WHERE e.sandbox_id = $1"
+        "SELECT COALESCE(string_agg(to_jsonb(e)::TEXT, '|' ORDER BY e.execution_generation), '')
+           FROM sandbox_execution e WHERE e.execution_pod_name IS NOT NULL AND (e.execution_sandbox_id = $1)"
     ))
     .bind(id)
     .fetch_one(pool)

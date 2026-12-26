@@ -9,7 +9,7 @@ use super::*;
 use pplx_space_test_env::TestResult;
 
 /// A sandbox row for the executions' foreign key; `fetch` reads only
-/// `sandbox_k8s_executions`, so the row's lifecycle reaches no assertion.
+/// `sandbox_execution`, so the row's lifecycle reaches no assertion.
 async fn insert_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     let network_policy = serde_json::to_value(pplx_space_net_common::NetworkPolicyV1::default())?;
     pplx_space_sandbox_store::insert_unplaced(

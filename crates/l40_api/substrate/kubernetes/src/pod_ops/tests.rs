@@ -1332,7 +1332,7 @@ mod stopped_restore_plan_tests {
 
         // Artifact only. Reaching this shape takes a sandbox with *no*
         // surviving node history: `restore_source_node_name` falls back to the
-        // newest `sandbox_k8s_executions` row whose `k8s_node_name` is set, and
+        // newest `sandbox_execution` row whose `k8s_node_name` is set, and
         // that fallback has no liveness or age filter. This fixture seeds no
         // execution row at all, so it exercises the URI-only branch of the plan
         // — but it is deliberately *not* the shape an older release's teardown left;

@@ -1,4 +1,4 @@
-//! `sandbox_k8s_executions.pod_materialized_at`, the set-once record that an
+//! `sandbox_execution.execution_pod_materialized_at`, the set-once record that an
 //! execution materialized a pod, through the store writers that record or
 //! clear a `pod_uid`. Once a writer has recorded a pod, no supported write
 //! path can forget it.
@@ -683,7 +683,7 @@ async fn fenced_metadata_places_worker_atomically_and_refuses_stale_or_failed_ro
     cas_state(pool, rec, 1, "recovery_failed", "recovering").await?;
     assert_eq!(p_rec("late-uid", "10.244.1.9", &beta).await?, None);
     let cq = pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = NULL WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_pod_uid = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     );
     let _ = sqlx::query(cq).bind(rec.as_uuid()).execute(pool).await?;
     let recorded = RecordedExecution::Read {
@@ -744,7 +744,7 @@ async fn restoring_pod_materialization_requires_matching_lease_and_attempt() -> 
     .execute(pl)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = $1 WHERE sandbox_id = $2 AND generation = $3"
+        "UPDATE sandbox_execution SET execution_activation_attempt_id = $1 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $2 AND execution_generation = $3)"
     ))
     .bind(ab)
     .bind(su)
@@ -787,7 +787,7 @@ async fn restoring_pod_materialization_requires_matching_lease_and_attempt() -> 
     .execute(pl)
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL, route_activation_id = $1 WHERE sandbox_id = $2 AND generation = $3"
+        "UPDATE sandbox_execution SET execution_activation_attempt_id = NULL, execution_route_activation_id = $1 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $2 AND execution_generation = $3)"
     ))
     .bind(ab)
     .bind(su)

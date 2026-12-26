@@ -108,7 +108,7 @@ async fn process_start_requires_sandbox_connect_to_create_k8s_execution() -> Res
     let execution_count = execution_rows(&pool, sandbox_id).await?.len();
     assert_eq!(
         execution_count, 0,
-        "Process/Start must not create a sandbox_k8s_executions row"
+        "Process/Start must not create an execution"
     );
 
     controller
@@ -134,7 +134,7 @@ async fn process_start_requires_sandbox_connect_to_create_k8s_execution() -> Res
     let execution_count = execution_rows(&pool, sandbox_id).await?.len();
     assert_eq!(
         execution_count, 1,
-        "sandbox connect must create a sandbox_k8s_executions row"
+        "sandbox connect must create an execution"
     );
     let e = active_execution_row(&pool, sandbox_id).await?;
     let (state, pod_ip): (String, Option<String>) = (e.state, e.pod_ip);

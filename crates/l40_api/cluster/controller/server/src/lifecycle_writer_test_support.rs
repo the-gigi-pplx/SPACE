@@ -159,7 +159,7 @@ pub(crate) async fn insert_node(
     Ok(node_id)
 }
 
-/// One `sandbox_k8s_executions` row.
+/// One execution of a sandbox.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExecutionSeed {
     pub(crate) generation: i64,
@@ -234,18 +234,29 @@ pub(crate) async fn insert_unsettled_stopped_runtime_upgrade(
     )
     .await?;
     let running = pod == UnsettledUpgradePod::Running;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, state, active, pod_uid, pod_ip,
-             k8s_node_name, pod_materialized_at, activation_attempt_id, route_activation_id,
-             activation_attempt_expires_at, activation_attempt_target_state,
-             runtime_upgrade_operation_id, runtime_upgrade_target_environment_ref,
-             runtime_upgrade_authorization_id, created_at, updated_at)
-         SELECT $1, 2, $2, $3, CASE WHEN $7 THEN 'running' ELSE 'creating' END, TRUE,
-                CASE WHEN $7 THEN $8 END, CASE WHEN $7 THEN '10.0.0.2'::inet END,
-                CASE WHEN $7 THEN $9 END, CASE WHEN $7 THEN attempt.at END,
-                attempt.id, attempt.id, attempt.at, 'stopped', $4, $5, $6, attempt.at, attempt.at
-           FROM (SELECT space_uuid_v7() AS id, NOW() - INTERVAL '1 hour' AS at) attempt"
+    sqlx::query(pplx_space_sql_locator::sql_concat!(
+        "UPDATE sandbox_execution
+            SET execution_generation = 2, execution_pod_name = $2, execution_pod_namespace = $3,
+                execution_state = CASE WHEN $7 THEN 'running' ELSE 'creating' END,
+                execution_active = TRUE, execution_pod_uid = CASE WHEN $7 THEN $8 END,
+                execution_pod_ip = CASE WHEN $7 THEN '10.0.0.2'::inet END,
+                execution_k8s_node_name = CASE WHEN $7 THEN $9 END,
+                execution_pod_materialized_at = CASE WHEN $7 THEN attempt.at END,
+                execution_activation_attempt_id = attempt.id,
+                execution_route_activation_id = attempt.id,
+                execution_activation_attempt_expires_at = attempt.at,
+                execution_activation_attempt_target_state = 'stopped',
+                execution_runtime_upgrade_operation_id = $4,
+                execution_runtime_upgrade_target_environment_ref = $5,
+                execution_runtime_upgrade_authorization_id = $6,
+                execution_created_at = attempt.at, execution_updated_at = attempt.at,
+                execution_terminated_at = NULL,
+                -- Generation 1 had a pod, so it's superseded below generation 2.
+                ",
+        pplx_space_sandbox_store::execution_replacement_set!("TRUE"),
+        "
+           FROM (SELECT space_uuid_v7() AS id, NOW() - INTERVAL '1 hour' AS at) attempt
+          WHERE execution_sandbox_id = $1"
     ))
     .bind(sandbox_id)
     .bind(pod_name(sandbox_id, 2))
@@ -279,15 +290,15 @@ pub(crate) async fn seed_stopped_upgrade_row(
     .await?;
     insert_execution(pool, id, ExecutionSeed::RUNNING).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = a.id, route_activation_id = a.id,
-                activation_attempt_expires_at = NOW() + make_interval(secs => $2::BIGINT),
-                activation_attempt_target_state = 'stopped', updated_at = NOW() - INTERVAL '1 hour',
-                runtime_upgrade_operation_id = space_uuid_v7(),
-                runtime_upgrade_target_environment_ref = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-                runtime_upgrade_authorization_id = 'runtime-environment-test:e1'
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = a.id, execution_route_activation_id = a.id,
+                execution_activation_attempt_expires_at = NOW() + make_interval(secs => $2::BIGINT),
+                execution_activation_attempt_target_state = 'stopped', execution_updated_at = NOW() - INTERVAL '1 hour',
+                execution_runtime_upgrade_operation_id = space_uuid_v7(),
+                execution_runtime_upgrade_target_environment_ref = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                execution_runtime_upgrade_authorization_id = 'runtime-environment-test:e1'
            FROM (SELECT space_uuid_v7() AS id) a
-          WHERE sandbox_id = $1 AND active"
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(id)
     .bind(lease_secs)
@@ -310,21 +321,27 @@ pub(crate) async fn unsettled_upgrade_row(
 ) -> TestResult<Option<serde_json::Value>> {
     Ok(sqlx::query_scalar(sql!(
         "SELECT jsonb_build_array(
-                    s.lifecycle, s.placement, s.active_node_id IS NOT NULL, e.generation,
-                    e.activation_attempt_target_state,
-                    (e.runtime_upgrade_operation_id IS NOT NULL
-                     AND e.runtime_upgrade_target_environment_ref IS NOT NULL
-                     AND e.runtime_upgrade_authorization_id IS NOT NULL),
+                    s.lifecycle, s.placement, s.active_node_id IS NOT NULL, e.execution_generation,
+                    e.execution_activation_attempt_target_state,
+                    (e.execution_runtime_upgrade_operation_id IS NOT NULL
+                     AND e.execution_runtime_upgrade_target_environment_ref IS NOT NULL
+                     AND e.execution_runtime_upgrade_authorization_id IS NOT NULL),
                     s.lifecycle_changed_at::text, s.target_node_id, s.command_ready_pending,
                     EXISTS (SELECT 1 FROM sandbox_quarantine_state q WHERE q.sandbox_id = s.id),
-                    (SELECT COUNT(*) FROM sandbox_k8s_executions x WHERE x.sandbox_id = s.id),
-                    e.state, e.pod_uid, e.terminated_at IS NOT NULL, e.updated_at::text,
-                    e.activation_attempt_id, e.route_activation_id,
-                    e.activation_attempt_expires_at::text, e.runtime_upgrade_operation_id,
-                    e.runtime_upgrade_target_environment_ref, e.runtime_upgrade_authorization_id
+                    (SELECT COUNT(*) FROM sandbox_execution x
+                      WHERE x.execution_sandbox_id = s.id AND x.execution_pod_name IS NOT NULL),
+                    e.execution_state, e.execution_pod_uid, e.execution_terminated_at IS NOT NULL,
+                    e.execution_updated_at::text,
+                    e.execution_activation_attempt_id, e.execution_route_activation_id,
+                    e.execution_activation_attempt_expires_at::text,
+                    e.execution_runtime_upgrade_operation_id,
+                    e.execution_runtime_upgrade_target_environment_ref,
+                    e.execution_runtime_upgrade_authorization_id
                 )
            FROM sandboxes s
-           LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+           LEFT JOIN sandbox_execution e
+                  ON e.execution_sandbox_id = s.id AND e.execution_pod_name IS NOT NULL
+                 AND e.execution_active
           WHERE s.id = $1"
     ))
     .bind(sandbox_id)

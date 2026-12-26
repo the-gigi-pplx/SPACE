@@ -94,7 +94,7 @@ async fn stored_pod_uid_reads_the_uid_as_written() -> TestResult {
 
     let (id, g) = (sandbox_id, generation);
     let q = pplx_space_sql_locator::sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid=$1 WHERE sandbox_id=$2 AND generation=$3"
+        "UPDATE sandbox_execution SET execution_pod_uid=$1 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id=$2 AND execution_generation=$3)"
     );
     let set = |u| sqlx::query(q).bind(u).bind(id).bind(g).execute(pool);
     set(" uid-a ").await?;

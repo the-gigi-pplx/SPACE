@@ -118,7 +118,7 @@ async fn insert_reserved_pool_slot(
 /// `Succeeded` check is what catches a re-execution that re-enters create:
 /// the fixture tags no template release `latest`, so such a create fails
 /// resolving the template before it reaches the substrate, and the
-/// `sandbox_k8s_executions` count stays zero either way. Unlike direct, whose
+/// `sandbox_execution` count stays zero either way. Unlike direct, whose
 /// `admitted_pool_cleanup_pending` is the trait default `false`, Kubernetes
 /// reads the reserved slot: once the failed adoption's slot is
 /// `cleanup_pending`, a re-execution waits for that cleanup as workflow
@@ -257,11 +257,27 @@ async fn native_delete_of_a_pinned_suspended_row_whose_stale_execution_has_no_po
     .await?;
     let pod_name = format!("space-sbx-{}-g1", sandbox_id.as_uuid().simple());
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name, state,
-             active, created_at, updated_at)
-         VALUES ($1, 1, $2, 'space', 'pin-pod-uid', $3, $4, TRUE,
-                 NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 day')"
+        "UPDATE sandbox_execution
+            SET execution_generation = 1,
+                execution_pod_name = $2,
+                execution_pod_namespace = 'space',
+                execution_pod_uid = 'pin-pod-uid',
+                execution_k8s_node_name = $3,
+                execution_state = $4,
+                execution_active = TRUE,
+                execution_created_at = NOW() - INTERVAL '1 day',
+                execution_updated_at = NOW() - INTERVAL '1 day',
+                execution_pod_ip = NULL,
+                execution_terminated_at = NULL,
+                execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
     ))
     .bind(sandbox_id)
     .bind(&pod_name)
@@ -315,7 +331,7 @@ async fn native_delete_of_a_pinned_suspended_row_whose_stale_execution_has_no_po
             let tracked = std::sync::Arc::clone(&tracked);
             async move {
                 let active: Option<bool> = sqlx::query_scalar(sql!(
-                    "SELECT active FROM sandbox_k8s_executions WHERE sandbox_id = $1"
+                    "SELECT execution_active FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
                 ))
                 .bind(sandbox_id)
                 .fetch_optional(&pool)

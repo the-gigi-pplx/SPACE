@@ -1,6 +1,6 @@
 //! Characterization of the orphaned-sandbox reconciler's writes to Postgres
 //! `sandboxes.lifecycle` and what moves with them (placement, the node
-//! columns, the `sandbox_k8s_executions` row and the Postgres quarantine
+//! columns, the `sandbox_execution` row and the Postgres quarantine
 //! tables), through [`SubstrateActionSink::classify_orphan`] against the real
 //! Postgres fixture, for every stored lifecycle and each classification guard.
 //!

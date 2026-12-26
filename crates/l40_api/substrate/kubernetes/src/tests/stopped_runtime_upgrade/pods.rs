@@ -42,7 +42,7 @@ async fn start_never_reuses_unfinished_upgrade_placeholder_pod(
             (SANDBOX_RUNTIME_UPGRADE_TARGET_STATE_ANNOTATION, target),
         ]);
         if !persisted {
-            sqlx::query(sql!("UPDATE sandbox_k8s_executions SET state = 'creating', pod_uid = NULL, pod_ip = NULL, k8s_node_name = NULL WHERE sandbox_id = $1 AND active"))
+            sqlx::query(sql!("UPDATE sandbox_execution SET execution_state = 'creating', execution_pod_uid = NULL, execution_pod_ip = NULL, execution_k8s_node_name = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"))
                 .bind(s.sandbox_id).execute(&s.db.pool).await?;
         }
     } else {
@@ -105,9 +105,9 @@ async fn pod_without_upgrade_is_replaced_and_interrupted_pod_converges_on_retry(
             (SANDBOX_RUNTIME_UPGRADE_TARGET_STATE_ANNOTATION, "stopped"),
         ]);
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET state = 'creating', pod_uid = NULL, pod_ip = NULL, k8s_node_name = NULL
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution
+                SET execution_state = 'creating', execution_pod_uid = NULL, execution_pod_ip = NULL, execution_k8s_node_name = NULL
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(s.sandbox_id)
         .execute(&s.db.pool)

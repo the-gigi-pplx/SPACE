@@ -56,7 +56,7 @@ async fn prechecks_refuse_before_placing_anything(#[case] kind: &str) -> Result<
             .execute(pool)
             .await?;
             sqlx::query(sql!(
-                "UPDATE sandbox_k8s_executions SET k8s_node_name = NULL WHERE sandbox_id = $1"
+                "UPDATE sandbox_execution SET execution_k8s_node_name = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
             ))
             .bind(s.sandbox_id)
             .execute(pool)

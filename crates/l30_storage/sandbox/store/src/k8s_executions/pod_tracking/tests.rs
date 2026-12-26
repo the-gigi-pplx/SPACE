@@ -39,12 +39,27 @@ async fn insert_execution(
     route_activation_id: Option<SandboxActivationAttemptId>,
 ) -> TestResult {
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-             k8s_node_name, state, active, activation_attempt_id, route_activation_id,
-             updated_at)
-         VALUES ($1, 1, 'pod-' || $1::TEXT, 'sandboxes', $2, '10.1.0.7', 'node-a', $3,
-                 TRUE, $4, $5, NOW() - INTERVAL '1 hour')"
+        "UPDATE sandbox_execution
+            SET execution_generation = 1,
+                execution_pod_name = 'pod-' || $1::TEXT,
+                execution_pod_namespace = 'sandboxes',
+                execution_pod_uid = $2,
+                execution_pod_ip = '10.1.0.7',
+                execution_k8s_node_name = 'node-a',
+                execution_state = $3,
+                execution_active = TRUE,
+                execution_activation_attempt_id = $4,
+                execution_route_activation_id = $5,
+                execution_updated_at = NOW() - INTERVAL '1 hour',
+                execution_created_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
     ))
     .bind(sandbox_id)
     .bind(pod_uid)
@@ -68,10 +83,10 @@ type ExecutionColumns = (
 
 async fn read_execution(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<ExecutionColumns> {
     Ok(sqlx::query_as::<_, ExecutionColumns>(sql!(
-        "SELECT pod_uid, host(pod_ip), k8s_node_name, pod_materialized_at IS NOT NULL,
-                updated_at
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = 1"
+        "SELECT execution_pod_uid, host(execution_pod_ip), execution_k8s_node_name, execution_pod_materialized_at IS NOT NULL,
+                execution_updated_at
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)"
     ))
     .bind(sandbox_id)
     .fetch_one(pool)
@@ -82,7 +97,7 @@ async fn read_execution(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Exec
 /// they are.
 async fn retire_execution(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_active = FALSE WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(sandbox_id)
     .execute(pool)
@@ -197,7 +212,7 @@ async fn backfill_missing_pod_uid_fills_only_an_unset_uid_under_the_observed_ide
         .await?
     );
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = NULL WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_pod_uid = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(unclaimed)
     .execute(&mut *tx)

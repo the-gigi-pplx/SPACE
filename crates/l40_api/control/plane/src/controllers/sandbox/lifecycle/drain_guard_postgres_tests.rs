@@ -698,7 +698,7 @@ async fn drain_gate_blocks_running_sandbox_on_draining_node() -> TestResult {
     Ok(())
 }
 
-// Companion to `..._via_sandbox_k8s_executions_fallback` below: the
+// Companion to `..._via_execution_node_fallback` below: the
 // substrate also falls back to the executions table when **primary**
 // placement (`target_node_id` / `active_node_id`) is set but names no node
 // with a `node_k8s` mapping. In that case `preferred_restore_node_name` logs
@@ -812,13 +812,13 @@ async fn drain_gate_fallback_finds_draining_row_among_multi_role_node_k8s_siblin
 
 // `forget_pod_tracking` clears both `active_node_id` and `target_node_id`
 // after a tracked pod disappears but leaves the most recent
-// `sandbox_k8s_executions.k8s_node_name` behind, and
+// `sandbox_execution.k8s_node_name` behind, and
 // `preferred_restore_node_name` falls back to that name. A guard that
 // only joined the two placement columns would pass here and let the
 // substrate create a pod pinned to the draining source node. This test
 // pins that fallback into the drain SQL.
 #[tokio::test(flavor = "current_thread")]
-async fn drain_gate_blocks_via_sandbox_k8s_executions_fallback() -> TestResult {
+async fn drain_gate_blocks_via_execution_node_fallback() -> TestResult {
     let db = pg_test_db().await?;
     let node_id = NodeId::new();
     let sandbox_id = SandboxId::new();

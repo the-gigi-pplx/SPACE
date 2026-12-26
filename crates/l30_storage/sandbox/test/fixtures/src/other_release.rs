@@ -251,9 +251,9 @@ pub async fn pod_recorded_before_materialization_record(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-                SET pod_materialized_at = NULL
-              WHERE sandbox_id = $1 AND generation = $2 AND pod_uid IS NOT NULL"
+            "UPDATE sandbox_execution
+                SET execution_pod_materialized_at = NULL
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2 AND execution_pod_uid IS NOT NULL)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -277,8 +277,8 @@ pub async fn generation_6_pod_uid_recorded_unstamped(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = 'pod-uid-6'
-                  WHERE sandbox_id = $1 AND generation = 6"
+            "UPDATE sandbox_execution SET execution_pod_uid = 'pod-uid-6'
+                  WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 6)"
         ))
         .bind(sandbox_id)
         .execute(executor.into_sqlx())
@@ -359,9 +359,9 @@ pub async fn pod_uid_recorded_unstamped(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET pod_uid = $3, state = $4, pod_materialized_at = NULL
-          WHERE sandbox_id = $1 AND generation = $2"
+            "UPDATE sandbox_execution
+            SET execution_pod_uid = $3, execution_state = $4, execution_pod_materialized_at = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -387,8 +387,8 @@ pub async fn pod_materialized_at_cleared(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_materialized_at = NULL
-          WHERE sandbox_id = $1 AND generation = $2"
+            "UPDATE sandbox_execution SET execution_pod_materialized_at = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -414,9 +414,9 @@ pub async fn rematerialization_clear_before_the_record(
 ) -> Result<(), DbError> {
     wrote_a_row(
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions
-            SET pod_uid = NULL, pod_ip = NULL, state = 'creating', updated_at = NOW()
-          WHERE sandbox_id = $1 AND generation = $2 AND active"
+            "UPDATE sandbox_execution
+            SET execution_pod_uid = NULL, execution_pod_ip = NULL, execution_state = 'creating', execution_updated_at = NOW()
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2 AND execution_active)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -442,13 +442,27 @@ pub async fn created_execution_with_pod_ip(
     route: Uuid,
 ) -> Result<(), DbError> {
     wrote_a_row(
-        sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_ip,
-                  state, active, activation_attempt_id, route_activation_id)
-             VALUES ($1, 7, $2, 'space', 'started-pod-uid', '10.90.0.7',
-                     'created', TRUE, $3, $3)"
-        ))
+        sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+                 SET execution_generation = 7,
+                     execution_pod_name = $2,
+                     execution_pod_namespace = 'space',
+                     execution_pod_uid = 'started-pod-uid',
+                     execution_pod_ip = '10.90.0.7',
+                     execution_state = 'created',
+                     execution_active = TRUE,
+                     execution_activation_attempt_id = $3,
+                     execution_route_activation_id = $3,
+                     execution_k8s_node_name = NULL,
+                     execution_created_at = NOW(),
+                     execution_updated_at = NOW(),
+                     execution_terminated_at = NULL,
+                     execution_activation_attempt_expires_at = NULL,
+                     execution_activation_attempt_target_state = NULL,
+                     execution_pod_materialized_at = NULL,
+                     execution_runtime_upgrade_operation_id = NULL,
+                     execution_runtime_upgrade_target_environment_ref = NULL,
+                     execution_runtime_upgrade_authorization_id = NULL, ", pplx_space_sandbox_store::execution_replacement_set!("TRUE"), "
+                 WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (7))"))
         .bind(sandbox_id)
         .bind(pod_name)
         .bind(route)

@@ -40,9 +40,27 @@ async fn reads_coherent_network_policy_references_and_rejects_replaced_execution
     .execute(&db.pool)
     .await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-         VALUES ($1, 3, 'credential-sandbox', 'space', 'worker-a', 'running', true)"
+        "UPDATE sandbox_execution
+             SET execution_generation = 3,
+                 execution_pod_name = 'credential-sandbox',
+                 execution_pod_namespace = 'space',
+                 execution_k8s_node_name = 'worker-a',
+                 execution_state = 'running',
+                 execution_active = true,
+                 execution_pod_uid = NULL,
+                 execution_pod_ip = NULL,
+                 execution_created_at = NOW(),
+                 execution_updated_at = NOW(),
+                 execution_terminated_at = NULL,
+                 execution_activation_attempt_id = NULL,
+                 execution_activation_attempt_expires_at = NULL,
+                 execution_activation_attempt_target_state = NULL,
+                 execution_route_activation_id = NULL,
+                 execution_pod_materialized_at = NULL,
+                 execution_runtime_upgrade_operation_id = NULL,
+                 execution_runtime_upgrade_target_environment_ref = NULL,
+                 execution_runtime_upgrade_authorization_id = NULL, superseded_below_generation = CASE WHEN execution_generation IS NOT NULL AND (execution_pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL) THEN GREATEST(superseded_below_generation, execution_generation) ELSE superseded_below_generation END, stopped_residue_k8s_node_names = CASE WHEN NULLIF(BTRIM(execution_k8s_node_name), '') IS NULL THEN stopped_residue_k8s_node_names ELSE array_remove(stopped_residue_k8s_node_names, BTRIM(execution_k8s_node_name)) || BTRIM(execution_k8s_node_name) END, replaced_generations = ARRAY(SELECT g FROM UNNEST(replaced_generations || CASE WHEN execution_state = 'replaced' THEN ARRAY[execution_generation] ELSE ARRAY[]::BIGINT[] END) AS g WHERE g >= COALESCE(CASE WHEN execution_generation IS NOT NULL AND (execution_pod_materialized_at IS NOT NULL OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL) THEN GREATEST(superseded_below_generation, execution_generation) ELSE superseded_below_generation END, 0) ORDER BY g)
+             WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (3))"
     ))
     .bind(sandbox_id.as_uuid())
     .execute(&db.pool)
@@ -227,8 +245,8 @@ async fn reads_coherent_network_policy_references_and_rejects_replaced_execution
     malformed.rollback().await?;
 
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET k8s_node_name = 'replaced-worker'
-         WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution SET execution_k8s_node_name = 'replaced-worker'
+         WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id.as_uuid())
     .execute(&db.pool)

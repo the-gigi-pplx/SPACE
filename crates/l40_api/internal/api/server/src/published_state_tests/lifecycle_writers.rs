@@ -2,7 +2,7 @@
 //! `sandboxes.lifecycle`, through [`publish_sandbox_states`] against the real
 //! Postgres fixture: which stored lifecycles each projection moves, what it
 //! moves them to, and the columns and rows that move with them (placement,
-//! `active_node_id`/`target_node_id`, the `sandbox_k8s_executions` row, the
+//! `active_node_id`/`target_node_id`, the `sandbox_execution` row, the
 //! Postgres quarantine tables and open port exposures).
 //!
 //! Each projection gets one sweep over every stored Postgres
@@ -57,7 +57,7 @@ use crate::proto::PublishedSandboxState;
 use crate::publish_sandbox_states;
 
 /// The Postgres rows a publication projection moves for one sandbox. The
-/// execution columns read the sandbox's newest `sandbox_k8s_executions` row;
+/// execution columns read the sandbox's newest `sandbox_execution` row;
 /// only a stopped re-placement has two, and its test compares the lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {

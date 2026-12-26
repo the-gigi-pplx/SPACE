@@ -17,7 +17,7 @@ CALLERS = 20
 # windows: a pod-POST delay, a forced first-POST failure, and a POST counter.
 # This is its real-cluster form. The API's replicas, two at least and held
 # at their standing count, serve twenty gated `connect` callers; the counters
-# are the API's own `sandbox_k8s_executions` rows and the sandbox's pods by
+# are the API's own execution rows (`sandbox_execution`) and the sandbox's pods by
 # label; the windows are a namespace pod-count quota (pod POSTs are refused at
 # admission until it is lifted — the stub failed exactly one, so the verdict
 # counts refusals instead of assuming one)

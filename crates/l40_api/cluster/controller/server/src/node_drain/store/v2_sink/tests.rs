@@ -2320,7 +2320,7 @@ async fn holds_fingerprint(pool: &PgPool, ids: &[SandboxId]) -> TestResult<Strin
         "SELECT md5(string_agg(row_text, '|' ORDER BY row_text)) FROM (
              SELECT s::TEXT AS row_text FROM sandboxes s WHERE s.id = ANY($1)
              UNION ALL
-             SELECT e::TEXT FROM sandbox_k8s_executions e WHERE e.sandbox_id = ANY($1)
+             SELECT e::TEXT FROM sandbox_execution e WHERE e.execution_sandbox_id = ANY($1)
              UNION ALL
              SELECT sn::TEXT FROM snapshots sn WHERE sn.sandbox_id = ANY($1)
          ) rows"
@@ -2377,8 +2377,8 @@ async fn another_workers_rows_neither_hold_nor_change_at_a_drains_fence() -> Tes
         )
         .await?;
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET updated_at = NOW() - INTERVAL '1 day'
-              WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_updated_at = NOW() - INTERVAL '1 day'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(foreign)
         .execute(pool)
@@ -2402,9 +2402,9 @@ type ExecutionRow = (Uuid, i64, String, Option<String>, String, bool, bool);
 /// Every execution of `id`, by id ([`ExecutionRow`]).
 async fn executions_of(pool: &PgPool, id: SandboxId) -> TestResult<Vec<ExecutionRow>> {
     Ok(sqlx::query_as(sql!(
-        "SELECT id, generation::BIGINT, pod_name, k8s_node_name, state, active,
-                terminated_at IS NOT NULL
-           FROM sandbox_k8s_executions WHERE sandbox_id = $1 ORDER BY id"
+        "SELECT execution_sandbox_id, execution_generation::BIGINT, execution_pod_name, execution_k8s_node_name, execution_state, execution_active,
+                execution_terminated_at IS NOT NULL
+           FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1) ORDER BY execution_sandbox_id"
     ))
     .bind(id)
     .fetch_all(pool)
@@ -2447,8 +2447,8 @@ async fn a_sandbox_listed_with_two_captures_is_recorded_for_neither() -> TestRes
         let pod = format!("space-sbx-twice-{}", row.as_uuid().simple());
         first_generation(pool, row, &pod, "sandboxes", &other_name).await?;
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'suspended'
-              WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_active = FALSE, execution_state = 'suspended'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(row)
         .execute(pool)
@@ -2539,8 +2539,8 @@ async fn a_listed_older_capture_is_recorded_and_the_fence_follows_the_report() -
         let pod = format!("space-sbx-listed-{}", id.as_uuid().simple());
         first_generation(pool, id, &pod, "sandboxes", &other_name).await?;
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET active = FALSE, state = 'suspended'
-              WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_active = FALSE, execution_state = 'suspended'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(id)
         .execute(pool)
@@ -2562,11 +2562,27 @@ async fn a_listed_older_capture_is_recorded_and_the_fence_follows_the_report() -
                 sandbox_store::restore_lease::claim_user_restore(&mut *tx, id, 120).await?;
             assert!(claimed.is_some(), "{case}: the user claim");
             tx.commit().await?;
-            sqlx::query(sql!(
-                "INSERT INTO sandbox_k8s_executions
-                    (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-                 VALUES ($1, 2, $2, 'sandboxes', $3, 'creating', TRUE)"
-            ))
+            sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+                    SET execution_generation = 2,
+                        execution_pod_name = $2,
+                        execution_pod_namespace = 'sandboxes',
+                        execution_k8s_node_name = $3,
+                        execution_state = 'creating',
+                        execution_active = TRUE,
+                        execution_pod_uid = NULL,
+                        execution_pod_ip = NULL,
+                        execution_created_at = NOW(),
+                        execution_updated_at = NOW(),
+                        execution_terminated_at = NULL,
+                        execution_activation_attempt_id = NULL,
+                        execution_activation_attempt_expires_at = NULL,
+                        execution_activation_attempt_target_state = NULL,
+                        execution_route_activation_id = NULL,
+                        execution_pod_materialized_at = NULL,
+                        execution_runtime_upgrade_operation_id = NULL,
+                        execution_runtime_upgrade_target_environment_ref = NULL,
+                        execution_runtime_upgrade_authorization_id = NULL, ", pplx_space_sandbox_store::execution_replacement_set!("TRUE"), "
+                    WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (2))"))
             .bind(id)
             .bind(format!("{pod}-g2"))
             .bind(&name)
@@ -2606,9 +2622,9 @@ async fn an_undrain_before_terminate_leaves_every_pin_as_it_was() -> TestResult 
     let pod = format!("space-sbx-kept-{}", pins[0].as_uuid().simple());
     first_generation(pool, pins[0], &pod, "sandboxes", &name).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET state = 'running', updated_at = NOW() - INTERVAL '1 day'
-          WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution
+            SET execution_state = 'running', execution_updated_at = NOW() - INTERVAL '1 day'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(pins[0])
     .execute(pool)

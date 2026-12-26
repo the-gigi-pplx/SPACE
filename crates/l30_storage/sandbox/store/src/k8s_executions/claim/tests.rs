@@ -57,12 +57,27 @@ impl Seed {
 }
 
 async fn insert_execution(pool: &PgPool, sandbox_id: SandboxId, seed: &Seed) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, state, active,
-             pod_uid, pod_ip, activation_attempt_id)
-         VALUES ($1, $2, $3, 'space-sandboxes', $4, $5, $6, $7::INET, $8)"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = $2,
+                execution_pod_name = $3,
+                execution_pod_namespace = 'space-sandboxes',
+                execution_state = $4,
+                execution_active = $5,
+                execution_pod_uid = $6,
+                execution_pod_ip = $7::INET,
+                execution_activation_attempt_id = $8,
+                execution_k8s_node_name = NULL,
+                execution_created_at = NOW(),
+                execution_updated_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))"))
     .bind(sandbox_id)
     .bind(seed.generation)
     .bind(format!(
@@ -95,11 +110,11 @@ type Row = (
 
 async fn rows(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Vec<Row>> {
     Ok(sqlx::query_as::<_, Row>(sql!(
-        "SELECT generation, state, active, pod_uid, host(pod_ip),
-                terminated_at IS NOT NULL, pod_materialized_at IS NOT NULL
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1
-          ORDER BY generation"
+        "SELECT execution_generation, execution_state, execution_active, execution_pod_uid, host(execution_pod_ip),
+                execution_terminated_at IS NOT NULL, execution_pod_materialized_at IS NOT NULL
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)
+          ORDER BY execution_generation"
     ))
     .bind(sandbox_id)
     .fetch_all(pool)
@@ -191,7 +206,7 @@ async fn creating_claim_inserts_nothing_over_an_active_or_recorded_generation() 
 
     // Retired, generation 1 still refuses a claim that reuses it.
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_active = FALSE WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(sandbox)
     .execute(pool)

@@ -1449,9 +1449,10 @@ SELECT EXISTS (SELECT 1 FROM sandboxes s
     || '|' || EXISTS (SELECT 1 FROM sandboxes s
                 WHERE s.id = '{sandbox_id}'::uuid AND s.target_node_id = '{node_id}'::uuid
                   AND s.lifecycle NOT IN ('failed', 'deleted'))
-    || '|' || EXISTS (SELECT 1 FROM sandbox_k8s_executions e
-                WHERE e.sandbox_id = '{sandbox_id}'::uuid AND e.active
-                  AND e.k8s_node_name = '{node_name}');
+    || '|' || EXISTS (SELECT 1 FROM sandbox_execution e
+                WHERE e.execution_sandbox_id = '{sandbox_id}'::uuid
+                  AND e.execution_pod_name IS NOT NULL AND e.execution_active
+                  AND e.execution_k8s_node_name = '{node_name}');
 """
 SANDBOX_OBSERVED_BY_SQL = """
 SELECT 'row:' || node_id FROM sandbox_observed_states WHERE sandbox_id = '{sandbox_id}'::uuid;
@@ -1465,9 +1466,10 @@ SELECT 'age:' || EXTRACT(EPOCH FROM NOW() - GREATEST(
            COALESCE(s.last_command_at, '-infinity'),
            COALESCE(s.last_access_at, '-infinity'),
            COALESCE(s.last_used_at, '-infinity'),
-           COALESCE(e.updated_at, '-infinity')))::text
+           COALESCE(e.execution_updated_at, '-infinity')))::text
   FROM sandboxes s
-  LEFT JOIN sandbox_k8s_executions e ON e.sandbox_id = s.id AND e.active
+  LEFT JOIN sandbox_execution e ON e.execution_sandbox_id = s.id
+   AND e.execution_pod_name IS NOT NULL AND e.execution_active
  WHERE s.id = '{sandbox_id}'::uuid;
 """
 SANDBOX_LIFECYCLE_SQL = """
@@ -4485,20 +4487,24 @@ class KindHarness:
         attempt = _sql_uuid(annotations["space.pplx.net/activation-attempt-id"])
         generation = int(annotations[EXECUTION_GENERATION_ANNOTATION])
         changed = self._returned_value(self._psql(
-            f"""UPDATE sandbox_k8s_executions SET route_activation_id = NULL
-                WHERE sandbox_id = '{_sql_uuid(sandbox_id)}' AND generation = {generation}
-                  AND active AND pod_uid = '{uid}' AND pod_ip IS NULL AND state = 'created'
-                  AND activation_attempt_id = '{attempt}' AND route_activation_id = activation_attempt_id
-                RETURNING activation_attempt_id""",
+            f"""UPDATE sandbox_execution SET execution_route_activation_id = NULL
+                WHERE execution_sandbox_id = '{_sql_uuid(sandbox_id)}'
+                  AND execution_generation = {generation} AND execution_active
+                  AND execution_pod_uid = '{uid}' AND execution_pod_ip IS NULL
+                  AND execution_state = 'created'
+                  AND execution_activation_attempt_id = '{attempt}'
+                  AND execution_route_activation_id = execution_activation_attempt_id
+                RETURNING execution_activation_attempt_id""",
             action="withhold only the unscheduled restore pod's first route",
         ))
         return (uid, changed) if changed else None
 
     def published_restore_route(self, pod: SandboxPodPlacement) -> str:
         return self._psql(
-            f"""SELECT route_activation_id FROM sandbox_k8s_executions
-                WHERE sandbox_id = '{_sql_uuid(pod.sandbox_id)}' AND active
-                  AND generation = {int(pod.execution_generation)} AND pod_uid = '{_sql_uuid(pod.pod_uid)}'""",
+            f"""SELECT execution_route_activation_id FROM sandbox_execution
+                WHERE execution_sandbox_id = '{_sql_uuid(pod.sandbox_id)}' AND execution_active
+                  AND execution_generation = {int(pod.execution_generation)}
+                  AND execution_pod_uid = '{_sql_uuid(pod.pod_uid)}'""",
             action="read the route published for the acknowledged restore",
         ).strip()
 

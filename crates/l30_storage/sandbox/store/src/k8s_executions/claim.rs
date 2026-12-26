@@ -386,41 +386,89 @@ const MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
 macro_rules! claim_set {
     ($claim:literal, $generation:literal, $pod_name:literal, $pod_namespace:literal) => {
         concat!(
-            "execution_generation = CASE WHEN ", $claim, " THEN ", $generation,
+            "execution_generation = CASE WHEN ",
+            $claim,
+            " THEN ",
+            $generation,
             " ELSE execution_generation END,
-             execution_active = CASE WHEN ", $claim, " THEN TRUE ELSE execution_active END,
-             execution_pod_name = CASE WHEN ", $claim, " THEN ", $pod_name,
+             execution_active = CASE WHEN ",
+            $claim,
+            " THEN TRUE ELSE execution_active END,
+             execution_pod_name = CASE WHEN ",
+            $claim,
+            " THEN ",
+            $pod_name,
             " ELSE execution_pod_name END,
-             execution_pod_namespace = CASE WHEN ", $claim, " THEN ", $pod_namespace,
+             execution_pod_namespace = CASE WHEN ",
+            $claim,
+            " THEN ",
+            $pod_namespace,
             " ELSE execution_pod_namespace END,
-             execution_pod_uid = CASE WHEN ", $claim, " THEN NULL ELSE execution_pod_uid END,
-             execution_pod_ip = CASE WHEN ", $claim, " THEN NULL ELSE execution_pod_ip END,
-             execution_k8s_node_name = CASE WHEN ", $claim,
+             execution_pod_uid = CASE WHEN ",
+            $claim,
+            " THEN NULL ELSE execution_pod_uid END,
+             execution_pod_ip = CASE WHEN ",
+            $claim,
+            " THEN NULL ELSE execution_pod_ip END,
+             execution_k8s_node_name = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_k8s_node_name END,
-             execution_state = CASE WHEN ", $claim, " THEN 'creating' ELSE execution_state END,
-             execution_created_at = CASE WHEN ", $claim,
+             execution_state = CASE WHEN ",
+            $claim,
+            " THEN 'creating' ELSE execution_state END,
+             execution_created_at = CASE WHEN ",
+            $claim,
             " THEN NOW() ELSE execution_created_at END,
-             execution_updated_at = CASE WHEN ", $claim,
+             execution_updated_at = CASE WHEN ",
+            $claim,
             " THEN NOW() ELSE execution_updated_at END,
-             execution_terminated_at = CASE WHEN ", $claim,
+             execution_terminated_at = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_terminated_at END,
-             execution_activation_attempt_id = CASE WHEN ", $claim,
+             execution_activation_attempt_id = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_activation_attempt_id END,
-             execution_activation_attempt_expires_at = CASE WHEN ", $claim,
+             execution_activation_attempt_expires_at = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_activation_attempt_expires_at END,
-             execution_activation_attempt_target_state = CASE WHEN ", $claim,
+             execution_activation_attempt_target_state = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_activation_attempt_target_state END,
-             execution_route_activation_id = CASE WHEN ", $claim,
+             execution_route_activation_id = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_route_activation_id END,
-             execution_pod_materialized_at = CASE WHEN ", $claim,
+             execution_pod_materialized_at = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_pod_materialized_at END,
-             execution_runtime_upgrade_operation_id = CASE WHEN ", $claim,
+             execution_runtime_upgrade_operation_id = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_runtime_upgrade_operation_id END,
-             execution_runtime_upgrade_target_environment_ref = CASE WHEN ", $claim,
+             execution_runtime_upgrade_target_environment_ref = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_runtime_upgrade_target_environment_ref END,
-             execution_runtime_upgrade_authorization_id = CASE WHEN ", $claim,
+             execution_runtime_upgrade_authorization_id = CASE WHEN ",
+            $claim,
             " THEN NULL ELSE execution_runtime_upgrade_authorization_id END,
-             stopped_residue_k8s_node_names = CASE
+             ",
+            $crate::execution_replacement_set!($claim)
+        )
+    };
+}
+
+/// The `SET` items that retire the current execution of sandbox row
+/// `sandboxes` (its columns unqualified) while `$claim` holds, as a claim of
+/// a newer generation does: the node it recorded moves to the end of
+/// `stopped_residue_k8s_node_names`, and what the supersession fence needs of
+/// it stays in `superseded_below_generation` (when it materialized a pod) and
+/// `replaced_generations` (when it was retired as `replaced`). Every
+/// expression reads the row as it was before the update. [`claim_set`] uses
+/// it, and so does every fixture that replaces an execution without a claim,
+/// with `$claim` `"TRUE"`.
+#[macro_export]
+macro_rules! execution_replacement_set {
+    ($claim:literal) => {
+        concat!(
+            "stopped_residue_k8s_node_names = CASE
                  WHEN NOT (", $claim, ")
                    OR NULLIF(BTRIM(execution_k8s_node_name), '') IS NULL
                      THEN stopped_residue_k8s_node_names

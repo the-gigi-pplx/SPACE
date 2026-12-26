@@ -19,7 +19,7 @@ async fn share_lock_from_generation_share_locks_the_executions_from_the_generati
     let captured = insert_execution(pool, sandbox_id, 2, "replaced", false, Some(" ")).await?;
     let newer = insert_execution(pool, sandbox_id, 3, "creating", true, None).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_materialized_at = NOW() WHERE id = $1"
+        "UPDATE sandbox_execution SET execution_pod_materialized_at = NOW() WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(newer.id)
     .execute(pool)

@@ -42,17 +42,28 @@ async fn insert_execution(
     activation_attempt_id: Option<Uuid>,
     age_secs: i64,
 ) -> TestResult {
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-            (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active,
-             activation_attempt_id, activation_attempt_expires_at,
-             activation_attempt_target_state, updated_at)
-         VALUES ($1, $2, $3, 'sandboxes', 'uid-' || $2::TEXT, $4, $5,
-                 $6, CASE WHEN $6::UUID IS NULL THEN NULL
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+            SET execution_generation = $2,
+                execution_pod_name = $3,
+                execution_pod_namespace = 'sandboxes',
+                execution_pod_uid = 'uid-' || $2::TEXT,
+                execution_state = $4,
+                execution_active = $5,
+                execution_activation_attempt_id = $6,
+                execution_activation_attempt_expires_at = CASE WHEN $6::UUID IS NULL THEN NULL
                           ELSE NOW() + INTERVAL '1 hour' END,
-                 CASE WHEN $6::UUID IS NULL THEN NULL ELSE 'started' END,
-                 NOW() - make_interval(secs => $7))"
-    ))
+                execution_activation_attempt_target_state = CASE WHEN $6::UUID IS NULL THEN NULL ELSE 'started' END,
+                execution_updated_at = NOW() - make_interval(secs => $7),
+                execution_pod_ip = NULL,
+                execution_k8s_node_name = NULL,
+                execution_created_at = NOW(),
+                execution_terminated_at = NULL,
+                execution_route_activation_id = NULL,
+                execution_pod_materialized_at = NULL,
+                execution_runtime_upgrade_operation_id = NULL,
+                execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL, ", crate::execution_replacement_set!("TRUE"), "
+            WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < ($2))"))
     .bind(sandbox_id)
     .bind(generation)
     .bind(format!("sbx-recovery-{}", Uuid::now_v7()))
@@ -83,10 +94,10 @@ async fn execution(
     generation: i64,
 ) -> TestResult<ExecutionRow> {
     Ok(sqlx::query_as(sql!(
-        "SELECT state, active, activation_attempt_id, route_activation_id,
-                activation_attempt_expires_at, activation_attempt_target_state, updated_at
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
+        "SELECT execution_state AS state, execution_active AS active, execution_activation_attempt_id AS activation_attempt_id, execution_route_activation_id AS route_activation_id,
+                execution_activation_attempt_expires_at AS activation_attempt_expires_at, execution_activation_attempt_target_state AS activation_attempt_target_state, execution_updated_at AS updated_at
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -104,8 +115,8 @@ async fn execution_key_share_blocked(
 ) -> TestResult<bool> {
     let mut probe = pool.begin().await?;
     let result = sqlx::query(sql!(
-        "SELECT 1 FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2
+        "SELECT 1 FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)
           FOR KEY SHARE NOWAIT"
     ))
     .bind(sandbox_id)

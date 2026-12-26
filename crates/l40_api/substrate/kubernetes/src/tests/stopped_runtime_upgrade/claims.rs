@@ -156,10 +156,10 @@ async fn claim_never_overwrites_other_operation_and_stale_retry_does_not_restore
 
     // Clear the earlier record, then retry with that cleared `earlier` operation ID.
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET runtime_upgrade_operation_id = NULL, runtime_upgrade_target_environment_ref = NULL,
-                runtime_upgrade_authorization_id = NULL
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL,
+                execution_runtime_upgrade_authorization_id = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(s.sandbox_id)
     .execute(&s.db.pool)

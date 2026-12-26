@@ -64,9 +64,9 @@ async fn insert_lost_candidate(pool: &PgPool) -> TestResult<LostCandidate> {
     .await?;
     let execution = insert_execution(pool, sandbox_id, 1, "running", true, Some(UID)).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET k8s_node_name = $2, updated_at = NOW() - INTERVAL '8 days'
-          WHERE id = $1"
+        "UPDATE sandbox_execution
+            SET execution_k8s_node_name = $2, execution_updated_at = NOW() - INTERVAL '8 days'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(execution.id)
     .bind(K8S_NODE)
@@ -206,7 +206,7 @@ async fn mark_orphan_lost_fails_the_row_and_releases_its_node() -> TestResult {
         }
     );
     let (active, state): (bool, String) = sqlx::query_as(sql!(
-        "SELECT active, state FROM sandbox_k8s_executions WHERE id = $1"
+        "SELECT execution_active, execution_state FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(candidate.execution.id)
     .fetch_one(pool)
@@ -273,7 +273,7 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
         ),
         (
             "not idle: execution update",
-            "UPDATE sandbox_k8s_executions SET updated_at = NOW() - INTERVAL '6 days' WHERE sandbox_id = $1 AND active AND $2::uuid IS NOT NULL",
+            "UPDATE sandbox_execution SET execution_updated_at = NOW() - INTERVAL '6 days' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active AND $2::uuid IS NOT NULL)",
             false,
         ),
         (
@@ -316,18 +316,18 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
         ),
         (
             "execution swapped",
-            "WITH retired AS (
-                 UPDATE sandbox_k8s_executions
-                    SET active = FALSE, terminated_at = NOW() - INTERVAL '8 days'
-                  WHERE sandbox_id = $1 AND active AND $2::uuid IS NOT NULL
-                  RETURNING sandbox_id
-             )
-             INSERT INTO sandbox_k8s_executions
-                 (sandbox_id, generation, pod_name, pod_namespace, pod_uid, state, active,
-                  updated_at)
-             SELECT sandbox_id, 2, 'sbx-swapped-' || gen_random_uuid(), 'space-sandboxes',
-                    'uid-swapped', 'running', TRUE, NOW() - INTERVAL '8 days'
-               FROM retired",
+            "UPDATE sandbox_execution
+                SET execution_generation = 2,
+                    execution_pod_name = 'sbx-swapped-' || gen_random_uuid(),
+                    execution_pod_namespace = 'space-sandboxes', execution_pod_uid = 'uid-swapped',
+                    execution_pod_ip = NULL, execution_k8s_node_name = NULL,
+                    execution_state = 'running', execution_active = TRUE,
+                    execution_created_at = NOW(), execution_updated_at = NOW() - INTERVAL '8 days',
+                    execution_terminated_at = NULL, execution_activation_attempt_id = NULL,
+                    execution_activation_attempt_expires_at = NULL,
+                    execution_activation_attempt_target_state = NULL,
+                    execution_route_activation_id = NULL, execution_pod_materialized_at = NULL
+              WHERE execution_sandbox_id = $1 AND execution_active AND $2::uuid IS NOT NULL",
             true,
         ),
     ];
@@ -399,8 +399,8 @@ async fn mark_orphan_lost_refuses_each_thing_it_re_checks() -> TestResult {
         "UPDATE sandboxes SET lifecycle = 'creating' WHERE id = $1 AND $2::uuid IS NOT NULL",
         "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '8 days'
           WHERE id = $1 AND $2::uuid IS NOT NULL",
-        "UPDATE sandbox_k8s_executions SET state = 'creating'
-          WHERE sandbox_id = $1 AND active AND $2::uuid IS NOT NULL",
+        "UPDATE sandbox_execution SET execution_state = 'creating'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active AND $2::uuid IS NOT NULL)",
     ] {
         exec(pool, statement, &candidate).await?;
     }

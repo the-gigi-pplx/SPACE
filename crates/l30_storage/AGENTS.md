@@ -57,7 +57,7 @@ last as normal dependencies too. A crate named `*-fixtures` without `-test`
 is a store.
 
 - Belongs: `pplx-space-sandbox-test-fixtures` (path `sandbox/test/fixtures`),
-  raw `sandboxes` and `sandbox_k8s_executions` writes for states no store
+  raw `sandboxes` and `sandbox_execution` writes for states no store
   verb can produce from a test, and the Kubernetes seeds through those verbs
   that two crates' tests share; `pplx-space-node-test-fixtures` (path
   `node/test/fixtures`), Kubernetes worker nodes registered through the

@@ -9,7 +9,7 @@ use crate::test_support::kubernetes::{
 use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
 
 /// Same outcome as on direct. The paused execution is an active
-/// `sandbox_k8s_executions` row whose `route_activation_id` is the attempt
+/// `sandbox_execution` row whose `route_activation_id` is the attempt
 /// the worker reports, the Kubernetes counterpart of the direct route
 /// identity, and ingress resumes it through the pod instead of the
 /// `node_direct` endpoint.

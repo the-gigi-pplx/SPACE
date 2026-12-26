@@ -76,7 +76,7 @@ async fn stale_retire_after_takeover_during_backup_keeps_retrys_pod() -> Result<
     let (pool, sandbox_id) = (s.db.pool.clone(), s.sandbox_id);
     let driver = tokio::spawn(async move {
         takeover.notified().await;
-        sqlx::query(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_id = gen_random_uuid() WHERE sandbox_id = $1 AND active"))
+        sqlx::query(sql!("UPDATE sandbox_execution SET execution_activation_attempt_id = gen_random_uuid() WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"))
             .bind(sandbox_id).execute(&pool).await.unwrap();
         done.notify_one();
     });
@@ -120,7 +120,7 @@ async fn retire_that_lost_execution_respects_adopter_and_backup(
     held_execution(&s, "stopped", 3600).await?;
     if !adopted {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET active = FALSE WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_active = FALSE WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(s.sandbox_id)
         .execute(&s.db.pool)

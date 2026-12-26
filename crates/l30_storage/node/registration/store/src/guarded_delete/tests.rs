@@ -64,9 +64,27 @@ async fn reference(pool: &PgPool, node_id: NodeId, guard: &str) -> TestDbResult<
     .await?;
     if guard == "execution" {
         sqlx::query(sql!(
-            "INSERT INTO sandbox_k8s_executions
-                (sandbox_id, generation, pod_name, pod_namespace, k8s_node_name, state, active)
-             VALUES ($1::UUID, 1, 'space-sbx-synthetic', 'sandboxes', $2, 'running', TRUE)"
+            "UPDATE sandbox_execution
+                SET execution_generation = 1,
+                    execution_pod_name = 'space-sbx-synthetic',
+                    execution_pod_namespace = 'sandboxes',
+                    execution_k8s_node_name = $2,
+                    execution_state = 'running',
+                    execution_active = TRUE,
+                    execution_pod_uid = NULL,
+                    execution_pod_ip = NULL,
+                    execution_created_at = NOW(),
+                    execution_updated_at = NOW(),
+                    execution_terminated_at = NULL,
+                    execution_activation_attempt_id = NULL,
+                    execution_activation_attempt_expires_at = NULL,
+                    execution_activation_attempt_target_state = NULL,
+                    execution_route_activation_id = NULL,
+                    execution_pod_materialized_at = NULL,
+                    execution_runtime_upgrade_operation_id = NULL,
+                    execution_runtime_upgrade_target_environment_ref = NULL,
+                    execution_runtime_upgrade_authorization_id = NULL
+                WHERE execution_sandbox_id = $1::UUID AND (execution_generation IS NULL OR execution_generation < (1))"
         ))
         .bind(&id)
         .bind(name_of(node_id))

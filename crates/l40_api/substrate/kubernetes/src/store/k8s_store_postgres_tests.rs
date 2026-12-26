@@ -65,7 +65,7 @@ use stopped_restore_selector_tests::{
     stopped_disk_selector_requires_the_pinned_ready_disk_artifact,
 };
 
-/// Typed reader for a `sandboxes` row and one of its `sandbox_k8s_executions` rows, keyed by
+/// Typed reader for a `sandboxes` row and one of its `sandbox_execution` rows, keyed by
 /// `(sandbox_id, generation)`. Selecting every column the pod-absence
 /// convergence behaviors touch, rather than the 2-3 columns any one test
 /// asserts on, means one `insta` snapshot pins the full row shape instead of

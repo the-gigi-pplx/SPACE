@@ -38,9 +38,9 @@ pub async fn stored_pod_uid(
     generation: i64,
 ) -> Result<Option<Option<String>>, DbError> {
     Ok(sqlx::query_scalar::<_, Option<String>>(sql!(
-        "SELECT pod_uid
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND generation = $2"
+        "SELECT execution_pod_uid
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
     ))
     .bind(sandbox_id)
     .bind(generation)

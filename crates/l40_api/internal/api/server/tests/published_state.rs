@@ -2424,9 +2424,9 @@ async fn publishing_suspended_node_state_with_mismatched_execution_identity_pres
     )
     .await?;
     sqlx::query(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'replaced', terminated_at = NOW()
-          WHERE sandbox_id = $1 AND generation = 1",
+        "UPDATE sandbox_execution
+            SET execution_active = FALSE, execution_state = 'replaced', execution_terminated_at = NOW()
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)",
     )
     .bind(retired_quarantine_id)
     .execute(&db.pool)
@@ -2440,9 +2440,9 @@ async fn publishing_suspended_node_state_with_mismatched_execution_identity_pres
     )
     .await?;
     sqlx::query(
-        "UPDATE sandbox_k8s_executions
-            SET active = FALSE, state = 'stopped', terminated_at = NOW()
-          WHERE sandbox_id = $1 AND generation = 2",
+        "UPDATE sandbox_execution
+            SET execution_active = FALSE, execution_state = 'stopped', execution_terminated_at = NOW()
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)",
     )
     .bind(retired_quarantine_id)
     .execute(&db.pool)
@@ -4702,12 +4702,12 @@ async fn activation_completion_receipt_never_moves_a_stopped_runtime_upgrade() -
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "stopped").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
     sqlx::query(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                route_activation_id = $2,
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
-                activation_attempt_target_state = 'stopped'
-          WHERE sandbox_id = $1 AND generation = 7",
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = $2,
+                execution_route_activation_id = $2,
+                execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                execution_activation_attempt_target_state = 'stopped'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 7)",
     )
     .bind(sandbox_id)
     .bind(attempt)
@@ -4726,9 +4726,9 @@ async fn activation_completion_receipt_never_moves_a_stopped_runtime_upgrade() -
             "{target}"
         );
         let owner = sqlx::query_as::<_, (Option<Uuid>, Option<String>)>(
-            "SELECT activation_attempt_id, activation_attempt_target_state
-               FROM sandbox_k8s_executions
-              WHERE sandbox_id = $1 AND generation = 7",
+            "SELECT execution_activation_attempt_id, execution_activation_attempt_target_state
+               FROM sandbox_execution
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 7)",
         )
         .bind(sandbox_id)
         .fetch_one(&db.pool)
@@ -4759,15 +4759,15 @@ async fn activation_rollback_of_a_stopped_runtime_upgrade_keeps_its_placement() 
     insert_active_sandbox(&db.pool, sandbox_id, node_id, "stopped").await?;
     insert_k8s_execution(&db.pool, sandbox_id, 7, "running", Some("100.64.0.7")).await?;
     sqlx::query(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = $2,
-                route_activation_id = $2,
-                activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
-                activation_attempt_target_state = 'stopped',
-                runtime_upgrade_operation_id = $3,
-                runtime_upgrade_target_environment_ref = $4,
-                runtime_upgrade_authorization_id = 'runtime-environment-test:e1'
-          WHERE sandbox_id = $1 AND generation = 7",
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = $2,
+                execution_route_activation_id = $2,
+                execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes',
+                execution_activation_attempt_target_state = 'stopped',
+                execution_runtime_upgrade_operation_id = $3,
+                execution_runtime_upgrade_target_environment_ref = $4,
+                execution_runtime_upgrade_authorization_id = 'runtime-environment-test:e1'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 7)",
     )
     .bind(sandbox_id)
     .bind(attempt)
@@ -4789,7 +4789,7 @@ async fn activation_rollback_of_a_stopped_runtime_upgrade_keeps_its_placement() 
     tx.commit().await?;
 
     let active: bool = sqlx::query_scalar(
-        "SELECT active FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND generation = 7",
+        "SELECT execution_active FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 7)",
     )
     .bind(sandbox_id)
     .fetch_one(&db.pool)

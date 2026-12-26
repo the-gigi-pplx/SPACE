@@ -1,5 +1,5 @@
 //! A Kubernetes sandbox's `sandboxes` row and its active
-//! `sandbox_k8s_executions` row, written through
+//! `sandbox_execution` row, written through
 //! `pplx-space-sandbox-store`'s verbs: [`insert_unplaced_k8s_sandbox`] and
 //! [`insert_running_k8s_execution`].
 //!

@@ -105,12 +105,27 @@ type LockTx = (Transaction<'static, Postgres>, i32);
 
 async fn seed_exec(p: &PgPool, id: SandboxId, n: NodeId, att: Option<ActAtt>) -> TestResult {
     let q = sql!(
-        "INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, pod_uid,
-          k8s_node_name, state, active, pod_ip, activation_attempt_id, activation_attempt_expires_at,
-          activation_attempt_target_state, route_activation_id)
-         VALUES ($1, 1, 'pod-' || $1::text || '-1', 'ns', 'uid-' || $1::text || '-1', $2, 'running', TRUE, '10.0.0.9'::inet,
-          $3, CASE WHEN $3 IS NULL THEN NULL ELSE NOW() + INTERVAL '5 minutes' END,
-          CASE WHEN $3 IS NULL THEN NULL ELSE 'started' END, CASE WHEN $3 IS NULL THEN NULL ELSE gen_random_uuid() END)"
+        "UPDATE sandbox_execution
+          SET execution_generation = 1,
+              execution_pod_name = 'pod-' || $1::text || '-1',
+              execution_pod_namespace = 'ns',
+              execution_pod_uid = 'uid-' || $1::text || '-1',
+              execution_k8s_node_name = $2,
+              execution_state = 'running',
+              execution_active = TRUE,
+              execution_pod_ip = '10.0.0.9'::inet,
+              execution_activation_attempt_id = $3,
+              execution_activation_attempt_expires_at = CASE WHEN $3 IS NULL THEN NULL ELSE NOW() + INTERVAL '5 minutes' END,
+              execution_activation_attempt_target_state = CASE WHEN $3 IS NULL THEN NULL ELSE 'started' END,
+              execution_route_activation_id = CASE WHEN $3 IS NULL THEN NULL ELSE gen_random_uuid() END,
+              execution_created_at = NOW(),
+              execution_updated_at = NOW(),
+              execution_terminated_at = NULL,
+              execution_pod_materialized_at = NULL,
+              execution_runtime_upgrade_operation_id = NULL,
+              execution_runtime_upgrade_target_environment_ref = NULL,
+              execution_runtime_upgrade_authorization_id = NULL
+          WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"
     );
     sqlx::query(q)
         .bind(id)

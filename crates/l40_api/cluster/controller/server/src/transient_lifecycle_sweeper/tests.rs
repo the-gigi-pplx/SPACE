@@ -2822,7 +2822,7 @@ fn f5_only_an_observed_pod_yields_a_verifiable_fence() {
         },
     )]);
 
-    // `sandbox_k8s_executions` has no resourceVersion column, so only the live
+    // `sandbox_execution` has no resourceVersion column, so only the live
     // observation can tell a pod that *moved* — a Pending pod becoming Running
     // keeps its UID, and that is the recovery this sweep must not destroy.
     let RetireFence::Pod(fence) = candidate_pod_fence_with_observation(
@@ -3202,7 +3202,7 @@ mod postgres_backed {
         .await
     }
 
-    /// `pod_uid` is nullable in `sandbox_k8s_executions` — a pod's UID is
+    /// `pod_uid` is nullable in `sandbox_execution` — a pod's UID is
     /// persisted after creation — so both states are reachable for a wedged
     /// row and the candidate select has to carry either.
     ///
@@ -4402,7 +4402,7 @@ mod postgres_backed {
     }
 
     /// R9: the candidate select resolves the probe target from the row's
-    /// **active** execution (`sandbox_k8s_executions.k8s_node_name`) and
+    /// **active** execution (`sandbox_execution.k8s_node_name`) and
     /// reports the row's age and ready-snapshot fact.
     #[tokio::test(flavor = "current_thread")]
     async fn r9_candidate_select_resolves_node_and_snapshot_facts() -> TestResult {

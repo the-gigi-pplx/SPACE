@@ -1208,7 +1208,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         .await?;
     assert!(!forgot);
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET route_activation_id = NULL WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_route_activation_id = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(sid.as_uuid())
     .execute(&db.pool)
@@ -1238,7 +1238,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
     c_own_tx.commit().await?;
     assert_eq!(rel_att(sid_own, att_old).await?, 0);
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_id = NULL, pod_ip = '127.0.0.1' WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_activation_attempt_id = NULL, execution_pod_ip = '127.0.0.1' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(sid_own.as_uuid())
     .execute(&db.pool)
@@ -1302,7 +1302,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
     let unmut = !sweep_slot.are_pods_deleted() && !sweep_slot.blocks_claim_release();
     assert!(is_pic && unmut && sweep_slot.cancel_if_undispatched());
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_ip = '127.0.0.1' WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_pod_ip = '127.0.0.1' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(sid_na.as_uuid())
     .execute(&db.pool)
@@ -1407,7 +1407,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
         assert!(matches!(r_ok, Lock::Owned(_)));
         r_tx.rollback().await?;
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET updated_at = updated_at + INTERVAL '1 millisecond' WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_updated_at = execution_updated_at + INTERVAL '1 millisecond' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sid_own.as_uuid())
         .execute(&db.pool)
@@ -1479,7 +1479,7 @@ async fn delete_execution_fenced_steps_aside_for_successor_attempt_and_releases_
 
     for active in [true, false] {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET generation = 2, active = $2 WHERE sandbox_id = $1"
+            "UPDATE sandbox_execution SET execution_generation = 2, execution_active = $2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
         ))
         .bind(sid_na.as_uuid())
         .bind(active)

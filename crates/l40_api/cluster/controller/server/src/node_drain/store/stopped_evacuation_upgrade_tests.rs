@@ -67,15 +67,27 @@ async fn unfinished_upgrade_execution(pool: &PgPool, sandbox: SandboxId, live: b
     .bind(sandbox)
     .execute(pool)
     .await?;
-    sqlx::query(sql!(
-        "INSERT INTO sandbox_k8s_executions
-             (sandbox_id, generation, pod_name, pod_namespace, pod_uid, k8s_node_name, state,
-              active, activation_attempt_id, activation_attempt_expires_at,
-              activation_attempt_target_state, runtime_upgrade_operation_id,
-              runtime_upgrade_target_environment_ref, runtime_upgrade_authorization_id)
-         VALUES ($1, 3, $2, 'space', 'upgrade-pod-uid', 'worker-a', 'created', TRUE, $3,
-                 NOW() + make_interval(secs => $4), 'stopped', $5, $6, 'runtime-environment-test:e1')"
-    ))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution
+             SET execution_generation = 3,
+                 execution_pod_name = $2,
+                 execution_pod_namespace = 'space',
+                 execution_pod_uid = 'upgrade-pod-uid',
+                 execution_k8s_node_name = 'worker-a',
+                 execution_state = 'created',
+                 execution_active = TRUE,
+                 execution_activation_attempt_id = $3,
+                 execution_activation_attempt_expires_at = NOW() + make_interval(secs => $4),
+                 execution_activation_attempt_target_state = 'stopped',
+                 execution_runtime_upgrade_operation_id = $5,
+                 execution_runtime_upgrade_target_environment_ref = $6,
+                 execution_runtime_upgrade_authorization_id = 'runtime-environment-test:e1',
+                 execution_pod_ip = NULL,
+                 execution_created_at = NOW(),
+                 execution_updated_at = NOW(),
+                 execution_terminated_at = NULL,
+                 execution_route_activation_id = NULL,
+                 execution_pod_materialized_at = NULL, ", pplx_space_sandbox_store::execution_replacement_set!("TRUE"), "
+             WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (3))"))
     .bind(sandbox)
     .bind(format!("space-sbx-{}-g3", sandbox.as_uuid().simple()))
     .bind(uuid::Uuid::now_v7())
@@ -97,8 +109,8 @@ async fn setup_draining_upgrade(
 }
 async fn end_the_lease(pool: &PgPool, sandbox: SandboxId) -> TestResult {
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox)
     .execute(pool)
@@ -110,9 +122,9 @@ async fn upgrade_execution_of(
     sandbox: SandboxId,
 ) -> TestResult<Option<(bool, Option<uuid::Uuid>, bool)>> {
     Ok(sqlx::query_as(sql!(
-        "SELECT active, activation_attempt_id, activation_attempt_expires_at > NOW()
-           FROM sandbox_k8s_executions
-          WHERE sandbox_id = $1 AND runtime_upgrade_operation_id IS NOT NULL"
+        "SELECT execution_active, execution_activation_attempt_id, execution_activation_attempt_expires_at > NOW()
+           FROM sandbox_execution
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_runtime_upgrade_operation_id IS NOT NULL)"
     ))
     .bind(sandbox)
     .fetch_optional(pool)
@@ -164,9 +176,9 @@ async fn a_leftover_upgrade_pod_is_gone_before_the_evacuation_mints() -> TestRes
     };
     let (ret_node, ret_sb, _) = setup_draining_upgrade(&db.pool, false).await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET active = FALSE, activation_attempt_id = NULL,
-                activation_attempt_expires_at = NULL, activation_attempt_target_state = NULL
-          WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_active = FALSE, execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1)"
     ))
     .bind(ret_sb)
     .execute(&db.pool)

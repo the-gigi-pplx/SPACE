@@ -170,7 +170,7 @@ async fn active_execution_status_and_fences_respect_null_lease_placement_and_liv
     // claim below).
     for blank_uid in ["\t\n", "\u{00a0}"] {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET pod_uid = $3 WHERE sandbox_id = $1 AND generation = $2"
+            "UPDATE sandbox_execution SET execution_pod_uid = $3 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
         ))
         .bind(sandbox_id)
         .bind(generation)
@@ -204,10 +204,10 @@ async fn active_execution_status_and_fences_respect_null_lease_placement_and_liv
 
     for clear_or_expire in [
         sql!(
-            "UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NULL WHERE sandbox_id = $1 AND generation = $2"
+            "UPDATE sandbox_execution SET execution_activation_attempt_expires_at = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
         ),
         sql!(
-            "UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = $2"
+            "UPDATE sandbox_execution SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = $2)"
         ),
     ] {
         sqlx::query(clear_or_expire)

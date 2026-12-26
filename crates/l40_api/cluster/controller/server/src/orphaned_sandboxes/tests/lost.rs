@@ -972,7 +972,7 @@ async fn mark_lost_deletes_a_terminated_pod_only_where_it_was_read() -> TestResu
 /// The sandbox's execution recorded no pod UID.
 async fn clear_pod_uid(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     let cleared = sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions SET pod_uid = NULL WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution SET execution_pod_uid = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(sandbox_id)
     .execute(pool)

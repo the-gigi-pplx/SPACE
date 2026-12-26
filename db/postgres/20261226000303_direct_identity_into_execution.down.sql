@@ -73,33 +73,6 @@ UPDATE public.sandbox_execution
  WHERE execution_pod_name IS NULL
    AND execution_generation IS NOT NULL;
 
--- Every row with a generation is a Kubernetes execution again.
-CREATE OR REPLACE VIEW sandbox_k8s_executions AS
-SELECT execution_sandbox_id AS id,
-       execution_sandbox_id AS sandbox_id,
-       execution_generation AS generation,
-       execution_pod_name AS pod_name,
-       execution_pod_namespace AS pod_namespace,
-       execution_pod_uid AS pod_uid,
-       execution_pod_ip AS pod_ip,
-       execution_k8s_node_name AS k8s_node_name,
-       execution_state AS state,
-       execution_active AS active,
-       execution_created_at AS created_at,
-       execution_updated_at AS updated_at,
-       execution_terminated_at AS terminated_at,
-       execution_activation_attempt_id AS activation_attempt_id,
-       execution_activation_attempt_expires_at AS activation_attempt_expires_at,
-       execution_activation_attempt_target_state AS activation_attempt_target_state,
-       execution_route_activation_id AS route_activation_id,
-       execution_pod_materialized_at AS pod_materialized_at,
-       execution_runtime_upgrade_operation_id AS runtime_upgrade_operation_id,
-       execution_runtime_upgrade_target_environment_ref AS runtime_upgrade_target_environment_ref,
-       execution_runtime_upgrade_authorization_id AS runtime_upgrade_authorization_id
-  FROM sandbox_execution
- WHERE execution_generation IS NOT NULL
-    WITH CASCADED CHECK OPTION;
-
 ALTER TABLE public.sandbox_execution
     -- squawk-ignore ban-drop-constraint
     DROP CONSTRAINT sandbox_execution_identity_check;

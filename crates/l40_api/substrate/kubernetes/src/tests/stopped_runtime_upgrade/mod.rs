@@ -108,9 +108,9 @@ impl Subject {
 
     async fn active_execution(&self) -> Result<Option<(i64, Option<String>, bool)>, BoxError> {
         Ok(sqlx::query_as(sql!(
-            "SELECT generation, activation_attempt_target_state,
-                    COALESCE(activation_attempt_expires_at > NOW(), FALSE)
-               FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+            "SELECT execution_generation, execution_activation_attempt_target_state,
+                    COALESCE(execution_activation_attempt_expires_at > NOW(), FALSE)
+               FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(self.sandbox_id)
         .fetch_optional(&self.db.pool)
@@ -119,7 +119,7 @@ impl Subject {
 
     async fn recorded_upgrade(&self) -> Result<Option<uuid::Uuid>, BoxError> {
         Ok(sqlx::query_scalar(sql!(
-            "SELECT runtime_upgrade_operation_id FROM sandbox_k8s_executions WHERE sandbox_id = $1 AND active"
+            "SELECT execution_runtime_upgrade_operation_id FROM sandbox_execution WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(self.sandbox_id)
         .fetch_one(&self.db.pool)
@@ -171,8 +171,8 @@ impl Subject {
 
     async fn end_the_lease(&self) -> Result<(), BoxError> {
         sqlx::query(sql!(
-            "UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second'
-              WHERE sandbox_id = $1 AND active"
+            "UPDATE sandbox_execution SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second'
+              WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
         ))
         .bind(self.sandbox_id)
         .execute(&self.db.pool)
@@ -211,13 +211,13 @@ async fn held_execution(s: &Subject, target: &str, lease_secs: i64) -> Result<()
     )
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET activation_attempt_id = a.id, route_activation_id = a.id,
-                activation_attempt_target_state = $2,
-                activation_attempt_expires_at = NOW() + make_interval(secs => $3::BIGINT),
-                k8s_node_name = 'node-a'
+        "UPDATE sandbox_execution
+            SET execution_activation_attempt_id = a.id, execution_route_activation_id = a.id,
+                execution_activation_attempt_target_state = $2,
+                execution_activation_attempt_expires_at = NOW() + make_interval(secs => $3::BIGINT),
+                execution_k8s_node_name = 'node-a'
            FROM (SELECT gen_random_uuid() AS id) a
-          WHERE sandbox_id = $1 AND active"
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(s.sandbox_id)
     .bind(target)
@@ -236,10 +236,10 @@ async fn held_execution(s: &Subject, target: &str, lease_secs: i64) -> Result<()
 async fn record_upgrade_on_held_execution(s: &Subject) -> Result<uuid::Uuid, BoxError> {
     let op = uuid::Uuid::now_v7();
     sqlx::query(sql!(
-        "UPDATE sandbox_k8s_executions
-            SET runtime_upgrade_operation_id = $2, runtime_upgrade_target_environment_ref = $3,
-                runtime_upgrade_authorization_id = $4
-          WHERE sandbox_id = $1 AND active"
+        "UPDATE sandbox_execution
+            SET execution_runtime_upgrade_operation_id = $2, execution_runtime_upgrade_target_environment_ref = $3,
+                execution_runtime_upgrade_authorization_id = $4
+          WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_active)"
     ))
     .bind(s.sandbox_id)
     .bind(op)

@@ -12,9 +12,9 @@ typed columns of the sandbox's own `sandboxes` row:
 - `sandbox_k8s_executions` is gone as a table. The current execution is the
   `execution_*` columns. Execution history isn't kept; three typed columns
   keep the facts that readers of retired executions still need.
-- A compatibility view under the old execution table's name serves only the
-  cold remainder (test fixtures and admin and smoke scripts). No statement
-  the perf harness exercises reads it.
+- Nothing reads the old execution table's name: test fixtures and the admin
+  and smoke scripts read and write `sandbox_execution` directly (G7 removed
+  the compatibility view).
 
 Columns are fully typed (`BIGINT`, `BOOLEAN`, `TEXT` with `CHECK`,
 `TIMESTAMPTZ`, `UUID`, `INET`, `TEXT[]`, `BIGINT[]`). There's no JSONB and
@@ -29,7 +29,7 @@ winner) and was built in three slices:
 2. B: the current execution folds into `sandboxes`
    (`20261224014309_fold_k8s_execution_into_sandboxes`), the node index
    (`20261224014311`) and the staging view (`20261224014312`). B2 moves every
-   production statement off the view.
+   production statement off the view; G7 removes it.
 3. C: what the fold made redundant goes, and the periodic and no-op writers
    stop writing tuples they don't need.
 
@@ -104,7 +104,6 @@ epoch too, and Direct's provenance table and
 | Retired-execution facts | the history rows | the history rows | `stopped_residue_k8s_node_names TEXT[]`, `superseded_below_generation BIGINT`, `replaced_generations BIGINT[]` |
 | Indexes added on `sandboxes` | | | `idx_sandboxes_execution_node_active (execution_k8s_node_name, execution_active, id)` |
 | Indexes gone with the execution table | | | its primary key, the unique pod-name index, the node-active index, the pod-IP index |
-| Compatibility view | | | `sandbox_k8s_executions` (cold remainder only) |
 
 Every new column is added with a constant default or as nullable, so the
 migrations change only the catalog on `sandboxes`, except the fold's one
@@ -171,9 +170,7 @@ indexes (its primary key and `idx_sandbox_execution_node_active
 The child row always exists: the migration copies one per sandbox, and an
 `AFTER INSERT` trigger on `sandboxes` makes one per new sandbox (`ON
 CONFLICT DO NOTHING`, so a statement can insert both through a CTE).
-`idx_sandboxes_execution_node_active` goes with the columns. The
-compatibility view `sandbox_k8s_executions` now reads the child; no
-production statement writes through it.
+`idx_sandboxes_execution_node_active` goes with the columns.
 
 ### Lock order
 
@@ -297,8 +294,8 @@ A Kubernetes execution has a pod and a Direct one never does, so
 `execution_pod_name IS NOT NULL` tells them apart on the child alone. It's
 named once, in `pplx-space-sandbox-execution`: `k8s_execution!(alias)` for
 Kubernetes readers (about 110 predicates use it) and `direct_route!(alias)`
-(`active AND execution_pod_name IS NULL`) for Direct's. The compat view
-`sandbox_k8s_executions` keys on the pod too, `WITH CASCADED CHECK OPTION`.
+(`active AND execution_pod_name IS NULL`) for Direct's. Test fixtures and
+the smoke and admin scripts spell the same predicate out.
 
 A `CHECK` can't span the parent and the child, so the rule that an
 execution with a generation has a pod exactly when its sandbox's
@@ -658,28 +655,37 @@ after a bulk load mostly isn't, since the table has no fillfactor headroom.
 C1's lease row had fillfactor 70 and its own HOT ratio; the fold gives that
 up.
 
-## Statements still on the view
+## No compatibility view
 
-Hard requirement: every statement the perf harness exercises (create, start,
-stop, pause, resume, suspend, restore, delete, the claim, materialization,
-pod tracking and route reads) is on direct columns. Every production Rust
-statement is: no production file under `crates/` names
+Every statement the perf harness exercises (create, start, stop, pause,
+resume, suspend, restore, delete, the claim, materialization, pod tracking
+and route reads) is on direct columns, and since G7 so is everything else:
+nothing under `crates/`, `scripts/` or `space_smoke/` names
 `sandbox_k8s_executions`.
 
-What still reads or writes the view (the cold remainder):
+G7 moved the cold remainder off the view and deleted it
+(`20261224014312`, and the view, its functions, triggers and grant that
+`20261226000300` and `20261226000303` recreated):
 
-| Where | References |
-|---|---:|
-| Rust test fixtures and tests (94 files) | 328 |
-| `scripts/admin/prune_cluster_artifacts.py` | 17 |
-| `scripts/tests/test_prune_cluster_artifacts.py` | 6 |
-| `space_smoke/adapters.py` | 10 |
-| `space_smoke/capabilities.py` | 4 |
-| `space_smoke/concurrent_restore.py` and its scenario | 3 |
-| `scripts/tests/smoke-ecw-byok-sandbox.py` | 1 |
-
-The view (`20261224014312`, 179 lines up, 6 down) and its insert and delete
-triggers exist for those. LOC is reported with and without it below.
+- Rust test fixtures mostly insert into `sandboxes` and let its `AFTER INSERT`
+  trigger make the child row, then write the execution with one `UPDATE
+  sandbox_execution`. `seed_execution` and
+  `aged::execution_written_an_hour_ago` keep the claim's supersession and
+  residue bookkeeping, which the view's insert trigger used to do, and
+  refuse a generation that isn't newer than the current one. The
+  bookkeeping is one macro, `execution_replacement_set!`, which the claim
+  itself and every fixture that replaces an execution share; two crates the
+  sandbox store depends on (the cluster pool and credential injection
+  stores) can't reach it and spell it out.
+- Tests that seeded several generations seed the newest only; the view only
+  ever showed that one.
+- `scripts/admin/prune_cluster_artifacts.py` reads the current Kubernetes
+  execution through one inline relation under the old column names. Its
+  old-generation prune finds nothing on this schema, as it did through the
+  view: there's no history to prune.
+- The smoke adapters (`withhold_restore_route`, the node-hold and idle-age
+  reads) and `scripts/tests/smoke-ecw-byok-sandbox.py` read and write the
+  child's columns.
 
 ## Lines of code
 
@@ -1169,9 +1175,14 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
   the tradeoff above).
 - Execution history is gone. Debug reads, the timeline's pod events and the
   admin prune script see only the current execution.
-- The compatibility view stays for the cold remainder. Its insert trigger
-  reimplements a claim's residue and supersession bookkeeping for test
-  fixtures.
+- The admin prune script reads this branch's schema, and main's script
+  reads main's: an operator runs the script from the release that's
+  deployed.
+- G7 deletes migration `20261224014312` and rewrites `20261226000300` and
+  `20261226000303` in place. None of them is in the base, so only a
+  database migrated from an earlier revision of this branch sees the
+  checksum mismatch; every KinD run starts from a fresh cluster. A branch
+  that had shipped them would retire the view in a new migration instead.
 - The G6 migration (`20261226000303`) isn't staged either: it drops
   `sandbox_direct_route_identities`, `sandbox_direct_route_provenance` and
   `sandbox_lifecycle_generation_floor` in the transaction that copies the
@@ -1192,11 +1203,9 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
 - `execution_node_id` is Direct-only (see the node-ID seam below).
 - The migrations aren't a rolling-upgrade contract. C1's `20261224014308`
   drops the restore lease columns main's binaries still name, and between
-  `20261224014309` (which drops `sandbox_k8s_executions`) and
-  `20261224014312` (which recreates it as the view) the relation is missing
-  while the concurrent index build of `20261224014311` runs. A real rollout
-  would ship the drops as a later contract migration and create the view in
-  the drop's transaction.
+  `20261224014309` drops `sandbox_k8s_executions`, which main's binaries
+  read and write, and nothing recreates it. A real rollout would ship the
+  drops as a later contract migration, once no binary names the table.
 - The split isn't staged either. `20261226000300` drops the execution
   columns from `sandboxes` in the transaction that copies them to the child,
   holding `SHARE ROW EXCLUSIVE` on `sandboxes` for the copy, so a replica on

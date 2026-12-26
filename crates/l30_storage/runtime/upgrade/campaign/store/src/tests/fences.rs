@@ -203,7 +203,7 @@ async fn external_operation_and_stopped_ownership_fences_classify_races_and_hand
     let pod_ok = pplx_space_k8s_ids::PodUid::parse("pod-gen-1")?;
     let pod_bad = pplx_space_k8s_ids::PodUid::parse("pod-other")?;
     let (art_1, art_2) = (Uuid::now_v7(), Uuid::now_v7());
-    sqlx::query(sql!("INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_materialized_at, state, active, created_at, updated_at) VALUES ($1, 1, 'sbx-g1', 'space', $2, $3, 'stopped', TRUE, $3, $3)"))
+    sqlx::query(sql!("UPDATE sandbox_execution SET execution_generation = 1, execution_pod_name = 'sbx-g1', execution_pod_namespace = 'space', execution_pod_uid = $2, execution_pod_materialized_at = $3, execution_state = 'stopped', execution_active = TRUE, execution_created_at = $3, execution_updated_at = $3, execution_pod_ip = NULL, execution_k8s_node_name = NULL, execution_terminated_at = NULL, execution_activation_attempt_id = NULL, execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL, execution_route_activation_id = NULL, execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL, execution_runtime_upgrade_authorization_id = NULL WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"))
         .bind(sbx).bind(pod_ok.as_str()).bind(stopped_at - time::Duration::seconds(5)).execute(pool).await?;
     sqlx::query(sql!("INSERT INTO snapshots (id, sandbox_id, org_id, type, state, local_artifact_id, artifact_kind, artifact_origin, runtime, state_format_name, timestamp) VALUES ($1, $2, $3, 'disk', 'ready', $4, 'disk', 'stop', 'firecracker', 'firecracker-snapshot', $5), ($6, $2, $3, 'disk', 'ready', $7, 'disk', 'stop', 'firecracker', 'firecracker-snapshot', $8)"))
         .bind(Uuid::now_v7()).bind(sbx).bind(SEED_ORG_ID).bind(art_1).bind(snap_at).bind(Uuid::now_v7()).bind(art_2).bind(halted_at + time::Duration::seconds(2)).execute(pool).await?;
@@ -221,31 +221,31 @@ async fn external_operation_and_stopped_ownership_fences_classify_races_and_hand
     run_id(dr_off, node.as_uuid()).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, Owned);
     run_id(sql!("UPDATE sandboxes SET evacuation_restore_target = NULL, current_local_artifact_id = NULL, current_local_artifact_kind = NULL, current_local_artifact_origin = NULL WHERE id = $1"), sbx).await?;
-    sqlx::query(sql!("UPDATE sandbox_k8s_executions SET state = 'replaced', active = FALSE, terminated_at = $2, updated_at = $2 WHERE sandbox_id = $1 AND generation = 1")).bind(sbx).bind(halted_at).execute(pool).await?;
+    sqlx::query(sql!("UPDATE sandbox_execution SET execution_state = 'replaced', execution_active = FALSE, execution_terminated_at = $2, execution_updated_at = $2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)")).bind(sbx).bind(halted_at).execute(pool).await?;
     // The replacement claim comes when generation 1 is retired: its
     // `created_at` is what bounds that retirement once generation 1 is gone.
-    sqlx::query(sql!("INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_materialized_at, state, active, activation_attempt_id, activation_attempt_expires_at, route_activation_id, created_at) VALUES ($1, 2, 'sbx-g2', 'space', 'pod-gen-2', $2, 'running', TRUE, $3, NOW() + INTERVAL '5 minutes', $4, $2)"))
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE sandbox_execution SET execution_generation = 2, execution_pod_name = 'sbx-g2', execution_pod_namespace = 'space', execution_pod_uid = 'pod-gen-2', execution_pod_materialized_at = $2, execution_state = 'running', execution_active = TRUE, execution_activation_attempt_id = $3, execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes', execution_route_activation_id = $4, execution_created_at = $2, execution_pod_ip = NULL, execution_k8s_node_name = NULL, execution_updated_at = NOW(), execution_terminated_at = NULL, execution_activation_attempt_target_state = NULL, execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL, execution_runtime_upgrade_authorization_id = NULL, ", pplx_space_sandbox_store::execution_replacement_set!("TRUE"), " WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (2))"))
         .bind(sbx).bind(halted_at).bind(Uuid::now_v7()).bind(Uuid::now_v7()).execute(pool).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, InFlight);
-    run_id(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = 2"), sbx).await?;
+    run_id(sql!("UPDATE sandbox_execution SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"), sbx).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, Superseded);
-    run_id(sql!("UPDATE sandbox_k8s_executions SET pod_uid = NULL, pod_materialized_at = NULL, state = 'creating', route_activation_id = NULL WHERE sandbox_id = $1 AND generation = 2"), sbx).await?;
+    run_id(sql!("UPDATE sandbox_execution SET execution_pod_uid = NULL, execution_pod_materialized_at = NULL, execution_state = 'creating', execution_route_activation_id = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"), sbx).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, Owned);
-    run_id(sql!("UPDATE sandbox_k8s_executions SET state = 'stopped' WHERE sandbox_id = $1 AND generation = 1"), sbx).await?;
+    run_id(sql!("UPDATE sandbox_execution SET execution_state = 'stopped' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)"), sbx).await?;
     let route_id = Uuid::now_v7();
-    sqlx::query(sql!("UPDATE sandbox_k8s_executions SET pod_uid = 'pod-gen-2', pod_materialized_at = $2, state = 'running', route_activation_id = $3, activation_attempt_id = $4, activation_attempt_expires_at = NOW() + INTERVAL '5 minutes', activation_attempt_target_state = 'stopped' WHERE sandbox_id = $1 AND generation = 2")).bind(sbx).bind(halted_at).bind(route_id).bind(Uuid::now_v7()).execute(pool).await?;
+    sqlx::query(sql!("UPDATE sandbox_execution SET execution_pod_uid = 'pod-gen-2', execution_pod_materialized_at = $2, execution_state = 'running', execution_route_activation_id = $3, execution_activation_attempt_id = $4, execution_activation_attempt_expires_at = NOW() + INTERVAL '5 minutes', execution_activation_attempt_target_state = 'stopped' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)")).bind(sbx).bind(halted_at).bind(route_id).bind(Uuid::now_v7()).execute(pool).await?;
     sqlx::query(sql!("UPDATE sandboxes SET placement = 'on_node', active_node_id = $2, current_local_artifact_id = $3, current_local_artifact_kind = 'disk', current_local_artifact_origin = 'stop', lifecycle_changed_at = $4 WHERE id = $1")).bind(sbx).bind(node).bind(art_1).bind(replaced_at).execute(pool).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, InFlight);
     assert_eq!(own(replaced_at, &pod_ok).await?, InFlight);
-    run_id(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE sandbox_id = $1 AND generation = 2"), sbx).await?;
+    run_id(sql!("UPDATE sandbox_execution SET execution_activation_attempt_expires_at = NOW() - INTERVAL '1 second' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"), sbx).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, Owned);
     assert_eq!(own(replaced_at, &pod_ok).await?, Owned);
-    run_id(sql!("UPDATE sandbox_k8s_executions SET activation_attempt_target_state = 'started' WHERE sandbox_id = $1 AND generation = 2"), sbx).await?;
+    run_id(sql!("UPDATE sandbox_execution SET execution_activation_attempt_target_state = 'started' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"), sbx).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, Superseded);
     assert_eq!(own(replaced_at, &pod_ok).await?, Superseded);
-    run_id(sql!("UPDATE sandbox_k8s_executions SET pod_uid = NULL, pod_materialized_at = NULL, state = 'creating', activation_attempt_target_state = 'stopped' WHERE sandbox_id = $1 AND generation = 2"), sbx).await?;
+    run_id(sql!("UPDATE sandbox_execution SET execution_pod_uid = NULL, execution_pod_materialized_at = NULL, execution_state = 'creating', execution_activation_attempt_target_state = 'stopped' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"), sbx).await?;
     assert_eq!(own(replaced_at, &pod_ok).await?, Superseded);
-    sqlx::query(sql!("UPDATE sandbox_k8s_executions SET pod_uid = 'pod-gen-2', pod_materialized_at = $2, state = 'running', activation_attempt_id = NULL, activation_attempt_expires_at = NULL, activation_attempt_target_state = NULL WHERE sandbox_id = $1 AND generation = 2")).bind(sbx).bind(halted_at).execute(pool).await?;
+    sqlx::query(sql!("UPDATE sandbox_execution SET execution_pod_uid = 'pod-gen-2', execution_pod_materialized_at = $2, execution_state = 'running', execution_activation_attempt_id = NULL, execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)")).bind(sbx).bind(halted_at).execute(pool).await?;
     assert_eq!(own(stopped_at, &pod_ok).await?, Owned);
     assert_eq!(own(replaced_at, &pod_ok).await?, Owned);
     let set_art = sql!("UPDATE sandboxes SET current_local_artifact_id = $2 WHERE id = $1");
@@ -504,7 +504,7 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
 
         exec_id(sql!("UPDATE node_status_snapshots SET reachable = TRUE, stale_after = NOW() + INTERVAL '5 minutes', sandbox_inventory_pruned_at = NOW() WHERE node_id = $1"), worker.as_uuid()).await?;
         if substrate == SubstrateKind::Kubernetes {
-            sqlx::query(sql!("INSERT INTO sandbox_k8s_executions (sandbox_id, generation, pod_name, pod_namespace, pod_uid, pod_materialized_at, state, active, created_at, updated_at) VALUES ($1, 1, 'sbx-live', 'space', 'pod-live', $2, 'running', TRUE, $2, $2)"))
+            sqlx::query(sql!("UPDATE sandbox_execution SET execution_generation = 1, execution_pod_name = 'sbx-live', execution_pod_namespace = 'space', execution_pod_uid = 'pod-live', execution_pod_materialized_at = $2, execution_state = 'running', execution_active = TRUE, execution_created_at = $2, execution_updated_at = $2, execution_pod_ip = NULL, execution_k8s_node_name = NULL, execution_terminated_at = NULL, execution_activation_attempt_id = NULL, execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL, execution_route_activation_id = NULL, execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL, execution_runtime_upgrade_authorization_id = NULL WHERE execution_sandbox_id = $1 AND (execution_generation IS NULL OR execution_generation < (1))"))
                 .bind(sbx).bind(started_12d).execute(pool).await?;
         }
         let (generation, uid) = (substrate == SubstrateKind::Kubernetes)
@@ -554,7 +554,7 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
             let pub_k8s = |st, g, u| pub_obs(st, Some(g), Some(u));
             pub_obs("started", generation, uid).await?;
             assert_eq!(check().await?, VerifiedLive);
-            exec_id(sql!("UPDATE sandbox_k8s_executions SET pod_ip = NULL, state = 'created' WHERE sandbox_id = $1 AND generation = 1"), sbx).await?;
+            exec_id(sql!("UPDATE sandbox_execution SET execution_pod_ip = NULL, execution_state = 'created' WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)"), sbx).await?;
             assert!(record_pod_metadata(pool, sbx_id, 1, Some("pod-same-2"), None).await?);
             assert!(record_confirmed_pod_ip(pool, sbx_id, 1, "pod-same-2", "10.0.0.2").await?);
             assert_eq!(check().await?, Unverified);
@@ -565,7 +565,7 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
 
             pub_k8s("stopped", 1, "pod-same-2").await?;
             assert_eq!(check().await?, Halted);
-            exec_id(sql!("UPDATE sandbox_k8s_executions SET state = 'replaced', active = FALSE, terminated_at = NOW() WHERE sandbox_id = $1 AND generation = 1"), sbx).await?;
+            exec_id(sql!("UPDATE sandbox_execution SET execution_state = 'replaced', execution_active = FALSE, execution_terminated_at = NOW() WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 1)"), sbx).await?;
             claim::insert_creating_claim(pool, sbx_id, 2, "sbx-g2", "space").await?;
             assert_eq!(check().await?, Unverified);
             exec_id(del_obs, sbx).await?;
@@ -576,12 +576,14 @@ async fn cross_stack_user_stop_veto_and_live_execution_evidence_cover_retained_a
             pub_k8s("started", 2, "pod-gen-2").await?;
             assert_eq!(check().await?, VerifiedLive);
 
-            exec_at(sql!("UPDATE sandbox_k8s_executions SET state = 'stopped', active = FALSE, terminated_at = $2, updated_at = $2 WHERE sandbox_id = $1 AND generation = 2"), sbx, stopped_8d).await?;
+            exec_at(sql!("UPDATE sandbox_execution SET execution_state = 'stopped', execution_active = FALSE, execution_terminated_at = $2, execution_updated_at = $2 WHERE execution_pod_name IS NOT NULL AND (execution_sandbox_id = $1 AND execution_generation = 2)"), sbx, stopped_8d).await?;
             assert_eq!(pub_k8s("stopped", 2, "pod-gen-2").await?.len(), 1);
             assert_eq!(check().await?, Halted);
             assert!(pub_k8s("started", 2, "pod-gen-2").await?.is_empty());
             assert_eq!(check().await?, Halted);
-            let del_exec = sql!("DELETE FROM sandbox_k8s_executions WHERE sandbox_id = $1");
+            let del_exec = sql!(
+                "UPDATE sandbox_execution SET execution_generation = NULL, execution_active = FALSE, execution_pod_name = NULL, execution_pod_namespace = NULL, execution_pod_uid = NULL, execution_pod_ip = NULL, execution_k8s_node_name = NULL, execution_state = NULL, execution_created_at = NULL, execution_updated_at = NULL, execution_terminated_at = NULL, execution_activation_attempt_id = NULL, execution_activation_attempt_expires_at = NULL, execution_activation_attempt_target_state = NULL, execution_route_activation_id = NULL, execution_pod_materialized_at = NULL, execution_runtime_upgrade_operation_id = NULL, execution_runtime_upgrade_target_environment_ref = NULL, execution_runtime_upgrade_authorization_id = NULL WHERE execution_sandbox_id = $1 AND execution_pod_name IS NOT NULL"
+            );
             exec_id(del_exec, sbx).await?;
 
             // Complete-census pruning clears `guest_execution` while preserving unrelated
