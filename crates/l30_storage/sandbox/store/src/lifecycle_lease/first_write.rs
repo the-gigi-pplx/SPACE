@@ -36,27 +36,13 @@ use super::{
 };
 
 /// The epoch the open in [`open_set!`](crate::open_set) takes on sandbox
-/// row `$row`: the epoch it holds when the same key retries an operation
-/// that failed at it, otherwise one bumped past the floor
-/// ([`epoch_floor!`](crate::epoch_floor)).
+/// row `$row`: one bumped past the floor
+/// ([`epoch_floor!`](crate::epoch_floor)), for every attempt, a retry of
+/// the same key included ([`crate::lifecycle_lease::acquire`]).
 #[macro_export]
 macro_rules! open_epoch {
     ($row:literal) => {
-        concat!(
-            "(CASE WHEN $4::TEXT IS NOT NULL AND ",
-            $row,
-            ".op_key = $4 AND ",
-            $row,
-            ".op_key_epoch = ",
-            $row,
-            ".lifecycle_epoch AND ",
-            $row,
-            ".last_outcome = 'failed' THEN ",
-            $row,
-            ".lifecycle_epoch ELSE ",
-            $crate::epoch_floor!($row),
-            " END)"
-        )
+        $crate::epoch_floor!($row)
     };
 }
 

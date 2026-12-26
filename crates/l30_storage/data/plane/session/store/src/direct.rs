@@ -2,15 +2,14 @@
 //! its sandbox runs now, as the internal API resolves and refreshes it.
 //!
 //! Both statements place the sandbox on
-//! `COALESCE(direct_route.current_node_id, s.active_node_id)` and join the
-//! Direct route identity (`sandbox_direct_route_identities`) only while
+//! `COALESCE(direct_route.execution_node_id, s.active_node_id)` and join the
+//! Direct route identity (the row's Direct execution, `direct_route!`) only while
 //! `s.active_node_id` is set: a worker's own suspend clears `active_node_id`
 //! but leaves the identity naming that worker, where the sandbox no longer
 //! runs. They read the Direct node's registered endpoint from `node_direct`.
-//! They join tables other stores own. The Direct ones (`node_direct`,
-//! `sandbox_direct_route_identities`) are why they live in this `direct`
-//! module: `pattern_ratchet.direct_tables` allows those names in a store's
-//! `direct` module. The session row is the only one they write.
+//! They join tables other stores own. The Direct one (`node_direct`) is
+//! why they live in this `direct` module: `pattern_ratchet.direct_tables`
+//! allows that name in a store's `direct` module. The session row is the only one they write.
 
 use pplx_space_accounts::{NodeId, OrgId};
 use pplx_space_k8s_ids::PodUid;
@@ -100,27 +99,27 @@ pub async fn live_session_route(
                 d.token_hash,
                 d.token_expires_at,
                 s.lifecycle AS sandbox_lifecycle,
-                COALESCE(direct_route.current_node_id, s.active_node_id)
+                COALESCE(direct_route.execution_node_id, s.active_node_id)
                     AS sandbox_active_node_id,
                 HOST(n.address) AS node_address,
-                COALESCE(direct_route.substrate_kind, n.managed_by) AS node_managed_by,
+                COALESCE(CASE WHEN direct_route.execution_sandbox_id IS NOT NULL THEN 'space' END, n.managed_by) AS node_managed_by,
                 nk.k8s_node_name AS k8s_node_name,
                 nd.node_api_endpoint AS direct_node_api_endpoint,
-                COALESCE(NULLIF(BTRIM(e.pod_uid), ''), direct_route.pod_uid)
+                COALESCE(NULLIF(BTRIM(e.pod_uid), ''), NULL::TEXT)
                     AS sandbox_pod_uid,
                 COALESCE(e.generation, direct_route.execution_generation)
                     AS execution_generation,
-                COALESCE(e.route_activation_id, direct_route.activation_attempt_id)
+                COALESCE(e.route_activation_id, direct_route.execution_route_activation_id)
                     AS activation_attempt_id,
                 d.backend_process_id
          FROM data_plane_sessions d
          JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = d.sandbox_id
          LEFT JOIN data_plane_org_revocation_epochs o ON o.org_id = d.org_id
-         LEFT JOIN sandbox_direct_route_identities direct_route
-           ON direct_route.sandbox_id = s.id
+         LEFT JOIN sandbox_execution direct_route
+           ON direct_route.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("direct_route"), "
           AND s.active_node_id IS NOT NULL
          LEFT JOIN nodes n
-           ON n.id = COALESCE(direct_route.current_node_id, s.active_node_id)
+           ON n.id = COALESCE(direct_route.execution_node_id, s.active_node_id)
          LEFT JOIN node_k8s nk ON nk.node_id = n.id
          LEFT JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
          LEFT JOIN LATERAL (SELECT s.execution_pod_uid AS pod_uid, s.execution_generation AS generation, s.execution_route_activation_id AS route_activation_id, s.id AS sandbox_id, s.execution_active AS active WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active) e ON TRUE
@@ -165,11 +164,11 @@ where
              updated_at = NOW()
          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          LEFT JOIN data_plane_org_revocation_epochs o ON o.org_id = s.org_id
-         LEFT JOIN sandbox_direct_route_identities direct_route
-           ON direct_route.sandbox_id = s.id
+         LEFT JOIN sandbox_execution direct_route
+           ON direct_route.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("direct_route"), "
           AND s.active_node_id IS NOT NULL
          LEFT JOIN nodes n
-           ON n.id = COALESCE(direct_route.current_node_id, s.active_node_id)
+           ON n.id = COALESCE(direct_route.execution_node_id, s.active_node_id)
          LEFT JOIN node_k8s nk ON nk.node_id = n.id
          LEFT JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
          LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_pod_uid AS pod_uid, s.execution_generation AS generation, s.execution_route_activation_id AS route_activation_id WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active) e ON TRUE
@@ -197,17 +196,17 @@ where
                    d.token_hash,
                    d.token_expires_at,
                    s.lifecycle AS sandbox_lifecycle,
-                   COALESCE(direct_route.current_node_id, s.active_node_id)
+                   COALESCE(direct_route.execution_node_id, s.active_node_id)
                        AS sandbox_active_node_id,
                    HOST(n.address) AS node_address,
-                   COALESCE(direct_route.substrate_kind, n.managed_by) AS node_managed_by,
+                   COALESCE(CASE WHEN direct_route.execution_sandbox_id IS NOT NULL THEN 'space' END, n.managed_by) AS node_managed_by,
                    nk.k8s_node_name AS k8s_node_name,
                    nd.node_api_endpoint AS direct_node_api_endpoint,
-                   COALESCE(NULLIF(BTRIM(e.pod_uid), ''), direct_route.pod_uid)
+                   COALESCE(NULLIF(BTRIM(e.pod_uid), ''), NULL::TEXT)
                        AS sandbox_pod_uid,
                    COALESCE(e.generation, direct_route.execution_generation)
                        AS execution_generation,
-                   COALESCE(e.route_activation_id, direct_route.activation_attempt_id)
+                   COALESCE(e.route_activation_id, direct_route.execution_route_activation_id)
                        AS activation_attempt_id,
                    d.backend_process_id"))
     .bind(session_id)

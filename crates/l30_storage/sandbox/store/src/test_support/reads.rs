@@ -7,10 +7,11 @@
 //! ([`crate::node_local_backup_pending::depth`]).
 
 use pplx_space_accounts::NodeId;
+use pplx_space_node_model::SubstrateKind;
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_snapshot_model::LocalArtifactId;
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use uuid::Uuid;
 
 /// The tag on an existing sandbox. A missing row is an error, not an unset tenant.
@@ -115,6 +116,30 @@ pub async fn node_local_backup_rows(
           ORDER BY sandbox_id"
     ))
     .bind(node_id)
+    .fetch_all(executor.into_sqlx())
+    .await?)
+}
+
+/// The sandboxes whose execution row breaks the one-shape rule: an
+/// execution with a generation has a pod exactly when its sandbox is
+/// Kubernetes's. A CHECK can't span the parent and the child, so tests that
+/// drive either substrate's writes assert this comes back empty. The pod
+/// test is [`pplx_space_sandbox_execution::k8s_execution!`], the
+/// discriminator every reader uses.
+pub async fn execution_shape_mismatches(
+    executor: impl Executor<'_>,
+) -> Result<Vec<SandboxId>, DbError> {
+    Ok(sqlx::query_scalar::<_, SandboxId>(sql_concat!(
+        "SELECT s.id
+           FROM sandboxes s
+           JOIN sandbox_execution x ON x.execution_sandbox_id = s.id
+          WHERE x.execution_generation IS NOT NULL
+            AND (",
+        pplx_space_sandbox_execution::k8s_execution!("x"),
+        ") IS DISTINCT FROM (s.managed_by = $1)
+          ORDER BY s.id"
+    ))
+    .bind(SubstrateKind::Kubernetes)
     .fetch_all(executor.into_sqlx())
     .await?)
 }

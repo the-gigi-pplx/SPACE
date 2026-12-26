@@ -122,7 +122,7 @@ async fn acquire_opens_once_and_each_operation_bumps_the_epoch() -> TestResult {
         Acquired::Opened {
             epoch: Epoch::new(1),
             origin: L::Started,
-            reused: false,
+            retry: false,
         }
     );
     assert_eq!(
@@ -887,10 +887,11 @@ async fn a_passed_fence_holds_off_a_takeover_until_commit() -> TestResult {
     Ok(())
 }
 
-/// A retry of the operation whose attempt failed reopens at the same epoch;
-/// another key, no key, a retry after success, and a takeover all bump it.
+/// Every attempt bumps the epoch: a retry of the operation whose attempt
+/// failed opens at a new one, and says it's a retry; another key, no key, a
+/// retry after success, and a takeover's retry aren't retries.
 #[tokio::test]
-async fn a_failed_operations_retry_reuses_its_epoch() -> TestResult {
+async fn every_attempt_bumps_the_epoch() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -898,40 +899,45 @@ async fn a_failed_operations_retry_reuses_its_epoch() -> TestResult {
     let id = insert_sandbox(pool, "started").await?;
     let open = |key: Option<&'static str>, deadline| async move {
         match acquire(pool, id, OperationKind::Suspend, "api", key, deadline).await? {
-            Acquired::Opened { epoch, reused, .. } => TestResult::Ok((epoch, reused)),
+            Acquired::Opened { epoch, retry, .. } => TestResult::Ok((epoch, retry)),
             other => panic!("opens: {other:?}"),
         }
     };
-    let (first, reused) = open(Some("op-1"), MINUTE).await?;
-    assert_eq!((first, reused), (Epoch::new(1), false));
+    let (first, retry) = open(Some("op-1"), MINUTE).await?;
+    assert_eq!((first, retry), (Epoch::new(1), false));
     assert!(close(pool, id, first, Outcome::Failed).await?);
+    let (retried, retry) = open(Some("op-1"), MINUTE).await?;
     assert_eq!(
-        open(Some("op-1"), MINUTE).await?,
-        (first, true),
-        "the retry reuses"
+        (retried, retry),
+        (Epoch::new(2), true),
+        "the retry bumps, and is a retry"
     );
-    assert!(close(pool, id, first, Outcome::Completed).await?);
-    let (second, reused) = open(Some("op-1"), MINUTE).await?;
+    assert!(close(pool, id, retried, Outcome::Completed).await?);
+    let (second, retry) = open(Some("op-1"), MINUTE).await?;
     assert_eq!(
-        (second, reused),
-        (Epoch::new(2), false),
+        (second, retry),
+        (Epoch::new(3), false),
         "a retry after success bumps"
     );
     assert!(close(pool, id, second, Outcome::Failed).await?);
     assert_eq!(
-        open(Some("op-2"), MINUTE).await?.0,
-        Epoch::new(3),
+        open(Some("op-2"), MINUTE).await?,
+        (Epoch::new(4), false),
         "another key bumps"
     );
-    assert!(close(pool, id, Epoch::new(3), Outcome::Failed).await?);
-    assert_eq!(open(None, MINUTE).await?.0, Epoch::new(4), "no key bumps");
     assert!(close(pool, id, Epoch::new(4), Outcome::Failed).await?);
     assert_eq!(
-        open(None, MINUTE).await?.0,
-        Epoch::new(5),
-        "no key never reuses"
+        open(None, MINUTE).await?,
+        (Epoch::new(5), false),
+        "no key bumps"
     );
-    assert!(close(pool, id, Epoch::new(5), Outcome::Completed).await?);
+    assert!(close(pool, id, Epoch::new(5), Outcome::Failed).await?);
+    assert_eq!(
+        open(None, MINUTE).await?,
+        (Epoch::new(6), false),
+        "no key is never a retry"
+    );
+    assert!(close(pool, id, Epoch::new(6), Outcome::Completed).await?);
 
     // The operation is taken over and the taker fails: the original's retry
     // still bumps, past the taker's epoch.
@@ -1033,12 +1039,14 @@ async fn an_executions_generation_is_the_epoch_that_created_it() -> TestResult {
     );
     assert_eq!(current_generation(pool, id).await?, Some(7));
 
-    // The direct substrate's reservations count too.
+    // So does a Direct execution: the same row, with no pod.
     let direct = insert_sandbox(pool, "started").await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_provenance
-             (sandbox_id, last_route_generation, last_execution_generation)
-         VALUES ($1, 7, 5)"
+        "UPDATE sandbox_execution
+            SET execution_generation = 7, execution_active = TRUE, execution_state = 'running',
+                execution_node_id = gen_random_uuid(), execution_route_activation_id = gen_random_uuid(),
+                execution_created_at = NOW(), execution_updated_at = NOW()
+          WHERE execution_sandbox_id = $1"
     ))
     .bind(direct)
     .execute(pool)

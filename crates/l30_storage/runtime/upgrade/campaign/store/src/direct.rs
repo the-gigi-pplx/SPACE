@@ -1,7 +1,7 @@
 //! Direct-route-aware live-execution evidence reader.
 //!
-//! Lives in `direct` because [`live_execution_evidence`] joins
-//! `sandbox_direct_route_identities` so a sandbox whose Direct route identity
+//! Lives in `direct` because [`live_execution_evidence`] joins the Direct
+//! route identity (the row's Direct execution) so a sandbox whose identity
 //! disagrees with `sandboxes.active_node_id` resolves to
 //! [`LiveExecutionEvidence::Unverified`] rather than treating omission from
 //! `active_node_id`'s census as halt proof.
@@ -30,7 +30,7 @@ const KUBERNETES_SUBSTRATE: SubstrateKind = SubstrateKind::Kubernetes;
 /// confirmed publish (matching the active `'running'` K8s `(generation, pod_uid)`
 /// at/after `created_at` when applicable) and a fresh reachable census agree.
 /// Returns [`LiveExecutionEvidence::Unverified`] when Direct routing
-/// (`sandbox_direct_route_identities.current_node_id`) and `sandboxes.active_node_id`
+/// (the Direct execution's `execution_node_id`) and `sandboxes.active_node_id`
 /// disagree on a live row. Takes no lock.
 pub async fn live_execution_evidence(
     executor: impl Executor<'_>,
@@ -42,10 +42,10 @@ pub async fn live_execution_evidence(
         sql!(format!(
             "SELECT CASE
                         WHEN NOT (s.lifecycle = ANY($5))
-                          OR ((direct_route.current_node_id IS NULL OR s.active_node_id IS NULL OR direct_route.current_node_id = s.active_node_id)
+                          OR ((direct_route.execution_node_id IS NULL OR s.active_node_id IS NULL OR direct_route.execution_node_id = s.active_node_id)
                               AND o.sandbox_id IS NOT NULL
-                              AND (COALESCE(direct_route.current_node_id, s.active_node_id) IS NULL
-                                   OR o.node_id = COALESCE(direct_route.current_node_id, s.active_node_id))
+                              AND (COALESCE(direct_route.execution_node_id, s.active_node_id) IS NULL
+                                   OR o.node_id = COALESCE(direct_route.execution_node_id, s.active_node_id))
                               AND o.status = ANY($6) AND nfos.observed_payload -> $11 ->> 'status' = o.status
                               AND nfos.observed_at >= GREATEST(s.lifecycle_changed_at, s.placement_changed_at)
                               AND (s.managed_by <> $2 OR cur.id IS NULL OR (nfos.observed_at >= cur.execution_created_at
@@ -54,17 +54,17 @@ pub async fn live_execution_evidence(
                               OR (cur.id IS NULL AND EXISTS (SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ret
                                   WHERE {k8s_ret} AND ret.id = s.id AND NOT ret.execution_active AND COALESCE(ret.execution_terminated_at, ret.execution_updated_at) >= s.lifecycle_changed_at))))
                           OR (s.placement = $9 AND s.active_node_id IS NOT NULL
-                              AND (direct_route.current_node_id IS NULL OR direct_route.current_node_id = s.active_node_id)
+                              AND (direct_route.execution_node_id IS NULL OR direct_route.execution_node_id = s.active_node_id)
                               AND GREATEST(s.placement_changed_at, COALESCE(cur.execution_created_at, s.placement_changed_at)) < NOW() - make_interval(secs => $4::DOUBLE PRECISION)
                               AND nss_active.reachable IS TRUE AND nss_active.stale_after > NOW()
                               AND nss_active.sandbox_inventory_pruned_at > NOW() - make_interval(secs => $3::DOUBLE PRECISION)
                               AND nss_active.sandbox_inventory_pruned_at >= GREATEST(s.lifecycle_changed_at, s.placement_changed_at, COALESCE(cur.execution_created_at, s.lifecycle_changed_at))
                               AND (o.sandbox_id IS NULL OR o.node_id <> s.active_node_id))
                         THEN 0::int2
-                        WHEN (direct_route.current_node_id IS NULL OR s.active_node_id IS NULL OR direct_route.current_node_id = s.active_node_id)
+                        WHEN (direct_route.execution_node_id IS NULL OR s.active_node_id IS NULL OR direct_route.execution_node_id = s.active_node_id)
                          AND o.sandbox_id IS NOT NULL
-                         AND (COALESCE(direct_route.current_node_id, s.active_node_id) IS NULL
-                              OR o.node_id = COALESCE(direct_route.current_node_id, s.active_node_id))
+                         AND (COALESCE(direct_route.execution_node_id, s.active_node_id) IS NULL
+                              OR o.node_id = COALESCE(direct_route.execution_node_id, s.active_node_id))
                          AND o.missing_publish_count = 0 AND o.status = ANY($5) AND {}
                          AND nfos.observed_at >= GREATEST(s.lifecycle_changed_at, s.placement_changed_at) AND nfos.observed_at > NOW() - make_interval(secs => $3::DOUBLE PRECISION)
                          AND nss_obs.reachable IS TRUE AND nss_obs.stale_after > NOW()
@@ -75,14 +75,14 @@ pub async fn live_execution_evidence(
                                   AND nfos.observed_payload -> $11 = jsonb_build_object('status', o.status, 'execution_generation', cur.execution_generation, 'pod_uid', NULLIF(BTRIM(cur.execution_pod_uid), ''))))
                         THEN 2::int2 ELSE 1::int2 END
              FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-             LEFT JOIN sandbox_direct_route_identities direct_route ON direct_route.sandbox_id = s.id
+             LEFT JOIN sandbox_execution direct_route ON direct_route.execution_sandbox_id = s.id AND {dr_direct_route}
              LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
              LEFT JOIN node_status_snapshots nss_active ON nss_active.node_id = s.active_node_id
              LEFT JOIN node_status_snapshots nss_obs ON nss_obs.node_id = o.node_id
              LEFT JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) cur ON {k8s_cur} AND s.managed_by = $2 AND cur.id = s.id AND cur.execution_active
              LEFT JOIN node_facet_observed_status nfos ON nfos.node_id = o.node_id AND nfos.facet = $10 AND nfos.element = s.id::text
              WHERE s.id = $1",
-            publish_carries_execution("o"), k8s_cur = pplx_space_sandbox_execution::k8s_execution!("cur"), k8s_ret = pplx_space_sandbox_execution::k8s_execution!("ret")
+            publish_carries_execution("o"), k8s_cur = pplx_space_sandbox_execution::k8s_execution!("cur"), k8s_ret = pplx_space_sandbox_execution::k8s_execution!("ret"), dr_direct_route = pplx_space_sandbox_execution::direct_route!("direct_route")
         ))
     });
     use SandboxLifecycle::{Failed, Paused, Started, Stopped};

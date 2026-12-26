@@ -59,11 +59,11 @@ async fn insert_route_identity(
     attempt: Uuid,
 ) -> TestDbResult<()> {
     sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id, route_generation, current_node_id, substrate_kind,
-             execution_generation, activation_attempt_id
-         )
-         VALUES ($1, $3, $2, 'space', $3, $4)"
+        "UPDATE sandbox_execution
+            SET execution_generation = $3, execution_active = TRUE, execution_state = 'running',
+                execution_node_id = $2, execution_route_activation_id = $4,
+                execution_created_at = NOW(), execution_updated_at = NOW()
+          WHERE execution_sandbox_id = $1"
     ))
     .bind(sandbox_id)
     .bind(node_id)

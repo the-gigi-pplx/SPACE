@@ -1072,21 +1072,85 @@ async fn route_identity(
 }
 
 /// The sandbox's stored Direct route identity; an error when it has none.
+/// Every test that reads one also checks the one-shape rule across the
+/// fixture's database: Direct writes leave no execution with a pod.
 async fn stored_route_identity(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<pplx_space_direct_store::route_identities::RouteIdentityRow> {
+    let mismatched =
+        pplx_space_sandbox_store::test_support::reads::execution_shape_mismatches(pool).await?;
+    if !mismatched.is_empty() {
+        return Err(format!("executions of the wrong shape: {mismatched:?}").into());
+    }
     route_identity(pool, sandbox_id)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id} has no route identity").into())
 }
 
-/// The sandbox's stored Direct route provenance as `(last_route_generation,
-/// last_execution_generation)`; an error when it has none.
-async fn stored_route_provenance(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<(i64, i64)> {
-    pplx_space_direct_store::test_support::provenance(pool, sandbox_id)
+/// The generation of the sandbox's Direct execution, active or retired; an
+/// error when it has never had one.
+async fn stored_last_generation(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    pplx_space_direct_store::route_identities::last_generation(pool, sandbox_id)
         .await?
-        .ok_or_else(|| format!("sandbox {sandbox_id} has no route provenance").into())
+        .ok_or_else(|| format!("sandbox {sandbox_id} has no Direct execution generation").into())
+}
+
+/// The sandbox's lifecycle epoch.
+async fn stored_epoch(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<i64> {
+    Ok(
+        sqlx::query_scalar::<_, i64>(sql!("SELECT lifecycle_epoch FROM sandboxes WHERE id = $1"))
+            .bind(sandbox_id.as_uuid())
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// Makes the next Direct route write of the database fail, as a lost
+/// connection or a constraint would.
+async fn fail_direct_route_writes(pool: &PgPool) -> TestResult {
+    sqlx::query(sql!(
+        "CREATE FUNCTION test_fail_direct_route_write() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'test: direct route write refused';
+         END $$"
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER test_fail_direct_route_write
+         BEFORE UPDATE ON sandbox_execution
+         FOR EACH ROW
+         WHEN (NEW.execution_active AND NEW.execution_pod_name IS NULL)
+         EXECUTE FUNCTION test_fail_direct_route_write()"
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Makes every later lifecycle epoch bump of the database fail.
+async fn fail_epoch_bumps(pool: &PgPool) -> TestResult {
+    sqlx::query(sql!(
+        "CREATE FUNCTION test_fail_epoch_bump() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'test: epoch bump refused';
+         END $$"
+    ))
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "CREATE TRIGGER test_fail_epoch_bump
+         BEFORE UPDATE ON sandboxes
+         FOR EACH ROW
+         WHEN (NEW.lifecycle_epoch IS DISTINCT FROM OLD.lifecycle_epoch)
+         EXECUTE FUNCTION test_fail_epoch_bump()"
+    ))
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Store a Direct route identity (substrate `space`, no pod UID) on `node_id`
@@ -1913,17 +1977,19 @@ async fn publish_observed_suspended(
     Ok(())
 }
 
-async fn insert_direct_route_provenance(
+/// Moves the sandbox's lifecycle epoch to at least `generation`, as a
+/// reservation at that generation leaves it.
+async fn reserve_epoch_through(
     pool: &PgPool,
     sandbox_id: SandboxId,
     generation: i64,
 ) -> TestResult {
-    pplx_space_direct_store::route_provenance::retain_generations(
-        &mut *pool.acquire().await?,
-        sandbox_id,
-        RouteGeneration::new(u64::try_from(generation)?)?,
-        ExecutionGeneration::new(generation)?,
-    )
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_epoch = GREATEST(lifecycle_epoch, $2) WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(generation)
+    .execute(pool)
     .await?;
     Ok(())
 }
@@ -3188,9 +3254,7 @@ async fn direct_create_receipt_failure_deletes_node_local_sandbox() -> TestResul
         "9.0.0",
     )
     .await?;
-    sqlx::query("DROP TABLE sandbox_direct_route_identities")
-        .execute(&fixture.pool)
-        .await?;
+    fail_direct_route_writes(&fixture.pool).await?;
     insert_template_inventory(
         &fixture.pool,
         registered_node_id,
@@ -3278,9 +3342,7 @@ async fn direct_create_identity_preparation_failure_deletes_node_local_sandbox()
     insert_sandbox(&fixture.pool, sandbox_id, Some(node_id)).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
     insert_template_inventory(&fixture.pool, node_id, "seed", "hash-seed", "9.0.0").await?;
-    sqlx::query("DROP TABLE sandbox_direct_route_provenance")
-        .execute(&fixture.pool)
-        .await?;
+    fail_epoch_bumps(&fixture.pool).await?;
 
     let actor = pplx_space_substrate::ActorRef::new(
         UserId::new(),
@@ -3513,7 +3575,7 @@ async fn direct_start_persists_complete_route_identity_receipt() -> TestResult {
         .await
         .map_err(|error| format!("seed direct start sandbox: {error}"))?;
     insert_stopped_sandbox(&fixture.pool, sandbox_id, node_id).await?;
-    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
+    reserve_epoch_through(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
 
     let current_policy = suspend_on_access_idle(60, true);
@@ -3724,7 +3786,7 @@ async fn newer_direct_activation_attempt_replaces_equal_generation_identity() ->
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn direct_route_provenance_survives_active_receipt_clear() -> TestResult {
+async fn a_cleared_route_keeps_its_generation() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
     };
@@ -3756,8 +3818,7 @@ async fn direct_route_provenance_survives_active_receipt_clear() -> TestResult {
         .clear_direct_route_identity(sandbox_id)
         .await?;
 
-    let retained = stored_route_provenance(&fixture.pool, sandbox_id).await?;
-    assert_eq!(retained, (7, 7));
+    assert_eq!(stored_last_generation(&fixture.pool, sandbox_id).await?, 7);
 
     let target_node_id = NodeId::new();
     let reserved = fixture
@@ -3844,7 +3905,7 @@ async fn an_unfenced_route_reservation_waits_for_a_free_lease() -> TestResult {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn direct_receipt_clear_backfills_missing_provenance_before_delete() -> TestResult {
+async fn a_cleared_route_keeps_the_higher_of_its_generations() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
     };
@@ -3871,8 +3932,7 @@ async fn direct_receipt_clear_backfills_missing_provenance_before_delete() -> Te
         route_identity(&fixture.pool, sandbox_id).await?.is_none(),
         "the clear must delete the active receipt"
     );
-    let retained = stored_route_provenance(&fixture.pool, sandbox_id).await?;
-    assert_eq!(retained, (7, 9));
+    assert_eq!(stored_last_generation(&fixture.pool, sandbox_id).await?, 9);
     Ok(())
 }
 
@@ -3917,111 +3977,6 @@ async fn wake_noop_without_receipt_preserves_current_direct_identity() -> TestRe
         .await?
         .route_generation;
     assert_eq!(persisted, 7);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn direct_reservation_recovers_authoritative_source_node_provenance() -> TestResult {
-    if !pplx_space_node_api_sim::enter_sim_worker_process() {
-        return Ok(());
-    }
-
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = SandboxId::new();
-    let source_node_id = NodeId::new();
-    let (server, state) = start_sim_worker(source_node_id).await?;
-    state
-        .insert_new(creating_record(sandbox_id).with_route_identity_provenance(7, 9, None))
-        .await?;
-    insert_ready_worker(&fixture.pool, source_node_id, server.endpoint(), "9.0.0").await?;
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-
-    let target_node_id = NodeId::new();
-    let reserved = fixture
-        .substrate
-        .reserve_direct_activation_route_identity(sandbox_id, target_node_id)
-        .await?;
-
-    assert_eq!(reserved.route_generation, Some(10));
-    assert_eq!(reserved.execution_generation, Some(10));
-    assert_eq!(
-        reserved.current_node_id.as_deref(),
-        Some(target_node_id.to_string().as_str())
-    );
-    let retained = stored_route_provenance(&fixture.pool, sandbox_id).await?;
-    assert_eq!(retained, (10, 10));
-    drop(server);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn direct_reservation_reconciles_a_seeded_floor_with_source_node_provenance() -> TestResult {
-    if !pplx_space_node_api_sim::enter_sim_worker_process() {
-        return Ok(());
-    }
-
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = SandboxId::new();
-    let source_node_id = NodeId::new();
-    let (server, state) = start_sim_worker(source_node_id).await?;
-    state
-        .insert_new(creating_record(sandbox_id).with_route_identity_provenance(7, 9, None))
-        .await?;
-    insert_ready_worker(&fixture.pool, source_node_id, server.endpoint(), "9.0.0").await?;
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-    if !pplx_space_direct_store::route_provenance::initialize(&fixture.pool, sandbox_id).await? {
-        return Err(format!("{sandbox_id} already has route provenance").into());
-    }
-
-    let reserved = fixture
-        .substrate
-        .reserve_direct_activation_route_identity(sandbox_id, NodeId::new())
-        .await?;
-
-    assert_eq!(reserved.route_generation, Some(10));
-    assert_eq!(reserved.execution_generation, Some(10));
-    drop(server);
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn direct_reservation_rejects_kubernetes_source_node_provenance() -> TestResult {
-    if !pplx_space_node_api_sim::enter_sim_worker_process() {
-        return Ok(());
-    }
-
-    let Some(fixture) = postgres_fixture().await? else {
-        return Ok(());
-    };
-    let sandbox_id = SandboxId::new();
-    let source_node_id = NodeId::new();
-    let (server, state) = start_sim_worker(source_node_id).await?;
-    state
-        .insert_new(creating_record(sandbox_id).with_route_identity_provenance(
-            7,
-            7,
-            Some(NodeManagedBy::Kubernetes),
-        ))
-        .await?;
-    insert_ready_worker(&fixture.pool, source_node_id, server.endpoint(), "9.0.0").await?;
-    insert_sandbox(&fixture.pool, sandbox_id, Some(source_node_id)).await?;
-
-    let error = fixture
-        .substrate
-        .reserve_direct_activation_route_identity(sandbox_id, NodeId::new())
-        .await
-        .expect_err("Kubernetes-owned provenance must remain fail-closed");
-
-    assert!(
-        error
-            .to_string()
-            .contains("reports Kubernetes route ownership")
-    );
-    drop(server);
     Ok(())
 }
 
@@ -4080,7 +4035,7 @@ async fn direct_start_rejects_wrong_worker_receipt_and_clears_stale_identity() -
         Uuid::now_v7(),
     )
     .await?;
-    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
+    reserve_epoch_through(&fixture.pool, sandbox_id, 1).await?;
 
     fixture
         .substrate
@@ -4283,7 +4238,7 @@ async fn cross_node_restore_handles_candidate_failures(
     )
     .await?;
     insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
-    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
+    reserve_epoch_through(&fixture.pool, sandbox_id, 1).await?;
     let mut transaction = fixture.pool.begin().await?;
     pplx_space_sandbox_store::attribute_runtime::set_activating_client(
         &mut *transaction,
@@ -4411,19 +4366,16 @@ async fn cross_node_restore_handles_candidate_failures(
     let persisted_identity = route_identity(&fixture.pool, sandbox_id).await?;
     let persisted_identity =
         persisted_identity.expect("successful direct restore persists route identity");
-    assert_eq!(
-        persisted_identity.route_generation,
-        if source_support { 3 } else { 2 }
-    );
+    // The restore runs at its claim's epoch on every candidate, so the
+    // refused source attempt and the alternate's share the generation; their
+    // attempt IDs tell them apart.
+    assert_eq!(persisted_identity.route_generation, 2);
     assert_eq!(
         persisted_identity.current_node_id,
         alternate_node_id.as_uuid()
     );
     assert_eq!(persisted_identity.substrate_kind, "space");
-    assert_eq!(
-        persisted_identity.execution_generation,
-        if source_support { 3 } else { 2 }
-    );
+    assert_eq!(persisted_identity.execution_generation, 2);
     assert_ne!(persisted_identity.activation_attempt_id, Uuid::nil());
     assert_eq!(persisted_identity.pod_uid, None);
     drop(source_server);
@@ -4465,7 +4417,7 @@ async fn cross_node_restore_retains_source_after_receipt_persistence_failure() -
     )
     .await?;
     insert_observed_sandbox(&fixture.pool, sandbox_id, source_node_id).await?;
-    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
+    reserve_epoch_through(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(
         &fixture.pool,
         alternate_node_id,
@@ -4965,6 +4917,9 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
     state
         .transition_after_next_state_read(sandbox_id.to_string(), "stopped")
         .await;
+    // The fresh identity is an operation of one write outside any open one:
+    // it bumps the epoch, which the fixture's restore claim moved.
+    let fresh = stored_epoch(&fixture.pool, sandbox_id).await? + 1;
     let activation = fixture
         .substrate
         .wake_execution(
@@ -4978,7 +4933,7 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
     assert_eq!(activation.effective_shape, None);
     let running = state.get(&sandbox_id.to_string()).await?;
     assert_eq!(running.status, "running");
-    assert_eq!(running.execution_generation, Some(2));
+    assert_eq!(running.execution_generation, Some(fresh));
     assert_eq!(
         running.access_idle_policy,
         policy_to_proto(&policy).encode_to_vec()
@@ -4987,7 +4942,7 @@ async fn wake_reserves_fresh_identity_when_observed_resident_retires() -> TestRe
         stored_route_identity(&fixture.pool, sandbox_id)
             .await?
             .execution_generation,
-        2
+        fresh
     );
     Ok(())
 }
@@ -5119,7 +5074,9 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
         let outcome = substrate.create_execution(req).await?;
         let placed = outcome.active_node_id.expect("node");
         let lease = outcome.lease_completion.expect("lease");
-        let (p, exp_gen) = (Some(placed), if wait_until_ready { 1 } else { 2 });
+        // Both creates run at the create operation's epoch, the first; the
+        // two-step one starts with the create's own identity.
+        let (p, exp_gen) = (Some(placed), 1);
         assert_eq!(outcome.binding.expect("b").execution_generation, exp_gen);
         if wait_until_ready {
             sqlx::query("UPDATE sandboxes SET lifecycle = 'failed' WHERE id = $1")
@@ -5145,7 +5102,7 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     }
 
     let (fa, fb, db, sub) = (fences[0], fences[1], Db::from(pool.clone()), substrate);
-    assert!(fa.execution_generation == Some(2) && fa.activation_attempt_id.is_some());
+    assert!(fa.execution_generation == Some(1) && fa.activation_attempt_id.is_some());
 
     sub.reserve_direct_activation_route_identity(sbx_a, node_id)
         .await?;
@@ -5156,7 +5113,8 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
     assert!(va.is_none());
     tx_a.rollback().await?;
     assert_eq!(state.get(&sbx_a.to_string()).await?.status, "running");
-    for (g, cleared, exp_gen) in [(1, false, Some(2)), (2, false, Some(2)), (3, true, None)] {
+    // The reservation outside an operation bumped the epoch to 2.
+    for (g, cleared, exp_gen) in [(1, false, Some(1)), (2, true, None)] {
         let slot = Slot::new();
         let res = sub
             .delete_created_execution(sbx_a, None, Some(g), Some(&slot))
@@ -5540,10 +5498,9 @@ async fn delete_execution_fenced_refuses_replacement_and_blocks_concurrent_activ
         .reserve_direct_activation_route_identity(sbx_c, node_id)
         .await;
     let c2 = sub
-        .advance_direct_activation_route_generation(sbx_c, None)
+        .advance_direct_activation_route_generation(sbx_c, None, None)
         .await;
-    let prov =
-        pplx_space_direct_store::route_provenance::last_execution_generation(pool, sbx_c).await?;
+    let prov = route_identities::last_generation(pool, sbx_c).await?;
     assert!(matches!(c1, Err(SubstrateError::Conflict { .. })));
     assert!(matches!(c2, Err(SubstrateError::Conflict { .. })) && prov.is_none());
     drop((probe_nodes, server));

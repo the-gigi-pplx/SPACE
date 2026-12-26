@@ -343,15 +343,15 @@ const SANDBOX_COLUMNS: &str = "
     s.lifecycle,
     s.placement,
     s.activating_client_id,
-    COALESCE(direct_route.current_node_id, s.active_node_id) AS active_node_id,
+    COALESCE(direct_route.execution_node_id, s.active_node_id) AS active_node_id,
     COALESCE(active_direct.name, active_k8s.k8s_node_name) AS active_node_name,
     active_node.role AS active_node_role,
     host(active_node.address) AS active_node_address,
-    COALESCE(direct_route.substrate_kind, active_node.managed_by) AS active_node_managed_by,
+    COALESCE(CASE WHEN direct_route.execution_sandbox_id IS NOT NULL THEN 'space' END, active_node.managed_by) AS active_node_managed_by,
     COALESCE(active_execution.generation, direct_route.execution_generation)
         AS active_execution_generation,
-    COALESCE(active_execution.pod_uid, direct_route.pod_uid) AS active_pod_uid,
-    COALESCE(active_execution.route_activation_id, direct_route.activation_attempt_id)
+    COALESCE(active_execution.pod_uid, NULL::TEXT) AS active_pod_uid,
+    COALESCE(active_execution.route_activation_id, direct_route.execution_route_activation_id)
         AS active_activation_attempt_id,
     COALESCE(ecw_credential.epoch, 1) AS ecw_credential_epoch,
     s.target_node_id,
@@ -393,10 +393,12 @@ const SANDBOX_JOIN_TAIL: &str = concat!(
     JOIN users owner_user ON owner_user.id = s.user_id
     JOIN organizations owner_org ON owner_org.id = s.org_id
     LEFT JOIN templates t ON t.name = s.template_id
-    LEFT JOIN sandbox_direct_route_identities direct_route
-        ON direct_route.sandbox_id = s.id
+    LEFT JOIN sandbox_execution direct_route
+        ON direct_route.execution_sandbox_id = s.id AND ",
+    pplx_space_sandbox_execution::direct_route!("direct_route"),
+    "
     LEFT JOIN nodes active_node
-        ON active_node.id = COALESCE(direct_route.current_node_id, s.active_node_id)
+        ON active_node.id = COALESCE(direct_route.execution_node_id, s.active_node_id)
     LEFT JOIN node_direct active_direct ON active_direct.node_id = active_node.id
     LEFT JOIN node_k8s active_k8s ON active_k8s.node_id = active_node.id
     LEFT JOIN sandbox_ecw_credential_epochs ecw_credential

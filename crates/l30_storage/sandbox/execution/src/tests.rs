@@ -13,3 +13,11 @@ fn run_time_form_matches_the_macro() {
         crate::k8s_execution!("carrier")
     );
 }
+
+#[test]
+fn a_direct_route_is_active_and_has_no_pod() {
+    assert_eq!(
+        crate::direct_route!("carrier"),
+        "(carrier.execution_active AND carrier.execution_pod_name IS NULL)"
+    );
+}

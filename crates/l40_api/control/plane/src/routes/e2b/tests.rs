@@ -1162,15 +1162,6 @@ async fn accept_direct_route(
     Ok(())
 }
 
-/// Create `sandbox_id`'s Direct route provenance at generation 1.
-async fn initialize_route_provenance(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
-    pplx_space_direct_store::route_provenance::initialize(pool, sandbox_id)
-        .await?
-        .then_some(())
-        .ok_or("the sandbox has no provenance yet")?;
-    Ok(())
-}
-
 #[derive(Clone)]
 struct EventFieldCapture {
     events: CapturedEvents,
@@ -4532,9 +4523,7 @@ async fn connect_route_extends_deadline_without_replacing_policy(
             .await?
             .then_some(())
             .ok_or("the sandbox is recorded")?;
-        if lifecycle == "suspended" {
-            initialize_route_provenance(&db.pool, sandbox_id).await?;
-        } else {
+        if lifecycle != "suspended" {
             // Deadline mutations require the resident execution's published identity.
             accept_direct_route(&db.pool, sandbox_id, worker_node_id, 1, 1, Uuid::now_v7()).await?;
             worker
@@ -4804,9 +4793,6 @@ async fn connect_route_never_bad_gateways_for_db_state_shapes(
             active_node_id,
         )
         .await?;
-        if db_shape.lifecycle == "suspended" {
-            initialize_route_provenance(&db.pool, sandbox_id).await?;
-        }
         if let Some(observed_status) = db_shape.observed_status {
             insert_connect_route_observed_state(
                 &db.pool,
@@ -6506,7 +6492,6 @@ async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
     configure_test_ecw_credential_keyring(&mut state);
     let id = SandboxId::new();
     insert_connect_route_sandbox(&db.pool, id, lifecycle, "on_node", Some(node)).await?;
-    initialize_route_provenance(&db.pool, id).await?;
     let artifact = Uuid::now_v7();
     let snapshot = SnapshotId::new();
     set_suspend_artifact(&db.pool, id, Some(artifact)).await?;
@@ -7682,7 +7667,6 @@ async fn connect_applies_deadline_after_slow_activation() -> TestResult {
     insert_connect_route_ready_worker(&db.pool, node, worker.endpoint()).await?;
     let sandbox = SandboxId::new();
     insert_connect_route_sandbox(&db.pool, sandbox, "suspended", "on_node", Some(node)).await?;
-    initialize_route_provenance(&db.pool, sandbox).await?;
     let org = seed_organization(&db.pool).await?;
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     configure_test_ecw_credential_keyring(&mut state);
@@ -7778,12 +7762,14 @@ async fn deadline_routes_resolve_unpublished_execution_identity() -> TestResult 
             Some(7_i64),
             StatusCode::NO_CONTENT,
         ),
+        // The published identity is one generation, route and execution
+        // alike: the worker's execution is newer than it.
         (
             "superseded execution",
             "timeout",
             300,
-            Some(7),
-            Some(6_i64),
+            Some(8),
+            Some(7_i64),
             StatusCode::PRECONDITION_FAILED,
         ),
     ] {
@@ -8978,7 +8964,6 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
     insert_connect_route_ready_worker(&db.pool, node, worker.endpoint()).await?;
     let sandbox = SandboxId::new();
     insert_connect_route_sandbox(&db.pool, sandbox, "suspended", "on_node", Some(node)).await?;
-    initialize_route_provenance(&db.pool, sandbox).await?;
     let org = seed_organization(&db.pool).await?;
     let org_id = org.id;
     let mut state = AppState::from_pool(db.pool.clone()).await?;

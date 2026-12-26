@@ -247,13 +247,13 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                      AND ($10::UUID IS NULL OR (
                               (s.active_node_id = $10
                                OR s.id = ANY(ARRAY(
-                                   SELECT route.sandbox_id
-                                   FROM sandbox_direct_route_identities route
-                                   WHERE route.current_node_id = $10)))
+                                   SELECT route.execution_sandbox_id
+                                   FROM sandbox_execution route
+                                   WHERE {dr_route} AND route.execution_node_id = $10)))
                               AND COALESCE(
-                                  (SELECT route.current_node_id
-                                   FROM sandbox_direct_route_identities route
-                                   WHERE route.sandbox_id = s.id),
+                                  (SELECT route.execution_node_id
+                                   FROM sandbox_execution route
+                                   WHERE {dr_route} AND route.execution_sandbox_id = s.id),
                                   s.active_node_id
                               ) IS NOT DISTINCT FROM $10
                           ))
@@ -261,8 +261,8 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                               s.active_node_id IS NOT NULL
                               OR EXISTS (
                                   SELECT 1
-                                  FROM sandbox_direct_route_identities route
-                                  WHERE route.sandbox_id = s.id
+                                  FROM sandbox_execution route
+                                  WHERE {dr_route} AND route.execution_sandbox_id = s.id
                               )
                           ) = $11)
                      AND (s.created_at, s.id) < (COALESCE($12::TIMESTAMPTZ, 'infinity'),
@@ -296,7 +296,8 @@ static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
          FROM page_rows page
          JOIN sandboxes s ON s.id = page.id
          {SANDBOX_JOIN_TAIL}
-         ORDER BY page.position"
+         ORDER BY page.position",
+        dr_route = pplx_space_sandbox_execution::direct_route!("route")
     ))
 });
 
@@ -341,13 +342,13 @@ static LIST_SQL: LazyLock<String> = LazyLock::new(|| {
            AND ($10::UUID IS NULL OR (
                     (s.active_node_id = $10
                      OR s.id = ANY(ARRAY(
-                         SELECT route.sandbox_id
-                         FROM sandbox_direct_route_identities route
-                         WHERE route.current_node_id = $10)))
+                         SELECT route.execution_sandbox_id
+                         FROM sandbox_execution route
+                         WHERE {dr_route} AND route.execution_node_id = $10)))
                     AND COALESCE(
-                        (SELECT route.current_node_id
-                         FROM sandbox_direct_route_identities route
-                         WHERE route.sandbox_id = s.id),
+                        (SELECT route.execution_node_id
+                         FROM sandbox_execution route
+                         WHERE {dr_route} AND route.execution_sandbox_id = s.id),
                         s.active_node_id
                     ) IS NOT DISTINCT FROM $10
                 ))
@@ -355,12 +356,13 @@ static LIST_SQL: LazyLock<String> = LazyLock::new(|| {
                     s.active_node_id IS NOT NULL
                     OR EXISTS (
                         SELECT 1
-                        FROM sandbox_direct_route_identities route
-                        WHERE route.sandbox_id = s.id
+                        FROM sandbox_execution route
+                        WHERE {dr_route} AND route.execution_sandbox_id = s.id
                     )
                 ) = $11)
          ORDER BY s.created_at DESC, s.id DESC
-         LIMIT $12"
+         LIMIT $12",
+        dr_route = pplx_space_sandbox_execution::direct_route!("route")
     ))
 });
 
@@ -414,13 +416,13 @@ static SEARCH_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                      AND ($10::UUID IS NULL OR (
                               (s.active_node_id = $10
                                OR s.id = ANY(ARRAY(
-                                   SELECT route.sandbox_id
-                                   FROM sandbox_direct_route_identities route
-                                   WHERE route.current_node_id = $10)))
+                                   SELECT route.execution_sandbox_id
+                                   FROM sandbox_execution route
+                                   WHERE {dr_route} AND route.execution_node_id = $10)))
                               AND COALESCE(
-                                  (SELECT route.current_node_id
-                                   FROM sandbox_direct_route_identities route
-                                   WHERE route.sandbox_id = s.id),
+                                  (SELECT route.execution_node_id
+                                   FROM sandbox_execution route
+                                   WHERE {dr_route} AND route.execution_sandbox_id = s.id),
                                   s.active_node_id
                               ) IS NOT DISTINCT FROM $10
                           ))
@@ -428,8 +430,8 @@ static SEARCH_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                               s.active_node_id IS NOT NULL
                               OR EXISTS (
                                   SELECT 1
-                                  FROM sandbox_direct_route_identities route
-                                  WHERE route.sandbox_id = s.id
+                                  FROM sandbox_execution route
+                                  WHERE {dr_route} AND route.execution_sandbox_id = s.id
                               )
                           ) = $11)
                      AND (s.created_at, s.id) < (COALESCE($16::TIMESTAMPTZ, 'infinity'),
@@ -463,7 +465,8 @@ static SEARCH_PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
          FROM page_rows page
          JOIN sandboxes s ON s.id = page.id
          {SANDBOX_JOIN_TAIL}
-         ORDER BY page.position"
+         ORDER BY page.position",
+        dr_route = pplx_space_sandbox_execution::direct_route!("route")
     ))
 });
 
@@ -518,13 +521,13 @@ static SEARCH_LIST_SQL: LazyLock<String> = LazyLock::new(|| {
                AND ($10::UUID IS NULL OR (
                         (s.active_node_id = $10
                          OR s.id = ANY(ARRAY(
-                             SELECT route.sandbox_id
-                             FROM sandbox_direct_route_identities route
-                             WHERE route.current_node_id = $10)))
+                             SELECT route.execution_sandbox_id
+                             FROM sandbox_execution route
+                             WHERE {dr_route} AND route.execution_node_id = $10)))
                         AND COALESCE(
-                            (SELECT route.current_node_id
-                             FROM sandbox_direct_route_identities route
-                             WHERE route.sandbox_id = s.id),
+                            (SELECT route.execution_node_id
+                             FROM sandbox_execution route
+                             WHERE {dr_route} AND route.execution_sandbox_id = s.id),
                             s.active_node_id
                         ) IS NOT DISTINCT FROM $10
                     ))
@@ -532,8 +535,8 @@ static SEARCH_LIST_SQL: LazyLock<String> = LazyLock::new(|| {
                         s.active_node_id IS NOT NULL
                         OR EXISTS (
                             SELECT 1
-                            FROM sandbox_direct_route_identities route
-                            WHERE route.sandbox_id = s.id
+                            FROM sandbox_execution route
+                            WHERE {dr_route} AND route.execution_sandbox_id = s.id
                         )
                     ) = $11)
              ORDER BY s.created_at DESC, s.id DESC
@@ -543,7 +546,8 @@ static SEARCH_LIST_SQL: LazyLock<String> = LazyLock::new(|| {
          FROM listed
          JOIN sandboxes s ON s.id = listed.id
          {SANDBOX_JOIN_TAIL}
-         ORDER BY listed.created_at DESC, listed.id DESC"
+         ORDER BY listed.created_at DESC, listed.id DESC",
+        dr_route = pplx_space_sandbox_execution::direct_route!("route")
     ))
 });
 

@@ -520,7 +520,7 @@ pub fn sandbox_attached_anywhere(sandbox_alias: &str) -> String {
 /// decision actually lives.
 ///
 /// **Residency here reads the two `sandboxes` columns only.** It does not
-/// read `sandbox_direct_route_identities.current_node_id`, which the census
+/// read the Direct route's node (`execution_node_id`), which the census
 /// decline guard — `pplx-space-sandbox-store`'s
 /// `any_undescribed_artifact_owner` — does union in, so the two answer
 /// "has this sandbox left this node" from different inputs.

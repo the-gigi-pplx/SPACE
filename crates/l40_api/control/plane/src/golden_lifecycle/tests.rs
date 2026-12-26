@@ -1551,7 +1551,7 @@ async fn the_reconciler_fences_a_late_api_completion() -> TestResult {
         Acquired::Opened {
             epoch: Epoch::new(3),
             origin: L::Started,
-            reused: false,
+            retry: false,
         }
     );
     Ok(())
@@ -1898,11 +1898,11 @@ async fn the_owner_writes_and_an_idle_write_waits_for_the_close() -> TestResult 
     Ok(())
 }
 
-/// An engine retry of the same public operation after a failed attempt
-/// reopens the lease at the same epoch; another operation, or a retry after
-/// anything but a failure, bumps it.
+/// Every attempt opens the lease at a new epoch: an engine retry of the same
+/// public operation after a failed attempt, a retry after success, and
+/// another operation alike.
 #[tokio::test]
-async fn a_retry_of_a_failed_operation_keeps_its_epoch() -> TestResult {
+async fn every_attempt_of_an_operation_bumps_its_epoch() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -1927,20 +1927,20 @@ async fn a_retry_of_a_failed_operation_keeps_its_epoch() -> TestResult {
     };
     assert!(attempt("op-1", false).await.is_err());
     assert!(attempt("op-1", false).await.is_err());
-    assert_eq!(lease_row(pool, id).await?.0, 1, "two attempts, one epoch");
+    assert_eq!(lease_row(pool, id).await?.0, 2, "two attempts, two epochs");
     attempt("op-1", true).await?;
     assert_eq!(
         lease_row(pool, id).await?,
-        (1, Some("completed".into()), None)
+        (3, Some("completed".into()), None)
     );
     attempt("op-1", true).await?;
     assert_eq!(
         lease_row(pool, id).await?.0,
-        2,
+        4,
         "a retry after success bumps"
     );
     assert!(attempt("op-1", false).await.is_err());
     assert!(attempt("op-2", false).await.is_err());
-    assert_eq!(lease_row(pool, id).await?.0, 4, "another operation bumps");
+    assert_eq!(lease_row(pool, id).await?.0, 6, "another operation bumps");
     Ok(())
 }

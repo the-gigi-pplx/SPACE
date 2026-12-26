@@ -290,14 +290,17 @@ fn search_sql(statement: Statement, digits: &str) -> TestResult<(String, String)
 }
 
 /// [`SANDBOXES`] sandboxes of the seed user, and one more with a fresh
-/// UUIDv7, in one statement, analyzed so both plan modes see their
-/// statistics.
+/// UUIDv7, in one statement, with their executions, analyzed so both plan
+/// modes see their statistics.
 ///
 /// The insert runs with `session_replication_role = replica`, which turns
 /// off its two foreign-key checks, a lookup each per row and nearly half the
 /// insert's cost. Every row references the seed user and org, so there is
-/// nothing for a check to catch, and `sandboxes` has no insert trigger of its
-/// own that the setting would also skip.
+/// nothing for a check to catch. The setting also skips `sandboxes`'s insert
+/// trigger, which gives every sandbox its execution row, so a second insert
+/// writes those: the statements' Direct route filters read
+/// `sandbox_execution`, and an empty one would make them look free to the
+/// planner.
 async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     let labelled = Uuid::now_v7();
     let mut insert = pool.begin().await?;
@@ -321,6 +324,14 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .bind(FIRST_CREATED_MS)
     .bind(CREATED_EVERY_MS)
     .bind(labelled)
+    .execute(&mut *insert)
+    .await?;
+    sqlx::query(sql!(
+        "INSERT INTO sandbox_execution (execution_sandbox_id)
+         SELECT id FROM sandboxes WHERE user_id = $1
+         ON CONFLICT (execution_sandbox_id) DO NOTHING"
+    ))
+    .bind(SEED_USER_ID)
     .execute(&mut *insert)
     .await?;
     insert.commit().await?;

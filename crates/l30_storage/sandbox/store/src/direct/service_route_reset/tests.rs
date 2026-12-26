@@ -103,14 +103,13 @@ async fn reset_applied_service_port_refuses_a_stale_route_and_changes_nothing() 
     .bind(node_id)
     .execute(pool)
     .await?;
-    // A Direct sandbox has no execution row; its generation is its route
-    // identity's.
+    // A Direct sandbox's route identity is its execution row, with no pod.
     sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id, route_generation, current_node_id, substrate_kind,
-             execution_generation, activation_attempt_id
-         )
-         VALUES ($1, 3, $2, 'space', 3, $3)"
+        "UPDATE sandbox_execution
+            SET execution_generation = 3, execution_active = TRUE, execution_state = 'running',
+                execution_node_id = $2, execution_route_activation_id = $3,
+                execution_created_at = NOW(), execution_updated_at = NOW()
+          WHERE execution_sandbox_id = $1"
     ))
     .bind(sandbox_id)
     .bind(node_id)

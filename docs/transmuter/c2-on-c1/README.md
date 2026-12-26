@@ -39,12 +39,11 @@ winner) and was built in three slices:
 |---|---|---|
 | Golden lifecycle (G2 and G3) | C1's golden states, classifier, reconciler, operations with deadlines and one epoch per sandbox | In place, from C1. This branch moves its state onto the row and folds the open into each operation's first statement |
 | Sandbox aggregate (G1) | One typed `sandboxes` row holds the lease and the current execution, with no JSONB | In place (slices A, B and C), with statement-count folds in progress |
-| Unified placement (G6) | One substrate-neutral placement on the row for Kubernetes and Direct: generic columns, Kubernetes-only pod columns under a `CHECK` on the substrate, and Direct's route identity and provenance tables folded in, so the generation is the operation epoch for both | Planned. The first step is a column-by-column mapping |
+| Unified placement (G6) | One execution shape for Kubernetes and Direct: Direct's route identity moves onto `sandbox_execution`, its provenance table goes, and the generation is the lifecycle epoch for both | In place (slice E). See [Unified placement (G6)](#unified-placement-g6) |
 
 The delete contract (slice D) is in place: once a delete is accepted, every
 later operation answers not-found, and a failed teardown is retried rather
-than reverted. See [Delete contract vs main](#delete-contract-vs-main). G6
-is next.
+than reverted. See [Delete contract vs main](#delete-contract-vs-main).
 
 ## The rule on one row
 
@@ -88,13 +87,12 @@ same as C1, minus C1's lock statement.
 ## One clock
 
 A new execution's generation is the opening operation's `lifecycle_epoch`,
-and an open takes `GREATEST(lifecycle_epoch, execution_generation) + 1`.
-Both are own-row expressions. Direct's route provenance isn't on the same
-clock (a second activation in one operation runs past the epoch), so its
-mint still reads one primary-key row of `sandbox_direct_route_provenance`,
-inlined into the write (`epoch_floor!`) instead of calling
-`sandbox_lifecycle_generation_floor`. The unified placement pillar folds
-that table onto the row and puts Direct on the operation epoch too.
+and an open takes `GREATEST(lifecycle_epoch + 1, execution_generation + 1)`
+(`epoch_floor!`), reading the sandbox's one execution row. That holds for
+both substrates since slice E: a Direct activation's route generation is the
+epoch too, and Direct's provenance table and
+`sandbox_lifecycle_generation_floor` are gone. See
+[Unified placement (G6)](#unified-placement-g6).
 
 ## Tables and columns, before and after
 
@@ -231,10 +229,11 @@ rules:
 6. The epoch floor (`epoch_floor!`, used by every open and takeover) reads
    the child's generation through the same parent-then-child lock, so an
    open that waited out a mint lands past the generation it committed. The
-   SQL `sandbox_lifecycle_generation_floor` locks the same way.
+   SQL `sandbox_lifecycle_generation_floor` locked the same way until G6
+   dropped it.
 
 `lifecycle_lease/tests/execution_split_tests.rs` checks rules 2, 3 and 6
-(both floors) under a real lock wait (including that the plain join does act on the stale
+under a real lock wait (including that the plain join does act on the stale
 row), and runs eight workers through interleaved single-statement and
 two-statement transactions of both orders, which must finish with no
 deadlock.
@@ -275,6 +274,103 @@ transaction, or every `sandboxes` update fails; the catalog test fails first.
 A substrate test that renamed `auto_lifecycle_json` to make the create's
 policy reload fail now stores an undecodable value instead.
 
+## Unified placement (G6)
+
+Slice E (`20261226000303_direct_identity_into_execution`) gives both
+substrates one execution shape: a Direct sandbox's route identity lives on
+its `sandbox_execution` row, the row a Kubernetes execution already uses,
+and both mint generations from the lifecycle epoch.
+
+| Direct route identity (before) | `sandbox_execution` (after) |
+|---|---|
+| a row in `sandbox_direct_route_identities` | `execution_active` with `execution_state = 'running'` and no pod |
+| `route_generation`, `execution_generation` | `execution_generation` (the higher of the two) |
+| `current_node_id` | `execution_node_id` (new, Direct-only) |
+| `activation_attempt_id` | `execution_route_activation_id` |
+| `updated_at` | `execution_created_at`, `execution_updated_at` |
+| `substrate_kind`, `pod_uid` | gone: always `space` and `NULL` |
+| `sandbox_direct_route_provenance` | gone: a cleared route retires the execution and keeps its generation, and the epoch only grows |
+
+### The discriminator
+
+A Kubernetes execution has a pod and a Direct one never does, so
+`execution_pod_name IS NOT NULL` tells them apart on the child alone. It's
+named once, in `pplx-space-sandbox-execution`: `k8s_execution!(alias)` for
+Kubernetes readers (about 110 predicates use it) and `direct_route!(alias)`
+(`active AND execution_pod_name IS NULL`) for Direct's. The compat view
+`sandbox_k8s_executions` keys on the pod too, `WITH CASCADED CHECK OPTION`.
+
+A `CHECK` can't span the parent and the child, so the rule that an
+execution with a generation has a pod exactly when its sandbox's
+`managed_by` is Kubernetes is a census,
+`test_support::reads::execution_shape_mismatches`. Its own test crosses
+each shape, and every Direct substrate test that reads a stored route
+identity asserts it's empty for the whole database.
+
+### The node-ID seam
+
+`execution_node_id` is set only by Direct. Kubernetes keeps
+`execution_k8s_node_name`, because a pod can land before its node's row
+exists. Readers that need one node id take
+`COALESCE(direct_route.execution_node_id, s.active_node_id)`. The later fix
+is to register the node before scheduling onto it, so Kubernetes can write
+the id too.
+
+### Generation is the epoch
+
+- Inside a lifecycle operation, a Direct activation runs at the operation's
+  epoch and writes nothing to reserve it.
+- Outside one (an implicit wake from runtime access, a control verb's
+  fallback wake, a pooled create's wake), the activation is an operation of
+  one write: `lifecycle_lease::activation_generation` bumps the epoch past
+  the row's and its execution's generation in one `UPDATE` that lands only
+  while no operation is open and no hold is set.
+- Every attempt of an operation bumps the epoch (`Acquired::Opened.retry`).
+  C1 reopened a retried operation at its old epoch; here a retry's
+  activation is always newer than the failed attempt's.
+- A node's route token still carries a route and an execution generation.
+  They're stored as one, the higher of the two. A legacy identity whose two
+  generations differed refuses its route until the next activation, which
+  sandbox-manager treats as a refreshable mismatch.
+- A restore claim outside an operation bumps the epoch the same way, and
+  the restore activates at the claim's epoch. A cross-node restore's
+  candidates all run at that one generation; their activation attempt IDs
+  tell them apart, and the worker admits a same-generation claim only when
+  it's the same claim.
+- A two-step create (create, then start) starts with the route identity its
+  create returned instead of reserving a second generation.
+- Because any epoch bump may have reserved a generation, a `restoring` row
+  is adopted only while its epoch still equals the record's generation: the
+  claim's owner stopped after its receipt and nothing moved the epoch since.
+  After an expired claim is taken over, the wake restores elsewhere and
+  keeps the source record.
+- Direct leaves `execution_activation_attempt_*` NULL; those are
+  Kubernetes's claim fields.
+
+### What else changed
+
+- The reservation no longer reads the source node's retained route history
+  (`recover_direct_route_provenance`) and no longer refuses a node that
+  reports Kubernetes ownership. The migration lifts each epoch to the
+  highest generation either Direct table recorded, so the next activation
+  is newer than any of them; a node history the database never saw is a
+  limitation listed below.
+- The live adoption's "one generation" is now the route's generation equal
+  to the epoch and the record's. Its candidate lock covers the execution row
+  too, so it waits out an uncommitted route write instead of deciding past
+  it (`adoption_waits_out_a_route_writer`). Every route writer locks the
+  `sandboxes` row first, the same order.
+- The admin listing by node reads `sandbox_execution` by
+  `execution_node_id`, which has no index; the identity table had none on
+  `current_node_id` either.
+- `pplx-space-direct-store` now writes `sandbox_execution`, which
+  `pplx-space-sandbox-store` owns, so `ARCHITECTURE.toml` lists it as a
+  co-writer of that table and as a user of `pplx-space-sandbox-execution`.
+  Its writes skip any execution with a pod and never set one. The grant is
+  temporary: it goes when the Direct route verbs move into sandbox-store.
+- The migration is one forward step, listed under
+  [Limitations](#limitations).
+
 ## One BEFORE UPDATE trigger (P7)
 
 After P5, `sandboxes` still had five `BEFORE UPDATE` triggers, each with a
@@ -297,6 +393,35 @@ disable only the lifecycle stamp; the one drain test that did only wrote
 The CHECK constraints stay: the branch adds three to `sandboxes` (the epoch
 floor, the op slot's all-or-none and the outcome pair), and none is implied
 by another constraint.
+
+### Performance after P7
+
+An API-shaped A/B of main, the P6 tip and P7 (three interleaved reps per
+cell) closed the perf pass:
+
+| Measure, P7 vs main | Result |
+|---|---|
+| Throughput, closed w16 / w64 | +0.5% / +4.2% |
+| Throughput, open loop at 3,900 and 4,735 ops/s | Every build held the rate |
+| Pod CPU per op | -0.8% to -1.7% |
+| Postgres foreground CPU per op | +0.6% to +1.2% (P6: +4.5% to +5.6%) |
+| User-facing p99, open loop at 3,900 ops/s | -2% to -10% on all six ops |
+| User-facing p99, open loop at 4,735 ops/s (service time) | -3% to -17% on all six ops |
+| User-facing p99, closed w16 | -2% to +2% |
+| User-facing p99, closed w64 | create -44%, restore -43%, start +6%, pause +33%, resume +35%, stop +12% |
+
+Main's closed-w64 create and restore p99 was bimodal across sessions (about
+20 ms in one, about 39 ms in the next), so that cell is noisy.
+
+Open items:
+
+- Closed-w64 p99 of pause and resume (+33%, +35%), and of start and stop.
+- Pod CPU quota burstiness: P7 uses less CPU per op on average but hits the
+  pod's quota in more 100 ms periods than main (3.6% vs 0.9% at 3,900
+  ops/s, 13.9% vs 0.3% at 4,735, 91% vs 14% at closed w64, where main stays
+  below the quota). The cause isn't established yet.
+- Trimming `CHECK`s is the next Postgres candidate, taken only if a
+  profile attributes significant cost to `ExecConstraints`.
 
 ## Lock mechanisms
 
@@ -417,7 +542,8 @@ The perf harness's concurrent runs are the numbers to judge it by.
    statement, not `BEGIN`, open, claim, `COMMIT`.
 2. The generation floor is inlined into that `UPDATE` (`epoch_floor!`, and
    `epoch_floor` for statements built at run time, with a test that the two
-   agree). `sandbox_lifecycle_generation_floor` has no Rust callers left.
+   agree). `sandbox_lifecycle_generation_floor` had no Rust callers left,
+   and G6 drops it.
 3. The gate takes its peek from the sandbox row the handler already loaded
    (`Sandbox::seen_lease`, `guard_seen`, `guard_joining_seen`).
 4. A fence check right after an open in the same transaction is skipped
@@ -879,8 +1005,24 @@ in place (fixed), and C1's settle doesn't clear it in a mixed fleet
 - The compatibility view stays for the cold remainder. Its insert trigger
   reimplements a claim's residue and supersession bookkeeping for test
   fixtures.
-- `sandbox_lifecycle_generation_floor` has no Rust callers. It stays in the
-  schema for a mixed-version rollout, where old binaries still call it.
+- The G6 migration (`20261226000303`) isn't staged either: it drops
+  `sandbox_direct_route_identities`, `sandbox_direct_route_provenance` and
+  `sandbox_lifecycle_generation_floor` in the transaction that copies the
+  identities onto `sandbox_execution`, so a binary from before it fails its
+  Direct route writes once it runs. The copy and the epoch lift run in that
+  transaction too, holding `SHARE ROW EXCLUSIVE` on `sandboxes` and
+  `sandbox_execution`, so a large table blocks lifecycle writes for the
+  copy. A real rollout would keep the
+  tables in sync, backfill in batches and drop them in a later contract
+  migration. Its down migration recreates the identities from the active
+  Direct executions and the provenance from each Direct sandbox's epoch.
+- A Direct sandbox whose node retains a route generation above the
+  sandbox's epoch, which only a sandbox with no provenance row before the G6
+  migration can have, gets its activations refused by the node until the
+  epoch passes it. Every attempt bumps the epoch by one, so that takes as
+  many attempts as the gap. The control plane no longer reads a node's retained
+  history before reserving (see [Unified placement (G6)](#unified-placement-g6)).
+- `execution_node_id` is Direct-only (see the node-ID seam below).
 - The migrations aren't a rolling-upgrade contract. C1's `20261224014308`
   drops the restore lease columns main's binaries still name, and between
   `20261224014309` (which drops `sandbox_k8s_executions`) and

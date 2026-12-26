@@ -81,7 +81,7 @@
 //!
 //! * **Composed predicates are in scope, on terms.** Most verbs here are row
 //!   CRUD, but [`any_undescribed_artifact_owner`] is a question rather than a
-//!   row: it LEFT JOINs `sandbox_direct_route_identities`, probes `snapshots`
+//!   row: it LEFT JOINs the Direct route (the row's Direct execution), probes `snapshots`
 //!   through `pplx-space-sandbox-portability`'s shared fragments, and returns
 //!   a bare [`SandboxId`]. It belongs here anyway, because the alternative was
 //!   inline SQL at the caller, which the repository contract routes through
@@ -149,8 +149,7 @@
 //!   statement. They also read
 //!   tables this crate does not declare: `users`, `organizations`,
 //!   `templates`, `template_releases`, `template_release_tags`, `nodes`,
-//!   `node_k8s`, `node_direct`, `sandbox_direct_route_identities` and
-//!   `node_facet_observed_status`.
+//!   `node_k8s`, `node_direct` and `node_facet_observed_status`.
 //! * **Sibling tables get a module each.** The unlocked reads and the
 //!   unguarded steps that callers ran on the sandbox-scoped tables this
 //!   crate declares, mostly inside a larger transaction, move into modules
@@ -602,7 +601,7 @@ pub async fn snapshot_storage_placed_on(
 ///
 /// **Why the union, when the publish path prefers instead.**
 /// `publish_sandbox_states` scopes its observed-state write with
-/// `COALESCE(direct_route.current_node_id, s.active_node_id)`
+/// `COALESCE(direct_route.execution_node_id, s.active_node_id)`
 /// (`internal/api/server/src/published_state.rs:2259`) — the route *over*
 /// `active_node_id`. That is right for choosing whose observation to record,
 /// where picking wrong drops one status row. It is wrong here, where picking
@@ -645,14 +644,14 @@ pub async fn any_undescribed_artifact_owner(
         let attached_here = format!(
             "(\n\
                  {}\n\
-                 OR direct_route.current_node_id IS NOT DISTINCT FROM $2\n\
+                 OR direct_route.execution_node_id IS NOT DISTINCT FROM $2\n\
              )",
             sandbox_attached_to_node("sandboxes", "$2")
         );
         let attached_anywhere = format!(
             "(\n\
                  {}\n\
-                 OR direct_route.current_node_id IS NOT NULL\n\
+                 OR direct_route.execution_node_id IS NOT NULL\n\
              )",
             sandbox_attached_anywhere("sandboxes")
         );
@@ -665,13 +664,14 @@ pub async fn any_undescribed_artifact_owner(
             format!(
                 "SELECT sandboxes.id
                    FROM sandboxes
-                   LEFT JOIN sandbox_direct_route_identities direct_route
-                     ON direct_route.sandbox_id = sandboxes.id
+                   LEFT JOIN sandbox_execution direct_route
+                     ON direct_route.execution_sandbox_id = sandboxes.id AND {dr_direct_route}
                   WHERE sandboxes.id = ANY($1)
                     AND sandboxes.current_local_artifact_id IS NOT NULL
                     AND NOT {marker_durable}
                     AND NOT ({attached_anywhere} AND NOT {attached_here})
-                  LIMIT 1"
+                  LIMIT 1",
+                dr_direct_route = pplx_space_sandbox_execution::direct_route!("direct_route")
             )
             .as_str()
         )
@@ -948,12 +948,12 @@ pub async fn auto_lifecycle_execution(
     Ok(sqlx::query_as::<_, AutoLifecycleExecution>(sql_concat!("SELECT s.managed_by, s.lifecycle, s.placement,
                 s.active_node_id, s.target_node_id,
                 COALESCE(e.generation, r.execution_generation) AS execution_generation,
-                r.sandbox_id IS NOT NULL AS has_direct_route,
+                r.execution_sandbox_id IS NOT NULL AS has_direct_route,
                 s.op_kind IS NOT NULL AS has_activation_lease,
                 s.auto_lifecycle_json AS policy
          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          LEFT JOIN LATERAL (SELECT s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), " AND s.execution_active) e ON TRUE
-         LEFT JOIN sandbox_direct_route_identities r ON r.sandbox_id = s.id
+         LEFT JOIN sandbox_execution r ON r.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("r"), "
          WHERE s.id = $1"))
     .bind(id)
     .fetch_optional(executor.into_sqlx())

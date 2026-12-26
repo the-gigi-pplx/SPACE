@@ -28,8 +28,9 @@
 //! excluded as main excludes it, by its guarded write alone. A pause or a
 //! resume skips the read too, so it costs one statement.
 //!
-//! An engine retry of a public operation whose attempt failed reopens the
-//! lease at the same epoch: the operation ID is the lease's key.
+//! An engine retry of a public operation whose attempt failed opens the
+//! lease at a new epoch, as every attempt does; the operation ID is the
+//! lease's key, which ties the retry to the operation.
 
 use std::future::Future;
 use std::time::Duration;

@@ -13,7 +13,10 @@ use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use super::{PendingLocalBackupRow, node_local_backup_rows, sandbox_row_version, stored_pod_uid};
+use super::{
+    PendingLocalBackupRow, execution_shape_mismatches, node_local_backup_rows, sandbox_row_version,
+    stored_pod_uid,
+};
 use crate::k8s_executions::{claim, materialize};
 use crate::{SandboxCreate, SandboxMetadata, debug_reads, insert_unplaced, row_locks};
 
@@ -268,5 +271,61 @@ async fn node_local_backup_rows_reads_every_row_of_the_node() -> TestResult {
         }]
     );
     assert_eq!(node_local_backup_rows(pool, NodeId::new()).await?, []);
+    Ok(())
+}
+
+/// A Kubernetes claim and a Direct route each leave an execution row of
+/// their own shape, so the census finds nothing; a Direct row given a pod and
+/// a Kubernetes row that loses its pod but keeps its generation are each
+/// reported.
+#[tokio::test(flavor = "current_thread")]
+async fn execution_shape_mismatches_report_only_a_crossed_shape() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let k8s = create(pool, &AutoLifecyclePolicy::default()).await?;
+    claim_first_execution(pool, k8s).await?;
+    let direct = create(pool, &AutoLifecyclePolicy::default()).await?;
+    let mark_space =
+        pplx_space_sql_locator::sql!("UPDATE sandboxes SET managed_by = 'space' WHERE id = $1");
+    sqlx::query(mark_space).bind(direct).execute(pool).await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE sandbox_execution
+            SET execution_generation = 1, execution_active = TRUE, execution_state = 'running',
+                execution_node_id = $2, execution_route_activation_id = $3,
+                execution_created_at = NOW(), execution_updated_at = NOW()
+          WHERE execution_sandbox_id = $1"
+    ))
+    .bind(direct)
+    .bind(NodeId::new())
+    .bind(uuid::Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    // A sandbox with no execution yet has no shape to break.
+    create(pool, &AutoLifecyclePolicy::default()).await?;
+    assert_eq!(
+        execution_shape_mismatches(pool).await?,
+        Vec::<SandboxId>::new()
+    );
+
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE sandbox_execution
+            SET execution_pod_name = 'pod-direct', execution_pod_namespace = 'space-sandboxes'
+          WHERE execution_sandbox_id = $1"
+    ))
+    .bind(direct)
+    .execute(pool)
+    .await?;
+    assert_eq!(execution_shape_mismatches(pool).await?, vec![direct]);
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE sandbox_execution
+            SET execution_pod_name = NULL, execution_pod_namespace = NULL
+          WHERE execution_sandbox_id = ANY($1)"
+    ))
+    .bind(vec![direct, k8s])
+    .execute(pool)
+    .await?;
+    assert_eq!(execution_shape_mismatches(pool).await?, vec![k8s]);
     Ok(())
 }

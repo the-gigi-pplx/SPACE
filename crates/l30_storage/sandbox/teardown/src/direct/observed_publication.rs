@@ -52,8 +52,7 @@ pub async fn write_degraded_observed_states(
     node_id: NodeId,
     states: &[DegradedObservedState],
 ) -> Result<Vec<SandboxId>, DbError> {
-    Ok(sqlx::query_scalar::<_, SandboxId>(sql!(
-        "WITH input AS (
+    Ok(sqlx::query_scalar::<_, SandboxId>(pplx_space_sql_locator::sql_concat!("WITH input AS (
                  SELECT *
                  FROM jsonb_to_recordset($2::jsonb) AS input(
                      sandbox_id UUID,
@@ -64,10 +63,10 @@ pub async fn write_degraded_observed_states(
                  SELECT input.*
                  FROM input
                  LEFT JOIN sandboxes s ON s.id = input.sandbox_id
-                 LEFT JOIN sandbox_direct_route_identities direct_route
-                   ON direct_route.sandbox_id = s.id
+                 LEFT JOIN sandbox_execution direct_route
+                   ON direct_route.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("direct_route"), "
                  WHERE s.id IS NULL
-                    OR COALESCE(direct_route.current_node_id, s.active_node_id) = $1
+                    OR COALESCE(direct_route.execution_node_id, s.active_node_id) = $1
              ),
              cleared_guest_execution AS (
                  UPDATE node_facet_observed_status nfos
@@ -125,8 +124,7 @@ pub async fn write_degraded_observed_states(
                  missing_publish_count = 0,
                  observed_at = EXCLUDED.observed_at,
                  updated_at = NOW()
-             RETURNING sandbox_id"
-    ))
+             RETURNING sandbox_id"))
     .bind(node_id)
     .bind(Json(states))
     .bind(FACET_SANDBOX_INVENTORY)
@@ -323,14 +321,14 @@ pub async fn write_published_observed_states(
                     ) AS confirm_floor
              FROM input
              LEFT JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = input.sandbox_id
-             LEFT JOIN sandbox_direct_route_identities direct_route
-               ON direct_route.sandbox_id = s.id
+             LEFT JOIN sandbox_execution direct_route
+               ON direct_route.execution_sandbox_id = s.id AND {dr_direct_route}
              LEFT JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) cur
                ON {k8s_cur} AND s.managed_by = $30 AND cur.id = s.id AND cur.execution_active
              LEFT JOIN node_facet_observed_status prior_nfos
                ON prior_nfos.node_id = $1 AND prior_nfos.facet = $32 AND prior_nfos.element = input.sandbox_id::TEXT
              WHERE s.id IS NULL
-                OR (COALESCE(direct_route.current_node_id, s.active_node_id) = $1
+                OR (COALESCE(direct_route.execution_node_id, s.active_node_id) = $1
                     AND NOT (s.managed_by = $30 AND (
                         (cur.id IS NULL AND (input.execution_generation IS NOT NULL OR input.pod_uid IS NOT NULL)
                          AND NOT input.is_terminal_status)
@@ -568,7 +566,7 @@ pub async fn write_published_observed_states(
          FROM publishable
          LEFT JOIN upserted ON upserted.sandbox_id = publishable.sandbox_id
          LEFT JOIN observed_current ON observed_current.sandbox_id = publishable.sandbox_id",
-            publish_carries_execution("input"), k8s_cur = pplx_space_sandbox_execution::k8s_execution!("cur")
+            publish_carries_execution("input"), k8s_cur = pplx_space_sandbox_execution::k8s_execution!("cur"), dr_direct_route = pplx_space_sandbox_execution::direct_route!("direct_route")
         ))
     });
     let query = sqlx::AssertSqlSafe(WRITE_PUBLISHED.as_str());

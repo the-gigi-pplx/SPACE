@@ -470,3 +470,69 @@ async fn touch_attempt_leaves_a_closed_upload_and_a_missing_row() -> TestResult 
     assert!(!touch_attempt(&db.pool, SnapshotId::new()).await?);
     Ok(())
 }
+
+/// A started sandbox's ready backup without a generation is stale once a
+/// Kubernetes execution started after it was captured. A Direct execution
+/// (the same row with no pod) isn't one, so it doesn't hide the backup: the
+/// guard keys on the pod, not on an active execution.
+#[tokio::test(flavor = "current_thread")]
+async fn a_direct_execution_does_not_hide_a_started_sandboxs_backup() -> TestResult {
+    use super::reconnect_upload;
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = insert_sandbox(pool).await?;
+    // The lifecycle trigger stamps a lifecycle change with NOW(), so the
+    // backdated stamp is its own write.
+    for statement in [
+        sql!("UPDATE sandboxes SET lifecycle = 'started' WHERE id = $1"),
+        sql!(
+            "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '2 hours' WHERE id = $1"
+        ),
+    ] {
+        sqlx::query(statement)
+            .bind(sandbox_id)
+            .execute(pool)
+            .await?;
+    }
+    let snapshot_id = SnapshotId::new();
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (
+             id, sandbox_id, type, state, artifact_kind, artifact_origin, local_artifact_id,
+             timestamp
+         )
+         VALUES ($1, $2, 'full', 'ready', 'full', 'suspend', $3, NOW() - INTERVAL '1 hour')"
+    ))
+    .bind(snapshot_id)
+    .bind(sandbox_id)
+    .bind(uuid::Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_execution
+            SET execution_generation = 1, execution_active = TRUE, execution_state = 'running',
+                execution_node_id = $2, execution_route_activation_id = $3,
+                execution_created_at = NOW(), execution_updated_at = NOW()
+          WHERE execution_sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(NodeId::new())
+    .bind(uuid::Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    let found = reconnect_upload(pool, sandbox_id, None).await?;
+    assert_eq!(found.map(|upload| upload.id), Some(snapshot_id));
+
+    sqlx::query(sql!(
+        "UPDATE sandbox_execution
+            SET execution_pod_name = 'pod', execution_pod_namespace = 'space-sandboxes'
+          WHERE execution_sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(pool)
+    .await?;
+    assert!(
+        reconnect_upload(pool, sandbox_id, None).await?.is_none(),
+        "a Kubernetes execution started after the capture hides it"
+    );
+    Ok(())
+}

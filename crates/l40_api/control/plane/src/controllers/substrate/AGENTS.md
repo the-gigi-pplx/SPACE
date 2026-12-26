@@ -110,15 +110,16 @@ For new work:
   running value. Never choose a runtime endpoint from a row's label. Rust
   that decides on a row's `managed_by` follows "Substrate values are bound
   parameters" in `docs/rust/space-conventions.md`.
-- `node_direct`, `sandbox_direct_route_identities` and
-  `sandbox_direct_route_provenance` are Direct's tables, owned by
-  `pplx-space-direct-store`. Outside tests, write the route-identity and
-  provenance tables only from `crates/l40_api/substrate/direct/src/lib.rs`,
-  through that store's verbs, and `node_direct` only from the Direct node
+- `node_direct` is Direct's table, owned by `pplx-space-direct-store`. A
+  Direct sandbox's route identity is its execution row in
+  `sandbox_execution` (the one with no pod, `direct_route!` in
+  `pplx-space-sandbox-execution`); outside tests, write it only from
+  `crates/l40_api/substrate/direct/src/lib.rs`, through that store's
+  `route_identities` verbs, and `node_direct` only from the Direct node
   registry (`routes/admin/node_maintenance.rs`), through
   `pplx-space-direct-coordinator`, which writes it together with `nodes`.
-  Elsewhere, read them only through an existing query that joins them
-  (archcheck's `pattern_ratchet.direct_tables`). Direct-table joins in
+  Elsewhere, read `node_direct` only through an existing query that joins
+  it (archcheck's `pattern_ratchet.direct_tables`). Direct-table joins in
   shared code are debt, not precedent.
 
 ## Tests

@@ -2,12 +2,10 @@
 //! through the Direct route table.
 //!
 //! The failure-episode projection records and clears a node's failure episode
-//! only for sandboxes that node currently runs: the `current_node_id` of the
-//! sandbox's Direct route identity when it has one, else the row's
-//! `active_node_id`.
-//! Resolving that joins `sandbox_direct_route_identities`, which
-//! `pattern_ratchet.direct_tables` confines to the Direct substrate and the
-//! stores' `direct` modules, so these statements live here rather than in
+//! only for sandboxes that node currently runs: the node of the sandbox's
+//! Direct route identity (its Direct execution's `execution_node_id`) when
+//! it has one, else the row's `active_node_id`. Resolving that is Direct's
+//! question, so these statements live here rather than in
 //! [`crate::observed_status`].
 //!
 //! The child modules hold this crate's `sandbox_observed_states` statements
@@ -18,7 +16,6 @@
 
 use pplx_space_accounts::NodeId;
 use pplx_space_postgres_pool::{DbError, Executor};
-use pplx_space_sql_locator::sql;
 use sqlx::types::Json;
 
 pub mod observed_publication;
@@ -50,8 +47,7 @@ pub async fn record_failure_episodes(
     facet: &str,
     keys: FailureEpisodeKeys<'_>,
 ) -> Result<(), DbError> {
-    sqlx::query(sql!(
-        "INSERT INTO node_facet_observed_status (
+    sqlx::query(pplx_space_sql_locator::sql_concat!("INSERT INTO node_facet_observed_status (
              node_id, facet, element, observed_payload, observed_at, updated_at
          )
          SELECT
@@ -78,9 +74,9 @@ pub async fn record_failure_episodes(
          )
          JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            ON s.id = input.sandbox_id
-         LEFT JOIN sandbox_direct_route_identities direct_route
-           ON direct_route.sandbox_id = s.id
-         WHERE COALESCE(direct_route.current_node_id, s.active_node_id) = $1
+         LEFT JOIN sandbox_execution direct_route
+           ON direct_route.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("direct_route"), "
+         WHERE COALESCE(direct_route.execution_node_id, s.active_node_id) = $1
            AND input.published_lifecycle = 'failed'
            AND NOT input.state_degraded
            AND input.execution_generation IS NOT NULL
@@ -92,8 +88,7 @@ pub async fn record_failure_episodes(
              observed_at = EXCLUDED.observed_at,
              updated_at = NOW()
          WHERE node_facet_observed_status.observed_payload -> $4::TEXT
-               IS DISTINCT FROM EXCLUDED.observed_payload -> $4::TEXT"
-    ))
+               IS DISTINCT FROM EXCLUDED.observed_payload -> $4::TEXT"))
     .bind(node_id)
     .bind(Json(rows))
     .bind(facet)
@@ -118,8 +113,7 @@ pub async fn clear_failure_episodes(
     facet: &str,
     episode_key: &str,
 ) -> Result<(), DbError> {
-    sqlx::query(sql!(
-        "UPDATE node_facet_observed_status observed
+    sqlx::query(pplx_space_sql_locator::sql_concat!("UPDATE node_facet_observed_status observed
          SET observed_payload = COALESCE(observed.observed_payload, '{}'::JSONB)
                                     - $4::TEXT,
              observed_at = NOW(),
@@ -134,9 +128,9 @@ pub async fn clear_failure_episodes(
          )
          JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            ON s.id = input.sandbox_id
-         LEFT JOIN sandbox_direct_route_identities direct_route
-           ON direct_route.sandbox_id = s.id
-         WHERE COALESCE(direct_route.current_node_id, s.active_node_id) = $1
+         LEFT JOIN sandbox_execution direct_route
+           ON direct_route.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("direct_route"), "
+         WHERE COALESCE(direct_route.execution_node_id, s.active_node_id) = $1
            AND observed.node_id = $1
            AND observed.facet = $3
            AND observed.element = input.sandbox_id::TEXT
@@ -147,8 +141,7 @@ pub async fn clear_failure_episodes(
                    AND input.execution_generation IS NULL
                )
            )
-           AND observed.observed_payload ? $4::TEXT"
-    ))
+           AND observed.observed_payload ? $4::TEXT"))
     .bind(node_id)
     .bind(Json(rows))
     .bind(facet)

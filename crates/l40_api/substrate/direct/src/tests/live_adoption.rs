@@ -4,7 +4,7 @@
 //!
 //! The wake-level tests in `idle_suspended` reach this adoption through a
 //! worker's record; these call it directly, so they can also set up a
-//! missing route or provenance row, another substrate's row and a row that
+//! missing route, another substrate's row and a row that
 //! already has an active node.
 
 use super::*;
@@ -77,8 +77,9 @@ struct Case {
     seed: Seed,
     /// The route identity's node and execution generation; `None` for no row.
     route: Option<(RouteOn, i64)>,
-    /// The last reserved execution generation; `None` for no row.
-    provenance: Option<i64>,
+    /// The lifecycle epoch, the last reserved generation, set after the
+    /// lease is seeded.
+    epoch: i64,
     started: bool,
     expect: Expect,
 }
@@ -91,7 +92,7 @@ const CASES: &[Case] = &[
         label: "every conjunct holds",
         seed: Seed::Suspended,
         route: Some((RouteOn::Source, 1)),
-        provenance: Some(2),
+        epoch: 2,
         started: false,
         expect: Expect::Adopted("suspended"),
     },
@@ -99,7 +100,7 @@ const CASES: &[Case] = &[
         label: "a started record at the route identity",
         seed: Seed::Suspended,
         route: Some((RouteOn::Source, 2)),
-        provenance: Some(2),
+        epoch: 2,
         started: true,
         expect: Expect::Adopted("started"),
     },
@@ -107,7 +108,7 @@ const CASES: &[Case] = &[
         label: "a started record ahead of the route identity",
         seed: Seed::Suspended,
         route: Some((RouteOn::Source, 1)),
-        provenance: Some(2),
+        epoch: 2,
         started: true,
         expect: Expect::Adopted("suspended"),
     },
@@ -115,7 +116,7 @@ const CASES: &[Case] = &[
         label: "route identity on the other node",
         seed: Seed::Suspended,
         route: Some((RouteOn::Other, 1)),
-        provenance: Some(2),
+        epoch: 2,
         started: false,
         expect: Expect::Refused,
     },
@@ -123,7 +124,7 @@ const CASES: &[Case] = &[
         label: "route identity newer than the record",
         seed: Seed::Suspended,
         route: Some((RouteOn::Source, 3)),
-        provenance: Some(3),
+        epoch: 3,
         started: false,
         expect: Expect::Refused,
     },
@@ -131,7 +132,7 @@ const CASES: &[Case] = &[
         label: "last reservation below the record",
         seed: Seed::Suspended,
         route: Some((RouteOn::Source, 1)),
-        provenance: Some(1),
+        epoch: 1,
         started: false,
         expect: Expect::Refused,
     },
@@ -139,15 +140,7 @@ const CASES: &[Case] = &[
         label: "no route identity",
         seed: Seed::Suspended,
         route: None,
-        provenance: Some(2),
-        started: false,
-        expect: Expect::Refused,
-    },
-    Case {
-        label: "no provenance",
-        seed: Seed::Suspended,
-        route: Some((RouteOn::Source, 1)),
-        provenance: None,
+        epoch: 2,
         started: false,
         expect: Expect::Refused,
     },
@@ -155,7 +148,7 @@ const CASES: &[Case] = &[
         label: "another substrate's row",
         seed: Seed::Kubernetes,
         route: Some((RouteOn::Source, 1)),
-        provenance: Some(2),
+        epoch: 2,
         started: false,
         expect: Expect::Refused,
     },
@@ -163,7 +156,7 @@ const CASES: &[Case] = &[
         label: "row already has an active node",
         seed: Seed::ActiveOnOther,
         route: Some((RouteOn::Source, 1)),
-        provenance: Some(2),
+        epoch: 2,
         started: false,
         expect: Expect::Refused,
     },
@@ -171,7 +164,7 @@ const CASES: &[Case] = &[
         label: "row left the lifecycle the caller read",
         seed: Seed::MovedToDeleting,
         route: Some((RouteOn::Source, 1)),
-        provenance: Some(2),
+        epoch: 2,
         started: false,
         expect: Expect::Refused,
     },
@@ -179,7 +172,7 @@ const CASES: &[Case] = &[
         label: "live restore lease, one generation",
         seed: Seed::LiveLease,
         route: Some((RouteOn::Source, 2)),
-        provenance: Some(2),
+        epoch: 2,
         started: false,
         expect: Expect::Refused,
     },
@@ -187,7 +180,7 @@ const CASES: &[Case] = &[
         label: "token held, route identity behind the record",
         seed: Seed::ExpiredToken,
         route: Some((RouteOn::Source, 1)),
-        provenance: Some(2),
+        epoch: 2,
         started: false,
         expect: Expect::Refused,
     },
@@ -195,7 +188,7 @@ const CASES: &[Case] = &[
         label: "token held, reservation past the record",
         seed: Seed::ExpiredToken,
         route: Some((RouteOn::Source, 2)),
-        provenance: Some(3),
+        epoch: 3,
         started: false,
         expect: Expect::Refused,
     },
@@ -203,7 +196,7 @@ const CASES: &[Case] = &[
         label: "token held, one generation",
         seed: Seed::ExpiredToken,
         route: Some((RouteOn::Source, 2)),
-        provenance: Some(2),
+        epoch: 2,
         started: false,
         expect: Expect::Adopted("restoring"),
     },
@@ -211,7 +204,7 @@ const CASES: &[Case] = &[
         label: "token held, one generation, started",
         seed: Seed::ExpiredToken,
         route: Some((RouteOn::Source, 2)),
-        provenance: Some(2),
+        epoch: 2,
         started: true,
         expect: Expect::Adopted("started"),
     },
@@ -258,9 +251,6 @@ async fn seed(
         };
         insert_route_identity(pool, sandbox_id, node, generation).await?;
     }
-    if let Some(generation) = case.provenance {
-        insert_direct_route_provenance(pool, sandbox_id, generation).await?;
-    }
     match case.seed {
         Seed::ExpiredToken => {
             let epoch = claim_restore_lease(pool, sandbox_id).await?;
@@ -279,6 +269,15 @@ async fn seed(
         }
         Seed::Suspended | Seed::Kubernetes => {}
     }
+    // The epoch is set last: an open of the seeded lease moves it past the
+    // seeded route.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_epoch = $2 WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(case.epoch)
+    .execute(pool)
+    .await?;
     row(pool, sandbox_id).await
 }
 
@@ -339,12 +338,11 @@ async fn adoption_places_the_row_only_when_every_conjunct_holds() -> TestResult 
     Ok(())
 }
 
-/// The adoption reads the route identity and provenance rows without locking
-/// them, as the single statement it replaced did: a writer holding both rows
-/// in an open transaction does not delay it, and it decides on their
-/// committed versions.
+/// The adoption locks the row and its execution row, the order every route
+/// writer takes them in, so it waits out an uncommitted route write and then
+/// decides on the committed version.
 #[tokio::test(flavor = "current_thread")]
-async fn adoption_does_not_wait_on_route_or_provenance_writers() -> TestResult {
+async fn adoption_waits_out_a_route_writer() -> TestResult {
     let Some(fixture) = postgres_fixture().await? else {
         return Ok(());
     };
@@ -357,39 +355,49 @@ async fn adoption_does_not_wait_on_route_or_provenance_writers() -> TestResult {
     let case = &CASES[0];
     seed(&fixture.pool, case, sandbox_id, source_id, other_id).await?;
 
-    // Uncommitted writes that would refuse the adoption if it saw them.
+    // An uncommitted write that would refuse the adoption if it committed.
     let mut holder = fixture.pool.begin().await?;
+    let holder_pid: i32 = sqlx::query_scalar(sql!("SELECT pg_backend_pid()"))
+        .fetch_one(&mut *holder)
+        .await?;
     sqlx::query(sql!(
-        "UPDATE sandbox_direct_route_identities SET current_node_id = $2 WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution SET execution_node_id = $2 WHERE execution_sandbox_id = $1"
     ))
     .bind(sandbox_id.as_uuid())
     .bind(other_id)
     .execute(&mut *holder)
     .await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_direct_route_provenance
-            SET last_execution_generation = 1
-          WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .execute(&mut *holder)
-    .await?;
 
-    let adopted = tokio::time::timeout(
-        Duration::from_secs(5),
-        fixture.substrate.adopt_live_execution(
-            sandbox_id,
-            case.seed.read_lifecycle(),
-            &source,
-            GENERATION,
-            case.started,
-        ),
-    )
+    let adoption = {
+        let substrate = fixture.substrate.clone();
+        let lifecycle = case.seed.read_lifecycle();
+        let started = case.started;
+        tokio::spawn(async move {
+            substrate
+                .adopt_live_execution(sandbox_id, lifecycle, &source, GENERATION, started)
+                .await
+        })
+    };
+    let blocked = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(sql!(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_stat_activity WHERE $1 = ANY (pg_blocking_pids(pid))
+                 )"
+            ))
+            .bind(holder_pid)
+            .fetch_one(&fixture.pool)
+            .await?;
+            if waiting {
+                return TestResult::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
     .await;
+    blocked.map_err(|_| "the adoption must wait on the route writer's row lock")??;
     holder.rollback().await?;
-    let placed_on = adopted
-        .expect("the adoption must not wait on the holder's row locks")?
-        .map(|node| node.id);
+    let placed_on = adoption.await??.map(|node| node.id);
     assert_eq!(placed_on, Some(source_id));
     assert_eq!(
         row(&fixture.pool, sandbox_id).await?.active_node_id,

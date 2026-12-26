@@ -1,5 +1,5 @@
-//! Shared SQL fragment for "is this `sandbox_execution` row a Kubernetes
-//! execution?".
+//! Shared SQL fragments for "is this `sandbox_execution` row a Kubernetes
+//! execution?" and "is it a Direct sandbox's live route?".
 //!
 //! Both substrates keep their execution on the sandbox's `sandbox_execution`
 //! row: a Kubernetes sandbox's pod, and a Direct sandbox's route (its
@@ -33,6 +33,23 @@ macro_rules! k8s_execution {
 /// fragment builder's parameter. Same SQL.
 pub fn k8s_execution(row: &str) -> String {
     format!("{row}.execution_pod_name IS NOT NULL")
+}
+
+/// SQL that holds when `sandbox_execution` row `$row` is a Direct
+/// sandbox's live route: an active execution with no pod.
+/// `direct_route!("x")` is `(x.execution_active AND x.execution_pod_name IS
+/// NULL)`. A retired Direct execution keeps its generation and isn't one.
+#[macro_export]
+macro_rules! direct_route {
+    ($row:literal) => {
+        concat!(
+            "(",
+            $row,
+            ".execution_active AND ",
+            $row,
+            ".execution_pod_name IS NULL)"
+        )
+    };
 }
 
 #[cfg(test)]

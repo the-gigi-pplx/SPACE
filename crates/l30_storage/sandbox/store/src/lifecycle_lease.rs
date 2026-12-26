@@ -71,14 +71,14 @@ impl From<sqlx::Error> for LeaseError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Acquired {
     /// The operation is open under `epoch`; `origin` is the lifecycle it
-    /// opened from. `reused`: a retry of the operation that opened `epoch`,
-    /// after its attempt failed, reopened at the same epoch. It's read from
-    /// the statement's snapshot, so a concurrent opener can make it wrong;
-    /// it's for logs, not decisions.
+    /// opened from. `retry`: a retry of the operation (the same key) whose
+    /// attempt at the previous epoch failed; it opens at a new epoch like
+    /// any other attempt. It's read from the statement's snapshot, so a
+    /// concurrent opener can make it wrong; it's for logs, not decisions.
     Opened {
         epoch: Epoch,
         origin: SandboxLifecycle,
-        reused: bool,
+        retry: bool,
     },
     /// Another operation is open. `join` is the join identity its opener
     /// gave ([`acquire_joinable`]), if any.
@@ -164,19 +164,20 @@ fn secs(duration: Duration) -> f64 {
 /// update, which says why a refusal refused. A refusal matches no row, so it
 /// waits on no lock and writes nothing.
 ///
-/// `key` names the operation (a public operation's ID). A retry of the
-/// operation that opened the current epoch, after its attempt closed
-/// `failed`, reopens at that epoch instead of bumping it: it's the same
-/// actor's claim, and a bump per attempt would churn the epoch for nothing.
-/// The key is bound to the epoch it opened (`op_key_epoch`). Any other
-/// opener, a `None` key, and every outcome but `failed` (a takeover's
-/// included) bump it.
+/// `key` names the operation (a public operation's ID), bound to the epoch
+/// it opened (`op_key_epoch`). Every attempt bumps the epoch, a retry of
+/// the same key after a `failed` close included: an attempt's epoch is
+/// also the generation a Direct activation it starts carries, so two
+/// attempts never share one. The key alone ties a retry to the operation
+/// ([`Acquired::Opened`]'s `retry`).
 ///
-/// A bumped epoch also jumps past every execution generation the sandbox has
-/// (the Kubernetes and the direct substrate's): generations and epochs are
-/// one clock, and an execution's generation is the epoch that created it
+/// A bumped epoch also jumps past the generation of the sandbox's execution,
+/// live or retired (a Kubernetes pod's or a Direct route's): generations and
+/// epochs are one clock. A Direct activation's generation is the epoch it
+/// runs under; a Kubernetes execution's is the epoch that created it
 /// ([`crate::k8s_executions::claim::mint_generation`]), except generation 1:
-/// a sandbox's first execution is always 1, whichever epoch mints it. The
+/// a sandbox's first Kubernetes execution is always 1, whichever epoch mints
+/// it. The
 /// floor ([`epoch_floor!`](crate::epoch_floor)) locks the sandbox row and
 /// then its `sandbox_execution` row (`FOR SHARE`, which follows a committed
 /// update to the newest version) and reads the generation there, so a mint
@@ -207,7 +208,11 @@ macro_rules! acquire_sql {
     () => {
         concat!(
             "WITH prior AS (
-             SELECT s.lifecycle_epoch, s.op_kind, s.op_join, s.hold_reason, s.last_outcome_at, s.lifecycle
+             SELECT s.lifecycle_epoch, s.op_kind, s.op_join, s.hold_reason, s.last_outcome_at, s.lifecycle,
+                    $6::TEXT IS NOT NULL
+                    AND s.op_key IS NOT DISTINCT FROM $6
+                    AND s.op_key_epoch IS NOT DISTINCT FROM s.lifecycle_epoch
+                    AND s.last_outcome IS NOT DISTINCT FROM 'failed' AS retry
                FROM sandboxes s
               WHERE s.id = $1
                 AND ($8::TEXT[] IS NULL OR LOWER(TRIM(s.lifecycle)) = ANY($8))
@@ -216,16 +221,9 @@ macro_rules! acquire_sql {
              UPDATE sandboxes s
                 SET (lifecycle_epoch, op_key_epoch) = (
                         SELECT bump.epoch, bump.epoch
-                          FROM (SELECT CASE
-                                           WHEN $6::TEXT IS NOT NULL
-                                            AND s.op_key = $6
-                                            AND s.op_key_epoch = s.lifecycle_epoch
-                                            AND s.last_outcome = 'failed'
-                                           THEN s.lifecycle_epoch
-                                           ELSE ",
+                          FROM (SELECT ",
             crate::epoch_floor!("s"),
-            "
-                                       END AS epoch) bump
+            " AS epoch) bump
                     ),
                     op_kind = $2,
                     op_owner = $3,
@@ -242,9 +240,9 @@ macro_rules! acquire_sql {
                 AND s.last_outcome_at IS NOT DISTINCT FROM prior.last_outcome_at
                 AND s.lifecycle = ANY($5)
                 AND ($8::TEXT[] IS NULL OR LOWER(TRIM(s.lifecycle)) = ANY($8))
-             RETURNING s.lifecycle_epoch, s.lifecycle_epoch = prior.lifecycle_epoch AS reused, s.op_origin
+             RETURNING s.lifecycle_epoch, prior.retry, s.op_origin
          )
-         SELECT opened.lifecycle_epoch AS opened_epoch, opened.reused, opened.op_origin AS opened_origin,
+         SELECT opened.lifecycle_epoch AS opened_epoch, opened.retry, opened.op_origin AS opened_origin,
                 prior.lifecycle_epoch AS prior_epoch, prior.op_kind AS prior_kind,
                 prior.op_join AS prior_join, prior.hold_reason AS prior_hold, prior.lifecycle AS prior_lifecycle,
                 pg_current_xact_id_if_assigned()::text AS xact
@@ -336,8 +334,8 @@ fn acquired_from(sandbox_id: SandboxId, row: Option<AcquireRow>) -> Result<Acqui
     let Some(row) = row else {
         return Ok(Acquired::NotFound);
     };
-    if let (Some(epoch), Some(reused), Some(origin)) =
-        (row.opened_epoch, row.reused, &row.opened_origin)
+    if let (Some(epoch), Some(retry), Some(origin)) =
+        (row.opened_epoch, row.retry, &row.opened_origin)
     {
         let origin = origin
             .parse()
@@ -345,7 +343,7 @@ fn acquired_from(sandbox_id: SandboxId, row: Option<AcquireRow>) -> Result<Acqui
         return Ok(Acquired::Opened {
             epoch: Epoch::new(epoch),
             origin,
-            reused,
+            retry,
         });
     }
     if let Some(reason) = row.prior_hold {
@@ -375,7 +373,7 @@ fn acquired_from(sandbox_id: SandboxId, row: Option<AcquireRow>) -> Result<Acqui
 #[derive(Debug, FromRow)]
 struct AcquireRow {
     opened_epoch: Option<i64>,
-    reused: Option<bool>,
+    retry: Option<bool>,
     opened_origin: Option<String>,
     prior_epoch: i64,
     prior_kind: Option<String>,
@@ -2059,6 +2057,54 @@ pub fn open_is_pending(sandbox_id: SandboxId) -> bool {
         .is_some_and(|deferral| matches!(*deferral.state(), DeferredState::Pending(_)))
 }
 
+/// The generation an activation of `sandbox_id` runs at: generations and
+/// epochs are one clock. Inside a lifecycle operation it's the operation's
+/// epoch ([`fence_epoch`]), and nothing is written; the caller checks the
+/// fence. Under a Direct restore claimed outside an operation
+/// ([`claim_restore_lease`](crate::direct::claim_restore_lease)), it's
+/// `restore_epoch`, the epoch the claim bumped to, while the row is still
+/// at it with no operation open and no hold set; nothing is written. Outside
+/// both (an implicit wake) the activation is an operation of one write, fused
+/// into this statement: it bumps the epoch past the row's own and its
+/// execution's generation, like any write outside an operation
+/// ([`idle_write`]), and returns the new epoch. That lands only while no
+/// operation is open and no hold is set. `None` means another writer owns
+/// the row. Run it on the caller's open transaction, after locking the row.
+pub async fn activation_generation<C>(
+    conn: &mut C,
+    sandbox_id: SandboxId,
+    restore_epoch: Option<i64>,
+) -> Result<Option<i64>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    if let Some(epoch) = fence_epoch(sandbox_id) {
+        return Ok(Some(epoch));
+    }
+    if let Some(epoch) = restore_epoch {
+        return Ok(sqlx::query_scalar::<_, i64>(crate::lease_sql!(
+            "SELECT s.lifecycle_epoch FROM sandboxes s WHERE s.id = $1 AND ",
+            crate::epoch_owns!("s", "$2"),
+            " AND ",
+            crate::idle_fence!("s")
+        ))
+        .bind(sandbox_id)
+        .bind(epoch)
+        .fetch_optional(conn.into_sqlx())
+        .await?);
+    }
+    Ok(sqlx::query_scalar::<_, i64>(crate::lease_sql!(
+        "UPDATE sandboxes s SET ",
+        crate::idle_bump!("s"),
+        " WHERE s.id = $1 AND ",
+        crate::idle_fence!("s"),
+        " RETURNING s.lifecycle_epoch"
+    ))
+    .bind(sandbox_id)
+    .fetch_optional(conn.into_sqlx())
+    .await?)
+}
+
 /// Takes a pending open for the operation's one result write ([`settle`]),
 /// which then opens and closes it.
 fn take_pending_for_settle(
@@ -2701,7 +2747,7 @@ macro_rules! idle_bump {
     };
 }
 
-pub(crate) use crate::direct::epoch_floor::epoch_floor;
+pub(crate) use epoch_floor::epoch_floor;
 
 /// The `SET` items that close the open operation of sandbox row `$row` as
 /// `completed`, for a final write that lands under its epoch. A row with no
@@ -2758,6 +2804,7 @@ macro_rules! closing_write {
     };
 }
 
+mod epoch_floor;
 pub mod first_write;
 mod refusal;
 pub use refusal::{RefusalFacts, refusal_facts};

@@ -52,12 +52,28 @@ use crate::lifecycle_lease;
 use crate::restore_lease::{RestoreClaimError, RestoreClaimHandle};
 
 pub mod adoption;
-pub(crate) mod epoch_floor;
 pub mod node_endpoints;
 pub mod restore_candidates;
 pub mod route_reads;
 pub mod sandbox_listing;
 pub mod service_route_reset;
+
+/// The lifecycle epoch of Direct sandbox `sandbox_id`: the highest
+/// execution generation any reservation can have taken, since generations
+/// and epochs are one clock. `None` when there's no such row. Run it on a
+/// transaction that already locked the row to read the epoch it holds.
+pub async fn reserved_generation(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Option<i64>, DbError> {
+    Ok(sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT s.lifecycle_epoch FROM sandboxes s WHERE s.id = $1 AND s.managed_by = $2"
+    ))
+    .bind(sandbox_id)
+    .bind(SubstrateKind::Space)
+    .fetch_optional(executor.into_sqlx())
+    .await?)
+}
 
 /// The restore [`claim_restore_lease`] claimed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +93,13 @@ pub struct ClaimedRestoreLease {
 /// Guarded in the statement: the row must be `suspended` or `restoring`
 /// (compared case- and whitespace-insensitively), with no unsettled runtime
 /// upgrade dispatch, under the lifecycle lease.
+/// Outside an operation (an implicit wake's restore) the claim bumps the
+/// epoch past the row's own and its execution's generation
+/// ([`epoch_floor!`](crate::epoch_floor)), as an open would: the restore's
+/// activations run at that epoch
+/// ([`activation_generation`](lifecycle_lease::activation_generation)), newer
+/// than any generation before them, and a restore claimed earlier no longer
+/// owns the row.
 /// The candidate row is locked by the statement's own `FOR UPDATE`, so the
 /// guard and the write see the same row version; on a fresh `suspended ->
 /// restoring` claim, [`crate::restore_lease::commit_fresh_restore_claim`]
@@ -111,7 +134,10 @@ pub async fn claim_restore_lease_checked(
                   FOR UPDATE
              )
              UPDATE sandboxes s
-                SET lifecycle = 'restoring'
+                SET lifecycle = 'restoring',
+                    lifecycle_epoch = CASE WHEN $2::BIGINT IS NULL THEN ",
+        crate::epoch_floor!("s"),
+        " ELSE s.lifecycle_epoch END
                FROM candidate c
               WHERE s.id = c.id
           RETURNING s.lifecycle_epoch, c.restore_retry"

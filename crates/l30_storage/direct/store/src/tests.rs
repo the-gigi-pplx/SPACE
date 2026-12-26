@@ -1,4 +1,4 @@
-//! Route-identity and provenance verbs against Postgres.
+//! Route-identity verbs against Postgres.
 
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_db_test_fixtures::{
@@ -14,8 +14,6 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::route_identities::{self, RouteIdentityRow};
-use crate::route_provenance::{self, ReservedGenerations};
-use crate::test_support::provenance;
 
 async fn sandbox(pool: &PgPool) -> TestDbResult<SandboxId> {
     insert_suspended_sandbox(
@@ -46,13 +44,16 @@ fn identity(
     .expect("a Direct identity has no pod UID")
 }
 
+/// The row [`route_identities::get`] reads back for `identity`: its one
+/// generation is the higher of the two.
 fn row(identity: &SandboxRouteIdentity) -> RouteIdentityRow {
+    let route = i64::try_from(identity.route_generation().get()).expect("test generation fits i64");
+    let generation = route.max(identity.execution_generation().get());
     RouteIdentityRow {
-        route_generation: i64::try_from(identity.route_generation().get())
-            .expect("test generation fits i64"),
+        route_generation: generation,
         current_node_id: identity.current_node_id().as_uuid(),
         substrate_kind: identity.substrate_kind().as_str().to_string(),
-        execution_generation: identity.execution_generation().get(),
+        execution_generation: generation,
         activation_attempt_id: identity.activation_attempt_id().as_uuid(),
         pod_uid: None,
     }
@@ -76,50 +77,82 @@ async fn accept(pool: &PgPool, identity: &SandboxRouteIdentity) -> TestDbResult<
     Ok(accepted)
 }
 
-/// Runs [`route_provenance::retain_generations`] in a transaction of its own
-/// and commits it.
-async fn retain(
+/// The sandbox's execution row as `(generation, active, node)`.
+async fn execution(
     pool: &PgPool,
     sandbox_id: SandboxId,
-    route_generation: RouteGeneration,
-    execution_generation: ExecutionGeneration,
+) -> TestDbResult<(Option<i64>, bool, Option<Uuid>)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT execution_generation, execution_active, execution_node_id
+           FROM sandbox_execution
+          WHERE execution_sandbox_id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .fetch_one(pool)
+    .await?)
+}
+
+async fn set_active_node(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+    node_id: NodeId,
 ) -> TestDbResult<()> {
-    let mut tx = pool.begin().await?;
-    route_provenance::retain_generations(
-        &mut *tx,
-        sandbox_id,
-        route_generation,
-        execution_generation,
-    )
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(node_id.as_uuid())
+    .execute(pool)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn route_identity_reads_back_and_deletes_without_its_provenance() -> TestDbResult<()> {
+async fn route_identity_reads_back_and_retires_keeping_its_generation() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sandbox_id = sandbox(pool).await?;
-    let stored = identity(sandbox_id, 2, NodeId::new(), 3, 1);
+    let node_id = NodeId::new();
+    let stored = identity(sandbox_id, 3, node_id, 3, 1);
 
     assert_eq!(route_identities::get(pool, sandbox_id).await?, None);
     assert!(accept(pool, &stored).await?);
-    assert!(route_provenance::retain_route_identity_generations(pool, sandbox_id).await?);
     assert_eq!(
         route_identities::get(pool, sandbox_id).await?,
         Some(row(&stored))
     );
+    assert_eq!(
+        execution(pool, sandbox_id).await?,
+        (Some(3), true, Some(node_id.as_uuid()))
+    );
 
     route_identities::delete(pool, sandbox_id).await?;
     assert_eq!(route_identities::get(pool, sandbox_id).await?, None);
     assert_eq!(
-        provenance(pool, sandbox_id).await?,
-        Some((2, 3)),
-        "clearing the route keeps the generations it used"
+        execution(pool, sandbox_id).await?,
+        (Some(3), false, None),
+        "clearing the route retires the execution and keeps its generation"
     );
     // A second delete finds nothing and is not an error.
     route_identities::delete(pool, sandbox_id).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_two_generations_are_stored_as_one() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let sandbox_id = sandbox(pool).await?;
+    let skewed = identity(sandbox_id, 4, NodeId::new(), 6, 1);
+    assert!(store(pool, &skewed).await?);
+    let stored = route_identities::get(pool, sandbox_id)
+        .await?
+        .expect("stored");
+    assert_eq!(
+        (stored.route_generation, stored.execution_generation),
+        (6, 6),
+        "the higher of the two"
+    );
     Ok(())
 }
 
@@ -132,23 +165,29 @@ async fn store_unless_newer_refuses_a_lower_generation() -> TestDbResult<()> {
     let stored = identity(sandbox_id, 5, node_id, 5, 1);
     assert!(store(pool, &stored).await?);
 
-    // Losing cases: either generation lower than the stored one matches no row.
-    let older_route = identity(sandbox_id, 4, NodeId::new(), 6, 2);
-    assert!(!store(pool, &older_route).await?);
-    let older_execution = identity(sandbox_id, 6, NodeId::new(), 4, 2);
-    assert!(!store(pool, &older_execution).await?);
+    // Losing case: a lower generation matches no row.
+    let older = identity(sandbox_id, 4, NodeId::new(), 4, 2);
+    assert!(!store(pool, &older).await?);
     assert_eq!(
         route_identities::get(pool, sandbox_id).await?,
         Some(row(&stored)),
         "a refused write leaves the stored route"
     );
 
-    // Equal generations are not newer, so they replace it, on any node.
+    // An equal generation isn't newer, so it replaces it, on any node.
     let moved = identity(sandbox_id, 5, NodeId::new(), 5, 0);
     assert!(store(pool, &moved).await?);
     assert_eq!(
         route_identities::get(pool, sandbox_id).await?,
         Some(row(&moved))
+    );
+
+    // With the route retired there's no stored route, so any generation lands.
+    route_identities::delete(pool, sandbox_id).await?;
+    assert!(store(pool, &older).await?);
+    assert_eq!(
+        route_identities::get(pool, sandbox_id).await?,
+        Some(row(&older))
     );
     Ok(())
 }
@@ -161,24 +200,14 @@ async fn accept_receipt_refuses_a_stale_receipt_on_the_routed_node() -> TestDbRe
     let node_id = NodeId::new();
     let stored = identity(sandbox_id, 3, node_id, 3, 5);
     assert!(accept(pool, &stored).await?);
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(node_id.as_uuid())
-    .execute(pool)
-    .await?;
+    set_active_node(pool, sandbox_id, node_id).await?;
 
     // Losing cases on the stored route's node, while the row is active there.
     for (stale, case) in [
-        (
-            identity(sandbox_id, 2, node_id, 4, 6),
-            "lower route generation",
-        ),
-        (identity(sandbox_id, 3, node_id, 2, 6), "older execution"),
+        (identity(sandbox_id, 2, node_id, 2, 6), "lower generation"),
         (
             identity(sandbox_id, 3, node_id, 3, 4),
-            "same execution, earlier activation attempt",
+            "same generation, earlier activation attempt",
         ),
     ] {
         assert!(
@@ -212,7 +241,7 @@ async fn accept_receipt_moves_the_route_only_to_the_sandboxes_active_node() -> T
     assert!(accept(pool, &stored).await?);
 
     // Losing case: another node, while the row names none, is refused even
-    // with newer generations.
+    // with a newer generation.
     let other_node = NodeId::new();
     let moved = identity(sandbox_id, 1, other_node, 1, 0);
     let newer_elsewhere = identity(sandbox_id, 9, other_node, 9, 9);
@@ -223,14 +252,8 @@ async fn accept_receipt_moves_the_route_only_to_the_sandboxes_active_node() -> T
     );
 
     // Once the row is active there, the receipt moves the route whatever its
-    // generations.
-    sqlx::query(sql!(
-        "UPDATE sandboxes SET active_node_id = $2 WHERE id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .bind(other_node.as_uuid())
-    .execute(pool)
-    .await?;
+    // generation.
+    set_active_node(pool, sandbox_id, other_node).await?;
     assert!(accept(pool, &moved).await?);
     assert_eq!(
         route_identities::get(pool, sandbox_id).await?,
@@ -239,170 +262,34 @@ async fn accept_receipt_moves_the_route_only_to_the_sandboxes_active_node() -> T
     Ok(())
 }
 
+/// A Kubernetes sandbox's execution row has a pod, and no route-identity
+/// verb writes it or reads it as a route.
 #[tokio::test(flavor = "current_thread")]
-async fn provenance_initializes_once_and_advances_past_both_generations() -> TestDbResult<()> {
+async fn a_kubernetes_execution_is_never_a_route() -> TestDbResult<()> {
     let db = pg_test_db().await?;
     let pool = &db.pool;
     let sandbox_id = sandbox(pool).await?;
-
-    assert_eq!(
-        route_provenance::advance_generations(pool, sandbox_id).await?,
-        None,
-        "nothing to advance before the provenance exists"
-    );
-    assert!(route_provenance::initialize(pool, sandbox_id).await?);
-    assert_eq!(provenance(pool, sandbox_id).await?, Some((1, 1)));
-
-    // Losing case: a second initialization inserts nothing and keeps the row.
     sqlx::query(sql!(
-        "UPDATE sandbox_direct_route_provenance
-         SET last_route_generation = 4, last_execution_generation = 7
-         WHERE sandbox_id = $1"
+        "UPDATE sandbox_execution
+            SET execution_generation = 1, execution_active = TRUE, execution_state = 'running',
+                execution_pod_name = 'pod-1', execution_pod_namespace = 'ns',
+                execution_created_at = NOW(), execution_updated_at = NOW()
+          WHERE execution_sandbox_id = $1"
     ))
     .bind(sandbox_id.as_uuid())
     .execute(pool)
     .await?;
-    assert!(!route_provenance::initialize(pool, sandbox_id).await?);
-    assert_eq!(provenance(pool, sandbox_id).await?, Some((4, 7)));
-
+    let node_id = NodeId::new();
+    set_active_node(pool, sandbox_id, node_id).await?;
+    let route = identity(sandbox_id, 2, node_id, 2, 1);
+    assert!(!store(pool, &route).await?);
+    assert!(!accept(pool, &route).await?);
+    route_identities::delete(pool, sandbox_id).await?;
+    assert_eq!(route_identities::get(pool, sandbox_id).await?, None);
     assert_eq!(
-        route_provenance::advance_generations(pool, sandbox_id).await?,
-        Some(ReservedGenerations {
-            last_route_generation: 8,
-            last_execution_generation: 8,
-        })
-    );
-    assert_eq!(provenance(pool, sandbox_id).await?, Some((8, 8)));
-
-    sqlx::query(sql!(
-        "UPDATE sandbox_direct_route_provenance
-         SET last_route_generation = 9, last_execution_generation = 4
-         WHERE sandbox_id = $1"
-    ))
-    .bind(sandbox_id.as_uuid())
-    .execute(pool)
-    .await?;
-    assert_eq!(
-        route_provenance::advance_generations(pool, sandbox_id).await?,
-        Some(ReservedGenerations {
-            last_route_generation: 10,
-            last_execution_generation: 10,
-        })
-    );
-    assert_eq!(provenance(pool, sandbox_id).await?, Some((10, 10)));
-    Ok(())
-}
-
-/// One clock (the golden-lifecycle prototype): a reservation under a lease
-/// epoch takes that epoch, and one an earlier reservation is already past
-/// still takes one past the higher generation, never the epoch.
-#[tokio::test(flavor = "current_thread")]
-async fn provenance_advances_to_the_lease_epoch_but_never_backwards() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let pool = &db.pool;
-    let sandbox_id = sandbox(pool).await?;
-    assert!(route_provenance::initialize(pool, sandbox_id).await?);
-
-    let at_epoch = |route, execution| ReservedGenerations {
-        last_route_generation: route,
-        last_execution_generation: execution,
-    };
-    assert_eq!(
-        route_provenance::advance_generations_at_least(pool, sandbox_id, Some(6)).await?,
-        Some(at_epoch(6, 6)),
-        "a gap from 1 to the epoch"
-    );
-    assert_eq!(
-        route_provenance::advance_generations_at_least(pool, sandbox_id, Some(6)).await?,
-        Some(at_epoch(7, 7)),
-        "a second reservation in the same epoch takes the next generation"
-    );
-    assert_eq!(
-        route_provenance::advance_generations_at_least(pool, sandbox_id, Some(3)).await?,
-        Some(at_epoch(8, 8)),
-        "an epoch below the generations doesn't move them back"
-    );
-    assert_eq!(
-        route_provenance::advance_generations(pool, sandbox_id).await?,
-        Some(at_epoch(9, 9)),
-        "an unfenced reservation is one past"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn provenance_retains_only_higher_generations() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let pool = &db.pool;
-    let sandbox_id = sandbox(pool).await?;
-    let route = |value| RouteGeneration::new(value).expect("positive route generation");
-    let execution = |value| ExecutionGeneration::new(value).expect("positive execution generation");
-
-    retain(pool, sandbox_id, route(3), execution(5)).await?;
-    assert_eq!(provenance(pool, sandbox_id).await?, Some((3, 5)));
-    retain(pool, sandbox_id, route(4), execution(2)).await?;
-    assert_eq!(
-        provenance(pool, sandbox_id).await?,
-        Some((4, 5)),
-        "each column keeps the higher value"
-    );
-
-    assert!(
-        !route_provenance::retain_route_identity_generations(pool, sandbox_id).await?,
-        "no route identity, nothing retained"
-    );
-    assert_eq!(provenance(pool, sandbox_id).await?, Some((4, 5)));
-    let routed = identity(sandbox_id, 6, NodeId::new(), 1, 1);
-    assert!(accept(pool, &routed).await?);
-    assert!(route_provenance::retain_route_identity_generations(pool, sandbox_id).await?);
-    assert_eq!(provenance(pool, sandbox_id).await?, Some((6, 5)));
-    retain(pool, sandbox_id, route(1), execution(9)).await?;
-    assert_eq!(
-        provenance(pool, sandbox_id).await?,
-        Some((6, 9)),
-        "a lower route generation keeps the stored one"
-    );
-    retain(pool, sandbox_id, route(8), execution(1)).await?;
-    assert!(route_provenance::retain_route_identity_generations(pool, sandbox_id).await?);
-    assert_eq!(
-        provenance(pool, sandbox_id).await?,
-        Some((8, 9)),
-        "a route identity below the stored generations keeps them"
-    );
-    Ok(())
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_support_provenance_reads_each_sandboxes_stored_generations() -> TestDbResult<()> {
-    let db = pg_test_db().await?;
-    let pool = &db.pool;
-    let sandbox_id = sandbox(pool).await?;
-    let other_id = sandbox(pool).await?;
-    let route = |value| RouteGeneration::new(value).expect("positive route generation");
-    let execution = |value| ExecutionGeneration::new(value).expect("positive execution generation");
-
-    assert_eq!(provenance(pool, sandbox_id).await?, None);
-    // Unequal generations tell the two columns apart.
-    retain(pool, sandbox_id, route(3), execution(5)).await?;
-    retain(pool, other_id, route(8), execution(2)).await?;
-    assert_eq!(provenance(pool, sandbox_id).await?, Some((3, 5)));
-    assert_eq!(provenance(pool, other_id).await?, Some((8, 2)));
-
-    let reserved = route_provenance::advance_generations(pool, sandbox_id)
-        .await?
-        .expect("the sandbox has provenance");
-    assert_eq!(
-        provenance(pool, sandbox_id).await?,
-        Some((
-            reserved.last_route_generation,
-            reserved.last_execution_generation
-        )),
-        "reads what the reservation returned"
-    );
-    assert_eq!(
-        provenance(pool, other_id).await?,
-        Some((8, 2)),
-        "another sandbox's reservation leaves this one"
+        execution(pool, sandbox_id).await?,
+        (Some(1), true, None),
+        "the pod's execution is untouched"
     );
     Ok(())
 }

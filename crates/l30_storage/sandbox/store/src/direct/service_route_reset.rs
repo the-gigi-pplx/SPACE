@@ -42,8 +42,8 @@ where
              FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
              LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_generation AS generation WHERE ", pplx_space_sandbox_execution::k8s_execution!("s"), "
               AND s.execution_active) e ON TRUE
-             LEFT JOIN sandbox_direct_route_identities direct_route
-               ON direct_route.sandbox_id = s.id
+             LEFT JOIN sandbox_execution direct_route
+               ON direct_route.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("direct_route"), "
              WHERE s.id = $1
                AND s.active_node_id IS NOT NULL
                AND COALESCE(e.generation, direct_route.execution_generation) = $3

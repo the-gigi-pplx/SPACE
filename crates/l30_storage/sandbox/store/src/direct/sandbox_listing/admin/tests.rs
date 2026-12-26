@@ -27,15 +27,14 @@ async fn seed_sandbox(
     .await?;
     if let Some(node_id) = route_node_id {
         sqlx::query(sql!(
-            "INSERT INTO sandbox_direct_route_identities (
-                 sandbox_id, route_generation, current_node_id, substrate_kind,
-                 execution_generation, activation_attempt_id
-             )
-             VALUES ($1, 1, $2, $3, 1, $4)"
+            "UPDATE sandbox_execution
+                SET execution_generation = 1, execution_active = TRUE, execution_state = 'running',
+                    execution_node_id = $2, execution_route_activation_id = $3,
+                    execution_created_at = NOW(), execution_updated_at = NOW()
+              WHERE execution_sandbox_id = $1"
         ))
         .bind(id)
         .bind(node_id)
-        .bind(SubstrateKind::Space)
         .bind(Uuid::now_v7())
         .execute(pool)
         .await?;

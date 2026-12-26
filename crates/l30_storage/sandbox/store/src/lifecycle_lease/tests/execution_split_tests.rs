@@ -253,32 +253,6 @@ async fn a_parent_write_never_acts_on_a_child_value_changed_under_it() -> TestRe
         epoch.get()
     );
 
-    // So does the SQL generation floor the compatibility callers use.
-    let id = insert_sandbox(&pool, "suspended").await?;
-    activate(&pool, id).await?;
-    let mut tx = pool.begin().await?;
-    let minter = backend_pid(&mut tx).await?;
-    row_locks::lock_id(&mut *tx, id).await?;
-    sqlx::query(sql!(
-        "UPDATE sandbox_execution SET execution_generation = 9 WHERE execution_sandbox_id = $1"
-    ))
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-    let floor = {
-        let pool = pool.clone();
-        tokio::spawn(async move {
-            sqlx::query_scalar::<_, i64>(sql!("SELECT sandbox_lifecycle_generation_floor($1)"))
-                .bind(id)
-                .fetch_one(&pool)
-                .await
-        })
-    };
-    wait_until_blocked_by(&pool, minter).await?;
-    tx.commit().await?;
-    let floor = floor.await??;
-    assert!(floor > 9, "the SQL floor {floor} lands past generation 9");
-
     // Contrast: a plain join waits on the same sandbox row but rechecks only
     // that row, so it acts on the execution row as it read it before the wait.
     let id = insert_sandbox(&pool, "started").await?;

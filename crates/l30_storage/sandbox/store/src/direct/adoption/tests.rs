@@ -1,6 +1,6 @@
 //! The adoption reads against Postgres, with the Direct route identity and
-//! provenance seeded: the probe's guard, and the lock verb's lock, scope and
-//! no-wait refusal.
+//! lifecycle epoch seeded: the probe's guard, and the lock verb's lock, scope
+//! and no-wait refusal.
 
 use pplx_space_accounts::{NodeId, OrgId, UserId};
 use pplx_space_db_test_fixtures::{
@@ -15,7 +15,8 @@ use uuid::Uuid;
 use super::{LiveAdoptionGenerations, lock_live_adoption_candidate, route_identity_trails_record};
 
 /// A suspended Direct row with no active node, its route identity on
-/// `node_id` at `route_generation` and its provenance at `last_generation`.
+/// `node_id` at `route_generation` and its lifecycle epoch at
+/// `last_generation`.
 async fn unplaced(
     pool: &PgPool,
     node_id: NodeId,
@@ -35,11 +36,11 @@ async fn unplaced(
     .execute(pool)
     .await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_identities (
-             sandbox_id, route_generation, current_node_id, substrate_kind,
-             execution_generation, activation_attempt_id
-         )
-         VALUES ($1, $3, $2, 'space', $3, $4)"
+        "UPDATE sandbox_execution
+            SET execution_generation = $3, execution_active = TRUE, execution_state = 'running',
+                execution_node_id = $2, execution_route_activation_id = $4,
+                execution_created_at = NOW(), execution_updated_at = NOW()
+          WHERE execution_sandbox_id = $1"
     ))
     .bind(sandbox_id)
     .bind(node_id)
@@ -48,10 +49,7 @@ async fn unplaced(
     .execute(pool)
     .await?;
     sqlx::query(sql!(
-        "INSERT INTO sandbox_direct_route_provenance (
-             sandbox_id, last_route_generation, last_execution_generation
-         )
-         VALUES ($1, $2, $2)"
+        "UPDATE sandboxes SET lifecycle_epoch = $2 WHERE id = $1"
     ))
     .bind(sandbox_id)
     .bind(last_generation)
@@ -103,7 +101,7 @@ async fn route_identity_trails_record_only_behind_a_reserved_generation() -> Tes
             node_id,
             4,
             suspended,
-            "provenance never reserved the generation",
+            "the epoch never reserved the generation",
         ),
         (NodeId::new(), 3, suspended, "the route is on another node"),
         (
@@ -129,7 +127,7 @@ async fn route_identity_trails_record_only_behind_a_reserved_generation() -> Tes
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn lock_live_adoption_candidate_locks_only_the_sandboxes_row() -> TestDbResult<()> {
+async fn lock_live_adoption_candidate_locks_the_row_and_its_execution() -> TestDbResult<()> {
     let db = pg_test_db_with_max_connections(3).await?;
     let pool = &db.pool;
     let node_id = NodeId::new();
@@ -148,11 +146,11 @@ async fn lock_live_adoption_candidate_locks_only_the_sandboxes_row() -> TestDbRe
         generations,
         Some(LiveAdoptionGenerations {
             execution_generation: 2,
-            last_execution_generation: 3,
+            lifecycle_epoch: 3,
         })
     );
 
-    // Until the transaction ends, the row is locked and the route rows are not.
+    // Until the transaction ends, the row and its execution row are locked.
     let mut other = pool.acquire().await?;
     let row_lock = sqlx::query(sql!(
         "SELECT 1 FROM sandboxes WHERE id = $1 FOR NO KEY UPDATE NOWAIT"
@@ -190,19 +188,22 @@ async fn lock_live_adoption_candidate_locks_only_the_sandboxes_row() -> TestDbRe
             .as_deref(),
         Some("55P03")
     );
-    for statement in [
-        sql!(
-            "SELECT 1 FROM sandbox_direct_route_identities WHERE sandbox_id = $1 FOR UPDATE NOWAIT"
-        ),
-        sql!(
-            "SELECT 1 FROM sandbox_direct_route_provenance WHERE sandbox_id = $1 FOR UPDATE NOWAIT"
-        ),
-    ] {
-        sqlx::query(statement)
-            .bind(sandbox_id)
-            .execute(&mut *other)
-            .await?;
-    }
+    // The derived table locks the execution row the same way, so a route
+    // writer's update of it waits for the adoption.
+    let execution_lock = sqlx::query(sql!(
+        "SELECT 1 FROM sandbox_execution WHERE execution_sandbox_id = $1 FOR NO KEY UPDATE NOWAIT"
+    ))
+    .bind(sandbox_id)
+    .execute(&mut *other)
+    .await
+    .expect_err("the candidate's execution row is locked");
+    assert_eq!(
+        execution_lock
+            .as_database_error()
+            .and_then(|error| error.code())
+            .as_deref(),
+        Some("55P03")
+    );
     transaction.commit().await?;
     sqlx::query(sql!(
         "SELECT 1 FROM sandboxes WHERE id = $1 FOR NO KEY UPDATE NOWAIT"

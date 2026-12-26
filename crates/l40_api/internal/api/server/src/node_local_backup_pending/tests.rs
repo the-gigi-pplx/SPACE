@@ -1533,7 +1533,7 @@ async fn a_degraded_sandbox_that_moved_away_does_not_withdraw_the_report() -> Te
 /// the `sandboxes` attachment columns.
 ///
 /// A direct-route sandbox can be unplaced in `sandboxes` while
-/// `sandbox_direct_route_identities.current_node_id` still names the node
+/// its Direct route (its execution's `execution_node_id`) still names the node
 /// running it — that column is what `publish_sandbox_states` scopes its
 /// observed-state write by. Reading only `active_node_id` / `target_node_id`
 /// sees a sandbox attached nowhere, keeps it in scope, and declines this

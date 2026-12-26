@@ -1,7 +1,7 @@
 //! Reads of where a sandbox routes: the authoritative route identity a
 //! runtime grant is signed for, and the row the ECW service route resolves
 //! from. Each prefers the Direct route identity
-//! (`sandbox_direct_route_identities`) over the row's own placement and
+//! (the row's Direct execution) over the row's own placement and
 //! active execution where it has one.
 
 use pplx_space_accounts::{NodeId, OrgId, SandboxOwnerSource};
@@ -11,7 +11,6 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::{
     EcwCredentialEpoch, ExecutionGeneration, SandboxActivationAttemptId, SandboxId,
 };
-use pplx_space_sql_locator::sql;
 
 #[cfg(test)]
 mod tests;
@@ -34,30 +33,29 @@ pub async fn authoritative_route_identity(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<AuthoritativeRouteIdentityRow>, DbError> {
-    Ok(sqlx::query_as::<_, AuthoritativeRouteIdentityRow>(sql!(
-        "SELECT COALESCE(direct_route.current_node_id, s.active_node_id) AS active_node_id,
-                COALESCE(direct_route.substrate_kind, active_node.managed_by)
+    Ok(sqlx::query_as::<_, AuthoritativeRouteIdentityRow>(pplx_space_sql_locator::sql_concat!("SELECT COALESCE(direct_route.execution_node_id, s.active_node_id) AS active_node_id,
+                COALESCE(CASE WHEN direct_route.execution_sandbox_id IS NOT NULL THEN 'space' END, active_node.managed_by)
                     AS active_node_managed_by,
                 COALESCE(active_execution.generation, direct_route.execution_generation)
                     AS active_execution_generation,
-                COALESCE(active_execution.pod_uid, direct_route.pod_uid) AS active_pod_uid,
+                COALESCE(active_execution.pod_uid, NULL::TEXT) AS active_pod_uid,
                 COALESCE(
                     active_execution.route_activation_id,
-                    direct_route.activation_attempt_id
+                    direct_route.execution_route_activation_id
                 ) AS active_activation_attempt_id
          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
-         LEFT JOIN sandbox_direct_route_identities direct_route
-             ON direct_route.sandbox_id = s.id
+         LEFT JOIN sandbox_execution direct_route
+             ON direct_route.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("direct_route"), "
          LEFT JOIN nodes active_node
-             ON active_node.id = COALESCE(direct_route.current_node_id, s.active_node_id)
+             ON active_node.id = COALESCE(direct_route.execution_node_id, s.active_node_id)
          LEFT JOIN LATERAL (
              SELECT s.execution_generation AS generation,
                     NULLIF(BTRIM(s.execution_pod_uid), '') AS pod_uid,
                     s.execution_route_activation_id AS route_activation_id
              WHERE s.execution_active
+               AND ", pplx_space_sandbox_execution::k8s_execution!("s"), "
          ) active_execution ON TRUE
-         WHERE s.id = $1"
-    ))
+         WHERE s.id = $1"))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
     .await?)
@@ -95,32 +93,31 @@ pub async fn service_route_row(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Option<SandboxServiceRouteRow>, DbError> {
-    Ok(sqlx::query_as::<_, SandboxServiceRouteRow>(sql!(
-        "SELECT s.id AS sandbox_id,
+    Ok(sqlx::query_as::<_, SandboxServiceRouteRow>(pplx_space_sql_locator::sql_concat!("SELECT s.id AS sandbox_id,
                 s.org_id,
                 owner_user.owner_source AS owner_source,
                 s.template_id,
                 s.lifecycle,
-                COALESCE(direct_route.current_node_id, s.active_node_id) AS active_node_id,
+                COALESCE(direct_route.execution_node_id, s.active_node_id) AS active_node_id,
                 HOST(n.address) AS node_address,
-                COALESCE(direct_route.substrate_kind, n.managed_by) AS node_managed_by,
+                COALESCE(CASE WHEN direct_route.execution_sandbox_id IS NOT NULL THEN 'space' END, n.managed_by) AS node_managed_by,
                 nk.k8s_node_name AS k8s_node_name,
                 nd.node_api_endpoint AS direct_node_api_endpoint,
-                COALESCE(NULLIF(BTRIM(e.pod_uid), ''), direct_route.pod_uid)
+                COALESCE(NULLIF(BTRIM(e.pod_uid), ''), NULL::TEXT)
                     AS sandbox_pod_uid,
                 COALESCE(e.generation, direct_route.execution_generation)
                     AS execution_generation,
-                COALESCE(e.route_activation_id, direct_route.activation_attempt_id)
+                COALESCE(e.route_activation_id, direct_route.execution_route_activation_id)
                     AS activation_attempt_id,
                 COALESCE(ecw_credential.epoch, 1) AS ecw_credential_epoch,
                 s.command_ready_pending
          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          JOIN users owner_user ON owner_user.id = s.user_id
-         LEFT JOIN sandbox_direct_route_identities direct_route
-           ON direct_route.sandbox_id = s.id
+         LEFT JOIN sandbox_execution direct_route
+           ON direct_route.execution_sandbox_id = s.id AND ", pplx_space_sandbox_execution::direct_route!("direct_route"), "
           AND s.active_node_id IS NOT NULL
          LEFT JOIN nodes n
-           ON n.id = COALESCE(direct_route.current_node_id, s.active_node_id)
+           ON n.id = COALESCE(direct_route.execution_node_id, s.active_node_id)
          LEFT JOIN node_k8s nk ON nk.node_id = n.id
          LEFT JOIN node_direct nd ON nd.node_id = n.id AND nd.deleted_at IS NULL
          LEFT JOIN LATERAL (
@@ -129,11 +126,11 @@ pub async fn service_route_row(
                     s.execution_route_activation_id AS route_activation_id
              WHERE s.execution_active
                AND s.execution_terminated_at IS NULL
+               AND ", pplx_space_sandbox_execution::k8s_execution!("s"), "
          ) e ON TRUE
          LEFT JOIN sandbox_ecw_credential_epochs ecw_credential
            ON ecw_credential.sandbox_id = s.id
-         WHERE s.id = $1"
-    ))
+         WHERE s.id = $1"))
     .bind(sandbox_id.as_uuid())
     .fetch_optional(executor.into_sqlx())
     .await?)

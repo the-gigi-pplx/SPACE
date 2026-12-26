@@ -45,7 +45,7 @@ async fn seed_idle_suspended_sandbox(
     local_policy: Option<&AutoLifecyclePolicy>,
 ) -> TestResult {
     insert_sandbox(pool, sandbox_id, Some(node_id)).await?;
-    insert_direct_route_provenance(pool, sandbox_id, 1).await?;
+    reserve_epoch_through(pool, sandbox_id, 1).await?;
     let activation_attempt_id = SandboxActivationAttemptId::new();
     seed_route_identity(
         pool,
@@ -120,19 +120,18 @@ async fn placement(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Placement
     })
 }
 
-/// The sandbox's route identity node and execution generation, and the last
-/// execution generation its provenance reserved; an error when it lacks
-/// either row.
+/// The sandbox's route identity node and execution generation, and its
+/// lifecycle epoch, the last generation a reservation took; an error when it
+/// has no route identity.
 async fn route_and_reservation(
     pool: &PgPool,
     sandbox_id: SandboxId,
 ) -> TestResult<(NodeId, i64, i64)> {
     let route = stored_route_identity(pool, sandbox_id).await?;
-    let (_, last_execution_generation) = stored_route_provenance(pool, sandbox_id).await?;
     Ok((
         NodeId::from_uuid(route.current_node_id),
         route.execution_generation,
-        last_execution_generation,
+        stored_epoch(pool, sandbox_id).await?,
     ))
 }
 
@@ -381,16 +380,16 @@ async fn implicit_access_wake_of_a_target_only_row_honors_the_local_override() -
 }
 
 /// Moves the seeded route identity to `route_node` at `route_generation` and
-/// sets the last reserved generation, as earlier receipts and reservations
-/// leave them.
-async fn set_route_and_provenance(
+/// sets the lifecycle epoch to `last_generation`, the last reserved
+/// generation, as earlier receipts and reservations leave them.
+async fn set_route_and_epoch(
     pool: &PgPool,
     sandbox_id: SandboxId,
     route_node: NodeId,
     route_generation: i64,
     last_generation: i64,
 ) -> TestResult {
-    // The seeded identity and provenance sit at generation 1, which every
+    // The seeded identity and epoch sit at generation 1, which every
     // caller's generations reach, so both writes land as given.
     let seeded = stored_route_identity(pool, sandbox_id).await?;
     let identity = pplx_space_sandbox_model::SandboxRouteIdentity::try_new(
@@ -406,12 +405,12 @@ async fn set_route_and_provenance(
     if !pplx_space_direct_store::route_identities::store_unless_newer(&mut *tx, &identity).await? {
         return Err(format!("route identity of {sandbox_id} was not moved").into());
     }
-    pplx_space_direct_store::route_provenance::retain_generations(
-        &mut *tx,
-        sandbox_id,
-        RouteGeneration::new(u64::try_from(last_generation)?)?,
-        ExecutionGeneration::new(last_generation)?,
-    )
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_epoch = $2 WHERE id = $1"
+    ))
+    .bind(sandbox_id.as_uuid())
+    .bind(last_generation)
+    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(())
@@ -422,6 +421,10 @@ enum Row {
     Suspended,
     /// `restoring` with its owner's token left on an expired lease.
     RestoringExpiredLease,
+    /// `restoring` under a claim outside an operation whose owner stopped
+    /// after it persisted its receipt: the claim took the epoch the case's
+    /// last generation names, and nothing has moved the epoch since.
+    RestoringAbandoned,
     RestoreLeaseHeld,
     /// Read `suspended`, then moved to `deleting` by a delete.
     Deleting,
@@ -487,13 +490,13 @@ struct Case {
     source_is_candidate: true,
     expect: Expect::Adopted,
 })]
-#[case::expired_owners_receipt_matches(Case {
-    label: "restoring row whose expired owner's receipt matches the record",
+#[case::stopped_owners_receipt_matches(Case {
+    label: "restoring row whose stopped owner's receipt matches the record",
     record_status: "running",
     record_generation: 2,
     route: (RouteOn::Source, 2),
     last_generation: 2,
-    row: Row::RestoringExpiredLease,
+    row: Row::RestoringAbandoned,
     source_is_candidate: true,
     expect: Expect::Adopted,
 })]
@@ -605,12 +608,26 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
     let label = case.label;
     let sandbox_id = SandboxId::new();
     seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
+    // An abandoned claim reserves the case's last generation before its
+    // receipt lands, so it claims first. Any later epoch bump may have
+    // reserved past the record, so the expired-lease takeover rows can't
+    // be adopted.
+    if let Row::RestoringAbandoned = case.row {
+        let epoch = claim_restore_lease(&fixture.pool, sandbox_id).await?;
+        if epoch != case.last_generation {
+            return Err(format!(
+                "{}: the claim took epoch {epoch}, not {}",
+                case.label, case.last_generation
+            )
+            .into());
+        }
+    }
     let (route_on, route_generation) = case.route;
     let route_node = match route_on {
         RouteOn::Source => source_id,
         RouteOn::Other => other_id,
     };
-    set_route_and_provenance(
+    set_route_and_epoch(
         &fixture.pool,
         sandbox_id,
         route_node,
@@ -642,7 +659,7 @@ async fn wake_adopts_a_live_record_on_its_artifact_node(#[case] case: Case) -> T
             let epoch = claim_restore_lease(&fixture.pool, sandbox_id).await?;
             expire_restore_lease(&fixture.pool, sandbox_id, epoch).await?;
         }
-        Row::Suspended | Row::Deleting => {}
+        Row::Suspended | Row::Deleting | Row::RestoringAbandoned => {}
     }
     let sandbox = pplx_space_substrate::fetch_sandbox(&fixture.pool, sandbox_id)
         .await?
@@ -815,7 +832,7 @@ async fn wake_adopts_a_started_record_only_at_its_route_identity() -> TestResult
         let sandbox_id = SandboxId::new();
         seed_idle_suspended_sandbox(&fixture.pool, &source, sandbox_id, source_id, None).await?;
         set_auto_lifecycle_policy(&fixture.pool, sandbox_id, &wake_on_access).await?;
-        set_route_and_provenance(&fixture.pool, sandbox_id, source_id, 1, 2).await?;
+        set_route_and_epoch(&fixture.pool, sandbox_id, source_id, 1, 2).await?;
         source
             .set_route_identity_provenance(&sandbox_id.to_string(), Some(2), Some(2), None)
             .await?;
@@ -938,7 +955,7 @@ async fn lookup_of_a_started_row_without_an_active_node_adopts_its_live_record()
     ] {
         let sandbox_id = SandboxId::new();
         seed_idle_suspended_sandbox(&fixture.pool, &state, sandbox_id, node_id, None).await?;
-        set_route_and_provenance(
+        set_route_and_epoch(
             &fixture.pool,
             sandbox_id,
             node_id,

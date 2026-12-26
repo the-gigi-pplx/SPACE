@@ -1179,10 +1179,10 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
          BEGIN
              UPDATE test_route_receipts r
                 SET receipts = r.receipts + 1
-              WHERE r.sandbox_id = NEW.sandbox_id
+              WHERE r.sandbox_id = NEW.execution_sandbox_id
              RETURNING r.receipts INTO receipts;
              IF receipts = 1 THEN
-                 UPDATE sandboxes SET lifecycle = 'stopped' WHERE id = NEW.sandbox_id;
+                 UPDATE sandboxes SET lifecycle = 'stopped' WHERE id = NEW.execution_sandbox_id;
              END IF;
              RETURN NEW;
          END $$"
@@ -1191,8 +1191,11 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
     .await?;
     sqlx::query(sql!(
         "CREATE TRIGGER test_stop_after_first_route_receipt
-         AFTER INSERT OR UPDATE ON sandbox_direct_route_identities
-         FOR EACH ROW EXECUTE FUNCTION test_stop_after_first_route_receipt()"
+         AFTER UPDATE ON sandbox_execution
+         FOR EACH ROW
+         WHEN (NEW.execution_active AND NEW.execution_pod_name IS NULL
+               AND NEW.execution_route_activation_id IS NOT NULL)
+         EXECUTE FUNCTION test_stop_after_first_route_receipt()"
     ))
     .execute(pool)
     .await?;

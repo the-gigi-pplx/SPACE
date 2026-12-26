@@ -86,12 +86,12 @@ const PUBLIC_SANDBOX_SELECT: &str = "SELECT s.id,
                     )
                     OR (
                         s.managed_by = $7
-                        AND direct_route.sandbox_id IS NOT NULL
+                        AND direct_route.execution_sandbox_id IS NOT NULL
                         AND failure_observation.observed_payload
                             -> $2::TEXT
                             @> jsonb_build_object(
                                 $3::TEXT, direct_route.execution_generation,
-                                $5::TEXT, direct_route.activation_attempt_id::TEXT
+                                $5::TEXT, direct_route.execution_route_activation_id::TEXT
                             )
                     )
                 ),
@@ -111,15 +111,19 @@ const PUBLIC_SANDBOX_SELECT: &str = "SELECT s.id,
             s.updated_at";
 
 /// The joins of a public sandbox row onto `s`.
-const PUBLIC_SANDBOX_JOINS: &str = "LEFT JOIN sandbox_direct_route_identities direct_route
-       ON direct_route.sandbox_id = s.id
+const PUBLIC_SANDBOX_JOINS: &str = concat!(
+    "LEFT JOIN sandbox_execution direct_route
+       ON direct_route.execution_sandbox_id = s.id AND ",
+    pplx_space_sandbox_execution::direct_route!("direct_route"),
+    "
      LEFT JOIN sandbox_observed_states sos
        ON sos.sandbox_id = s.id
-      AND sos.node_id = COALESCE(direct_route.current_node_id, s.active_node_id)
+      AND sos.node_id = COALESCE(direct_route.execution_node_id, s.active_node_id)
      LEFT JOIN node_facet_observed_status failure_observation
-       ON failure_observation.node_id = COALESCE(direct_route.current_node_id, s.active_node_id)
+       ON failure_observation.node_id = COALESCE(direct_route.execution_node_id, s.active_node_id)
       AND failure_observation.facet = $1
-      AND failure_observation.element = s.id::TEXT";
+      AND failure_observation.element = s.id::TEXT"
+);
 
 /// Binds what [`PUBLIC_SANDBOX_SELECT`] and [`PUBLIC_SANDBOX_JOINS`] read as
 /// $1-$7.

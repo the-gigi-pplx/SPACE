@@ -165,7 +165,7 @@ async fn a_charged_start_records_its_client(
     resident.status = "stopped".to_string();
     worker.insert_new(resident).await?;
     insert_stopped_sandbox(&fixture.pool, sandbox_id, node_id).await?;
-    insert_direct_route_provenance(&fixture.pool, sandbox_id, 1).await?;
+    reserve_epoch_through(&fixture.pool, sandbox_id, 1).await?;
     insert_ready_worker(&fixture.pool, node_id, server.endpoint(), "9.0.0").await?;
     seed_record(&fixture.pool, sandbox_id, PREVIOUS).await?;
 

@@ -12,8 +12,6 @@
 [rules.pattern_ratchet.direct_tables]
 patterns = [
   '(?i)\bnode_direct\b',
-  '(?i)\bsandbox_direct_route_identities\b',
-  '(?i)\bsandbox_direct_route_provenance\b',
   '\bpplx_space_direct_store\b',
   '\bpplx_space_direct_coordinator\b',
 ]
@@ -605,6 +603,7 @@ pplx-space-sandbox-admission-store = [
 pplx-space-sandbox-execution = [
   "pplx-space-credential-injection-store",
   "pplx-space-data-plane-session-store",
+  "pplx-space-direct-store",
   "pplx-space-runtime-upgrade-campaign-store",
   "pplx-space-sandbox-portability",
   "pplx-space-sandbox-residency",
@@ -1055,6 +1054,12 @@ node_facet_observed_status = [
 # Teardown deletes an element's queued refs in the caller's transaction.
 # Temporary: the delete moves into cluster-trigger-queue and teardown calls it.
 node_reconcile_queue = ["pplx-space-sandbox-teardown"]
+# direct-store writes a Direct sandbox's route identity (generation, node,
+# activation attempt and state) on its execution row, the row a Kubernetes
+# execution uses, so both substrates share one placement. It writes only
+# executions without a pod and never sets one.
+# Temporary: it goes when the Direct route verbs move into sandbox-store.
+sandbox_execution = ["pplx-space-direct-store"]
 # Pause-failed recovery and the census prune write sandboxes in the same
 # statement as the observed rows.
 # Temporary: it goes once neither statement writes the table, after a
