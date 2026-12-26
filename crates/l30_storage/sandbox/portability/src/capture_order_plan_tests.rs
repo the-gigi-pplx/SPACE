@@ -118,7 +118,7 @@ async fn capture_evidence_is_linear_in_the_history() -> TestResult {
         newest.push((cohort, small, large));
     }
     sqlx::query(sql!(
-        "VACUUM (ANALYZE) sandboxes, snapshots, snapshot_storage_locations"
+        "VACUUM (ANALYZE) sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     ))
     .execute(pool)
     .await?;

@@ -33,7 +33,7 @@ where
 {
     let row = sqlx::query_as::<_, (Option<String>, Option<String>, time::OffsetDateTime)>(sql!(
         "SELECT NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), ''), HOST(execution_pod_ip)::TEXT, execution_updated_at AS updated_at
-               FROM sandboxes
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
               WHERE id = $1 AND execution_generation = $2 AND execution_active
               FOR UPDATE"
     ))

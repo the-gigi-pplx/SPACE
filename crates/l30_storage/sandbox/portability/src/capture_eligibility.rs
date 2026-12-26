@@ -328,7 +328,7 @@ fn restore_retry_source_capture_window_with_captured(
                    AND EXISTS (\
                        SELECT 1 \
                          FROM snapshots post_pin \
-                         JOIN sandboxes post_exec \
+                         JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) post_exec \
                            ON post_exec.execution_generation IS NOT NULL AND post_exec.id = {sandbox_alias}.id \
                           AND post_exec.execution_generation = post_pin.generation \
                         WHERE post_pin.sandbox_id = {sandbox_alias}.id \
@@ -956,7 +956,7 @@ pub fn suspend_snapshot_is_current_capture(sandbox_alias: &str, snapshot_alias: 
                       WHERE capture_ssl.snapshot_id = {snapshot_alias}.id \
                         AND capture_ssl.orphaned_at IS NULL) \
           AND {captured} >= {sandbox_alias}.lifecycle_changed_at \
-          AND EXISTS (SELECT 1 FROM sandboxes capture_execution \
+          AND EXISTS (SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) capture_execution \
                       WHERE capture_execution.execution_generation IS NOT NULL AND capture_execution.id = {sandbox_alias}.id \
                         AND capture_execution.execution_active \
                         AND capture_execution.execution_generation = {snapshot_alias}.generation) \

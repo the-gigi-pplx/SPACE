@@ -1484,7 +1484,7 @@ async fn a_materialization_failing_after_its_upgrade_pod_was_created_isnt_clean(
             "CREATE FUNCTION refuse_pod_uid() RETURNS trigger AS $$
              BEGIN RAISE EXCEPTION 'pod metadata refused'; END $$ LANGUAGE plpgsql;
              CREATE TRIGGER refuse_pod_uid
-                 BEFORE UPDATE OF execution_pod_uid ON sandboxes
+                 BEFORE UPDATE OF execution_pod_uid ON sandbox_execution
                  FOR EACH ROW WHEN (NEW.execution_pod_uid IS NOT NULL)
                  EXECUTE FUNCTION refuse_pod_uid();"
         ))
@@ -1615,7 +1615,7 @@ async fn a_redrive_failing_after_its_upgrade_successor_was_sent_keeps_it(
                 "CREATE FUNCTION refuse_pod_uid() RETURNS trigger AS $$
                  BEGIN RAISE EXCEPTION 'pod metadata refused'; END $$ LANGUAGE plpgsql;
                  CREATE TRIGGER refuse_pod_uid
-                     BEFORE UPDATE OF execution_pod_uid ON sandboxes
+                     BEFORE UPDATE OF execution_pod_uid ON sandbox_execution
                      FOR EACH ROW WHEN (NEW.execution_pod_uid IS NOT NULL)
                      EXECUTE FUNCTION refuse_pod_uid();"
             ))

@@ -32,8 +32,7 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET execution_generation = 1,
+        "UPDATE sandbox_execution sx_w SET execution_generation = 1,
                 execution_active = TRUE,
                 execution_pod_name = $2,
                 execution_pod_namespace = $3,
@@ -45,9 +44,9 @@ where
                 execution_updated_at = NOW(),
                 execution_route_activation_id = $7,
                 execution_pod_materialized_at = CASE WHEN NULLIF(BTRIM($4::TEXT, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
-          WHERE id = $1
-            AND execution_generation IS NULL
-          RETURNING 1"
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+            AND sx_w.execution_generation IS NULL
+           RETURNING 1"
     ))
     .bind(sandbox_id)
     .bind(&source.pod_name)

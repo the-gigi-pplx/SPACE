@@ -20,7 +20,7 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     sqlx::query(sql!(
-        "SELECT id FROM sandboxes WHERE execution_generation IS NOT NULL AND id = $1 FOR UPDATE"
+        "SELECT id FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE execution_generation IS NOT NULL AND id = $1 FOR UPDATE"
     ))
     .bind(sandbox_id)
     .execute(tx.into_sqlx())
@@ -38,9 +38,9 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query(sql!(
-        "UPDATE sandboxes SET execution_active = FALSE, execution_state = 'suspended', execution_pod_ip = NULL,
-             execution_terminated_at = COALESCE(execution_terminated_at, NOW()), execution_updated_at = NOW()
-          WHERE execution_generation IS NOT NULL AND id = $1"
+        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = 'suspended', execution_pod_ip = NULL,
+             execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = NOW()
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND sx_w.execution_generation IS NOT NULL AND id = $1"
     ))
     .bind(execution_id)
     .execute(tx.into_sqlx())

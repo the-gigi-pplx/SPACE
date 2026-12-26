@@ -158,7 +158,7 @@ pub async fn rollback_restore_retirable(
                            AND s.execution_created_at >= s.lifecycle_changed_at
                     )
                     AND ({susp_proven} OR ({retry_proven} AND {forfeits_window}))
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1"
             )
             .as_str()

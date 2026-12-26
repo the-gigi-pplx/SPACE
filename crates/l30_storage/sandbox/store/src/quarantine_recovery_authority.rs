@@ -44,7 +44,7 @@ pub async fn get(
                 sandbox.current_local_artifact_id,
                 sandbox.current_local_artifact_kind,
                 sandbox.current_local_artifact_origin
-           FROM sandboxes sandbox
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandbox
            JOIN sandbox_quarantine_state quarantine
              ON quarantine.sandbox_id = sandbox.id
            LEFT JOIN LATERAL (SELECT sandbox.execution_generation AS generation, sandbox.id AS sandbox_id, sandbox.execution_active AS active WHERE sandbox.execution_generation IS NOT NULL AND sandbox.execution_active) execution ON TRUE

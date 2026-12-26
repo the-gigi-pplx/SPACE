@@ -106,7 +106,7 @@ static READ_GUARDS: LazyLock<String> = LazyLock::new(|| {
                 COALESCE({eligible}, FALSE) AS restorable,
                 COALESCE({loses_no_newer_bytes} AND {unambiguous} AND (NOT ({clear_marker} OR s.current_local_artifact_id IS NULL) OR {k8s_agreed}), FALSE) AS revert_safe,
                 s.execution_generation AS max_generation
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
           WHERE s.id = $1",
         eligible = eligibility.eligible,
         loses_no_newer_bytes = pod_less_drain_revert_loses_no_newer_bytes("s"),

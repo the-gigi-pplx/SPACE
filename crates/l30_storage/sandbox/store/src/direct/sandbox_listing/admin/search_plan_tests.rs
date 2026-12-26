@@ -324,7 +324,9 @@ async fn seed(pool: &PgPool) -> TestResult<Fixture> {
     .execute(&mut *insert)
     .await?;
     insert.commit().await?;
-    sqlx::query(sql!("ANALYZE sandboxes")).execute(pool).await?;
+    sqlx::query(sql!("ANALYZE sandboxes, sandbox_execution"))
+        .execute(pool)
+        .await?;
     let compact = labelled.simple().to_string();
     let middle = format!(
         "{:012x}",

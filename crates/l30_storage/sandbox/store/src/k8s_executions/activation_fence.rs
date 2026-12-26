@@ -40,16 +40,15 @@ pub async fn publish_acknowledged_legacy_route(
     expected_pod_uid: &str,
 ) -> Result<Option<Uuid>, DbError> {
     Ok(sqlx::query_scalar::<_, Uuid>(sql!(
-        "UPDATE sandboxes
-                SET execution_route_activation_id = $3,
-                    execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
-              WHERE id = $1
-                AND execution_generation = $2
-                AND execution_active
-                AND execution_activation_attempt_id = $3
-                AND execution_route_activation_id IS NULL
-                AND execution_pod_uid = $4
-              RETURNING execution_route_activation_id AS route_activation_id"
+        "UPDATE sandbox_execution sx_w SET execution_route_activation_id = $3,
+                    execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                AND sx_w.execution_generation = $2
+                AND sx_w.execution_active
+                AND sx_w.execution_activation_attempt_id = $3
+                AND sx_w.execution_route_activation_id IS NULL
+                AND sx_w.execution_pod_uid = $4
+               RETURNING sx_w.execution_route_activation_id AS route_activation_id"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -72,16 +71,15 @@ pub async fn complete_attempt(
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> Result<u64, DbError> {
     let changed = sqlx::query(sql!(
-        "UPDATE sandboxes
-                SET execution_activation_attempt_id = NULL,
+        "UPDATE sandbox_execution sx_w SET execution_activation_attempt_id = NULL,
                     execution_activation_attempt_expires_at = NULL,
                     execution_activation_attempt_target_state = NULL
-              WHERE id = $1
-                AND execution_generation = $2
-                AND execution_active
-                AND execution_activation_attempt_id = $3
-                AND execution_route_activation_id IS NOT NULL
-                AND LOWER(TRIM(lifecycle)) = execution_activation_attempt_target_state"
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                AND sx_w.execution_generation = $2
+                AND sx_w.execution_active
+                AND sx_w.execution_activation_attempt_id = $3
+                AND sx_w.execution_route_activation_id IS NOT NULL
+                AND LOWER(TRIM(lifecycle)) = sx_w.execution_activation_attempt_target_state"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -103,16 +101,15 @@ pub async fn release_finished_attempt(
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> Result<u64, DbError> {
     let changed = sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET execution_activation_attempt_id = NULL,
+        "UPDATE sandbox_execution sx_w SET execution_activation_attempt_id = NULL,
                 execution_activation_attempt_expires_at = NULL,
                 execution_activation_attempt_target_state = NULL,
-                execution_updated_at = execution_updated_at + INTERVAL '1 microsecond'
-          WHERE id = $1
+                execution_updated_at = sx_w.execution_updated_at + INTERVAL '1 microsecond'
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
             AND LOWER(TRIM(lifecycle)) NOT IN ('deleting', 'deleted')
-            AND execution_generation = $2
-            AND execution_active
-            AND execution_activation_attempt_id = $3"
+            AND sx_w.execution_generation = $2
+            AND sx_w.execution_active
+            AND sx_w.execution_activation_attempt_id = $3"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -135,14 +132,13 @@ pub async fn give_up_attempt(
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> Result<u64, DbError> {
     let changed = sqlx::query(sql!(
-        "UPDATE sandboxes
-                SET execution_activation_attempt_id = NULL,
+        "UPDATE sandbox_execution sx_w SET execution_activation_attempt_id = NULL,
                     execution_activation_attempt_expires_at =
-                        LEAST(execution_activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
+                        LEAST(sx_w.execution_activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
                     execution_activation_attempt_target_state = NULL,
-                    execution_updated_at = execution_updated_at + INTERVAL '1 microsecond'
-              WHERE id = $1 AND execution_generation = $2 AND execution_active
-                AND execution_activation_attempt_id = $3"
+                    execution_updated_at = sx_w.execution_updated_at + INTERVAL '1 microsecond'
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1 AND sx_w.execution_generation = $2 AND sx_w.execution_active
+                AND sx_w.execution_activation_attempt_id = $3"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -164,15 +160,14 @@ pub async fn abandon_attempt_superseded_by_suspend(
     activation_attempt_id: SandboxActivationAttemptId,
 ) -> Result<u64, DbError> {
     let changed = sqlx::query(sql!(
-        "UPDATE sandboxes
-                SET execution_activation_attempt_id = NULL,
+        "UPDATE sandbox_execution sx_w SET execution_activation_attempt_id = NULL,
                     execution_activation_attempt_expires_at = NULL,
                     execution_activation_attempt_target_state = NULL,
-                    execution_updated_at = execution_updated_at + INTERVAL '1 microsecond'
-              WHERE id = $1
-                AND execution_generation = $2
-                AND execution_active
-                AND execution_activation_attempt_id = $3
+                    execution_updated_at = sx_w.execution_updated_at + INTERVAL '1 microsecond'
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                AND sx_w.execution_generation = $2
+                AND sx_w.execution_active
+                AND sx_w.execution_activation_attempt_id = $3
                 AND LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')"
     ))
     .bind(sandbox_id)
@@ -232,7 +227,7 @@ where
                 execution_route_activation_id AS route_activation_id,
                 execution_runtime_upgrade_operation_id AS runtime_upgrade_operation_id,
                 execution_runtime_upgrade_target_environment_ref AS runtime_upgrade_target_environment_ref
-           FROM sandboxes
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
           WHERE id = $1 AND execution_generation = $2 AND execution_active
           FOR UPDATE"
     ))
@@ -299,17 +294,16 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_as::<_, (Uuid, time::OffsetDateTime)>(sql!(
-        "UPDATE sandboxes
-                        SET execution_activation_attempt_id = $3,
+        "UPDATE sandbox_execution sx_w SET execution_activation_attempt_id = $3,
                             execution_activation_attempt_expires_at =
                                 GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5),
                             execution_activation_attempt_target_state = $4,
-                            execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
-                      WHERE id = $1
-                        AND execution_generation = $2
-                        AND execution_active
-                        AND execution_route_activation_id IS NOT NULL
-                      RETURNING execution_activation_attempt_id AS activation_attempt_id, execution_updated_at AS updated_at"
+                            execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
+                      FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                        AND sx_w.execution_generation = $2
+                        AND sx_w.execution_active
+                        AND sx_w.execution_route_activation_id IS NOT NULL
+                       RETURNING sx_w.execution_activation_attempt_id AS activation_attempt_id, sx_w.execution_updated_at AS updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -344,20 +338,19 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_as::<_, (Uuid, time::OffsetDateTime)>(sql!(
-        "UPDATE sandboxes
-                        SET execution_activation_attempt_id = $3,
+        "UPDATE sandbox_execution sx_w SET execution_activation_attempt_id = $3,
                             execution_route_activation_id = $3,
                             execution_activation_attempt_expires_at =
                                 GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5),
                             execution_activation_attempt_target_state = $4,
-                            execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
-                      WHERE id = $1
-                        AND execution_generation = $2
-                        AND execution_active
-                        AND execution_state IN ('creating', 'recovering')
-                        AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL
-                        AND execution_route_activation_id IS NULL
-                      RETURNING execution_activation_attempt_id AS activation_attempt_id, execution_updated_at AS updated_at"
+                            execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
+                      FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                        AND sx_w.execution_generation = $2
+                        AND sx_w.execution_active
+                        AND sx_w.execution_state IN ('creating', 'recovering')
+                        AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL
+                        AND sx_w.execution_route_activation_id IS NULL
+                       RETURNING sx_w.execution_activation_attempt_id AS activation_attempt_id, sx_w.execution_updated_at AS updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -391,18 +384,17 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query_as::<_, (Uuid, time::OffsetDateTime)>(sql!(
-        "UPDATE sandboxes
-                        SET execution_activation_attempt_id = $3,
+        "UPDATE sandbox_execution sx_w SET execution_activation_attempt_id = $3,
                             execution_activation_attempt_expires_at =
                                 GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $5),
                             execution_activation_attempt_target_state = $4,
-                            execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
-                      WHERE id = $1
-                        AND execution_generation = $2
-                        AND execution_active
-                        AND execution_route_activation_id IS NULL
-                        AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL
-                      RETURNING execution_activation_attempt_id AS activation_attempt_id, execution_updated_at AS updated_at"
+                            execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
+                      FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                        AND sx_w.execution_generation = $2
+                        AND sx_w.execution_active
+                        AND sx_w.execution_route_activation_id IS NULL
+                        AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL
+                       RETURNING sx_w.execution_activation_attempt_id AS activation_attempt_id, sx_w.execution_updated_at AS updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)

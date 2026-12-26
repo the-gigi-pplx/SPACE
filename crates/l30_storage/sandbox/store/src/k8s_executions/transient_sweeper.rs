@@ -27,19 +27,18 @@ where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET execution_active = FALSE,
+        "UPDATE sandbox_execution sx_w SET execution_active = FALSE,
                 execution_state = 'replaced',
                 execution_pod_ip = NULL,
-                execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                 execution_updated_at = NOW()
-          WHERE id = $1
-            AND execution_active
-            AND execution_pod_name = $2
-            AND execution_generation IS NOT DISTINCT FROM $3
-            AND execution_activation_attempt_id IS NOT DISTINCT FROM $4
-            AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $5::TEXT
-            AND execution_route_activation_id IS NOT DISTINCT FROM $6"
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+            AND sx_w.execution_active
+            AND sx_w.execution_pod_name = $2
+            AND sx_w.execution_generation IS NOT DISTINCT FROM $3
+            AND sx_w.execution_activation_attempt_id IS NOT DISTINCT FROM $4
+            AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $5::TEXT
+            AND sx_w.execution_route_activation_id IS NOT DISTINCT FROM $6"
     ))
     .bind(sandbox_id)
     .bind(pod_name)

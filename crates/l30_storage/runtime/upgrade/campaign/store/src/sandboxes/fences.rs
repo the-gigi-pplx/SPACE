@@ -332,7 +332,7 @@ pub async fn stopped_execution_ownership(
                       OR (s.execution_active AND s.execution_activation_attempt_id IS NOT NULL
                           AND COALESCE(s.execution_activation_attempt_expires_at > NOW(), TRUE))
                     THEN 1::int2 ELSE 2::int2 END
-         FROM sandboxes s
+         FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          WHERE s.id = $1 AND s.managed_by = $2 AND s.lifecycle = $3 AND $13 >= $8 AND s.lifecycle_changed_at >= $13
            AND s.execution_generation >= $6
            AND NOT (s.execution_active AND s.execution_activation_attempt_id IS NOT NULL

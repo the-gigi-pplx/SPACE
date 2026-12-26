@@ -54,7 +54,9 @@ static RESERVE_EXPIRED_UPGRADE: LazyLock<String> = LazyLock::new(|| {
     // Separate CTEs distinguish a lost drain/residency guard from a moved claim in one round-trip.
     sql!(format!(
         "WITH eligible AS (
-             SELECT s.id FROM sandboxes s
+             SELECT s.id
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp
+                       JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1 AND s.active_node_id = $2 AND s.lifecycle = 'stopped'
                 AND (($3 AND s.evacuation_restore_target = 'stopped')
                      OR (NOT $3 AND s.evacuation_restore_target IS NULL AND $4
@@ -62,14 +64,17 @@ static RESERVE_EXPIRED_UPGRADE: LazyLock<String> = LazyLock::new(|| {
                 AND EXISTS (SELECT 1 FROM nodes n
                              WHERE n.id = $2 AND n.drain_phase = $5
                                AND n.drain_mode = $6 AND n.drain_engine IS NULL)
+              -- The sandbox row, then its execution, before `reserved`
+              -- writes the execution.
+              FOR NO KEY UPDATE OF s
          ),
          reserved AS (
-             UPDATE sandboxes e
+             UPDATE sandbox_execution e
                 SET execution_activation_attempt_id = $9,
                     execution_activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
                     execution_updated_at = GREATEST(NOW(), clock_timestamp(), e.execution_updated_at + INTERVAL '1 microsecond')
                FROM eligible
-              WHERE e.id = eligible.id AND e.execution_active AND e.execution_generation = $7
+              WHERE e.execution_sandbox_id = eligible.id AND e.execution_active AND e.execution_generation = $7
                 AND e.execution_activation_attempt_id = $8
                 AND e.execution_activation_attempt_target_state = 'stopped'
                 AND e.execution_activation_attempt_expires_at <= GREATEST(NOW(), clock_timestamp())
@@ -83,10 +88,9 @@ static RESERVE_EXPIRED_UPGRADE: LazyLock<String> = LazyLock::new(|| {
 static REFRESH_UPGRADE_RESERVATION: LazyLock<String> = LazyLock::new(|| {
     let durable = current_disk_artifact_backup_ready("s");
     sql!(format!(
-        "UPDATE sandboxes s
-            SET execution_activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
+        "UPDATE sandbox_execution sx_w SET execution_activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
                 execution_updated_at = GREATEST(NOW(), clock_timestamp(), s.execution_updated_at + INTERVAL '1 microsecond')
-          WHERE s.id = $1 AND s.execution_active AND s.execution_generation = $7
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE sx_w.execution_sandbox_id = s.id AND s.id = $1 AND s.execution_active AND s.execution_generation = $7
             AND s.execution_activation_attempt_id = $8
             AND s.execution_activation_attempt_target_state = 'stopped'
             AND s.execution_runtime_upgrade_operation_id = $9

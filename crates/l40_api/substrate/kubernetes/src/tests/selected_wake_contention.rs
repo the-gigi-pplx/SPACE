@@ -46,7 +46,7 @@ async fn refuse_first_pod_ip_refreshes(pool: &PgPool, refusals: u32) -> TestResu
              END IF;
              RETURN NEW;
          END $$;
-         CREATE TRIGGER test_pod_ip_refresh_refusal BEFORE UPDATE OF execution_pod_ip ON sandboxes
+         CREATE TRIGGER test_pod_ip_refresh_refusal BEFORE UPDATE OF execution_pod_ip ON sandbox_execution
          FOR EACH ROW EXECUTE FUNCTION test_pod_ip_refresh_refusal();"
     ))))
     .execute(pool)

@@ -654,7 +654,7 @@ pub async fn restore_source_plan(
                  s.evacuation_restore_target = 'stopped' AND s.active_node_id IS NULL,
                  FALSE
              ) AS stopped_evacuation_unplaced
-             FROM sandboxes s
+             FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
              WHERE s.id = $1"
     ))
     .bind(sandbox_id)

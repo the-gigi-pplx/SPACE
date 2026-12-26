@@ -779,7 +779,7 @@ pub fn node_unreferenced(node_param: &str, name_param: &str) -> String {
              SELECT 1 FROM sandboxes s WHERE {target}
          )
          AND NOT EXISTS (
-             SELECT 1 FROM sandboxes e WHERE {execution}
+             SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e WHERE {execution}
          )"
     )
 }
@@ -789,7 +789,7 @@ pub fn node_unreferenced(node_param: &str, name_param: &str) -> String {
 pub fn active_execution_bound_elsewhere(sandbox_alias: &str, node_id_param: &str) -> String {
     format!(
         "EXISTS (
-            SELECT 1 FROM sandboxes e
+            SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
              WHERE e.execution_generation IS NOT NULL AND e.id = {sandbox_alias}.id AND e.execution_active AND e.execution_k8s_node_name IS NOT NULL
                AND NOT EXISTS (
                    SELECT 1 FROM node_k8s nk
@@ -807,7 +807,7 @@ pub fn active_inflight_start_execution_exists(sandbox_alias: &str) -> String {
     let created = SandboxLifecycle::Created.as_str();
     format!(
         "EXISTS (
-            SELECT 1 FROM sandboxes e
+            SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) e
              WHERE e.execution_generation IS NOT NULL AND e.id = {sandbox_alias}.id AND e.execution_active
                AND e.execution_activation_attempt_id IS NOT NULL
                AND e.execution_activation_attempt_target_state IS DISTINCT FROM '{created}'

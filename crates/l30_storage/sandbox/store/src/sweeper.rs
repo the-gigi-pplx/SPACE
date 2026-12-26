@@ -74,6 +74,26 @@ use crate::runtime_upgrade_dispatches::{GuardedWriteHandle, guard_tx::GuardTxOps
 /// holds, so callers carry it as an opaque token.
 const LIFECYCLE_WRITE_TOKEN: &str = "to_char(lifecycle_changed_at, 'YYYY-MM-DD HH24:MI:SS.US')";
 
+/// [`LIFECYCLE_WRITE_TOKEN`] of the written row `sandboxes_w`, for an update
+/// that reads the execution through [`LOCKED_SANDBOX_BY_PARAM`].
+const LIFECYCLE_WRITE_TOKEN_W: &str =
+    "to_char(sandboxes_w.lifecycle_changed_at, 'YYYY-MM-DD HH24:MI:SS.US')";
+
+/// The sandbox row and its execution for the `UPDATE sandboxes sandboxes_w
+/// ... FROM {LOCKED}` shape: `{param}` names the sandbox id. The sandbox row
+/// is locked first and its execution second, the lock order every writer of
+/// the execution takes, so the update's filter reads execution columns no
+/// writer can change before it commits.
+fn locked_sandbox_by_param(param: &str) -> String {
+    format!(
+        "(SELECT p.*, x.*
+                 FROM sandboxes p
+                 JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                WHERE p.id = {param}
+                  FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes"
+    )
+}
+
 /// Saturating seconds-as-`i64` for SQL binds; any value above `i64::MAX`
 /// is "never" in human terms.
 fn secs_bind(age: PositiveDuration) -> i64 {
@@ -152,9 +172,13 @@ fn restoring_episode_overdue(binds: EpisodeDeadlineBinds) -> String {
                      AND sandboxes.managed_by = {kubernetes}
                      AND sandboxes.lifecycle_changed_at <
                         NOW() - make_interval(secs => {deadline}::BIGINT)
-                     AND NOT (sandboxes.execution_generation IS NOT NULL
-                            AND sandboxes.execution_active
-                            AND sandboxes.execution_pod_ip IS NOT NULL
+                     AND NOT EXISTS (
+                         SELECT 1
+                           FROM sandbox_execution overdue
+                          WHERE overdue.execution_sandbox_id = sandboxes.id
+                            AND overdue.execution_generation IS NOT NULL
+                            AND overdue.execution_active
+                            AND overdue.execution_pod_ip IS NOT NULL
                      )
                      AND {revert_agreed}
                      AND {source_agreed})"
@@ -247,7 +271,7 @@ fn activation_owner_guard(age_param: &str) -> String {
         "
                 AND NOT EXISTS (
                     SELECT 1
-                      FROM sandboxes owner
+                      FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) owner
                      WHERE owner.execution_generation IS NOT NULL AND owner.id = sandboxes.id
                        AND owner.execution_active
                        AND (owner.execution_activation_attempt_expires_at >=
@@ -514,7 +538,7 @@ pub fn list_aged_transient_query(lifecycle: SandboxLifecycle) -> String {
                     FALSE
                 ) AS activation_abandoned,
                 {episode_overdue} AS episode_overdue
-           FROM sandboxes
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
            LEFT JOIN LATERAL (SELECT sandboxes.execution_k8s_node_name AS k8s_node_name, sandboxes.execution_pod_name AS pod_name, sandboxes.execution_activation_attempt_id AS activation_attempt_id, sandboxes.execution_pod_uid AS pod_uid, sandboxes.execution_route_activation_id AS route_activation_id, sandboxes.execution_generation AS generation, sandboxes.execution_activation_attempt_expires_at AS activation_attempt_expires_at, sandboxes.id AS sandbox_id, sandboxes.execution_active AS active WHERE sandboxes.execution_generation IS NOT NULL AND sandboxes.execution_active) e ON TRUE
           WHERE sandboxes.managed_by = $1
             AND sandboxes.lifecycle = $2
@@ -615,7 +639,7 @@ pub(crate) const LIST_COMMAND_READY_PENDING_SQL: &str = sql!(
          NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
          e.route_activation_id,
          e.generation
-     FROM sandboxes s
+     FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
      LEFT JOIN LATERAL (SELECT s.execution_pod_name AS pod_name, s.execution_activation_attempt_id AS activation_attempt_id, s.execution_pod_uid AS pod_uid, s.execution_route_activation_id AS route_activation_id, s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
      WHERE s.managed_by = $1
        AND s.lifecycle = 'started'
@@ -846,7 +870,7 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
         FailGuard::NoPendingReceipt => format!(
             "\n            AND NOT ({} AND EXISTS (\
              \n                SELECT 1\
-             \n                  FROM sandboxes held\
+             \n                  FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) held\
              \n                 WHERE held.execution_generation IS NOT NULL AND held.id = sandboxes.id\
              \n                   AND held.execution_active\
              \n                   AND held.execution_activation_attempt_id IS NOT NULL\
@@ -854,15 +878,17 @@ pub(crate) fn fail_candidate_query(lifecycle: SandboxLifecycle, guard: FailGuard
             routable_k8s_execution_exists("sandboxes")
         ),
     };
+    let locked = locked_sandbox_by_param("$4");
     crate::lifecycle_lease::idle_write_reclaiming(
         &format!(
-            "UPDATE sandboxes
+            "UPDATE sandboxes sandboxes_w
             SET lifecycle = 'failed'
-          WHERE managed_by = $1
-            AND lifecycle = $2
+           FROM {locked}
+          WHERE sandboxes_w.id = sandboxes.id
+            AND sandboxes.managed_by = $1
+            AND sandboxes.lifecycle = $2
             {guards}{routable_guard}
-            AND id = $4
-          RETURNING {LIFECYCLE_WRITE_TOKEN}"
+          RETURNING {LIFECYCLE_WRITE_TOKEN_W}"
         ),
         "sandboxes",
         "NOW() - make_interval(secs => $3::BIGINT)",
@@ -982,13 +1008,16 @@ pub(crate) fn converge_restoring_query() -> String {
     let routable_execution = routable_execution_or_non_k8s("sandboxes", "$5");
     let owner_guard = activation_owner_guard("$2");
     let lease = crate::lifecycle_lease::no_op_within("sandboxes", "$2");
+    let locked = locked_sandbox_by_param("$3");
     crate::lifecycle_lease::idle_write_reclaiming(
         &format!(
-            "UPDATE sandboxes
+            "UPDATE sandboxes sandboxes_w
         SET lifecycle = $4
-      WHERE managed_by = $1
-        AND lifecycle = 'restoring'
-        AND lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
+       FROM {locked}
+      WHERE sandboxes_w.id = sandboxes.id
+        AND sandboxes.managed_by = $1
+        AND sandboxes.lifecycle = 'restoring'
+        AND sandboxes.lifecycle_changed_at < NOW() - make_interval(secs => $2::BIGINT)
         AND {lease}
         AND {routable_execution}{owner_guard}
         AND (
@@ -997,8 +1026,7 @@ pub(crate) fn converge_restoring_query() -> String {
              WHERE d.sandbox_id = sandboxes.id
                AND d.settled_at IS NULL
         ) IS NULL
-        AND id = $3
-      RETURNING id"
+      RETURNING sandboxes_w.id"
         ),
         "sandboxes",
         "NOW() - make_interval(secs => $2::BIGINT)",
@@ -1339,10 +1367,15 @@ fn unrestorable_restoring_guards() -> String {
             AND sandboxes.evacuation_restore_target IS NULL
             AND sandboxes.active_node_id IS NULL
             AND sandboxes.target_node_id IS NULL
-            AND NOT (sandboxes.execution_generation IS NOT NULL
-                   AND sandboxes.execution_active
+            AND EXISTS (
+                SELECT 1
+                  FROM sandbox_execution unrestorable
+                 WHERE unrestorable.execution_sandbox_id = sandboxes.id
+                   AND NOT (unrestorable.execution_generation IS NOT NULL
+                          AND unrestorable.execution_active
+                   )
+                   AND COALESCE(unrestorable.execution_k8s_node_name, unrestorable.stopped_residue_k8s_node_names[cardinality(unrestorable.stopped_residue_k8s_node_names)]) IS NULL
             )
-            AND COALESCE(sandboxes.execution_k8s_node_name, sandboxes.stopped_residue_k8s_node_names[cardinality(sandboxes.stopped_residue_k8s_node_names)]) IS NULL
             AND NOT {source_snapshot}
             AND NOT {pinnable_pre_claim}
             AND NOT (sandboxes.managed_by = $4 AND {k8s_source})
@@ -1571,8 +1604,7 @@ pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String
     std::sync::LazyLock::new(|| {
         crate::lifecycle_lease::idle_write(
             sql!(
-                "UPDATE sandboxes s
-     SET lifecycle = 'started',
+                "UPDATE sandboxes s_w SET lifecycle = 'started',
          current_local_artifact_id = CASE
              WHEN s.current_local_artifact_kind = 'disk' THEN NULL
              ELSE s.current_local_artifact_id
@@ -1585,7 +1617,7 @@ pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String
              WHEN s.current_local_artifact_kind = 'disk' THEN NULL
              ELSE s.current_local_artifact_origin
          END
-   WHERE s.id = $1
+   FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
      AND s.managed_by = $2
      AND s.lifecycle = 'failed'
      AND s.placement = 'on_node'
@@ -1603,7 +1635,7 @@ pub(crate) static REPAIR_FAILED_ACTIVE_EXECUTION_SQL: std::sync::LazyLock<String
           WHERE d.sandbox_id = s.id
             AND d.settled_at IS NULL
      ) IS NULL
-   RETURNING s.id"
+    RETURNING s_w.id"
             ),
             "s",
         )

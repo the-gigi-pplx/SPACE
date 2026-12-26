@@ -213,7 +213,6 @@ where
                     current_local_artifact_id = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_kind END,\n\
                     current_local_artifact_origin = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_origin END,
-                    {retire_suspended},
                     {bump}
                FROM pre
               WHERE s.id = pre.id
@@ -222,6 +221,12 @@ where
                         pre.from_lifecycle,
                         pre.active_node_id,
                         pre.clear_marker
+         ),
+         retired_execution AS (
+             UPDATE sandbox_execution s
+                SET {retire_suspended}
+               FROM updated_sandbox
+              WHERE s.execution_sandbox_id = updated_sandbox.id
          ),
          reset_port_exposures AS (\n\
              UPDATE sandbox_port_exposures spe\n\
@@ -309,7 +314,6 @@ where
                     command_ready_pending = FALSE,
                     target_node_id = NULL,
                     placement_changed_at = NULL,
-                    {retire_quarantined},
                     {bump}
                FROM pre
               WHERE s.id = pre.id
@@ -318,6 +322,12 @@ where
                         pre.from_lifecycle,
                         pre.active_node_id,
                         FALSE AS clear_marker
+         ),
+         retired_execution AS (
+             UPDATE sandbox_execution s
+                SET {retire_quarantined}
+               FROM updated_sandbox
+              WHERE s.execution_sandbox_id = updated_sandbox.id
          ),
          reset_port_exposures AS (\n\
              UPDATE sandbox_port_exposures spe\n\
@@ -460,7 +470,6 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
                     command_ready_pending = FALSE,
                     target_node_id = NULL,
                     placement_changed_at = NULL,
-                    {retire_forgotten},
                     {bump}
                FROM pre
               WHERE s.id = pre.id
@@ -469,6 +478,12 @@ fn mark_orphan_lost_sql(guard: &OrphanGuard<'_>, bypass_idle_gate: bool) -> Stri
                         pre.from_lifecycle,
                         pre.active_node_id,
                         FALSE AS clear_marker
+         ),
+         retired_execution AS (
+             UPDATE sandbox_execution s
+                SET {retire_forgotten}
+               FROM updated_sandbox
+              WHERE s.execution_sandbox_id = updated_sandbox.id
          ),
          reset_port_exposures AS (\n\
              UPDATE sandbox_port_exposures spe\n\
@@ -564,7 +579,7 @@ pub async fn list_candidates_after(
                    e.pod_namespace,
                    NULLIF(BTRIM(e.pod_uid), '') AS pod_uid,
                    s.lifecycle
-            FROM sandboxes s
+            FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
             LEFT JOIN LATERAL (SELECT s.execution_pod_name AS pod_name, s.execution_pod_namespace AS pod_namespace, s.execution_pod_uid AS pod_uid, s.id AS sandbox_id, s.execution_active AS active, s.execution_state AS state, s.execution_updated_at AS updated_at WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
             WHERE s.managed_by = $9
               AND s.lifecycle <> ALL($1)
@@ -734,7 +749,10 @@ fn classify_guard_from_sql(guard: &OrphanGuard<'_>) -> &'static str {
     match guard {
         OrphanGuard::PodName { .. }
         | OrphanGuard::Forgotten { .. }
-        | OrphanGuard::LegacyDeleting => "sandboxes s",
+        | OrphanGuard::LegacyDeleting => {
+            "(SELECT sp.*, sx.* FROM sandboxes sp \
+              JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s"
+        }
     }
 }
 

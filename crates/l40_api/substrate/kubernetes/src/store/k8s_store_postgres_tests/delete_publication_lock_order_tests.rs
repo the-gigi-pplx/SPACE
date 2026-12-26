@@ -55,7 +55,7 @@ async fn unfenced_teardown_and_activation_completion_do_not_deadlock() -> TestRe
              RETURN NEW;
          END $$;
          CREATE TRIGGER pause_activation_completion BEFORE UPDATE OF execution_activation_attempt_id
-         ON sandboxes FOR EACH ROW
+         ON sandbox_execution FOR EACH ROW
          WHEN (OLD.execution_activation_attempt_id IS NOT NULL AND NEW.execution_activation_attempt_id IS NULL)
          EXECUTE FUNCTION pause_activation_completion();",
     )
@@ -182,7 +182,7 @@ async fn missing_pod_cleanup_serializes_with_unattributed_pod_uid_backfill() -> 
         "CREATE FUNCTION pause_pod_uid_backfill() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN PERFORM pg_advisory_xact_lock(14702); RETURN NEW; END $$;
          CREATE TRIGGER pause_pod_uid_backfill BEFORE UPDATE OF execution_pod_uid
-         ON sandboxes FOR EACH ROW
+         ON sandbox_execution FOR EACH ROW
          WHEN (OLD.execution_pod_uid IS NULL AND NEW.execution_pod_uid IS NOT NULL)
          EXECUTE FUNCTION pause_pod_uid_backfill();",
     )

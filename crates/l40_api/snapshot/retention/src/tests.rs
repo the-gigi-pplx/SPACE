@@ -1635,7 +1635,7 @@ mod postgres {
             bulk.commit().await?;
             for query in [
                 "ANALYZE snapshots",
-                "ANALYZE sandboxes",
+                "ANALYZE sandboxes, sandbox_execution",
                 "ANALYZE snapshot_storage_locations",
             ] {
                 sqlx::query(sqlx::AssertSqlSafe(sql!(query)))

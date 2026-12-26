@@ -145,7 +145,7 @@ async fn seed_node_with_history(pool: &PgPool, node: Uuid) -> TestResult<Vec<Uui
     let work = insert_legacy_suspended_rows(pool, node, GENUINE_WORK).await?;
     insert_foreign_inflight_uploads(pool, FOREIGN_INFLIGHT_UPLOADS).await?;
     sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+        "ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     ))
     .execute(pool)
     .await?;

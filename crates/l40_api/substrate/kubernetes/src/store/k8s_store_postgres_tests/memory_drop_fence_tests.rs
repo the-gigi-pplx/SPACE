@@ -242,7 +242,7 @@ async fn open_claim_then_seal_blocks_on_row_lock_and_loses_after_claim_commits()
              RETURN NEW;
          END $$;
          CREATE TRIGGER pause_active_execution_insert
-         BEFORE UPDATE OF execution_generation ON sandboxes FOR EACH ROW
+         BEFORE UPDATE OF execution_generation ON sandbox_execution FOR EACH ROW
          WHEN (NEW.execution_active
                AND NEW.execution_generation IS DISTINCT FROM OLD.execution_generation)
          EXECUTE FUNCTION pause_active_execution_insert();",

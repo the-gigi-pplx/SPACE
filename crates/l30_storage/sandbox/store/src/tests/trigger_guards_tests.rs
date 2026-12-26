@@ -25,28 +25,6 @@ const BOOKKEEPING: &[&str] = &[
     "last_outcome",
     "last_outcome_at",
     "hold_reason",
-    "execution_generation",
-    "execution_active",
-    "execution_pod_name",
-    "execution_pod_namespace",
-    "execution_pod_uid",
-    "execution_pod_ip",
-    "execution_k8s_node_name",
-    "execution_state",
-    "execution_created_at",
-    "execution_updated_at",
-    "execution_terminated_at",
-    "execution_activation_attempt_id",
-    "execution_activation_attempt_expires_at",
-    "execution_activation_attempt_target_state",
-    "execution_route_activation_id",
-    "execution_pod_materialized_at",
-    "execution_runtime_upgrade_operation_id",
-    "execution_runtime_upgrade_target_environment_ref",
-    "execution_runtime_upgrade_authorization_id",
-    "stopped_residue_k8s_node_names",
-    "superseded_below_generation",
-    "replaced_generations",
 ];
 
 #[tokio::test(flavor = "current_thread")]
@@ -129,8 +107,7 @@ async fn bookkeeping_writes_leave_updated_at_and_the_lifecycle_stamp() -> TestRe
 
     // The same lifecycle written again isn't a lifecycle change.
     sqlx::query(sql!(
-        "UPDATE sandboxes SET lifecycle = 'started', stopped_residue_k8s_node_names = '{n1}'
-          WHERE id = $1"
+        "UPDATE sandboxes SET lifecycle = 'started', hold_reason = NULL WHERE id = $1"
     ))
     .bind(id)
     .execute(&db.pool)

@@ -214,7 +214,7 @@ static COVERAGE_QUERY: LazyLock<String> = LazyLock::new(|| {
                     ), FALSE)
                 ), FALSE) AS droppable_pin,
                 COUNT(*) AS sandboxes
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            LEFT JOIN sandbox_observed_states sos
                   ON sos.sandbox_id = s.id
                  AND (s.lifecycle NOT IN ('suspended', 'restoring', 'failed')

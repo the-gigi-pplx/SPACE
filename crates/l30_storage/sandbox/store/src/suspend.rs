@@ -81,9 +81,8 @@ pub async fn claim(
     previous: SandboxLifecycle,
 ) -> Result<bool, DbError> {
     let claimed = sqlx::query(crate::lease_sql!(
-        "UPDATE sandboxes s
-                    SET lifecycle = 'suspending'
-                  WHERE s.id = $1
+        "UPDATE sandboxes s_w SET lifecycle = 'suspending'
+                  FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
                     AND s.lifecycle = $4
                     AND s.execution_generation = $2
                     AND s.execution_active
@@ -168,7 +167,7 @@ pub async fn claim_from(
 /// so `claimed` reads it back.
 static OPEN_AND_CLAIM_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     sql!(concat!(
-        "UPDATE sandboxes s
+        "UPDATE sandboxes s_w
             SET lifecycle = CASE
                     WHEN s.lifecycle = ANY($11::TEXT[])
                      AND s.execution_generation = $9
@@ -180,14 +179,18 @@ static OPEN_AND_CLAIM_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
                 END, ",
         crate::open_set!("s"),
         "
-          WHERE s.id = $8
+          FROM (SELECT p.*, x.* FROM sandboxes p
+                  JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                 WHERE p.id = $8
+                   FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+          WHERE s_w.id = s.id
             AND (s.lifecycle = ANY($11::TEXT[]) OR s.lifecycle = 'suspending')
             AND ",
         crate::open_guard!("s"),
         "
          RETURNING ",
-        crate::open_returning!("s"),
-        ", s.lifecycle = 'suspending' AND s.op_origin <> 'suspending' AS claimed"
+        crate::open_returning!("s_w"),
+        ", s_w.lifecycle = 'suspending' AND s_w.op_origin <> 'suspending' AS claimed"
     ))
 });
 
@@ -206,9 +209,8 @@ async fn claim_any(
     previous: &[String],
 ) -> Result<bool, DbError> {
     let claimed = sqlx::query(crate::lease_sql!(
-        "UPDATE sandboxes s
-                    SET lifecycle = 'suspending'
-                  WHERE s.id = $1
+        "UPDATE sandboxes s_w SET lifecycle = 'suspending'
+                  FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
                     AND s.lifecycle = ANY($4)
                     AND s.execution_generation = $2
                     AND s.execution_active
@@ -286,12 +288,14 @@ where
     let epoch = lifecycle_lease::fence_epoch(sandbox_id);
     let finalized = sqlx::query(crate::lease_sql!(
         "WITH candidate AS MATERIALIZED (
-                 SELECT id
-                   FROM sandboxes
-                  WHERE id = $1
+                 SELECT p.id
+                   FROM sandboxes p
+                   JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                  WHERE p.id = $1
                     AND ",
-        crate::fence_row!("sandboxes", "$5"),
+        crate::fence_row!("p", "$5"),
         "
+                    FOR NO KEY UPDATE OF p FOR SHARE OF x
              ),
              reset_port_exposures AS (\n\
                  UPDATE sandbox_port_exposures spe\n\
@@ -306,7 +310,8 @@ where
                   WHERE spe.sandbox_id = candidate.id\n\
                     AND spe.desired_state = 'open'\n\
                   RETURNING spe.sandbox_id\n\
-             )
+             ),
+             finalized AS (
              UPDATE sandboxes s
                 SET lifecycle = 'suspended',
                     placement = 'unplaced',
@@ -315,13 +320,6 @@ where
                     current_local_artifact_id = $2,\n\
                     current_local_artifact_kind = $3,\n\
                     current_local_artifact_origin = $4,
-                    execution_active = FALSE,
-                    execution_state = CASE WHEN s.execution_active THEN 'suspended' ELSE s.execution_state END,
-                    execution_pod_ip = CASE WHEN s.execution_active THEN NULL ELSE s.execution_pod_ip END,
-                    execution_terminated_at = CASE WHEN s.execution_active
-                                                   THEN COALESCE(s.execution_terminated_at, NOW())
-                                                   ELSE s.execution_terminated_at END,
-                    execution_updated_at = CASE WHEN s.execution_active THEN NOW() ELSE s.execution_updated_at END,
                     op_kind = NULL, op_owner = NULL, op_origin = NULL,
                     op_opened_at = NULL, op_deadline = NULL,
                     last_outcome = CASE WHEN s.op_kind IS NULL THEN s.last_outcome ELSE 'completed' END,
@@ -330,7 +328,21 @@ where
               WHERE s.id = candidate.id
                 AND ",
         // Rechecked on the row the update locks, beside the candidate's read.
-        crate::fence_row!("s", "$5")
+        crate::fence_row!("s", "$5"),
+        "
+              RETURNING s.id
+             ),
+             -- Nothing reads this, so it runs after `finalized`, and only
+             -- on the row it wrote.
+             retired_execution AS (
+                 UPDATE sandbox_execution x
+                    SET ",
+        crate::retire_execution_set!("x", "'suspended'"),
+        "
+                   FROM finalized
+                  WHERE x.execution_sandbox_id = finalized.id
+             )
+             SELECT 1 FROM finalized"
     ))
     .bind(sandbox_id)
     .bind(artifact_id.as_uuid())

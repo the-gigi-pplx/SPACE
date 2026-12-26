@@ -309,9 +309,11 @@ async fn external_fences_stay_bounded_on_busy_sandbox_under_both_plan_modes() ->
     // Seed 256 mixed recent non-lifecycle + pre-window wake/stop receipts as baseline,
     // then grow to 3,000+ rows to verify both kind filtering and receipt time-range bounds.
     seed_history(256).await?;
-    sqlx::query(sql!("ANALYZE sandboxes, public_operations"))
-        .execute(pool)
-        .await?;
+    sqlx::query(sql!(
+        "ANALYZE sandboxes, sandbox_execution, public_operations"
+    ))
+    .execute(pool)
+    .await?;
 
     let stop_sql = crate::sandboxes::EXTERNAL_STOP_SINCE_SQL.as_str();
     let act_sql = crate::sandboxes::EXTERNAL_ACTIVATION_SINCE_SQL.as_str();
@@ -345,9 +347,11 @@ async fn external_fences_stay_bounded_on_busy_sandbox_under_both_plan_modes() ->
     // Measure with NULL timestamps (worst-case mixed-version fallback probing public_operations).
     let small_null = measure().await?;
     seed_history(3_000).await?;
-    sqlx::query(sql!("ANALYZE sandboxes, public_operations"))
-        .execute(pool)
-        .await?;
+    sqlx::query(sql!(
+        "ANALYZE sandboxes, sandbox_execution, public_operations"
+    ))
+    .execute(pool)
+    .await?;
     let large_null = measure().await?;
 
     for ((_, _, rows_small, blocks_small, _), (name, mode, rows, blocks, outline)) in

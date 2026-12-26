@@ -345,7 +345,7 @@ async fn refuse_route_publications(pool: &PgPool) -> TestResult {
                  MESSAGE = 'injected lost lock race on route publication';
          END $$;
          CREATE TRIGGER test_refuse_route_publication
-         BEFORE UPDATE OF execution_route_activation_id ON sandboxes
+         BEFORE UPDATE OF execution_route_activation_id ON sandbox_execution
          FOR EACH ROW
          WHEN (OLD.execution_route_activation_id IS NULL
                AND NEW.execution_route_activation_id IS NOT NULL)

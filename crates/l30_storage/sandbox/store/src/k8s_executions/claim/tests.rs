@@ -223,7 +223,7 @@ async fn claimed_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<Claimed
         "SELECT execution_generation, execution_active, execution_pod_name,
                 execution_state, execution_pod_uid, stopped_residue_k8s_node_names,
                 superseded_below_generation, replaced_generations
-           FROM sandboxes
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
           WHERE id = $1"
     ))
     .bind(sandbox_id)
@@ -246,8 +246,7 @@ async fn claim_creating_writes_what_mint_and_insert_do() -> TestResult {
         for sandbox in [two_step, one_step] {
             if history {
                 sqlx::query(sql!(
-                    "UPDATE sandboxes
-                        SET execution_generation = 4, execution_active = FALSE,
+                    "UPDATE sandbox_execution sx_w SET execution_generation = 4, execution_active = FALSE,
                             execution_pod_name = 'pod-4', execution_pod_namespace = 'ns',
                             execution_pod_uid = 'uid-4', execution_k8s_node_name = 'node-a',
                             execution_state = 'replaced', execution_created_at = now(),
@@ -255,7 +254,7 @@ async fn claim_creating_writes_what_mint_and_insert_do() -> TestResult {
                             execution_pod_materialized_at = now(),
                             stopped_residue_k8s_node_names = '{node-a,node-b}',
                             superseded_below_generation = 2, replaced_generations = '{1,3}'
-                      WHERE id = $1"
+                      FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1"
                 ))
                 .bind(sandbox)
                 .execute(pool)

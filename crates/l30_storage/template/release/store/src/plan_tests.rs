@@ -392,7 +392,7 @@ async fn seed(pool: &PgPool, digests: i32) -> TestResult<Fixture> {
     set_default(pool, twin_environment()).await?;
     catalog(pool, twin_environment(), &[2]).await?;
     sqlx::query(sql!(
-        "VACUUM (ANALYZE) templates, template_releases, template_release_storage_locations, sandboxes,
+        "VACUUM (ANALYZE) templates, template_releases, template_release_storage_locations, sandboxes, sandbox_execution,
                  runtime_environment_states, runtime_environments"
     ))
     .execute(pool)

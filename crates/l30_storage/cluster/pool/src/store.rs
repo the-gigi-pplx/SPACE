@@ -2361,7 +2361,7 @@ impl WarmPoolStore {
         }
         let rows = sqlx::query_scalar::<_, String>(sql!(
             "SELECT s.execution_pod_name
-             FROM sandboxes s
+             FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) s
              JOIN UNNEST($1::uuid[], $2::text[]) AS candidate(sandbox_id, pod_name)
                ON s.id = candidate.sandbox_id
               AND s.execution_pod_name = candidate.pod_name
@@ -2398,7 +2398,7 @@ impl WarmPoolStore {
         let unowned = sqlx::query_scalar::<_, bool>(sql!(
             "SELECT NOT EXISTS (SELECT 1 FROM kubernetes_pool_slots WHERE id = $1)
                 AND NOT EXISTS (
-                    SELECT 1 FROM sandboxes
+                    SELECT 1 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
                     WHERE id = $2 AND execution_pod_name = $3 AND execution_active
                 )"
         ))

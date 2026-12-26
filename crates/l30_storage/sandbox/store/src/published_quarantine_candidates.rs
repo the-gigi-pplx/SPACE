@@ -51,7 +51,7 @@ pub async fn list(
                      input.history_id,
                      input.execution_generation,
                      input.pod_uid
-                 FROM sandboxes s
+                 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                  JOIN jsonb_to_recordset($2::jsonb) AS input(
                      sandbox_id UUID,
                      failure_reason TEXT,

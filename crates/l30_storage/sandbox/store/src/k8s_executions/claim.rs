@@ -29,8 +29,7 @@ pub async fn retire_pool_reserved_generation(
     pod_namespace: &str,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandboxes
-             SET execution_generation = 1,
+        "UPDATE sandbox_execution sx_w SET execution_generation = 1,
                  execution_active = FALSE,
                  execution_pod_name = $2,
                  execution_pod_namespace = $3,
@@ -38,8 +37,8 @@ pub async fn retire_pool_reserved_generation(
                  execution_created_at = NOW(),
                  execution_updated_at = NOW(),
                  execution_terminated_at = NOW()
-             WHERE id = $1
-               AND execution_generation IS NULL"
+             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+               AND sx_w.execution_generation IS NULL"
     ))
     .bind(sandbox_id)
     .bind(pod_name)
@@ -118,7 +117,7 @@ where
                         WHEN execution_generation IS NULL THEN 1
                         ELSE GREATEST(execution_generation + 1, COALESCE($2::BIGINT, 0))
                     END
-                 FROM sandboxes
+                 FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
                  WHERE id = $1
                    AND ",
             crate::fence_row!("sandboxes", "$2"),
@@ -141,7 +140,7 @@ where
                     WHEN execution_generation IS NULL THEN 1
                     ELSE GREATEST(execution_generation + 1, COALESCE($2::BIGINT, 0))
                 END
-             FROM sandboxes
+             FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
              WHERE id = $1"
     ))
     .bind(sandbox_id)
@@ -156,18 +155,23 @@ where
 /// and the generation that epoch mints.
 static OPEN_AND_MINT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     sql!(concat!(
-        "UPDATE sandboxes s SET ",
+        "UPDATE sandboxes s_w SET ",
         crate::open_set!("s"),
         "
-          WHERE s.id = $8
+          FROM (SELECT p.*, x.execution_generation
+                  FROM sandboxes p
+                  JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                 WHERE p.id = $8
+                   FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+          WHERE s_w.id = s.id
             AND ",
         crate::open_guard!("s"),
         "
          RETURNING ",
-        crate::open_returning!("s"),
+        crate::open_returning!("s_w"),
         ", CASE
                WHEN s.execution_generation IS NULL THEN 1
-               ELSE GREATEST(s.execution_generation + 1, s.lifecycle_epoch)
+               ELSE GREATEST(s.execution_generation + 1, s_w.lifecycle_epoch)
            END AS generation"
     ))
 });
@@ -257,34 +261,71 @@ where
 /// reads the row before the update: the generation the open's epoch mints,
 /// as [`mint_generation`]'s fused open does, and whether an execution was
 /// already active, in which case only the open lands.
+///
+/// The open writes the `sandboxes` row and the claim the `sandbox_execution`
+/// row, in one statement: `s` locks the sandbox row first, `cur` then the
+/// execution row (`minted` reads it), and the claim lands only with the open (it joins
+/// `opened`). A sandbox whose execution was already active returns that
+/// execution as it is, without writing it.
 const OPEN_MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
-    "UPDATE sandboxes s SET ",
+    "WITH s AS MATERIALIZED (
+         SELECT p.* FROM sandboxes p WHERE p.id = $8 FOR NO KEY UPDATE
+     ),
+     cur AS MATERIALIZED (
+         SELECT o.* FROM s JOIN sandbox_execution o ON o.execution_sandbox_id = s.id
+            FOR SHARE OF o
+     ),
+     minted AS MATERIALIZED (
+         SELECT o.execution_sandbox_id AS minted_id,
+                o.execution_active AS was_active,
+                CASE
+                    WHEN o.execution_generation IS NULL THEN 1
+                    ELSE GREATEST(o.execution_generation + 1, ",
+    crate::open_epoch!("s"),
+    ")
+                END AS generation
+           FROM s JOIN cur o ON o.execution_sandbox_id = s.id
+     ),
+     opened AS (
+         UPDATE sandboxes s_w SET ",
     crate::open_set!("s"),
-    ", ",
+    "
+           FROM s
+          WHERE s_w.id = s.id
+            AND ",
+    crate::open_guard!("s"),
+    "
+         RETURNING ",
+    crate::open_returning!("s_w"),
+    "
+     ),
+     claimed AS (
+         UPDATE sandbox_execution SET ",
     crate::claim_set!(
-        "NOT minted.was_active",
+        "TRUE",
         "minted.generation",
         "$9 || minted.generation::TEXT",
         "$10"
     ),
     "
-       FROM (SELECT o.execution_active AS was_active,
-                    CASE
-                        WHEN o.execution_generation IS NULL THEN 1
-                        ELSE GREATEST(o.execution_generation + 1, ",
-    crate::open_epoch!("o"),
-    ")
-                    END AS generation
-               FROM sandboxes o
-              WHERE o.id = $8) minted
-      WHERE s.id = $8
-        AND ",
-    crate::open_guard!("s"),
+           FROM minted, opened
+          WHERE execution_sandbox_id = minted.minted_id
+            AND NOT minted.was_active
+         RETURNING ",
+    crate::claim_returning!(),
     "
-      RETURNING ",
-    crate::open_returning!("s"),
-    ", NOT minted.was_active AS claimed, ",
-    crate::claim_returning!()
+     )
+     SELECT opened.opened_epoch, opened.opened_in, NOT minted.was_active AS claimed, r.*
+       FROM opened CROSS JOIN minted
+       CROSS JOIN LATERAL (
+           SELECT * FROM claimed
+           UNION ALL
+           SELECT ",
+    crate::claim_returning!(),
+    "
+             FROM cur
+            WHERE minted.was_active
+       ) r"
 );
 
 #[derive(sqlx::FromRow)]
@@ -301,7 +342,7 @@ struct OpenedClaim {
 /// the fence ([`crate::fence_row!`]) at it, `$4` the pod name prefix, `$5`
 /// the namespace. The generation is [`mint_generation`]'s outside an open.
 const MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
-    "UPDATE sandboxes s SET ",
+    "UPDATE sandbox_execution SET ",
     crate::claim_set!(
         "TRUE",
         "minted.generation",
@@ -309,14 +350,15 @@ const MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
         "$5"
     ),
     "
-       FROM (SELECT CASE
+       FROM (SELECT p.* FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s,
+            (SELECT CASE
                         WHEN o.execution_generation IS NULL THEN 1
                         ELSE GREATEST(o.execution_generation + 1, COALESCE($2::BIGINT, 0))
                     END AS generation
-               FROM sandboxes o
-              WHERE o.id = $1) minted
-      WHERE s.id = $1
-        AND NOT s.execution_active
+               FROM sandbox_execution o
+              WHERE o.execution_sandbox_id = $1) minted
+      WHERE execution_sandbox_id = s.id
+        AND NOT execution_active
         AND (NOT $3::BOOLEAN OR ",
     crate::fence_row!("s", "$2"),
     ")
@@ -444,10 +486,11 @@ pub async fn insert_creating_claim(
 ) -> Result<Option<ActiveExecutionRecord>, DbError> {
     Ok(
         sqlx::query_as::<_, ActiveExecutionRecord>(crate::lease_sql!(
-            "UPDATE sandboxes SET ",
+            "UPDATE sandbox_execution SET ",
             crate::claim_set!("TRUE", "$2", "$3", "$4"),
             "
-          WHERE id = $1
+           FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s
+          WHERE execution_sandbox_id = s.id
             AND NOT execution_active
             AND (execution_generation IS NULL OR execution_generation < $2)
           RETURNING ",
@@ -477,21 +520,20 @@ pub async fn reset_to_creating(
     activation_attempt_id: Option<SandboxActivationAttemptId>,
 ) -> Result<bool, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandboxes
-             SET execution_pod_uid = NULL,
+        "UPDATE sandbox_execution sx_w SET execution_pod_uid = NULL,
                  execution_pod_ip = NULL,
                  execution_pod_materialized_at = COALESCE(
-                     execution_pod_materialized_at,
-                     CASE WHEN NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
+                     sx_w.execution_pod_materialized_at,
+                     CASE WHEN NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN NOW() END
                  ),
                  execution_state = 'creating',
-                 execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
-             WHERE id = $1
-               AND execution_active
-               AND execution_generation = $2
-               AND execution_activation_attempt_id IS NOT DISTINCT FROM $3
-               AND execution_pod_ip IS NULL
-               AND execution_state IN ('creating', 'created')"
+                 execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
+             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+               AND sx_w.execution_active
+               AND sx_w.execution_generation = $2
+               AND sx_w.execution_activation_attempt_id IS NOT DISTINCT FROM $3
+               AND sx_w.execution_pod_ip IS NULL
+               AND sx_w.execution_state IN ('creating', 'created')"
     ))
     .bind(sandbox_id)
     .bind(generation)

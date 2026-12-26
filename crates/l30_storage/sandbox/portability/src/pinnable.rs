@@ -115,7 +115,7 @@ pub fn restoring_row_accepts_operator_pin(sandbox_alias: &str) -> String {
                    AND {sandbox_alias}.op_deadline > NOW())\n\
           AND NOT EXISTS (\n\
               SELECT 1\n\
-                FROM sandboxes pin_exec\n\
+                FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) pin_exec\n\
                WHERE pin_exec.execution_generation IS NOT NULL AND pin_exec.id = {sandbox_alias}.id\n\
                  AND pin_exec.execution_active\n\
                  AND (pin_exec.execution_pod_ip IS NOT NULL\n\

@@ -32,7 +32,7 @@ async fn refuse_first_route_publications(pool: &PgPool, refusals: u32) -> TestRe
              RETURN NEW;
          END $$;
          CREATE TRIGGER test_route_publication_refusal
-         BEFORE UPDATE OF execution_route_activation_id ON sandboxes
+         BEFORE UPDATE OF execution_route_activation_id ON sandbox_execution
          FOR EACH ROW
          WHEN (OLD.execution_route_activation_id IS NULL
                AND NEW.execution_route_activation_id IS NOT NULL)

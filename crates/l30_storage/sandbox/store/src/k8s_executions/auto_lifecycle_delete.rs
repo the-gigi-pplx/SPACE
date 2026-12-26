@@ -64,7 +64,7 @@ where
                      WHERE snapshot.sandbox_id = $1
                        AND snapshot.state = 'creating'
                 ) AS creating_snapshot_exists
-           FROM sandboxes execution
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) execution
           WHERE execution.id = $1
             AND execution.execution_generation IS NOT NULL
           FOR UPDATE OF execution NOWAIT"

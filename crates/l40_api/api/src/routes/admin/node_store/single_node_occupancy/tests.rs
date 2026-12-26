@@ -90,7 +90,7 @@ async fn fixture(pool: &PgPool) -> TestResult<[NodeId; 3]> {
          FROM snapshots sn JOIN occupancy_cases c ON c.id = sn.sandbox_id
          WHERE sn.state = 'ready' AND c.i % 3 <> 0
          ;
-         ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+         ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(seed)))
         .execute(pool)
@@ -322,7 +322,7 @@ async fn postgres_fleet_occupancy_bounds_history_across_cached_plans() -> TestRe
          ;
          COMMIT
          ;
-         ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+         ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     );
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql!(unrelated)))
         .execute(pool)

@@ -509,7 +509,7 @@ async fn read_facts(
                     COALESCE(s.execution_active, FALSE) AS has_active_execution
                FROM UNNEST($1::UUID[], $2::UUID[]) WITH ORDINALITY
                     AS r(sandbox_id, artifact_id, n)
-               LEFT JOIN sandboxes s ON s.id = r.sandbox_id
+               LEFT JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = r.sandbox_id
                LEFT JOIN LATERAL (
                  SELECT array_agg(loc.storage_connection_string) AS uris,
                         bool_or(s.placement_changed_at IS NULL

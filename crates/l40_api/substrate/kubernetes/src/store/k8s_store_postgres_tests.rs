@@ -10268,7 +10268,7 @@ async fn retired_pool_reserved_generation_moves_cold_create_past_the_pool_pod() 
     assert_eq!(rows[0].0, 2);
     assert!(rows[0].1);
     let replaced: Vec<i64> = sqlx::query_scalar(sql!(
-        "SELECT replaced_generations FROM sandboxes WHERE id = $1"
+        "SELECT replaced_generations FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1"
     ))
     .bind(sandbox_id)
     .fetch_one(&fixture.pool)

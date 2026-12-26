@@ -177,7 +177,7 @@ async fn enqueue(pool: &PgPool, node: NodeId, sandbox: SandboxId, kind: &str) ->
 
 async fn analyze(pool: &PgPool) -> TestResult {
     sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations,
+        "ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations,
                  node_local_backup_pending, node_status_snapshots"
     ))
     .execute(pool)

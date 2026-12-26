@@ -89,7 +89,7 @@ static CANDIDATE_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
     let newest = newest_full_snapshot();
     sql!(format!(
         "SELECT s.org_id, s.current_local_artifact_id, sn.id, ssl.storage_connection_string
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            JOIN snapshots sn ON sn.sandbox_id = s.id
            JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
           WHERE s.id = $1
@@ -142,7 +142,7 @@ static REFUSAL_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
                        AND {newest}
                 ) AS newest,
                 COALESCE(({NODE_GONE}), FALSE) AS node_gone
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
           WHERE s.id = $1"
     ))
 });
@@ -150,14 +150,15 @@ static REFUSAL_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
 static COMMIT_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
     let safe_revert = restore_retry_suspended_revert_snapshot_exists("s");
     sql!(format!(
-        "UPDATE sandboxes s
+        "UPDATE sandboxes s_w
             SET lifecycle = 'suspended',
                 placement = 'unplaced',
                 placement_changed_at = NULL,
                 current_local_artifact_id = $2,
                 current_local_artifact_kind = 'disk',
                 current_local_artifact_origin = 'stop'
-          WHERE s.id = $1
+           FROM {locked} s
+          WHERE s_w.id = s.id
             AND s.lifecycle = 'restoring'
             AND {UNPLACED}
             AND {live}
@@ -178,17 +179,19 @@ static COMMIT_FOR_RESTORE_SQL: LazyLock<String> = LazyLock::new(|| {
             AND {NODE_GONE}
             AND {safe_revert}",
         live = crate::restore_live!("s", "$4"),
+        locked = crate::locked_sandbox!("$1"),
     ))
 });
 
 static PARK_UNPLACED_RESTORE_AS_SUSPENDED_SQL: LazyLock<String> = LazyLock::new(|| {
     let safe_revert = restore_retry_suspended_revert_snapshot_exists("s");
     sql!(format!(
-        "UPDATE sandboxes s
+        "UPDATE sandboxes s_w
             SET lifecycle = 'suspended',
                 placement = 'unplaced',
                 placement_changed_at = NULL
-          WHERE s.id = $1
+           FROM {locked} s
+          WHERE s_w.id = s.id
             AND s.lifecycle = 'restoring'
             AND {owns}
             AND {UNPLACED}
@@ -212,6 +215,7 @@ static PARK_UNPLACED_RESTORE_AS_SUSPENDED_SQL: LazyLock<String> = LazyLock::new(
                 )
             )",
         owns = crate::epoch_owns!("s", "$2"),
+        locked = crate::locked_sandbox!("$1"),
     ))
 });
 

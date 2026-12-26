@@ -58,69 +58,68 @@ async fn record_meta_in(executor: impl Executor<'_>, a: MetaIn<'_>) -> Result<bo
         (trim(expected.and_then(|x| x.0)), expected.and_then(|x| x.1));
     let (fenced, pod_uid, pod_node_name) = (expected.is_some(), trim(pod_uid), trim(pod_node_name));
     Ok(sqlx::query(sql!(
-        "UPDATE sandboxes
-             SET execution_pod_uid = $1::TEXT,
+        "UPDATE sandbox_execution sx_w SET execution_pod_uid = $1::TEXT,
                  execution_pod_ip = $2::INET,
-                 execution_k8s_node_name = CASE WHEN (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR ($6::BOOLEAN AND execution_pod_materialized_at IS NOT NULL)) AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS DISTINCT FROM $1::TEXT THEN CASE WHEN $1::TEXT IS NOT NULL THEN $5::TEXT ELSE NULL END ELSE COALESCE($5::TEXT, execution_k8s_node_name) END,
+                 execution_k8s_node_name = CASE WHEN (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR ($6::BOOLEAN AND sx_w.execution_pod_materialized_at IS NOT NULL)) AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS DISTINCT FROM $1::TEXT THEN CASE WHEN $1::TEXT IS NOT NULL THEN $5::TEXT ELSE NULL END ELSE COALESCE($5::TEXT, sx_w.execution_k8s_node_name) END,
                  execution_pod_materialized_at = COALESCE(
-                     execution_pod_materialized_at,
+                     sx_w.execution_pod_materialized_at,
                      CASE
-                         WHEN NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL
+                         WHEN NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL
                            OR $1::TEXT IS NOT NULL
                          THEN NOW()
                      END
                  ),
                  execution_state = CASE
-                     WHEN execution_state = 'recovering' THEN execution_state
+                     WHEN sx_w.execution_state = 'recovering' THEN sx_w.execution_state
                      WHEN NOT (
-                         execution_pod_uid IS DISTINCT FROM $1::TEXT
-                         OR execution_pod_ip IS DISTINCT FROM $2::INET
+                         sx_w.execution_pod_uid IS DISTINCT FROM $1::TEXT
+                         OR sx_w.execution_pod_ip IS DISTINCT FROM $2::INET
                          OR (
-                             execution_state NOT IN ('running', 'recovering')
+                             sx_w.execution_state NOT IN ('running', 'recovering')
                              AND (
                                  $2::TEXT IS NOT NULL
-                                 OR ($1::TEXT IS NOT NULL AND execution_state <> 'created')
+                                 OR ($1::TEXT IS NOT NULL AND sx_w.execution_state <> 'created')
                              )
                          )
-                     ) THEN execution_state
+                     ) THEN sx_w.execution_state
                      WHEN $2::TEXT IS NOT NULL THEN 'running'
                      WHEN $1::TEXT IS NOT NULL THEN 'created'
-                     ELSE execution_state
+                     ELSE sx_w.execution_state
                  END,
                  execution_updated_at = CASE
                      WHEN NOT (
-                         execution_pod_uid IS DISTINCT FROM $1::TEXT
-                         OR execution_pod_ip IS DISTINCT FROM $2::INET
+                         sx_w.execution_pod_uid IS DISTINCT FROM $1::TEXT
+                         OR sx_w.execution_pod_ip IS DISTINCT FROM $2::INET
                          OR (
-                             execution_state NOT IN ('running', 'recovering')
+                             sx_w.execution_state NOT IN ('running', 'recovering')
                              AND (
                                  $2::TEXT IS NOT NULL
-                                 OR ($1::TEXT IS NOT NULL AND execution_state <> 'created')
+                                 OR ($1::TEXT IS NOT NULL AND sx_w.execution_state <> 'created')
                              )
                          )
-                     ) THEN CASE WHEN $5::TEXT IS NOT NULL AND ($1::TEXT IS NOT NULL OR (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND execution_pod_materialized_at IS NULL)) AND execution_k8s_node_name IS DISTINCT FROM $5::TEXT AND execution_state <> 'recovering' THEN GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') ELSE execution_updated_at END
-                     WHEN execution_state = 'recovering' THEN execution_updated_at + INTERVAL '1 microsecond'
-                     ELSE GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
+                     ) THEN CASE WHEN $5::TEXT IS NOT NULL AND ($1::TEXT IS NOT NULL OR (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND sx_w.execution_pod_materialized_at IS NULL)) AND sx_w.execution_k8s_node_name IS DISTINCT FROM $5::TEXT AND sx_w.execution_state <> 'recovering' THEN GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') ELSE sx_w.execution_updated_at END
+                     WHEN sx_w.execution_state = 'recovering' THEN sx_w.execution_updated_at + INTERVAL '1 microsecond'
+                     ELSE GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
                  END
-             WHERE id = $3 AND execution_generation = $4 AND execution_active
-               AND execution_state NOT IN ('suspended', 'recovery_failed')
-               AND (NOT $6::BOOLEAN OR CASE WHEN NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN (($8::TIMESTAMPTZ IS NULL AND $1::TEXT IS NOT NULL AND (execution_pod_ip IS NULL OR execution_pod_ip IS NOT DISTINCT FROM $2::INET)) OR execution_updated_at = $8 OR ($1::TEXT IS NOT NULL AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $1::TEXT AND execution_pod_ip IS NOT DISTINCT FROM $2::INET)) AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = COALESCE($7::TEXT, $1::TEXT) ELSE $7::TEXT IS NULL AND $8::TIMESTAMPTZ IS NOT NULL AND execution_updated_at = $8 END)
-               AND (execution_state <> 'recovering' OR ((NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL OR $1::TEXT IS NOT NULL) AND (execution_pod_ip IS NULL OR $1::TEXT IS NOT NULL OR $2::INET IS NOT NULL)))
+             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $3 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $3 AND sx_w.execution_generation = $4 AND sx_w.execution_active
+               AND sx_w.execution_state NOT IN ('suspended', 'recovery_failed')
+               AND (NOT $6::BOOLEAN OR CASE WHEN NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL THEN (($8::TIMESTAMPTZ IS NULL AND $1::TEXT IS NOT NULL AND (sx_w.execution_pod_ip IS NULL OR sx_w.execution_pod_ip IS NOT DISTINCT FROM $2::INET)) OR sx_w.execution_updated_at = $8 OR ($1::TEXT IS NOT NULL AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $1::TEXT AND sx_w.execution_pod_ip IS NOT DISTINCT FROM $2::INET)) AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = COALESCE($7::TEXT, $1::TEXT) ELSE $7::TEXT IS NULL AND $8::TIMESTAMPTZ IS NOT NULL AND sx_w.execution_updated_at = $8 END)
+               AND (sx_w.execution_state <> 'recovering' OR ((NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL OR $1::TEXT IS NOT NULL) AND (sx_w.execution_pod_ip IS NULL OR $1::TEXT IS NOT NULL OR $2::INET IS NOT NULL)))
                AND (
-                 execution_pod_uid IS DISTINCT FROM $1::TEXT
-                 OR execution_pod_ip IS DISTINCT FROM $2::INET
+                 sx_w.execution_pod_uid IS DISTINCT FROM $1::TEXT
+                 OR sx_w.execution_pod_ip IS DISTINCT FROM $2::INET
                  OR (
-                     execution_state NOT IN ('running', 'recovering')
+                     sx_w.execution_state NOT IN ('running', 'recovering')
                      AND (
                          $2::TEXT IS NOT NULL
-                         OR ($1::TEXT IS NOT NULL AND execution_state <> 'created')
+                         OR ($1::TEXT IS NOT NULL AND sx_w.execution_state <> 'created')
                      )
                  )
-                 OR ($5::TEXT IS NOT NULL AND ($1::TEXT IS NOT NULL OR (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND execution_pod_materialized_at IS NULL)) AND execution_k8s_node_name IS DISTINCT FROM $5::TEXT)
+                 OR ($5::TEXT IS NOT NULL AND ($1::TEXT IS NOT NULL OR (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND sx_w.execution_pod_materialized_at IS NULL)) AND sx_w.execution_k8s_node_name IS DISTINCT FROM $5::TEXT)
                  OR (
-                     execution_pod_materialized_at IS NULL
+                     sx_w.execution_pod_materialized_at IS NULL
                      AND (
-                         NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL
+                         NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL
                          OR $1::TEXT IS NOT NULL
                      )
                  )
@@ -153,7 +152,7 @@ pub async fn record_pod_metadata_if_pod_uid(
 ) -> Result<bool, DbError> {
     let (expected_pod_uid, pod_uid) = (trim(expected_pod_uid), trim(pod_uid));
     let q = sql!(
-        "UPDATE sandboxes SET execution_pod_uid = $1::TEXT, execution_pod_ip = $2::INET, execution_k8s_node_name = CASE WHEN (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR execution_pod_materialized_at IS NOT NULL) AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS DISTINCT FROM $1::TEXT THEN NULL ELSE execution_k8s_node_name END, execution_pod_materialized_at = COALESCE(execution_pod_materialized_at, CASE WHEN NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR $1::TEXT IS NOT NULL THEN NOW() END), execution_state = CASE WHEN execution_state = 'recovering' THEN execution_state WHEN NOT (execution_pod_uid IS DISTINCT FROM $1::TEXT OR execution_pod_ip IS DISTINCT FROM $2::INET OR (execution_state NOT IN ('running', 'recovering') AND ($2::TEXT IS NOT NULL OR ($1::TEXT IS NOT NULL AND execution_state <> 'created')))) THEN execution_state WHEN $2::TEXT IS NOT NULL THEN 'running' WHEN $1::TEXT IS NOT NULL THEN 'created' ELSE execution_state END, execution_updated_at = CASE WHEN NOT (execution_pod_uid IS DISTINCT FROM $1::TEXT OR execution_pod_ip IS DISTINCT FROM $2::INET OR (execution_state NOT IN ('running', 'recovering') AND ($2::TEXT IS NOT NULL OR ($1::TEXT IS NOT NULL AND execution_state <> 'created')))) THEN execution_updated_at WHEN execution_state = 'recovering' THEN execution_updated_at + INTERVAL '1 microsecond' ELSE GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') END WHERE id = $3 AND execution_generation = $4 AND execution_active AND execution_state NOT IN ('suspended', 'recovery_failed') AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $5::TEXT AND (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL OR $1::TEXT IS NOT NULL) AND (execution_pod_ip IS NULL OR $1::TEXT IS NOT NULL OR $2::INET IS NOT NULL) AND execution_pod_ip IS NOT DISTINCT FROM $6::INET AND ($7::TIMESTAMPTZ IS NOT NULL OR ($5::TEXT IS NOT NULL AND NOT ($1::TEXT IS NOT DISTINCT FROM $5::TEXT AND $6::INET IS NOT NULL AND $2::INET IS NULL))) AND ($7::TIMESTAMPTZ IS NULL OR execution_updated_at = $7) AND (execution_pod_uid IS DISTINCT FROM $1::TEXT OR execution_pod_ip IS DISTINCT FROM $2::INET OR (execution_state NOT IN ('running', 'recovering') AND ($2::TEXT IS NOT NULL OR ($1::TEXT IS NOT NULL AND execution_state <> 'created'))) OR (execution_pod_materialized_at IS NULL AND (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR $1::TEXT IS NOT NULL)))"
+        "UPDATE sandbox_execution sx_w SET execution_pod_uid = $1::TEXT, execution_pod_ip = $2::INET, execution_k8s_node_name = CASE WHEN (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR sx_w.execution_pod_materialized_at IS NOT NULL) AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS DISTINCT FROM $1::TEXT THEN NULL ELSE sx_w.execution_k8s_node_name END, execution_pod_materialized_at = COALESCE(sx_w.execution_pod_materialized_at, CASE WHEN NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR $1::TEXT IS NOT NULL THEN NOW() END), execution_state = CASE WHEN sx_w.execution_state = 'recovering' THEN sx_w.execution_state WHEN NOT (sx_w.execution_pod_uid IS DISTINCT FROM $1::TEXT OR sx_w.execution_pod_ip IS DISTINCT FROM $2::INET OR (sx_w.execution_state NOT IN ('running', 'recovering') AND ($2::TEXT IS NOT NULL OR ($1::TEXT IS NOT NULL AND sx_w.execution_state <> 'created')))) THEN sx_w.execution_state WHEN $2::TEXT IS NOT NULL THEN 'running' WHEN $1::TEXT IS NOT NULL THEN 'created' ELSE sx_w.execution_state END, execution_updated_at = CASE WHEN NOT (sx_w.execution_pod_uid IS DISTINCT FROM $1::TEXT OR sx_w.execution_pod_ip IS DISTINCT FROM $2::INET OR (sx_w.execution_state NOT IN ('running', 'recovering') AND ($2::TEXT IS NOT NULL OR ($1::TEXT IS NOT NULL AND sx_w.execution_state <> 'created')))) THEN sx_w.execution_updated_at WHEN sx_w.execution_state = 'recovering' THEN sx_w.execution_updated_at + INTERVAL '1 microsecond' ELSE GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') END FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $3 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $3 AND sx_w.execution_generation = $4 AND sx_w.execution_active AND sx_w.execution_state NOT IN ('suspended', 'recovery_failed') AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $5::TEXT AND (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL OR $1::TEXT IS NOT NULL) AND (sx_w.execution_pod_ip IS NULL OR $1::TEXT IS NOT NULL OR $2::INET IS NOT NULL) AND sx_w.execution_pod_ip IS NOT DISTINCT FROM $6::INET AND ($7::TIMESTAMPTZ IS NOT NULL OR ($5::TEXT IS NOT NULL AND NOT ($1::TEXT IS NOT DISTINCT FROM $5::TEXT AND $6::INET IS NOT NULL AND $2::INET IS NULL))) AND ($7::TIMESTAMPTZ IS NULL OR sx_w.execution_updated_at = $7) AND (sx_w.execution_pod_uid IS DISTINCT FROM $1::TEXT OR sx_w.execution_pod_ip IS DISTINCT FROM $2::INET OR (sx_w.execution_state NOT IN ('running', 'recovering') AND ($2::TEXT IS NOT NULL OR ($1::TEXT IS NOT NULL AND sx_w.execution_state <> 'created'))) OR (sx_w.execution_pod_materialized_at IS NULL AND (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT NULL OR $1::TEXT IS NOT NULL)))"
     );
     let q = sqlx::query(q).bind(pod_uid).bind(pod_ip);
     let q = q.bind(sandbox_id).bind(generation).bind(expected_pod_uid);
@@ -173,16 +172,15 @@ pub async fn record_node_name(
 ) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "WITH updated AS (
-                UPDATE sandboxes
-                SET execution_k8s_node_name = $1::TEXT,
-                    execution_updated_at = CASE WHEN execution_state = 'recovering' THEN execution_updated_at ELSE GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') END
-                WHERE id = $2 AND execution_active
-                  AND execution_k8s_node_name IS DISTINCT FROM $1::TEXT
-                RETURNING 1
+                UPDATE sandbox_execution sx_w SET execution_k8s_node_name = $1::TEXT,
+                    execution_updated_at = CASE WHEN sx_w.execution_state = 'recovering' THEN sx_w.execution_updated_at ELSE GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') END
+                FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active
+                  AND sx_w.execution_k8s_node_name IS DISTINCT FROM $1::TEXT
+                 RETURNING 1
              )
              SELECT EXISTS (
                 SELECT 1
-                FROM sandboxes
+                FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
                 WHERE id = $2 AND execution_active
              )"
     ))
@@ -223,7 +221,7 @@ where
     };
     type Locked = (String, Option<String>, bool, Option<String>, Ts);
     let q = sql!(
-        "SELECT execution_state AS state, NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), ''), execution_pod_ip IS NOT NULL, execution_k8s_node_name AS k8s_node_name, execution_updated_at AS updated_at FROM sandboxes WHERE id = $1 AND execution_generation = $2 AND execution_active FOR UPDATE"
+        "SELECT execution_state AS state, NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), ''), execution_pod_ip IS NOT NULL, execution_k8s_node_name AS k8s_node_name, execution_updated_at AS updated_at FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1 AND execution_generation = $2 AND execution_active FOR UPDATE"
     );
     let f = sqlx::query_as::<_, Locked>(q).bind(id).bind(g);
     let Some((s, cu, ip, cn, ct)) = f.fetch_optional((&mut *conn).into_sqlx()).await? else {
@@ -237,7 +235,7 @@ where
         return Ok(Some(ct));
     }
     let u = sql!(
-        "UPDATE sandboxes SET execution_k8s_node_name = $1::TEXT, execution_pod_uid = COALESCE(NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), ''), $4::TEXT), execution_pod_materialized_at = CASE WHEN NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL THEN COALESCE(execution_pod_materialized_at, NOW()) ELSE execution_pod_materialized_at END, execution_state = CASE WHEN execution_state = 'creating' AND NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL THEN 'created' ELSE execution_state END, execution_updated_at = CASE WHEN execution_state = 'recovering' THEN execution_updated_at ELSE GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond') END WHERE id = $2 AND execution_generation = $3 AND execution_active AND execution_state NOT IN ('suspended', 'recovery_failed') AND (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $4::TEXT OR (NULLIF(BTRIM(execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND execution_pod_ip IS NULL AND $5::TIMESTAMPTZ IS NOT NULL AND execution_updated_at = $5)) RETURNING execution_updated_at AS updated_at"
+        "UPDATE sandbox_execution sx_w SET execution_k8s_node_name = $1::TEXT, execution_pod_uid = COALESCE(NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), ''), $4::TEXT), execution_pod_materialized_at = CASE WHEN NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL THEN COALESCE(sx_w.execution_pod_materialized_at, NOW()) ELSE sx_w.execution_pod_materialized_at END, execution_state = CASE WHEN sx_w.execution_state = 'creating' AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL THEN 'created' ELSE sx_w.execution_state END, execution_updated_at = CASE WHEN sx_w.execution_state = 'recovering' THEN sx_w.execution_updated_at ELSE GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') END FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_generation = $3 AND sx_w.execution_active AND sx_w.execution_state NOT IN ('suspended', 'recovery_failed') AND (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $4::TEXT OR (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND sx_w.execution_pod_ip IS NULL AND $5::TIMESTAMPTZ IS NOT NULL AND sx_w.execution_updated_at = $5))  RETURNING sx_w.execution_updated_at AS updated_at"
     );
     let q = sqlx::query_scalar(u).bind(node_name).bind(id).bind(g);
     let q = q.bind(uid).bind(expected_unrecorded_updated_at);

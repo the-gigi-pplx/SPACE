@@ -89,7 +89,7 @@ async fn measure(pool: &PgPool, count: i32) -> TestResult<Vec<(PlanNode, PlanNod
     let (first, snapshot) = seed_history(pool, node, count).await?;
     let (second, _) = seed_history(pool, node, count).await?;
     sqlx::query(sql!(
-        "VACUUM ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+        "VACUUM ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     ))
     .execute(pool)
     .await?;

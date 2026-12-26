@@ -115,7 +115,7 @@ pub async fn live_session_route(
                     AS activation_attempt_id,
                 d.backend_process_id
          FROM data_plane_sessions d
-         JOIN sandboxes s ON s.id = d.sandbox_id
+         JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = d.sandbox_id
          LEFT JOIN data_plane_org_revocation_epochs o ON o.org_id = d.org_id
          LEFT JOIN sandbox_direct_route_identities direct_route
            ON direct_route.sandbox_id = s.id
@@ -166,7 +166,7 @@ where
                  ELSE d.route_generation
              END,
              updated_at = NOW()
-         FROM sandboxes s
+         FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          LEFT JOIN data_plane_org_revocation_epochs o ON o.org_id = s.org_id
          LEFT JOIN sandbox_direct_route_identities direct_route
            ON direct_route.sandbox_id = s.id

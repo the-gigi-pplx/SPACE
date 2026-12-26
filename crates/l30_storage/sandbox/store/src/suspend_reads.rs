@@ -35,7 +35,7 @@ pub async fn claim_held(
     Ok(sqlx::query_scalar(sql!(
         "SELECT EXISTS (
                  SELECT 1
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                    WHERE s.execution_generation IS NOT NULL AND s.id = $1
                     AND s.lifecycle = 'suspending'
                     AND s.execution_generation = $2
@@ -76,7 +76,7 @@ pub async fn projection_matches(
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT EXISTS (
                      SELECT 1
-                       FROM sandboxes s
+                       FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                        WHERE s.execution_generation IS NOT NULL
                         AND s.execution_generation = $2
                         AND s.execution_pod_uid = $3 AND s.id = $1
@@ -124,7 +124,7 @@ pub async fn committed_marker(
                     s.current_local_artifact_id AS artifact_id,
                     s.current_local_artifact_kind AS artifact_kind,
                     s.current_local_artifact_origin AS artifact_origin
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                WHERE s.execution_generation IS NOT NULL
                 AND s.execution_generation = $2
                 AND s.execution_pod_uid = $3 AND s.id = $1
@@ -164,7 +164,7 @@ pub async fn durable_suspend_artifact(
 ) -> Result<Option<DurableSuspendArtifact>, DbError> {
     Ok(sqlx::query_as::<_, DurableSuspendArtifact>(sql!(
         "SELECT sn.local_artifact_id, sn.artifact_kind
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                JOIN snapshots sn
                  ON sn.sandbox_id = s.id
               WHERE s.execution_generation IS NOT NULL
@@ -219,7 +219,7 @@ pub async fn local_backup_pending(
         sql!(format!(
             "SELECT EXISTS (
                  SELECT 1
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                    JOIN node_facet_observed_status observed
                      ON observed.node_id = s.active_node_id
                     AND observed.facet = $4
@@ -277,7 +277,7 @@ where
         let eligible = eligibility.eligible;
         sql!(format!(
             "SELECT {clear_marker}
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1
                 AND LOWER(TRIM(s.lifecycle)) = 'suspending'
                 AND s.active_node_id IS NOT NULL

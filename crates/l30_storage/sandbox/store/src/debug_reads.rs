@@ -259,7 +259,7 @@ pub async fn executions(
                 execution_pod_materialized_at AS pod_materialized_at,
                 execution_activation_attempt_expires_at AS activation_attempt_expires_at,
                 execution_activation_attempt_target_state AS activation_attempt_target_state
-           FROM sandboxes
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
           WHERE execution_generation IS NOT NULL AND id = $1
           ORDER BY execution_created_at DESC, execution_generation DESC"
     ))
@@ -352,7 +352,7 @@ pub async fn timeline(
                             'active_node_id', s.active_node_id,
                             'target_node_id', s.target_node_id
                         ) AS detail
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                   WHERE s.id = $1
                  UNION ALL
                  SELECT s.updated_at AS at,
@@ -363,7 +363,7 @@ pub async fn timeline(
                             'last_used_at', s.last_used_at,
                             'next_auto_event_at', s.next_auto_event_at
                         ) AS detail
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                   WHERE s.id = $1
                     AND s.updated_at <> s.created_at
                  UNION ALL
@@ -390,7 +390,7 @@ pub async fn timeline(
                             'state', ske.execution_state,
                             'active', ske.execution_active
                         ) AS detail
-                   FROM sandboxes ske
+                   FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ske
                   WHERE ske.id = $1
                     AND ske.execution_generation IS NOT NULL
                  UNION ALL
@@ -402,7 +402,7 @@ pub async fn timeline(
                             'state', ske.execution_state,
                             'active', ske.execution_active
                         ) AS detail
-                   FROM sandboxes ske
+                   FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ske
                   WHERE ske.id = $1
                     AND ske.execution_generation IS NOT NULL
                     AND ske.execution_updated_at <> ske.execution_created_at
@@ -415,7 +415,7 @@ pub async fn timeline(
                             'pod_name', ske.execution_pod_name,
                             'state', ske.execution_state
                         ) AS detail
-                   FROM sandboxes ske
+                   FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ske
                   WHERE ske.id = $1
                     AND ske.execution_generation IS NOT NULL
                     AND ske.execution_terminated_at IS NOT NULL

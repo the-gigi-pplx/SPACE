@@ -205,7 +205,7 @@ fn suspended_projection_query(prelock: bool) -> String {
                FROM jsonb_to_recordset($2::jsonb) AS published({TRANSITION_RECEIPT_RECORD_COLUMNS})
          )
          SELECT {select_list}
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            JOIN input ON input.sandbox_id = s.id
            LEFT JOIN sandbox_quarantine_state qs ON qs.sandbox_id = s.id
            CROSS JOIN LATERAL (

@@ -315,7 +315,7 @@ async fn census_reads_a_lifecycle_index_not_the_table() -> TestResult {
                 insert_aged(&db.pool, lifecycle, 2 * HOUR).await?;
             }
         }
-        sqlx::query(sql!("VACUUM ANALYZE sandboxes"))
+        sqlx::query(sql!("VACUUM ANALYZE sandboxes, sandbox_execution"))
             .execute(&db.pool)
             .await?;
 

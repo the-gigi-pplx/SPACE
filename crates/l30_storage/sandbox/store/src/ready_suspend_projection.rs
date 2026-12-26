@@ -78,7 +78,9 @@ where
                     CASE WHEN cap_pin.pins THEN sn.local_artifact_id END
                         AS captured_artifact
                FROM snapshots sn
-               JOIN sandboxes s ON s.id = sn.sandbox_id
+               JOIN (SELECT sp.*, sx.* FROM sandboxes sp
+                       JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
+                 ON s.id = sn.sandbox_id
                CROSS JOIN LATERAL (SELECT ({current_capture}) AS pins) cap_pin
               WHERE sn.id = $1
                 AND sn.state = 'ready'

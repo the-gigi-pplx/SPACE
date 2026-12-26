@@ -39,12 +39,11 @@ async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId>
 /// Gives `id` a running execution at generation 1 with pod UID `uid-1`.
 async fn run_execution(pool: &PgPool, id: SandboxId) -> TestResult<()> {
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET execution_generation = 1, execution_active = TRUE,
+        "UPDATE sandbox_execution sx_w SET execution_generation = 1, execution_active = TRUE,
                 execution_pod_name = 'pod-1', execution_pod_namespace = 'ns',
                 execution_pod_uid = 'uid-1', execution_state = 'running',
                 execution_created_at = now(), execution_updated_at = now()
-          WHERE id = $1"
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1"
     ))
     .bind(id)
     .execute(pool)
@@ -178,7 +177,7 @@ async fn a_suspend_claim_of_another_execution_opens_without_claiming() -> TestRe
     let id = insert_sandbox(pool, "started").await?;
     run_execution(pool, id).await?;
     sqlx::query(sql!(
-        "UPDATE sandboxes SET execution_pod_uid = 'uid-2' WHERE id = $1"
+        "UPDATE sandbox_execution sx_w SET execution_pod_uid = 'uid-2' FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1"
     ))
     .bind(id)
     .execute(pool)
@@ -275,12 +274,11 @@ async fn a_start_mint_opens_in_the_update_that_returns_its_generation() -> TestR
     let first = insert_sandbox(pool, "stopped").await?;
     let again = insert_sandbox(pool, "stopped").await?;
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET execution_generation = 3, execution_active = FALSE,
+        "UPDATE sandbox_execution sx_w SET execution_generation = 3, execution_active = FALSE,
                 execution_pod_name = 'pod-3', execution_pod_namespace = 'ns',
                 execution_state = 'terminated',
                 execution_created_at = now(), execution_updated_at = now()
-          WHERE id = $1"
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1"
     ))
     .bind(again)
     .execute(pool)
@@ -324,12 +322,11 @@ async fn a_start_claim_opens_mints_and_claims_in_one_update() -> TestResult {
     let active = insert_sandbox(pool, "stopped").await?;
     for (id, live) in [(again, false), (active, true)] {
         sqlx::query(sql!(
-            "UPDATE sandboxes
-                SET execution_generation = 3, execution_active = $2,
+            "UPDATE sandbox_execution sx_w SET execution_generation = 3, execution_active = $2,
                     execution_pod_name = 'pod-3', execution_pod_namespace = 'ns',
                     execution_state = CASE WHEN $2 THEN 'running' ELSE 'terminated' END,
                     execution_created_at = now(), execution_updated_at = now()
-              WHERE id = $1"
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1"
         ))
         .bind(id)
         .bind(live)
@@ -354,7 +351,7 @@ async fn a_start_claim_opens_mints_and_claims_in_one_update() -> TestResult {
             Some(0) => {
                 assert_eq!(claimed, None, "an active execution claims nothing");
                 let (generation, state): (i64, String) = sqlx::query_as(sql!(
-                    "SELECT execution_generation, execution_state FROM sandboxes WHERE id = $1"
+                    "SELECT execution_generation, execution_state FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1"
                 ))
                 .bind(id)
                 .fetch_one(pool)

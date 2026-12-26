@@ -116,7 +116,7 @@ pub async fn failed_restorable_candidates(
         let eligibility = failed_repair_revert_eligibility("s");
         sql!(format!(
             "SELECT s.id, s.current_local_artifact_id, {clear} AS clear_marker
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.managed_by = $4
                 AND s.lifecycle = 'failed'
                 AND s.lifecycle_changed_at <= NOW() - make_interval(secs => $1::BIGINT)
@@ -181,10 +181,10 @@ where
 &sql!(format!(
             "WITH pre AS (
                  SELECT id, {clear} AS will_clear
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                   WHERE s.id = $1
              )
-             UPDATE sandboxes s
+             UPDATE sandboxes s_w
                 SET lifecycle = 'suspended',
                     placement = 'unplaced',
                     active_node_id = NULL,
@@ -194,8 +194,8 @@ where
                     current_local_artifact_id = CASE WHEN pre.will_clear THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN pre.will_clear THEN NULL ELSE s.current_local_artifact_kind END,\n\
                     current_local_artifact_origin = CASE WHEN pre.will_clear THEN NULL ELSE s.current_local_artifact_origin END
-               FROM pre
-              WHERE s.id = pre.id
+               FROM pre, (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+              WHERE s_w.id = s.id AND s.id = pre.id
                 AND {guards}
                 AND {eligible}
             RETURNING pre.will_clear",

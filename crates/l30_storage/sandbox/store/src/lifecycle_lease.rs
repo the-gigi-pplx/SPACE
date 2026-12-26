@@ -177,10 +177,11 @@ fn secs(duration: Duration) -> f64 {
 /// one clock, and an execution's generation is the epoch that created it
 /// ([`crate::k8s_executions::claim::mint_generation`]), except generation 1:
 /// a sandbox's first execution is always 1, whichever epoch mints it. The
-/// floor ([`epoch_floor!`](crate::epoch_floor)) reads the generation from
-/// the row version the update locks, so a mint still in flight under the
-/// current epoch (it holds the row lock) commits first and the jump clears
-/// it too.
+/// floor ([`epoch_floor!`](crate::epoch_floor)) locks the sandbox row and
+/// then its `sandbox_execution` row (`FOR SHARE`, which follows a committed
+/// update to the newest version) and reads the generation there, so a mint
+/// still in flight under the current epoch (it holds the sandbox row lock)
+/// commits first and the jump clears it too.
 ///
 /// The origin is the lifecycle of the row version the update writes, which
 /// Postgres rereads after waiting for a concurrent writer, so it never trails
@@ -197,10 +198,10 @@ pub async fn acquire(
 }
 
 /// [`acquire_joinable`]'s statement, also [`open_pending`]'s inside an
-/// operation's first transaction. Its `prior` read locks nothing, so the
-/// only row it locks is the sandbox row it updates, the row every fenced or
-/// idle write's own statement locks too: there's no second row to order the
-/// lock against. `$8`, when set, limits the open to a row in one of those
+/// operation's first transaction. Its `prior` read locks nothing; the floor
+/// locks the sandbox row and then its execution row, the order every writer
+/// of either takes (see the lock order in the c2-on-c1 README), and the
+/// update then writes the sandbox row it already holds. `$8`, when set, limits the open to a row in one of those
 /// lifecycles ([`open_pending_from`]); a row in another one isn't waited on.
 macro_rules! acquire_sql {
     () => {
@@ -513,18 +514,20 @@ macro_rules! sealed_by_drop {
 /// `suspended`. Returns the epoch it opened.
 pub(crate) fn seal_open_statement(row_guard: &str) -> String {
     format!(
-        "UPDATE sandboxes s
+        "UPDATE sandboxes s_w
             SET lifecycle_epoch = {floor},
                 op_kind = 'suspend', op_owner = $2, op_origin = 'suspended',
                 op_opened_at = now(),
                 op_deadline = clock_timestamp() + ($3::bigint * INTERVAL '1 millisecond'),
                 op_key = NULL, op_key_epoch = NULL, op_join = NULL
-          WHERE s.id = $1
+           FROM {locked} s
+          WHERE s_w.id = s.id
             AND {free}
             AND {row_guard}
-         RETURNING s.lifecycle_epoch",
+         RETURNING s_w.lifecycle_epoch",
         free = crate::seal_free!("s"),
         floor = crate::epoch_floor!("s"),
+        locked = crate::locked_sandbox!("$1"),
     )
 }
 
@@ -535,14 +538,17 @@ pub(crate) fn seal_open_statement(row_guard: &str) -> String {
 /// number of rows written.
 pub(crate) fn seal_closing_statement(set: &str, filter: &str, owner: &str) -> String {
     format!(
-        "WITH written AS (UPDATE sandboxes s
+        "WITH written AS (UPDATE sandboxes s_w
             SET {set},
                 op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL,
                 op_deadline = NULL, last_outcome = 'completed', last_outcome_at = now()
-          WHERE ({filter})
+           FROM {locked} s
+          WHERE s_w.id = s.id
+            AND ({filter})
             AND s.op_kind = 'suspend' AND s.op_owner = {owner}
           RETURNING s.id)
-         SELECT count(*) FROM written"
+         SELECT count(*) FROM written",
+        locked = crate::locked_sandbox!("$1"),
     )
 }
 
@@ -2465,6 +2471,24 @@ pub fn fence_xact(sandbox_id: SandboxId) -> Option<String> {
         DeferredState::Opened { opened_in, .. } => opened_in.clone(),
         _ => None,
     }
+}
+
+/// Sandbox `$id`'s row and its execution as one derived row, for a write
+/// that reads execution columns: `UPDATE sandboxes s_w SET ... FROM
+/// locked_sandbox!("$1") s WHERE s_w.id = s.id AND ...`, or `UPDATE
+/// sandbox_execution` from it. It locks the sandbox row (`FOR NO KEY
+/// UPDATE`) and then the execution row (`FOR SHARE`), the order every
+/// execution writer takes, so the write's filter reads the newest committed
+/// execution and nothing changes it before the statement commits.
+#[macro_export]
+macro_rules! locked_sandbox {
+    ($id:literal) => {
+        concat!(
+            "(SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = ",
+            $id,
+            " FOR NO KEY UPDATE OF p FOR SHARE OF x)"
+        )
+    };
 }
 
 /// A lifecycle statement assembled from literal parts, with the same

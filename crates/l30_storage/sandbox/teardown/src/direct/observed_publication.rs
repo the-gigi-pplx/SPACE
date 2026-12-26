@@ -322,10 +322,10 @@ pub async fn write_published_observed_states(
                         CASE WHEN s.managed_by = $30 THEN cur.execution_created_at END
                     ) AS confirm_floor
              FROM input
-             LEFT JOIN sandboxes s ON s.id = input.sandbox_id
+             LEFT JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = input.sandbox_id
              LEFT JOIN sandbox_direct_route_identities direct_route
                ON direct_route.sandbox_id = s.id
-             LEFT JOIN sandboxes cur
+             LEFT JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) cur
                ON cur.execution_generation IS NOT NULL AND s.managed_by = $30 AND cur.id = s.id AND cur.execution_active
              LEFT JOIN node_facet_observed_status prior_nfos
                ON prior_nfos.node_id = $1 AND prior_nfos.facet = $32 AND prior_nfos.element = input.sandbox_id::TEXT

@@ -40,7 +40,7 @@ where
     Ok(sqlx::query_scalar::<_, NodeId>(sql!(
         "WITH current_route AS (
              SELECT s.id AS sandbox_id, s.active_node_id
-             FROM sandboxes s
+             FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
              LEFT JOIN LATERAL (SELECT s.id AS sandbox_id, s.execution_active AS active, s.execution_generation AS generation WHERE s.execution_generation IS NOT NULL
               AND s.execution_active) e ON TRUE
              LEFT JOIN sandbox_direct_route_identities direct_route

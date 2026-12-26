@@ -70,7 +70,7 @@ const PUBLIC_SANDBOX_SELECT: &str = "SELECT s.id,
                         s.managed_by = $6
                         AND EXISTS (
                             SELECT 1
-                            FROM sandboxes execution
+                            FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) execution
                             WHERE execution.id = s.id
                               AND execution.execution_active
                               AND failure_observation.observed_payload

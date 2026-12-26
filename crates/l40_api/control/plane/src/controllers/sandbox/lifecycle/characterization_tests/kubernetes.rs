@@ -101,10 +101,10 @@ async fn install_lifecycle_write_on_route_publication(pool: &PgPool) -> TestResu
          BEGIN
              UPDATE test_route_publications p
                 SET publications = p.publications + 1
-              WHERE p.sandbox_id = NEW.id
+              WHERE p.sandbox_id = NEW.execution_sandbox_id
              RETURNING p.publications, p.lifecycle INTO publications, target;
              IF publications = 1 THEN
-                 UPDATE sandboxes SET lifecycle = target WHERE id = NEW.id;
+                 UPDATE sandboxes SET lifecycle = target WHERE id = NEW.execution_sandbox_id;
              END IF;
              RETURN NEW;
          END $$"
@@ -113,7 +113,7 @@ async fn install_lifecycle_write_on_route_publication(pool: &PgPool) -> TestResu
     .await?;
     sqlx::query(sql!(
         "CREATE TRIGGER test_lifecycle_on_route_publication
-         AFTER UPDATE OF execution_route_activation_id ON sandboxes
+         AFTER UPDATE OF execution_route_activation_id ON sandbox_execution
          FOR EACH ROW
          WHEN (OLD.execution_route_activation_id IS NULL
                AND NEW.execution_route_activation_id IS NOT NULL)

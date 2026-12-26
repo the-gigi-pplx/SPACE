@@ -174,7 +174,7 @@ async fn candidates_plan_bounds_keeper_work_and_shields_capture_winner() -> Test
         .await?;
         seeded = keepers;
         sqlx::query(sql!(
-            "ANALYZE sandboxes, snapshots, snapshot_storage_locations,
+            "ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations,
                      snapshot_storage_location_encrypted_fields"
         ))
         .execute(pool)

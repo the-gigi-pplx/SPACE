@@ -76,7 +76,7 @@ pub async fn record_failure_episodes(
              pod_uid TEXT,
              activation_attempt_id TEXT
          )
-         JOIN sandboxes s
+         JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            ON s.id = input.sandbox_id
          LEFT JOIN sandbox_direct_route_identities direct_route
            ON direct_route.sandbox_id = s.id
@@ -132,7 +132,7 @@ pub async fn clear_failure_episodes(
              pod_uid TEXT,
              activation_attempt_id TEXT
          )
-         JOIN sandboxes s
+         JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            ON s.id = input.sandbox_id
          LEFT JOIN sandbox_direct_route_identities direct_route
            ON direct_route.sandbox_id = s.id

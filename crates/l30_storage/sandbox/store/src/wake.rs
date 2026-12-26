@@ -111,10 +111,15 @@ fn fenced_completion_cas() -> String {
     let routable = routable_execution_or_non_k8s("sandboxes", "$2");
     format!(
         "WITH written AS (
-            UPDATE sandboxes
+            UPDATE sandboxes sandboxes_w
                SET lifecycle = 'started', placement = 'on_node', {close}
-             WHERE id = $1
-               AND lifecycle = 'restoring'
+              FROM (SELECT p.*, x.*
+                      FROM sandboxes p
+                      JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                     WHERE p.id = $1
+                       FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes
+             WHERE sandboxes_w.id = sandboxes.id
+               AND sandboxes.lifecycle = 'restoring'
                AND {routable}
                AND (
                    SELECT 1
@@ -123,7 +128,7 @@ fn fenced_completion_cas() -> String {
                       AND d.settled_at IS NULL
                ) IS NULL
                AND {fence}
-            RETURNING id)
+            RETURNING sandboxes_w.id)
          SELECT count(*) FROM written",
         close = crate::close_set!("sandboxes"),
         fence = crate::fence_row!("sandboxes", "$3"),

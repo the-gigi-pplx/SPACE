@@ -144,7 +144,7 @@ async fn seed_at_scale(pool: &PgPool, node: NodeId) -> TestResult<()> {
     // Only the four tables the plan reads. A database-wide ANALYZE also walks
     // every table the migrations create, none of which this statement touches.
     sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations, node_local_backup_pending"
+        "ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations, node_local_backup_pending"
     ))
     .execute(pool)
     .await?;

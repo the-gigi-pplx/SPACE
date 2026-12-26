@@ -434,7 +434,7 @@ async fn materialization_reports_its_upgrade_pod(
                  END;
                  $$ LANGUAGE plpgsql;
                  CREATE TRIGGER fail_pod_metadata_persist
-                 BEFORE UPDATE OF execution_pod_uid ON sandboxes
+                 BEFORE UPDATE OF execution_pod_uid ON sandbox_execution
                  FOR EACH ROW WHEN (NEW.execution_pod_uid IS NOT NULL)
                  EXECUTE FUNCTION fail_pod_metadata_persist();"
             ))
@@ -1340,7 +1340,7 @@ async fn a_takeover_never_places_a_new_pod_for_its_kept_upgrade(
              END;
              $$ LANGUAGE plpgsql;
              CREATE TRIGGER keep_execution_unrecorded
-             BEFORE UPDATE ON sandboxes
+             BEFORE UPDATE ON sandbox_execution
              FOR EACH ROW WHEN (NEW.execution_generation IS NOT NULL)
              EXECUTE FUNCTION keep_execution_unrecorded();"
         ))

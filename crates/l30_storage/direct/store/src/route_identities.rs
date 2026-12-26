@@ -145,7 +145,7 @@ where
              sandbox_direct_route_identities.current_node_id <> EXCLUDED.current_node_id
              AND EXISTS (
                  SELECT 1
-                 FROM sandboxes s
+                 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                  WHERE s.id = EXCLUDED.sandbox_id
                    AND s.active_node_id = EXCLUDED.current_node_id
              )

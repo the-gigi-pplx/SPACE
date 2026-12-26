@@ -118,7 +118,7 @@ async fn restore_and_locked_repair_scale_with_capture_history() -> TestResult {
         unrelated_history(pool),
     )?;
     sqlx::query(sql!(
-        "VACUUM (ANALYZE) snapshots, snapshot_storage_locations, sandboxes"
+        "VACUUM (ANALYZE) snapshots, snapshot_storage_locations, sandboxes, sandbox_execution"
     ))
     .execute(pool)
     .await?;

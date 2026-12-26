@@ -51,7 +51,7 @@ pub async fn live_execution_evidence(
                               AND (s.managed_by <> $2 OR cur.id IS NULL OR (nfos.observed_at >= cur.execution_created_at
                                    AND nfos.observed_payload -> $11 = jsonb_build_object('status', o.status, 'execution_generation', cur.execution_generation, 'pod_uid', NULLIF(BTRIM(cur.execution_pod_uid), '')))))
                           OR (s.managed_by = $2 AND ((cur.id IS NOT NULL AND (cur.execution_terminated_at IS NOT NULL OR cur.execution_state = ANY($7)))
-                              OR (cur.id IS NULL AND EXISTS (SELECT 1 FROM sandboxes ret
+                              OR (cur.id IS NULL AND EXISTS (SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) ret
                                   WHERE ret.execution_generation IS NOT NULL AND ret.id = s.id AND NOT ret.execution_active AND COALESCE(ret.execution_terminated_at, ret.execution_updated_at) >= s.lifecycle_changed_at))))
                           OR (s.placement = $9 AND s.active_node_id IS NOT NULL
                               AND (direct_route.current_node_id IS NULL OR direct_route.current_node_id = s.active_node_id)
@@ -74,12 +74,12 @@ pub async fn live_execution_evidence(
                                   AND cur.execution_pod_materialized_at IS NOT NULL AND NULLIF(BTRIM(cur.execution_pod_uid), '') IS NOT NULL AND nfos.observed_at >= cur.execution_created_at
                                   AND nfos.observed_payload -> $11 = jsonb_build_object('status', o.status, 'execution_generation', cur.execution_generation, 'pod_uid', NULLIF(BTRIM(cur.execution_pod_uid), ''))))
                         THEN 2::int2 ELSE 1::int2 END
-             FROM sandboxes s
+             FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
              LEFT JOIN sandbox_direct_route_identities direct_route ON direct_route.sandbox_id = s.id
              LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
              LEFT JOIN node_status_snapshots nss_active ON nss_active.node_id = s.active_node_id
              LEFT JOIN node_status_snapshots nss_obs ON nss_obs.node_id = o.node_id
-             LEFT JOIN sandboxes cur ON cur.execution_generation IS NOT NULL AND s.managed_by = $2 AND cur.id = s.id AND cur.execution_active
+             LEFT JOIN (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) cur ON cur.execution_generation IS NOT NULL AND s.managed_by = $2 AND cur.id = s.id AND cur.execution_active
              LEFT JOIN node_facet_observed_status nfos ON nfos.node_id = o.node_id AND nfos.facet = $10 AND nfos.element = s.id::text
              WHERE s.id = $1",
             publish_carries_execution("o")

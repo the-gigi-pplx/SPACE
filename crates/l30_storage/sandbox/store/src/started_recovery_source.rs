@@ -55,7 +55,7 @@ pub async fn started_recovery_restore_candidate(
                          ORDER BY ssl.created_at DESC
                          LIMIT 1
                     ) AS storage_uri
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                JOIN snapshots sn
                  ON sn.sandbox_id = s.id
                 AND sn.local_artifact_id = s.current_local_artifact_id

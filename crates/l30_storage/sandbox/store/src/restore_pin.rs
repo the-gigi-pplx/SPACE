@@ -123,7 +123,7 @@ pub async fn restore_pin_state(
                              ELSE {unordered}
                         END AS unordered,
                         {restoring_pinnable} AS restoring_pinnable
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                   WHERE s.id = $1
              ),
              captures AS (
@@ -140,7 +140,7 @@ pub async fn restore_pin_state(
                         )) AS generation,
                         {captured} AS first_registered_at,
                         sn.source_node_id
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                    JOIN snapshots sn ON sn.sandbox_id = s.id
                   WHERE s.id = $1
                     AND (s.current_local_artifact_id IS NULL
@@ -251,11 +251,10 @@ pub async fn pin_restore_source(
         let restoring_pinnable = restoring_row_accepts_operator_pin("s");
         let pin_pre_claim = restore_pin_predates_claim("s");
         sql!(format!(
-            "UPDATE sandboxes s
-                SET current_local_artifact_id = $2,
+            "UPDATE sandboxes s_w SET current_local_artifact_id = $2,
                     current_local_artifact_kind = 'full',
                     current_local_artifact_origin = 'suspend'
-              WHERE s.id = $1
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
                 AND s.lifecycle_changed_at = $3
                 AND COALESCE(
                         (SELECT nk.node_id

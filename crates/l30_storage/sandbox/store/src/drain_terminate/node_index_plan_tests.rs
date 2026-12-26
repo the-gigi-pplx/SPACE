@@ -3,8 +3,8 @@
 //! [`node_unreferenced`] fragment a v2 node's row is deleted under, both run
 //! while the caller holds the node row.
 //!
-//! The execution columns live on every sandbox row now, and the node index
-//! (`idx_sandboxes_execution_node_active`) isn't partial (see db/README.md),
+//! Every sandbox has a `sandbox_execution` row now, and the node index
+//! (`idx_sandbox_execution_node_active`) isn't partial (see db/README.md),
 //! so it holds an entry for every sandbox: one with no execution, or a
 //! retired one on the same node. These tests bound the rows and blocks each
 //! statement handles under both forced plan cache modes, at two fixture
@@ -34,15 +34,20 @@ const NODE: &str = "node-3";
 /// with no execution, then analyze.
 async fn add_bulk(pool: &PgPool, bulk: i64) -> TestResult {
     sqlx::query(sql!(
-        "INSERT INTO sandboxes
-            (id, user_id, org_id, managed_by, lifecycle, network_policy_generation,
-             execution_generation, execution_active, execution_pod_name,
-             execution_pod_namespace, execution_state, execution_created_at,
-             execution_updated_at, execution_terminated_at, execution_k8s_node_name)
-         SELECT gen_random_uuid(), $1, $2, $3, 'suspended', 1,
-                1, FALSE, 'space-sbx-retired-' || n, 'sandboxes', 'suspended', NOW(),
+        "WITH src AS MATERIALIZED (
+             SELECT gen_random_uuid() AS id, n FROM generate_series(1, $4) AS n
+         ), parent AS (
+             INSERT INTO sandboxes
+                 (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
+             SELECT id, $1, $2, $3, 'suspended', 1 FROM src
+         )
+         INSERT INTO sandbox_execution
+             (execution_sandbox_id, execution_generation, execution_active, execution_pod_name,
+              execution_pod_namespace, execution_state, execution_created_at,
+              execution_updated_at, execution_terminated_at, execution_k8s_node_name)
+         SELECT id, 1, FALSE, 'space-sbx-retired-' || n, 'sandboxes', 'suspended', NOW(),
                 NOW(), NOW(), $5
-           FROM generate_series(1, $4) AS n"
+           FROM src"
     ))
     .bind(SEED_USER_ID)
     .bind(SEED_ORG_ID)
@@ -63,22 +68,29 @@ async fn add_bulk(pool: &PgPool, bulk: i64) -> TestResult {
     .bind(bulk)
     .execute(pool)
     .await?;
-    sqlx::query(sql!("ANALYZE sandboxes")).execute(pool).await?;
+    sqlx::query(sql!("ANALYZE sandboxes, sandbox_execution"))
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
 /// [`LIVE`] sandboxes with an active execution, round-robin over the nodes.
 async fn add_live(pool: &PgPool) -> TestResult {
     sqlx::query(sql!(
-        "INSERT INTO sandboxes
-            (id, user_id, org_id, managed_by, lifecycle, network_policy_generation,
-             execution_generation, execution_active, execution_pod_name,
-             execution_pod_namespace, execution_state, execution_created_at,
-             execution_updated_at, execution_k8s_node_name)
-         SELECT gen_random_uuid(), $1, $2, $3, 'started', 1,
-                1, TRUE, 'space-sbx-live-' || n, 'sandboxes', 'running', NOW(),
+        "WITH src AS MATERIALIZED (
+             SELECT gen_random_uuid() AS id, n FROM generate_series(1, $4) AS n
+         ), parent AS (
+             INSERT INTO sandboxes
+                 (id, user_id, org_id, managed_by, lifecycle, network_policy_generation)
+             SELECT id, $1, $2, $3, 'started', 1 FROM src
+         )
+         INSERT INTO sandbox_execution
+             (execution_sandbox_id, execution_generation, execution_active, execution_pod_name,
+              execution_pod_namespace, execution_state, execution_created_at,
+              execution_updated_at, execution_k8s_node_name)
+         SELECT id, 1, TRUE, 'space-sbx-live-' || n, 'sandboxes', 'running', NOW(),
                 NOW(), 'node-' || (n % $5)
-           FROM generate_series(1, $4) AS n"
+           FROM src"
     ))
     .bind(SEED_USER_ID)
     .bind(SEED_ORG_ID)

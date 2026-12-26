@@ -48,7 +48,7 @@ pub async fn list(
         "SELECT s.id, s.managed_by, s.lifecycle,
                     e.generation, e.active, e.replaced, e.materialized
                FROM UNNEST($1::uuid[], $2::bigint[]) AS p(sandbox_id, floor_generation)
-               JOIN sandboxes s ON s.id = p.sandbox_id
+               JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = p.sandbox_id
                LEFT JOIN LATERAL (
                    SELECT s.execution_generation AS generation,
                           s.execution_active AS active,

@@ -125,15 +125,14 @@ where
     static QUERY: LazyLock<String> = LazyLock::new(|| {
         let durable = current_disk_artifact_backup_ready("s");
         sql!(format!(
-            "UPDATE sandboxes s
-                SET placement = 'unplaced',
+            "UPDATE sandboxes s_w SET placement = 'unplaced',
                     active_node_id = NULL,
                     target_node_id = NULL,
                     placement_changed_at = CASE
                         WHEN s.active_node_id IS NULL THEN s.placement_changed_at
                         ELSE NOW()
                     END
-              WHERE s.id = $1
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
                 AND s.lifecycle = 'stopped'
                 AND s.evacuation_restore_target = 'stopped'
                 AND (
@@ -182,8 +181,7 @@ where
     let k8s_loads_pinned = pinned_snapshot_is_restore_source("s");
     let query = crate::lifecycle_lease::idle_write(
         &format!(
-            "UPDATE sandboxes s
-                SET lifecycle = 'suspended',
+            "UPDATE sandboxes s_w SET lifecycle = 'suspended',
                     placement = 'unplaced',
                     active_node_id = NULL,
                     target_node_id = NULL,
@@ -192,7 +190,7 @@ where
                     current_local_artifact_kind = NULL,
                     current_local_artifact_origin = NULL,
                     command_ready_pending = FALSE
-              WHERE s.id = $1
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
                 AND s.lifecycle = 'restoring'
                 AND s.evacuation_restore_target IS NULL
                 AND NOT (s.execution_generation IS NOT NULL
@@ -293,10 +291,10 @@ where
              pre AS (
                  SELECT id,
                         {clear_marker} AS clear_marker
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                   WHERE s.id = $1
              )
-             UPDATE sandboxes s
+             UPDATE sandboxes s_w
                 SET lifecycle = 'suspended',
                     placement = 'unplaced',
                     active_node_id = NULL,
@@ -306,8 +304,8 @@ where
                     current_local_artifact_id = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_kind END,\n\
                     current_local_artifact_origin = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_origin END
-               FROM pre, args
-              WHERE s.id = pre.id
+               FROM pre, args, (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+              WHERE s_w.id = s.id AND s.id = pre.id
                 AND s.lifecycle = 'started'
                 AND s.placement = 'unplaced'
                 AND s.active_node_id IS NULL
@@ -335,10 +333,10 @@ where
              pre AS (
                  SELECT id,
                         {clear_marker} AS clear_marker
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                   WHERE s.id = $1
              )
-             UPDATE sandboxes s
+             UPDATE sandboxes s_w
                 SET lifecycle = 'suspended',
                     placement = 'unplaced',
                     active_node_id = NULL,
@@ -348,8 +346,8 @@ where
                     current_local_artifact_id = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_id END,\n\
                     current_local_artifact_kind = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_kind END,\n\
                     current_local_artifact_origin = CASE WHEN pre.clear_marker THEN NULL ELSE s.current_local_artifact_origin END
-               FROM pre, args
-              WHERE s.id = pre.id
+               FROM pre, args, (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+              WHERE s_w.id = s.id AND s.id = pre.id
                 AND s.lifecycle = 'started'
                 AND s.placement = 'unplaced'
                 AND s.active_node_id IS NULL
@@ -422,7 +420,7 @@ where
     Ok(sqlx::query_scalar(sql!(
         "SELECT EXISTS (
                         SELECT 1
-                          FROM sandboxes s
+                          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                          WHERE s.id = $1
                            AND s.execution_active
                            AND (
@@ -444,7 +442,7 @@ where
                     )
                  OR NOT EXISTS (
                         SELECT 1
-                          FROM sandboxes
+                          FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
                          WHERE id = $1
                            AND evacuation_restore_target = 'stopped'
                     )"

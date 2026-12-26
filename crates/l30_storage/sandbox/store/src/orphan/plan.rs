@@ -87,7 +87,7 @@ static LOCK_POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- reports the sandbox `failed` gets the row projected
                     -- `failed` itself.
                     {node_observes} AS node_reports_copy{lost_columns}
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.execution_active
@@ -137,7 +137,7 @@ static LOCK_FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- reports the sandbox `failed` gets the row projected
                     -- `failed` itself.
                     {node_observes} AS node_reports_copy
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.lifecycle = ANY($3)
@@ -174,7 +174,7 @@ static LOCK_LEGACY_DELETING_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- reports the sandbox `failed` gets the row projected
                     -- `failed` itself.
                     {node_observes} AS node_reports_copy
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.lifecycle = 'deleting'
@@ -210,7 +210,7 @@ static POD_NAME_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- reports the sandbox `failed` gets the row projected
                     -- `failed` itself.
                     {node_observes} AS node_reports_copy{lost_columns}
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.execution_active
@@ -259,7 +259,7 @@ static FORGOTTEN_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- reports the sandbox `failed` gets the row projected
                     -- `failed` itself.
                     {node_observes} AS node_reports_copy
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.lifecycle = ANY($3)
@@ -295,7 +295,7 @@ static LEGACY_DELETING_PLAN: LazyLock<String> = LazyLock::new(|| {
                     -- reports the sandbox `failed` gets the row projected
                     -- `failed` itself.
                     {node_observes} AS node_reports_copy
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.id = $1
                 AND s.lifecycle <> ALL($2)
                 AND s.lifecycle = 'deleting'"

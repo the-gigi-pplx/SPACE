@@ -79,7 +79,7 @@ pub(super) fn evidence_query() -> &'static str {
         sql!(format!(
             "SELECT EXISTS (
                  SELECT 1
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                    JOIN snapshots sn ON sn.id = $4 AND sn.sandbox_id = s.id
                   CROSS JOIN LATERAL (SELECT {captured} AS at OFFSET 0) captured
                   WHERE s.id = $1

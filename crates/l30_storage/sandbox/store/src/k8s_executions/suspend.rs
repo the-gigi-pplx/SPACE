@@ -27,7 +27,7 @@ where
 {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT execution_active AS active
-               FROM sandboxes
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
               WHERE id = $1
                 AND execution_generation = $2
                 AND execution_pod_uid = $3
@@ -55,14 +55,13 @@ pub async fn mark_committed(
     running_state: &str,
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandboxes
-                SET execution_state = $4,
+        "UPDATE sandbox_execution sx_w SET execution_state = $4,
                     execution_updated_at = NOW()
-              WHERE id = $1
-                AND execution_generation = $2
-                AND execution_active
-                AND execution_pod_uid = $3
-                AND execution_state IN ($4, $5)"
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                AND sx_w.execution_generation = $2
+                AND sx_w.execution_active
+                AND sx_w.execution_pod_uid = $3
+                AND sx_w.execution_state IN ($4, $5)"
     ))
     .bind(sandbox_id)
     .bind(generation)
@@ -87,16 +86,15 @@ pub async fn mark_forgotten_committed(
     suspended_state: &str,
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(sql!(
-        "UPDATE sandboxes
-                    SET execution_state = $4,
+        "UPDATE sandbox_execution sx_w SET execution_state = $4,
                         execution_updated_at = NOW()
-                  WHERE id = $1
+                  FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                     -- The row holds only the newest execution, so matching
                     -- the generation already rules out a successor.
-                    AND execution_generation = $2
-                    AND execution_pod_uid = $3
-                    AND NOT execution_active
-                    AND execution_state = 'forgotten'
+                    AND sx_w.execution_generation = $2
+                    AND sx_w.execution_pod_uid = $3
+                    AND NOT sx_w.execution_active
+                    AND sx_w.execution_state = 'forgotten'
                     AND lifecycle = 'suspending'"
     ))
     .bind(sandbox_id)

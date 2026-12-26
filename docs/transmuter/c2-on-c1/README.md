@@ -144,6 +144,92 @@ the local stopped row carries its artifact generation (non-null) and
 sandbox-manager discards a local row older than the durable pin. It isn't
 collapsible into the others.
 
+## The hot/cold split (P4)
+
+`20261226000300_split_sandbox_execution` moves the 22 execution columns
+(the 19 `execution_*` columns and the three retired-execution facts) off
+`sandboxes` onto a narrow child, `sandbox_execution`, one row per sandbox,
+keyed by `execution_sandbox_id` (`ON DELETE CASCADE`). The parent keeps
+identity, the lifecycle, `lifecycle_epoch`, the op slot and placement. The
+epoch lives only on the parent. The columns keep their names, so a read
+joins the child once and reads them unqualified.
+
+Why: an execution write rewrote the whole `sandboxes` row. The perf
+harness's attribution put that write at about 255 µs against 48 µs for
+main's write to `sandbox_k8s_executions`: about 55% user triggers, 34% row
+width and 20% secondary indexes. The child has no user triggers, two
+indexes (its primary key and `idx_sandbox_execution_node_active
+(execution_k8s_node_name, execution_active, execution_sandbox_id)`) and a
+226-byte row against 498 bytes. On PostgreSQL 16, 50,000 rows, 16 clients
+(a scratch probe, not committed):
+
+| Write | Wide `sandboxes` row | Child row |
+|---|---:|---:|
+| HOT-eligible execution write | 0.31 to 0.33 ms | 0.095 to 0.097 ms |
+| Same, child behind the parent lock (`FOR SHARE`) | | 0.097 to 0.101 ms |
+| Node-name write (index maintained) | 0.38 to 0.41 ms | 0.102 to 0.105 ms |
+| Read of parent and execution | 0.18 ms | 0.17 ms (one join) |
+
+The child row always exists: the migration copies one per sandbox, and an
+`AFTER INSERT` trigger on `sandboxes` makes one per new sandbox (`ON
+CONFLICT DO NOTHING`, so a statement can insert both through a CTE).
+`idx_sandboxes_execution_node_active` goes with the columns. The
+compatibility view `sandbox_k8s_executions` now reads the child; no
+production statement writes through it.
+
+### Lock order
+
+Every statement that writes the child, or writes the parent from the
+child's values, takes both rows in one statement, parent first:
+
+```sql
+(SELECT p.*, x.* FROM sandboxes p
+   JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+  WHERE p.id = $1
+  FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+```
+
+(`locked_sandbox!`). A child write is `UPDATE sandbox_execution sx_w SET
+... FROM <that> s WHERE sx_w.execution_sandbox_id = s.id AND <fence on s>`;
+it writes no parent version. A parent write that reads execution columns is
+`UPDATE sandboxes s_w ... FROM <that> s WHERE s_w.id = s.id`. The rules:
+
+1. Parent before child, everywhere. The parent's `FOR NO KEY UPDATE`
+   serializes a sandbox's writers the way the single row's lock did, so the
+   child's `FOR SHARE` never meets another sharer that wants to upgrade.
+2. The fence (the epoch) is checked on the locked parent version. A child
+   write that waited out an epoch bump rechecks the newer parent and lands
+   nowhere.
+3. A parent statement reads execution values only from the locked derived
+   table. After a lock wait, PostgreSQL rechecks only the rows the statement
+   locked or writes; a plain `FROM sandbox_execution` join or a sub-select
+   keeps the version it read before the wait.
+4. `FOR SHARE`, not `FOR KEY SHARE`, on the child: `FOR KEY SHARE` doesn't
+   conflict with a non-key update, so it doesn't wait for a concurrent
+   execution write and returns the stale version.
+5. The parent lock is `FOR NO KEY UPDATE`, not `FOR SHARE`, even for a
+   statement that writes only the child: two `FOR SHARE` holders that both
+   then update the parent deadlock on the upgrade.
+6. The epoch floor (`epoch_floor!`, used by every open and takeover) reads
+   the child's generation through the same parent-then-child lock, so an
+   open that waited out a mint lands past the generation it committed.
+
+`lifecycle_lease/tests/execution_split_tests.rs` checks rules 2, 3 and 6
+under a real lock wait (including that the plain join does act on the stale
+row), and runs eight workers through interleaved single-statement and
+two-statement transactions of both orders, which must finish with no
+deadlock.
+
+One reader locks both rows `FOR SHARE` instead, as the single row was
+locked before the split: the backup capture fence
+(`share_lock_from_generation`). It writes neither row, and a writer can't
+reach the child without the parent's `FOR NO KEY UPDATE`, which waits for
+it.
+
+Child-only sub-selects inside a write (the activation owner guard, the
+restoring-episode sweeps' `overdue` and `unrestorable`) read the statement
+snapshot, as their self-join sub-selects did on the wide row.
+
 ## Lock mechanisms
 
 Lifecycle serialization only, as in C1's table.

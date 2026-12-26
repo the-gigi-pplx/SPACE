@@ -171,7 +171,7 @@ async fn the_claim_keeps_its_durability_check_fenced() -> TestResult {
     insert_ready_backups(pool, &history, node).await?;
     let casualty = insert_suspended_rows(pool, node, 1).await?;
     sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+        "ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     ))
     .execute(pool)
     .await?;
@@ -211,7 +211,7 @@ async fn the_claim_keeps_its_durability_check_fenced() -> TestResult {
     let res_node = Uuid::now_v7();
     let _ = seed_stopped(pool, res_node, DURABLE_HISTORY, true).await?;
     let res_casualty = seed_stopped(pool, res_node, 1, false).await?;
-    let q_an = sql!("ANALYZE sandboxes, snapshots, snapshot_storage_locations");
+    let q_an = sql!("ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations");
     sqlx::query(q_an).execute(pool).await?;
 
     let res_lcs = ["stopped"];

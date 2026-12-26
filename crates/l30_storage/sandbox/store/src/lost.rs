@@ -85,7 +85,7 @@ pub async fn started_lost_candidates(
                         n.id IS NOT NULL AS node_row_exists,
                         nk.k8s_node_name,
                         nk.k8s_node_uid
-                   FROM sandboxes s
+                   FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                    LEFT JOIN nodes n ON n.id = s.active_node_id
                    LEFT JOIN node_k8s nk ON nk.node_id = n.id
                   WHERE s.execution_generation IS NOT NULL
@@ -150,9 +150,8 @@ where
         sql!(
             crate::lifecycle_lease::idle_write(
                 &format!(
-                    "UPDATE sandboxes s
-                    SET lifecycle = 'failed'
-                  WHERE s.id = $1
+                    "UPDATE sandboxes s_w SET lifecycle = 'failed'
+                  FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
                     AND s.managed_by = $5
                     AND s.lifecycle = 'started'
                     AND s.active_node_id = $2
@@ -252,11 +251,10 @@ where
     .execute((&mut *tx).into_sqlx())
     .await?;
     sqlx::query(sql!(
-        "UPDATE sandboxes
-            SET execution_active = FALSE, execution_state = 'forgotten', execution_pod_ip = NULL,
-                execution_terminated_at = COALESCE(execution_terminated_at, NOW()), execution_updated_at = NOW()
-          WHERE id = ANY($1) AND execution_active
-            AND (execution_k8s_node_name IS NULL OR EXISTS (
+        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = 'forgotten', execution_pod_ip = NULL,
+                execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = NOW()
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = ANY($1) FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = ANY($1) AND sx_w.execution_active
+            AND (sx_w.execution_k8s_node_name IS NULL OR EXISTS (
                 SELECT 1 FROM node_k8s nk
                  WHERE nk.node_id = $2 AND nk.k8s_node_name = sandboxes.execution_k8s_node_name
             ))"
@@ -267,7 +265,7 @@ where
     .await?;
     release_lost_placement(&mut *tx, node_id, ids).await?;
     let slot_cleanup_ids: Vec<SandboxId> = sqlx::query_scalar(sql!(
-        "SELECT s.id FROM sandboxes s
+        "SELECT s.id FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
           WHERE s.id = ANY($1) AND s.lifecycle = 'failed' AND s.active_node_id IS NULL
             AND NOT (s.execution_generation IS NOT NULL AND s.execution_active
             )"
@@ -527,10 +525,9 @@ where
         let inflight_start = active_inflight_start_execution_exists("s");
         let bound_elsewhere = active_execution_bound_elsewhere("s", "$1");
         sql!(format!(
-            "UPDATE sandboxes s
-                SET placement = 'unplaced', active_node_id = NULL, target_node_id = NULL,
+            "UPDATE sandboxes s_w SET placement = 'unplaced', active_node_id = NULL, target_node_id = NULL,
                     placement_changed_at = NULL
-              WHERE s.id = ANY($3) AND s.active_node_id = $1 AND s.managed_by = $5
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = ANY($3) FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = ANY($3) AND s.active_node_id = $1 AND s.managed_by = $5
                 AND s.lifecycle = 'created' AND s.evacuation_restore_target IS NULL
                 AND NOT {inflight_start}
                 AND NOT {bound_elsewhere}
@@ -538,13 +535,13 @@ where
                 )
                 AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $4 AND drain_engine IS NULL AND managed_by = $5)
                 AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $2)
-              RETURNING s.id"
+               RETURNING s_w.id"
         ))
     });
     static LOCK_EXECS_QUERY: LazyLock<String> = LazyLock::new(|| {
         sql!(
             "SELECT id, id AS sandbox_id, execution_generation AS generation, execution_activation_attempt_id AS activation_attempt_id, execution_pod_uid AS pod_uid, execution_route_activation_id AS route_activation_id
-               FROM sandboxes
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
               WHERE id = ANY($1) AND execution_active
               ORDER BY id, id FOR UPDATE SKIP LOCKED"
                 .to_string()

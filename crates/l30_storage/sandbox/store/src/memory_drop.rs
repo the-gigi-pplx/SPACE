@@ -263,7 +263,7 @@ static CANDIDATE_PLAIN_SQL: LazyLock<String> = LazyLock::new(|| {
     let newest = newest_full_snapshot();
     sql!(format!(
         "SELECT s.org_id, s.current_local_artifact_id, sn.id, ssl.storage_connection_string
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            JOIN snapshots sn ON sn.sandbox_id = s.id
            JOIN snapshot_storage_locations ssl ON ssl.snapshot_id = sn.id
           WHERE s.id = $1
@@ -331,7 +331,7 @@ static REFUSAL_SQL: LazyLock<String> = LazyLock::new(|| {
                        AND {newest}
                 ) AS newest,
                 COALESCE(({NODE_GONE}), FALSE) AS node_gone
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
           WHERE s.id = $1"
     ))
 });

@@ -246,9 +246,11 @@ static SANDBOX_POPULATION_QUERY: LazyLock<String> = LazyLock::new(|| {
                         OR sb.active_node_id IS NOT NULL)
              LEFT JOIN LATERAL (
                  SELECT TRUE AS present
-                 WHERE sb.managed_by = $2
-                   AND sos.sandbox_id IS NULL
-                   AND (sb.execution_active OR sb.execution_pod_ip IS NOT NULL)
+                   FROM sandbox_execution live
+                  WHERE live.execution_sandbox_id = sb.id
+                    AND sb.managed_by = $2
+                    AND sos.sandbox_id IS NULL
+                    AND (live.execution_active OR live.execution_pod_ip IS NOT NULL)
                  LIMIT 1
              ) live_execution ON TRUE
              LEFT JOIN LATERAL (

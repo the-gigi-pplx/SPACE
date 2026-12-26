@@ -54,7 +54,7 @@ pub async fn list(
                 n.k8s_node_name AS node_name, s.id AS execution_id, s.execution_generation AS generation,
                 s.execution_pod_name AS pod_name, s.execution_pod_namespace AS pod_namespace, s.execution_pod_uid AS pod_uid,
                 sn.id AS snapshot_id, sn.local_artifact_id AS artifact_id
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            JOIN sandbox_quarantine_state q ON q.sandbox_id = s.id
            JOIN node_k8s n ON n.node_id = s.active_node_id
            JOIN snapshots sn ON sn.sandbox_id = s.id

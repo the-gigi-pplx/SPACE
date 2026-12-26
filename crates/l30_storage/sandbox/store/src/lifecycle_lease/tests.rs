@@ -25,6 +25,8 @@ use super::{
 use crate::k8s_executions::{claim, unclaimed_generation};
 use crate::{delete, lifecycle_lease, row_locks};
 
+mod execution_split_tests;
+
 const MINUTE: Duration = Duration::from_secs(60);
 
 async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
@@ -978,7 +980,7 @@ async fn open(pool: &PgPool, id: SandboxId, kind: OperationKind) -> TestResult<E
 /// other.
 async fn current_generation(pool: &PgPool, id: SandboxId) -> TestResult<Option<i64>> {
     Ok(sqlx::query_scalar(sql!(
-        "SELECT execution_generation FROM sandboxes WHERE id = $1"
+        "SELECT execution_generation FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1"
     ))
     .bind(id)
     .fetch_one(pool)

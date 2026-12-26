@@ -578,7 +578,7 @@ async fn measure_candidates_page_plans(
     .await?;
     bulk.commit().await?;
     sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+        "ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     ))
     .execute(&db.pool)
     .await?;

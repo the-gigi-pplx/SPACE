@@ -326,7 +326,7 @@ const CROWDED_INFLIGHT_UPLOADS: usize = 4000;
 /// rather than an empty-table default.
 async fn analyze(pool: &PgPool) -> TestResult {
     sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+        "ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     ))
     .execute(pool)
     .await?;
@@ -734,7 +734,9 @@ async fn the_composite_index_is_what_bounds_the_scan() -> TestResult {
     sqlx::query(sql!("DROP INDEX idx_sandboxes_target_node_ordered"))
         .execute(pool)
         .await?;
-    sqlx::query(sql!("ANALYZE sandboxes")).execute(pool).await?;
+    sqlx::query(sql!("ANALYZE sandboxes, sandbox_execution"))
+        .execute(pool)
+        .await?;
 
     let without_index = explain(pool, &pinned_local_only_sandboxes_query(SHORT_PAGE), node).await?;
     let unbounded = without_index.sandbox_rows_examined();

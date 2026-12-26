@@ -42,16 +42,16 @@ pub async fn attributed_k8s_nodes(
                         execution_k8s_node_name,
                         stopped_residue_k8s_node_names[cardinality(stopped_residue_k8s_node_names)]
                     ) AS k8s_node_name
-             FROM sandboxes
+             FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
              WHERE id = $1
          ), candidate_nodes AS (
-             SELECT active_node_id AS node_id FROM sandboxes WHERE id = $1
+             SELECT active_node_id AS node_id FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1
              UNION
-             SELECT target_node_id AS node_id FROM sandboxes WHERE id = $1
+             SELECT target_node_id AS node_id FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1
              UNION
              SELECT snapshot.source_node_id AS node_id
              FROM snapshots snapshot
-             JOIN sandboxes subject ON subject.id = $1
+             JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) subject ON subject.id = $1
              WHERE snapshot.id = $2
                AND snapshot.source_node_id IS NOT NULL
                AND (

@@ -491,7 +491,7 @@ pub async fn claim_user_restore_checked_with_policy(
     let claimed = sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
         "WITH candidate AS (
                      SELECT id, lifecycle
-                       FROM sandboxes
+                       FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
                       WHERE id = $1
                         AND (
                           LOWER(TRIM(lifecycle)) = 'suspended'
@@ -609,10 +609,12 @@ static OPEN_AND_CLAIM_USER_RESTORE_SQL: std::sync::LazyLock<String> =
                  SELECT id, lifecycle, ",
             user_restore_claimable!("sandboxes"),
             " AS claimable
-                   FROM sandboxes
-                  WHERE id = $8
-                    AND LOWER(TRIM(lifecycle)) IN ('suspended', 'restoring')
-                  FOR UPDATE
+                   FROM (SELECT p.*, x.*
+                           FROM sandboxes p
+                           JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                          WHERE p.id = $8
+                            AND LOWER(TRIM(p.lifecycle)) IN ('suspended', 'restoring')
+                            FOR UPDATE OF p FOR SHARE OF x) sandboxes
              )
              UPDATE sandboxes s
                 SET lifecycle = CASE WHEN c.claimable THEN 'restoring' ELSE s.lifecycle END,
@@ -676,7 +678,7 @@ async fn claim_markerless_restoring_lease_sqlx(
 ) -> Result<Option<RestoreClaimRow>, DbError> {
     Ok(sqlx::query_as::<_, RestoreClaimRow>(crate::lease_sql!(
         "SELECT lifecycle, lifecycle_epoch AS restore_epoch
-           FROM sandboxes
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
           WHERE id = $1
             AND LOWER(TRIM(lifecycle)) = 'restoring'
             AND evacuation_restore_target IS NULL
@@ -749,10 +751,15 @@ pub async fn complete_owned_user_restore(
 ) -> Result<bool, DbError> {
     let routable = routable_execution_or_non_k8s("sandboxes", "$3");
     let query = format!(
-        "UPDATE sandboxes
+        "UPDATE sandboxes sandboxes_w
                 SET lifecycle = 'started', placement = 'on_node'
-              WHERE id = $1
-                AND lifecycle = 'restoring'
+               FROM (SELECT p.*, x.*
+                       FROM sandboxes p
+                       JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                      WHERE p.id = $1
+                        FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes
+              WHERE sandboxes_w.id = sandboxes.id
+                AND sandboxes.lifecycle = 'restoring'
                 AND {owns}
                 AND {routable}
                 AND {allows}",
@@ -1066,7 +1073,7 @@ where
                     CASE WHEN proofs.susp_proven THEN FALSE ELSE {forfeits_window} END,
                     CASE WHEN proofs.susp_retaining THEN FALSE ELSE {forfeits_retaining} END,
                     proofs.retry_proven
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                CROSS JOIN LATERAL (SELECT {susp_proven} AS susp_proven, {susp_retaining} AS susp_retaining, {retry_proven} AS retry_proven) proofs
                LEFT JOIN LATERAL (
                    SELECT s.execution_generation AS generation, s.execution_pod_name AS pod_name
@@ -1161,7 +1168,7 @@ pub async fn restore_ownership_snapshot(
                         END,
                         0.0
                     )::float8
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                LEFT JOIN LATERAL (SELECT s.execution_state AS state, s.execution_updated_at AS updated_at, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
               WHERE s.id = $1"
     ))
@@ -1257,7 +1264,7 @@ pub async fn observe_user_restores(
                     e.state,
                     e.pod_name,
                     host(e.pod_ip)
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                LEFT JOIN LATERAL (SELECT s.execution_state AS state, s.execution_updated_at AS updated_at, s.execution_generation AS generation, s.execution_pod_name AS pod_name, s.execution_pod_ip AS pod_ip, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
               WHERE s.id = ANY($1)"
     ))

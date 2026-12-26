@@ -35,10 +35,11 @@ const SKEWED_RECORDED_FAILED: i64 = 29;
 const MAX_SKEWED_REP_ROWS: f64 = 3_000.0;
 const MAX_SKEWED_TOTAL_ROWS: f64 = 8_000.0;
 const MAX_SKEWED_BLOCK_GROWTH: f64 = 1.65;
-/// `1.48` before the execution moved onto the sandbox row; the wider row
-/// shifts the custom plan's snapshot laterals (`idx_snapshots_sandbox_id`
-/// probes) to `1.49`, while the execution probe itself no longer reads a
-/// second table.
+/// `1.48` with the execution in its own table, `1.49` while it sat on the
+/// wider sandbox row (the custom plan's snapshot laterals,
+/// `idx_snapshots_sandbox_id` probes, shifted). Split back out into
+/// `sandbox_execution`, the execution probe is one primary-key lookup per
+/// representative.
 const MAX_SKEWED_REP_GROWTH: f64 = 1.55;
 
 type PlanSample = (&'static str, f64, f64, f64, String);
@@ -340,7 +341,7 @@ async fn run_seed_pair(
         .await?;
     tx.commit().await?;
     sqlx::query(sql!(
-        "VACUUM (ANALYZE) sandboxes, sandbox_observed_states, snapshots, snapshot_storage_locations"
+        "VACUUM (ANALYZE) sandboxes, sandbox_execution, sandbox_observed_states, snapshots, snapshot_storage_locations"
     ))
     .execute(pool)
     .await?;

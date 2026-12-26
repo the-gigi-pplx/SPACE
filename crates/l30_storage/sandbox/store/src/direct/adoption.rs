@@ -29,7 +29,7 @@ pub async fn route_identity_trails_record(
 ) -> Result<bool, DbError> {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT TRUE
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                JOIN sandbox_direct_route_identities route ON route.sandbox_id = s.id
                JOIN sandbox_direct_route_provenance provenance
                  ON provenance.sandbox_id = s.id
@@ -98,7 +98,7 @@ where
         sqlx::query_as::<_, LiveAdoptionGenerations>(crate::lease_sql!(
             "SELECT route.execution_generation,
                     provenance.last_execution_generation
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                JOIN sandbox_direct_route_identities route ON route.sandbox_id = s.id
                JOIN sandbox_direct_route_provenance provenance ON provenance.sandbox_id = s.id
               WHERE s.id = $1

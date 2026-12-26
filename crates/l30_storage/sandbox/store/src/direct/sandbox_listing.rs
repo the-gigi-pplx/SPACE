@@ -401,11 +401,13 @@ const SANDBOX_JOIN_TAIL: &str = "
     LEFT JOIN sandbox_ecw_credential_epochs ecw_credential
         ON ecw_credential.sandbox_id = s.id
     LEFT JOIN LATERAL (
-        SELECT s.execution_generation AS generation,
-               NULLIF(BTRIM(s.execution_pod_uid), '') AS pod_uid,
-               s.execution_route_activation_id AS route_activation_id
- WHERE s.execution_generation IS NOT NULL
-          AND s.execution_active
+        SELECT x.execution_generation AS generation,
+               NULLIF(BTRIM(x.execution_pod_uid), '') AS pod_uid,
+               x.execution_route_activation_id AS route_activation_id
+          FROM sandbox_execution x
+         WHERE x.execution_sandbox_id = s.id
+           AND x.execution_generation IS NOT NULL
+           AND x.execution_active
     ) active_execution ON TRUE
     LEFT JOIN LATERAL (
         SELECT ARRAY_AGG(trt.tag ORDER BY trt.tag) AS tags

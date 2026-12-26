@@ -54,7 +54,7 @@ const LOCK_ACTIVATION_ROLLBACK_CANDIDATES: &str = sql!(
                     AND s.execution_activation_attempt_target_state = $4,
                 FALSE
             )
-       FROM sandboxes s
+       FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
        JOIN jsonb_to_recordset($2::jsonb) AS input(
             sandbox_id UUID,
             published_lifecycle TEXT,
@@ -130,7 +130,7 @@ where
     // unsettled dispatches so READ COMMITTED takes a fresh snapshot.
     let locked: Vec<SandboxId> = sqlx::query_scalar(sql!(
         "SELECT s.id
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            JOIN jsonb_to_recordset($2::jsonb) AS input(
                 sandbox_id UUID,
                 published_lifecycle TEXT,
@@ -210,7 +210,7 @@ pub async fn retire_rolled_back_execution(
     let mut tx = executor.begin_guard_tx().await?;
     let locked: Option<i32> = sqlx::query_scalar(sql!(
         "SELECT 1
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
            WHERE s.execution_generation IS NOT NULL AND s.id = $1
             AND s.execution_generation = $2
             AND s.execution_activation_attempt_id = $3
@@ -227,16 +227,15 @@ pub async fn retire_rolled_back_execution(
         return Ok(false);
     }
     let retired = sqlx::query(sql!(
-        "UPDATE sandboxes
-                SET execution_active = FALSE,
+        "UPDATE sandbox_execution sx_w SET execution_active = FALSE,
                     execution_state = $3,
                     execution_pod_ip = NULL,
-                    execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                    execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                     execution_updated_at = NOW()
-              WHERE id = $1
-                AND execution_generation = $2
-                AND execution_activation_attempt_id = $4
-                AND execution_active
+              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                AND sx_w.execution_generation = $2
+                AND sx_w.execution_activation_attempt_id = $4
+                AND sx_w.execution_active
                 AND (
                     SELECT 1
                       FROM sandbox_runtime_upgrade_dispatches d

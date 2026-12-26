@@ -548,10 +548,9 @@ pub async fn revert_evacuation_suspend_claim(
 ) -> Result<bool, DbError> {
     let reverted = sqlx::query(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
         sql!(
-            "UPDATE sandboxes s
-            SET lifecycle = $2,
+            "UPDATE sandboxes s_w SET lifecycle = $2,
                 evacuation_restore_target = NULL
-          WHERE s.id = $1
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE s_w.id = s.id AND s.id = $1
             AND s.lifecycle = 'suspending'
             AND NOT (s.execution_generation IS NOT NULL
                    AND s.execution_active
@@ -1451,10 +1450,9 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
     let bound_elsewhere = active_execution_bound_elsewhere("sandboxes", "$1");
     crate::lifecycle_lease::idle_write(
 &format!(
-        "UPDATE sandboxes
-            SET lifecycle = 'failed', evacuation_restore_target = NULL
-           FROM (SELECT id, lifecycle FROM sandboxes WHERE id = ANY($4)) prior
-          WHERE sandboxes.id = prior.id AND sandboxes.active_node_id = $1
+        "UPDATE sandboxes sandboxes_w SET lifecycle = 'failed', evacuation_restore_target = NULL
+           FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = ANY($4) FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes, (SELECT id, lifecycle FROM sandboxes WHERE id = ANY($4)) prior
+          WHERE sandboxes_w.id = sandboxes.id AND sandboxes.id = prior.id AND sandboxes.active_node_id = $1
             AND sandboxes.lifecycle = ANY($2) AND sandboxes.managed_by = $7
             AND (sandboxes.evacuation_restore_target IS NULL OR sandboxes.lifecycle = 'suspending'
               OR (sandboxes.lifecycle = 'stopped' AND sandboxes.evacuation_restore_target = 'stopped'))
@@ -1470,7 +1468,7 @@ pub fn fail_resident_sandboxes_on_gone_node_query() -> String {
             ) IS NULL
             AND EXISTS (SELECT 1 FROM nodes WHERE id = $1 AND drain_phase = $6 AND drain_engine IS NULL AND managed_by = $7)
             AND EXISTS (SELECT 1 FROM node_k8s WHERE node_id = $1 AND k8s_node_uid IS NOT DISTINCT FROM $3)
-          RETURNING sandboxes.id, prior.lifecycle"
+           RETURNING sandboxes_w.id, prior.lifecycle"
     ), "sandboxes")
 }
 
@@ -1569,7 +1567,7 @@ where
         return Ok(Vec::new());
     }
     let locked_exec_ids: Vec<Uuid> = sqlx::query_scalar(sql!(
-        "SELECT id FROM sandboxes
+        "SELECT id FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
           WHERE id = ANY($1) AND execution_active
           ORDER BY id FOR UPDATE SKIP LOCKED"
     ))

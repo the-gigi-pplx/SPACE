@@ -12,6 +12,7 @@ postgres = [
   "idle_delete_scan_cursors",
   "node_local_backup_pending",
   "sandbox_ecw_credential_epochs",
+  "sandbox_execution",
   "sandbox_k8s_executions",
   "sandbox_migration_claims",
   "sandbox_port_exposures",

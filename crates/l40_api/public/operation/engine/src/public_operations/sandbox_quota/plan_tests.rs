@@ -347,7 +347,9 @@ async fn seed(pool: &PgPool, extra_orgs: i32) -> TestResult<Fixture> {
     .execute(&mut *bulk)
     .await?;
     bulk.commit().await?;
-    sqlx::query(sql!("ANALYZE sandboxes")).execute(pool).await?;
+    sqlx::query(sql!("ANALYZE sandboxes, sandbox_execution"))
+        .execute(pool)
+        .await?;
     sqlx::query(sql!("ANALYZE public_operations"))
         .execute(pool)
         .await?;

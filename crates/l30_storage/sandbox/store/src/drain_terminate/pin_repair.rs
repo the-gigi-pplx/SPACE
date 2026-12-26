@@ -490,15 +490,14 @@ pub(super) const RELEASE: &str = sql!(
 /// is enabled (off by default). An execution on another name is left as it
 /// is.
 pub(super) const RETIRE: &str = sql!(
-    "UPDATE sandboxes
-            SET execution_active = FALSE,
+    "UPDATE sandbox_execution sx_w SET execution_active = FALSE,
                 execution_state = 'forgotten',
                 execution_pod_ip = NULL,
-                execution_terminated_at = COALESCE(execution_terminated_at, NOW()),
+                execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                 execution_updated_at = NOW()
-          WHERE id = ANY($1)
-            AND execution_active
-            AND execution_k8s_node_name = $2"
+          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = ANY($1) FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = ANY($1)
+            AND sx_w.execution_active
+            AND sx_w.execution_k8s_node_name = $2"
 );
 
 /// Each of `ids`' facts ([`FACTS`], one statement) and what [`decide`]

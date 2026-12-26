@@ -654,8 +654,9 @@ where
         return Ok(true);
     }
     let deleted = sqlx::query(crate::lease_sql!(
-        "DELETE FROM sandboxes s
-         WHERE s.id = $1
+        "DELETE FROM sandboxes s_w
+         USING (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR UPDATE OF p FOR SHARE OF x) s
+         WHERE s_w.id = s.id AND s.id = $1
            AND s.active_node_id IS NULL
            AND s.placement = 'unplaced'
            AND (
@@ -684,7 +685,7 @@ macro_rules! rollback_ownership_where {
               AND (COALESCE(pg_xact_status($6::xid8) = 'committed', TRUE)
                    OR $6::xid8 = pg_current_xact_id_if_assigned())
               AND s.lifecycle_changed_at = $7
-              AND (s.xmin::text = $8 OR NOT EXISTS (
+              AND (s.parent_xmin::text = $8 OR NOT EXISTS (
                   SELECT 1 FROM public_operations op
                    WHERE op.org_id = s.org_id AND op.target_type = 'sandbox'
                      AND op.target_id IN (s.id::text, 'sbx_' || s.id::text)
@@ -734,12 +735,13 @@ where
     use sqlx::Row;
     let query = concat!(
         sql!(
-            "UPDATE sandboxes s
+            "UPDATE sandboxes s_w
              SET lifecycle = 'deleting'
-             WHERE "
+             FROM (SELECT p.*, p.xmin AS parent_xmin, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+             WHERE s_w.id = s.id AND "
         ),
         rollback_ownership_where!(),
-        " RETURNING pg_current_xact_id()::text, s.xmin::text, s.lifecycle_changed_at"
+        " RETURNING pg_current_xact_id()::text, s_w.xmin::text, s_w.lifecycle_changed_at"
     );
     let row = bind_rollback_ownership(query, sandbox_id, fence, prior_claim)
         .fetch_optional(tx.into_sqlx())
@@ -776,13 +778,13 @@ where
     let (restored, can_restore, deferred) = sqlx::query_as::<_, (bool, bool, bool)>(sql!(
         "WITH target AS (
              SELECT s.id,
-                    (s.xmin::text = $5 OR NOT EXISTS (
+                    (s.parent_xmin::text = $5 OR NOT EXISTS (
                         SELECT 1 FROM public_operations op
                          WHERE op.org_id = s.org_id AND op.target_type = 'sandbox'
                            AND op.target_id IN (s.id::text, 'sbx_' || s.id::text)
                            AND op.kind = 'delete_sandbox' AND op.state = 'running'
                     )) AS can_restore
-               FROM sandboxes s
+               FROM (SELECT p.*, p.xmin AS parent_xmin, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id) s
               WHERE s.id = $1 AND s.created_at = $2
                 AND s.lifecycle = 'deleting'
                 AND ($6::uuid IS NULL OR s.active_node_id IS NULL OR s.active_node_id = $6)
@@ -843,7 +845,11 @@ where
         return Ok(false);
     }
     let query = concat!(
-        sql!("DELETE FROM sandboxes s WHERE "),
+        sql!(
+            "DELETE FROM sandboxes s_w
+             USING (SELECT p.*, p.xmin AS parent_xmin, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR UPDATE OF p FOR SHARE OF x) s
+             WHERE s_w.id = s.id AND "
+        ),
         rollback_ownership_where!(),
         " AND NOT (s.execution_generation IS NOT NULL AND s.execution_active
           )"
@@ -868,7 +874,7 @@ where
 {
     Ok(sqlx::query_scalar::<_, bool>(sql!(
         "SELECT EXISTS (
-             SELECT 1 FROM sandboxes
+             SELECT 1 FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
               WHERE id = $1 AND execution_generation > $2
          )"
     ))

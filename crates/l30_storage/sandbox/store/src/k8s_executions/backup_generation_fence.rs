@@ -98,7 +98,7 @@ where
                     AS materialized,
                 superseded_below_generation,
                 replaced_generations
-           FROM sandboxes
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
           WHERE id = $1
             FOR SHARE"
     ))

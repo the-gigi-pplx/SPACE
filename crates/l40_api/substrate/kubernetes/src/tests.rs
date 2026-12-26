@@ -1433,7 +1433,7 @@ mod kubernetes_tests {
         sandbox_id: SandboxId,
     ) -> Result<Vec<i64>, BoxError> {
         Ok(sqlx::query_scalar(sql!(
-            "SELECT replaced_generations FROM sandboxes WHERE id = $1"
+            "SELECT replaced_generations FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes WHERE id = $1"
         ))
         .bind(sandbox_id)
         .fetch_one(pool)
@@ -8611,7 +8611,7 @@ mod kubernetes_tests {
         .await?;
         sqlx::query(sql!(
             "CREATE TRIGGER fail_test_pod_metadata_persist
-             BEFORE UPDATE OF execution_pod_uid ON sandboxes
+             BEFORE UPDATE OF execution_pod_uid ON sandbox_execution
              FOR EACH ROW EXECUTE FUNCTION fail_test_pod_metadata_persist()"
         ))
         .execute(pool)

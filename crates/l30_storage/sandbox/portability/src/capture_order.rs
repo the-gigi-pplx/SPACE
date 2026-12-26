@@ -142,7 +142,7 @@ fn capture_backups(sandbox_alias: &str, ranks: Ranks, snapshot_filter: Option<&s
                              THEN MIN(f.generation) OVER capture_artifact
                         END AS artifact_generation{retry_generation},
                         (SELECT capture_execution.execution_created_at
-                           FROM sandboxes capture_execution
+                           FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) capture_execution
                           WHERE capture_execution.execution_generation IS NOT NULL AND capture_execution.id = {sandbox_alias}.id
                             AND capture_execution.execution_generation = f.generation) AS execution_created_at
                    FROM snapshots f
@@ -622,11 +622,11 @@ pub(crate) fn capture_rank_where_with_ready(
                AND rank_later.type = 'full' AND rank_later.generation IS NOT NULL \
                AND {later_condition} \
                AND CASE WHEN EXISTS (\
-                        SELECT 1 FROM sandboxes rank_execution \
+                        SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) rank_execution \
                         WHERE rank_execution.id = {snapshot_alias}.sandbox_id \
                           AND rank_execution.execution_generation = rank_later.generation) \
                     THEN NOT EXISTS (\
-                        SELECT 1 FROM sandboxes rank_execution \
+                        SELECT 1 FROM (SELECT x.execution_sandbox_id AS id, x.* FROM sandbox_execution x) rank_execution \
                         WHERE rank_execution.id = {snapshot_alias}.sandbox_id \
                           AND rank_execution.execution_generation = rank_later.generation \
                           AND rank_execution.execution_created_at <= {this}) \

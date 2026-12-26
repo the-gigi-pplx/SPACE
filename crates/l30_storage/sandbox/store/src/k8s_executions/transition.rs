@@ -24,7 +24,7 @@ where
 {
     Ok(sqlx::query_scalar(sql!(
         "SELECT execution_state AS state
-             FROM sandboxes
+             FROM (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandboxes
              WHERE id = $1 AND execution_generation = $2 AND execution_active
              FOR UPDATE"
     ))
@@ -46,11 +46,10 @@ pub async fn compare_and_set_active_state(
     expected_state: &str,
 ) -> Result<Option<time::OffsetDateTime>, DbError> {
     Ok(sqlx::query_scalar(sql!(
-        "UPDATE sandboxes
-                 SET execution_state = $3,
-                     execution_updated_at = GREATEST(NOW(), clock_timestamp(), execution_updated_at + INTERVAL '1 microsecond')
-                 WHERE id = $1 AND execution_generation = $2 AND execution_active AND execution_state = $4
-                 RETURNING execution_updated_at AS updated_at"
+        "UPDATE sandbox_execution sx_w SET execution_state = $3,
+                     execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
+                 FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1 AND sx_w.execution_generation = $2 AND sx_w.execution_active AND sx_w.execution_state = $4
+                  RETURNING sx_w.execution_updated_at AS updated_at"
     ))
     .bind(sandbox_id)
     .bind(generation)

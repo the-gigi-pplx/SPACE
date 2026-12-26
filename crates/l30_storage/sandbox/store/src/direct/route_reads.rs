@@ -45,7 +45,7 @@ pub async fn authoritative_route_identity(
                     active_execution.route_activation_id,
                     direct_route.activation_attempt_id
                 ) AS active_activation_attempt_id
-         FROM sandboxes s
+         FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          LEFT JOIN sandbox_direct_route_identities direct_route
              ON direct_route.sandbox_id = s.id
          LEFT JOIN nodes active_node
@@ -114,7 +114,7 @@ pub async fn service_route_row(
                     AS activation_attempt_id,
                 COALESCE(ecw_credential.epoch, 1) AS ecw_credential_epoch,
                 s.command_ready_pending
-         FROM sandboxes s
+         FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          JOIN users owner_user ON owner_user.id = s.user_id
          LEFT JOIN sandbox_direct_route_identities direct_route
            ON direct_route.sandbox_id = s.id

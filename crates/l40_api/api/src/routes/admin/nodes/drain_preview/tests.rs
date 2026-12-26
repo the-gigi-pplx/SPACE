@@ -2256,7 +2256,7 @@ async fn readiness_checks_the_tail_of_a_large_receipt_and_reference_set() -> Tes
     }
     // Plan per-sandbox snapshot lookups against the batch, not empty tables.
     sqlx::query(sql!(
-        "ANALYZE sandboxes, snapshots, snapshot_storage_locations"
+        "ANALYZE sandboxes, sandbox_execution, snapshots, snapshot_storage_locations"
     ))
     .execute(pool)
     .await?;

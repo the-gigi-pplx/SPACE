@@ -545,7 +545,9 @@ async fn force_restart_candidates_bounds_enrolled_prefix_scan_under_both_plan_mo
     let (worker, env0_buf) = (node(pool).await?, environment(0).to_string());
     let env0 = env0_buf.as_str();
     let analyze = || {
-        let q = sql!("ANALYZE sandboxes, sandbox_observed_states, runtime_upgrade_items");
+        let q = sql!(
+            "ANALYZE sandboxes, sandbox_execution, sandbox_observed_states, runtime_upgrade_items"
+        );
         sqlx::query(q).execute(pool)
     };
     let lifecycles = [Started, Paused, Restoring];

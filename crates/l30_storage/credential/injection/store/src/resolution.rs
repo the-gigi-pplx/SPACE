@@ -135,7 +135,7 @@ pub async fn load_network_policy_candidate(
                     'upstream_provider', c.upstream_provider,
                     'upstream_provider_config', c.upstream_provider_config)
                 END AS reference_config
-         FROM sandboxes s
+         FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          JOIN node_k8s k ON k.node_id = s.active_node_id AND k.k8s_node_uid IS NOT NULL
          LEFT JOIN templates t ON t.name = s.template_id
          CROSS JOIN LATERAL (

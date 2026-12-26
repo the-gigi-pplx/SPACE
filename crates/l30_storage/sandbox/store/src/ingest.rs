@@ -96,15 +96,19 @@ pub async fn mark_published_quarantined(
 ) -> Result<Vec<SandboxId>, DbError> {
     Ok(sqlx::query_scalar::<_, SandboxId>(sqlx::AssertSqlSafe(crate::lifecycle_lease::idle_write(
 sql!(
-        "UPDATE sandboxes s
+        "UPDATE sandboxes s_w
                  SET lifecycle = 'quarantined'
                  FROM jsonb_to_recordset($1::jsonb) AS input(
                      sandbox_id UUID,
                      from_lifecycle TEXT,
                      execution_generation BIGINT,
                      pod_uid TEXT
-                 )
-                 WHERE s.id = input.sandbox_id
+                 ),
+                 (SELECT p.*, x.* FROM sandboxes p
+                    JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                   WHERE p.id IN (SELECT (e->>'sandbox_id')::UUID FROM jsonb_array_elements($1::jsonb) e)
+                     FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+                 WHERE s_w.id = s.id AND s.id = input.sandbox_id
                    AND s.active_node_id = $2
                    AND s.lifecycle = input.from_lifecycle
                    AND NOT (
@@ -124,7 +128,7 @@ sql!(
                                )
                        )
                    )
-                 RETURNING s.id"
+                 RETURNING s_w.id"
     ), "s")))
     .bind(Json(claimed))
     .bind(node_id)
@@ -378,7 +382,9 @@ where
                    published_execution_generation, published_pod_uid,
                    published_pod_uid_was_missing, captured_artifact_id
                )
-               JOIN sandboxes s ON s.id = raw.id
+               JOIN (SELECT sp.*, sx.* FROM sandboxes sp
+                       JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
+                 ON s.id = raw.id
               WHERE (
                   LOWER(TRIM(s.lifecycle)) = 'quarantined'
                   OR (
@@ -390,6 +396,9 @@ where
               )
                 -- An open operation owns the row: nothing here retires it.
                 AND {idle}
+              -- Lock the sandbox row, then its execution, so the retire
+              -- below and the lifecycle write act on what this read.
+              FOR NO KEY UPDATE OF s
          ),
          eligible_candidate AS (
              SELECT candidate.*
@@ -409,6 +418,13 @@ where
               WHERE spe.sandbox_id = candidate.id
                 AND spe.desired_state = 'open'
              RETURNING spe.sandbox_id
+         ),
+         -- The update below doesn't read this, so it runs after it.
+         retired_execution AS (
+             UPDATE sandbox_execution s
+                SET {retire}
+               FROM eligible_candidate candidate
+              WHERE s.execution_sandbox_id = candidate.id
          )
          UPDATE sandboxes s
             SET lifecycle = 'suspended',
@@ -437,8 +453,7 @@ where
              WHEN candidate.captured_artifact_id IS NOT NULL THEN 'suspend'
              WHEN candidate.clear_marker THEN NULL
              ELSE s.current_local_artifact_origin
-         END,
-         {retire}
+         END
            FROM eligible_candidate candidate
           WHERE s.id = candidate.id
           RETURNING s.id, candidate.clear_marker"
@@ -511,7 +526,8 @@ pub async fn converge_published_restoring_to_started(
             pplx_space_sandbox_routability::routable_execution_or_non_k8s("s", "$4");
         sql!(format!(
             "SELECT s.id
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp
+                       JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
                JOIN jsonb_to_recordset($2::jsonb) AS input(
                    sandbox_id UUID,
                    published_lifecycle TEXT,
@@ -540,11 +556,17 @@ pub async fn converge_published_restoring_to_started(
                      transition_receipt_kind TEXT
                  )
              )
-             UPDATE sandboxes s
+             UPDATE sandboxes s_w
              SET lifecycle = 'started'
-             FROM input
-             WHERE s.id = input.sandbox_id
-               AND s.id = ANY($5::uuid[])
+             FROM input,
+                  (SELECT sp.*, sx.*
+                     FROM sandboxes sp
+                     JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id
+                    WHERE sp.id = ANY($5::uuid[])
+                    ORDER BY sp.id
+                      FOR NO KEY UPDATE OF sp FOR SHARE OF sx) s
+             WHERE s_w.id = s.id
+               AND s.id = input.sandbox_id
                AND s.active_node_id = $1
                AND s.evacuation_restore_target IS NULL
                AND input.published_lifecycle = 'started'
@@ -906,7 +928,7 @@ pub async fn release_completed_activations(
         sql!(format!(
             "SELECT sandbox.id
                FROM jsonb_to_recordset($2::jsonb) AS input({TRANSITION_RECEIPT_RECORD_COLUMNS})
-               JOIN sandboxes sandbox ON sandbox.id = input.sandbox_id
+               JOIN (SELECT sp.*, sx.* FROM sandboxes sp JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandbox ON sandbox.id = input.sandbox_id
               WHERE sandbox.active_node_id = $1
                 AND input.transition_receipt_kind = $3
                 AND input.published_lifecycle = input.transition_receipt_target_state
@@ -959,7 +981,9 @@ pub async fn release_completed_activations(
                     input.transition_receipt_activation_attempt_id,
                     input.transition_receipt_target_state
                FROM input
-               JOIN sandboxes sandbox ON sandbox.id = input.sandbox_id
+               JOIN (SELECT sp.*, sx.* FROM sandboxes sp
+                       JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) sandbox
+                 ON sandbox.id = input.sandbox_id
               WHERE sandbox.id = ANY($4::uuid[])
                 AND sandbox.active_node_id = $1
                 AND input.transition_receipt_kind = $3
@@ -992,15 +1016,7 @@ pub async fn release_completed_activations(
               FOR NO KEY UPDATE OF sandbox
          ), written AS (
          UPDATE sandboxes sandbox
-            SET execution_activation_attempt_id = NULL,
-                execution_activation_attempt_expires_at = NULL,
-                execution_activation_attempt_target_state = NULL,
-                execution_updated_at = GREATEST(
-                    NOW(),
-                    clock_timestamp(),
-                    sandbox.execution_updated_at + INTERVAL '1 microsecond'
-                ),
-                lifecycle = CASE WHEN {projects}
+            SET lifecycle = CASE WHEN {projects}
                     THEN locked.transition_receipt_target_state
                     ELSE sandbox.lifecycle
                 END,
@@ -1033,18 +1049,24 @@ pub async fn release_completed_activations(
                     ELSE sandbox.current_local_artifact_origin
                 END
            FROM locked
+          -- `locked` read the execution under the lock the statement before
+          -- took on both rows, so it needs no recheck here.
           WHERE sandbox.id = locked.sandbox_id
-            -- Rechecked on the row the update writes.
-            AND sandbox.execution_active
-            AND sandbox.execution_generation = locked.transition_receipt_execution_generation
-            AND sandbox.execution_activation_attempt_id = locked.transition_receipt_activation_attempt_id
-            AND sandbox.execution_route_activation_id IS NOT NULL
-            AND sandbox.execution_activation_attempt_target_state = locked.transition_receipt_target_state
-            AND (
-                locked.transition_receipt_target_state = 'created'
-                OR (sandbox.execution_state = 'running' AND sandbox.execution_pod_ip IS NOT NULL)
-            )
          RETURNING sandbox.id, {projects} AS projected
+         ), released AS (
+         -- Nothing reads this, so it runs after `written`, and only on the
+         -- rows `written` wrote.
+         UPDATE sandbox_execution execution
+            SET execution_activation_attempt_id = NULL,
+                execution_activation_attempt_expires_at = NULL,
+                execution_activation_attempt_target_state = NULL,
+                execution_updated_at = GREATEST(
+                    NOW(),
+                    clock_timestamp(),
+                    execution.execution_updated_at + INTERVAL '1 microsecond'
+                )
+           FROM written
+          WHERE execution.execution_sandbox_id = written.id
          ) SELECT id FROM written WHERE projected"
     ), "sandbox");
     let projected = sqlx::query_scalar(sqlx::AssertSqlSafe(sql!(query.as_str())))

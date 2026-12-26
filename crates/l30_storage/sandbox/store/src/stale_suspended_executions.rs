@@ -54,7 +54,7 @@ pub async fn list(
             "SELECT s.id, s.execution_generation AS generation, s.execution_pod_name AS pod_name,
                     s.execution_pod_uid AS pod_uid, s.execution_state AS state, s.active_node_id,
                     s.current_local_artifact_id
-               FROM sandboxes s
+               FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
               WHERE s.execution_generation IS NOT NULL
                AND s.execution_active
                AND s.managed_by = $5

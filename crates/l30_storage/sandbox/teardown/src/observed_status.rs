@@ -345,7 +345,7 @@ pub async fn record_local_suspend_handoffs(
          ), observation AS (
              SELECT candidate.sandbox_id, candidate.payload
                FROM candidate
-               JOIN sandboxes s ON s.id = candidate.sandbox_id
+               JOIN (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s ON s.id = candidate.sandbox_id
               WHERE s.execution_generation IS NOT NULL
                AND s.active_node_id = $1
                 AND s.managed_by = $5

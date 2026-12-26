@@ -858,7 +858,7 @@ pub async fn activation_observation(
                     AND s.execution_activation_attempt_expires_at > NOW(),
                     FALSE
                 ) AS activation_attempt_active
-           FROM sandboxes s
+           FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
           WHERE s.id = $1
             AND s.org_id = $2"
     ))
@@ -952,7 +952,7 @@ pub async fn auto_lifecycle_execution(
                 r.sandbox_id IS NOT NULL AS has_direct_route,
                 s.op_kind IS NOT NULL AS has_activation_lease,
                 s.auto_lifecycle_json AS policy
-         FROM sandboxes s
+         FROM (SELECT sp.*, sx.* FROM sandboxes sp LEFT JOIN sandbox_execution sx ON sx.execution_sandbox_id = sp.id) s
          LEFT JOIN LATERAL (SELECT s.execution_generation AS generation, s.id AS sandbox_id, s.execution_active AS active WHERE s.execution_generation IS NOT NULL AND s.execution_active) e ON TRUE
          LEFT JOIN sandbox_direct_route_identities r ON r.sandbox_id = s.id
          WHERE s.id = $1"
