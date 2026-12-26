@@ -689,16 +689,18 @@ G7 moved the cold remainder off the view and deleted it
 
 ## Lines of code
 
-From `git diff --numstat`. Production is non-test Rust; test is Rust test
-files, fixtures and test support; migration is `db/`.
+From `git diff --numstat` at `2247181b5f`. Production is non-test Rust;
+test is Rust test files, fixtures and test support; migration is `db/`.
 
 | Category | Against main (`a229e69e8f`) | Against C1 (`5017deb49c`) |
 |---|---:|---:|
-| Production Rust | +10,982 −5,179 (net +5,803) | +3,706 −2,727 (net +979) |
-| Test Rust | +9,182 −6,947 (net +2,235) | +1,869 −2,165 (net −296) |
-| Migrations, with the view | +920 −0 (net +920) | +849 −227 (net +622) |
-| Migrations, without the view (179 up, 6 down) | net +735 | net +437 |
-| Smoke and admin scripts | +959 −68 (net +891) | +139 −90 (net +49) |
+| Production Rust | +13,740 −6,765 (net +6,975) | +6,736 −4,586 (net +2,150) |
+| Test Rust | +15,036 −8,755 (net +6,281) | +7,877 −4,126 (net +3,751) |
+| Migrations | +1,832 −0 (net +1,832) | +1,761 −227 (net +1,534) |
+| Smoke and admin scripts | +1,358 −134 (net +1,224) | +550 −168 (net +382) |
+
+Since G7 there's no view, so the migrations are one row. Slice G's share is
+in [What was removed and why](#what-was-removed-and-why).
 
 The statement folds cost lines. Before pass 2 (`063289a511`), production
 Rust was net −12 against C1. Pass 2, the winner check and the row fences
@@ -1097,6 +1099,94 @@ Against C1 at `5017deb49c`:
 - `lock_active_nowait`, `note_failed_cleanup_attempt`, every
   `MAX(generation)` read.
 - C1's row-lock step in `open_with`.
+
+## What was removed and why
+
+Slice G was a deletion pass over this branch at F (`85ddf82e0c`), one gated
+commit per cut (nextest, clippy, arch, KinD's 7 scenarios). Lines weren't
+the target; they're reported below.
+At the last cut (`2247181b5f`): nextest 9,148 passed and 3 skipped, clippy
+and arch clean, KinD 7 of 7 with a clean teardown.
+
+| Cut | Commit | What went | Why it could go |
+|---|---|---|---|
+| G0 | `45cfa0c30f` | Nothing; it closes F's open item | An interrupted restore retry claims the transfer scope before it repoints the durable source, so a delayed older operation can't repoint it back. The cuts after it assume that order |
+| G1 | `db3b7c26b1` | `open_pending_here` and `open_pending_locked` | With the lease on the row, all three were the same call. `open_pending` now answers whether the open landed in the caller's transaction |
+| G2 | `1e58bafd94` | Five of the six restore-claim reverts, and one of the sweeper's two revert-to-suspended queries | They differed only in the placement: retire the execution, clear the placement clock, or keep both. One `revert_restore_claim` takes a `RevertPlacement`, each form still its own whole statement |
+| G4 | `ded3210e2d` | The memory-drop seal's own lease shape: `seal_free`, `seal_closing_statement`, `renew_seal`, `release_seal` | The seal is an ordinary suspend operation behind the idle fence, guarded by the epoch like every other one. An expired seal goes through the reconciler's takeover instead of being replaced by a retry |
+| G7 | `c19a421bd9` | The `sandbox_k8s_executions` view (migration `20261224014312`) and what `20261226000300` and `20261226000303` recreated of it | No production statement read it. Fixtures, the admin prune script and the smoke adapters read and write `sandbox_execution` directly; the claim and the fixtures share the replacement bookkeeping through `execution_replacement_set!` |
+| G8a | `d8dd4b7282` | `delete::restore_lifecycle_from_deleting` | No production caller since the delete contract (an accepted delete finishes or is taken over). It moved a row off `deleting` without bumping the epoch. Tests use the `put_back_from_deleting` fixture, which bumps it |
+| G9 | `2247181b5f` | The last closing write that moved lifecycle without an epoch bump | A closing write with no fence (`complete_wake`, `complete_redriven_wake` outside an operation) now bumps the epoch as a background write does: one `SET` item in `close_set!`, no extra statement. A writer fenced at the old epoch is refused (`an_unscoped_closing_write_bumps_the_epoch_past_a_stale_fenced_writer`) |
+
+What stayed, and why:
+
+- G3 (the sweeper's `lifecycle_changed_at` write token becoming the epoch)
+  was tried and reverted. The epoch is only a stricter witness if every
+  write that moves lifecycle bumps it, and plain create doesn't: its insert,
+  finalize and multi-transaction rollback run outside any operation. G9
+  closed the other gap; create is the one left.
+- G5 (the epoch-less evacuation claim) was skipped. Making the drain open a
+  restore operation adds an operation and a statement per evacuated
+  sandbox, which is new lifecycle surface rather than a deletion.
+- G6 (create as an operation) stopped before code. There's no create
+  `OperationKind` to fold the open into (every spec starts from a golden
+  state with a row), so it needs a new graph edge from `Absent`, a failure
+  policy that rolls back to `Absent`, a reconciler takeover and an
+  `op_kind` migration. That's its own slice; it would delete the create
+  rollback's `xid8`/`xmin` witnesses and then unblock G3.
+- G8 (sweeper arms the reconciler covers) has nothing to cut while G5 and
+  G6 are out: the arms they'd free (`creating` rows and evacuation claims
+  with no operation) have no other repair.
+
+Lines by cut, from `git diff --numstat` of each commit (the categories of
+[Lines of code](#lines-of-code); build files are Cargo and Bazel):
+
+| Cut | Production Rust | Test Rust | Migrations | Scripts | Docs | Build files |
+|---|---:|---:|---:|---:|---:|---:|
+| G0 | +75 −33 | +82 −0 | 0 | 0 | +9 −7 | 0 |
+| G1 | +11 −29 | 0 | 0 | 0 | 0 | 0 |
+| G2 | +91 −214 | +138 −53 | 0 | 0 | 0 | 0 |
+| G4 | +176 −216 | +197 −83 | 0 | 0 | +10 −2 | 0 |
+| G7 | +68 −20 | +1,648 −919 | −602 | +86 −56 | +48 −39 | −1 |
+| G8a | +5 −45 | +68 −37 | 0 | 0 | 0 | +4 |
+| G9 | +15 −8 | +44 −2 | 0 | 0 | 0 | 0 |
+| Slice G | +441 −565 (net −124) | +2,177 −1,094 (net +1,083) | −602 | +86 −56 (net +30) | +67 −48 (net +19) | +4 −1 |
+
+Tests grew because G7 moved fixtures off the view: an execution a test
+used to insert through it is now an update of the child row carrying the
+claim's bookkeeping, spelled out where two crates the sandbox store depends
+on can't reach the macro.
+
+### Stop path at w16 after G
+
+Run on the build box at `2247181b5f` against main `a229e69e8f`, same
+session: the lifecycle perf harness (debug build, store verbs, not
+API-shaped), 50k rows, closed loop w16 disjoint, 3 interleaved 25 s reps,
+plus a sequential profile of 300 stops for the statement list. These
+numbers aren't comparable to the API-shaped A/B rows above.
+
+| Build | Statements per stop | Transactions per stop | Stop p50, ms | Stop p99, ms (3 reps) |
+|---|---:|---:|---:|---:|
+| main | 5 | 1.97 | 5.12 | 6.23 (6.22 to 6.24) |
+| G | 3 | 0.97 | 5.08 | 6.07 (6.07 to 6.10), −2.6% |
+
+Per-statement DB time at w16 (mean of the 3 reps' `pg_stat_statements`):
+
+| Build | Statement | Mean, ms |
+|---|---|---:|
+| main | lifecycle `UPDATE sandboxes` (`action_stamp`) | 0.317 |
+| main | retire `UPDATE sandbox_k8s_executions` | 0.083 |
+| main | lifecycle check `SELECT` (`action_stamp`), sequential profile | 0.017 |
+| G | closing `UPDATE sandboxes` (open and close in one statement) | 0.255 |
+| G | retire `UPDATE sandbox_execution` | 0.083 |
+| G | lease read `SELECT` | 0.017 |
+
+The retire `UPDATE` costs the same on both (0.083 ms). In the sequential
+profile from before the hot/cold split it wrote the wide `sandboxes` row and
+took 0.315 ms. The stop's DB
+time is about 0.36 ms against main's 0.42 ms, in one transaction instead of
+two. In the same runs, total w16 throughput was −0.6% (medians 1,586 vs 1,596
+ok/s) and the background suspend and delete p99s were +9% and +11%.
 
 ## Teardown and label GC
 
