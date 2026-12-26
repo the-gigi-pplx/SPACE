@@ -420,8 +420,14 @@ Open items:
   pod's quota in more 100 ms periods than main (3.6% vs 0.9% at 3,900
   ops/s, 13.9% vs 0.3% at 4,735, 91% vs 14% at closed w64, where main stays
   below the quota). The cause isn't established yet.
-- Trimming `CHECK`s is the next Postgres candidate, taken only if a
-  profile attributes significant cost to `ExecConstraints`.
+- `CHECK` evaluation. A w64 profile (two reps per build) puts P7's backend
+  cycles per op 1.2% below main's and its trigger frames at 442 kcycles per
+  op against main's 1,022, with no `WHEN` cost left. `ExecConstraints` is
+  671 kcycles per op against main's 504, 386 of them deserializing the
+  `CHECK` expressions (main: 286). That's at most about 1.6% of P7's
+  cycles, and the three `CHECK`s the branch adds aren't implied by others,
+  so they stay. The larger remaining excesses are executor startup (+265)
+  and `munmap` (+178).
 
 ## Lock mechanisms
 
