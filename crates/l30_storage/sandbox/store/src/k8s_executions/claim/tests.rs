@@ -11,7 +11,8 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::{
-    insert_creating_claim, mint_generation, reset_to_creating, retire_pool_reserved_generation,
+    claim_creating, insert_creating_claim, mint_generation, reset_to_creating,
+    retire_pool_reserved_generation,
 };
 use crate::row_locks;
 
@@ -201,6 +202,100 @@ async fn creating_claim_inserts_nothing_over_an_active_or_recorded_generation() 
         None
     );
     assert_eq!(rows(pool, sandbox).await?, retired);
+    Ok(())
+}
+
+/// Every execution column of the sandbox row a claim writes, but the
+/// timestamps.
+type ClaimedRow = (
+    Option<i64>,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Option<i64>,
+    Vec<i64>,
+);
+
+async fn claimed_row(pool: &PgPool, sandbox_id: SandboxId) -> TestResult<ClaimedRow> {
+    Ok(sqlx::query_as::<_, ClaimedRow>(sql!(
+        "SELECT execution_generation, execution_active, execution_pod_name,
+                execution_state, execution_pod_uid, stopped_residue_k8s_node_names,
+                superseded_below_generation, replaced_generations
+           FROM sandboxes
+          WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// [`claim_creating`] writes what [`mint_generation`] and
+/// [`insert_creating_claim`] do, in one update: over a history whose current
+/// execution materialized a pod on a node and was retired as `replaced`, and
+/// over none. Over an active execution it claims nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn claim_creating_writes_what_mint_and_insert_do() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for history in [false, true] {
+        let (two_step, one_step) = (insert_sandbox(pool).await?, insert_sandbox(pool).await?);
+        for sandbox in [two_step, one_step] {
+            if history {
+                sqlx::query(sql!(
+                    "UPDATE sandboxes
+                        SET execution_generation = 4, execution_active = FALSE,
+                            execution_pod_name = 'pod-4', execution_pod_namespace = 'ns',
+                            execution_pod_uid = 'uid-4', execution_k8s_node_name = 'node-a',
+                            execution_state = 'replaced', execution_created_at = now(),
+                            execution_updated_at = now(), execution_terminated_at = now(),
+                            execution_pod_materialized_at = now(),
+                            stopped_residue_k8s_node_names = '{node-a,node-b}',
+                            superseded_below_generation = 2, replaced_generations = '{1,3}'
+                      WHERE id = $1"
+                ))
+                .bind(sandbox)
+                .execute(pool)
+                .await?;
+            }
+        }
+        let mut tx = pool.begin().await?;
+        let generation = mint_generation(&mut *tx, two_step).await?;
+        let pod_name = format!("pod-g{generation}");
+        let expected = insert_creating_claim(&mut *tx, two_step, generation, &pod_name, NAMESPACE)
+            .await?
+            .expect("the two-step claim inserts");
+        let claimed = claim_creating(&mut *tx, one_step, "pod-g", NAMESPACE)
+            .await?
+            .expect("the one-step claim inserts");
+        tx.commit().await?;
+        assert_eq!(claimed.generation, expected.generation);
+        assert_eq!(claimed.pod_name, expected.pod_name);
+        assert_eq!(claimed.state, expected.state);
+        assert_eq!(
+            claimed_row(pool, one_step).await?,
+            claimed_row(pool, two_step).await?
+        );
+        if history {
+            let (_, _, _, _, _, residue, superseded, replaced) =
+                claimed_row(pool, one_step).await?;
+            assert_eq!(residue, ["node-b", "node-a"]);
+            assert_eq!(superseded, Some(4));
+            assert_eq!(replaced, [4]);
+        }
+
+        let live = claimed_row(pool, one_step).await?;
+        let mut tx = pool.begin().await?;
+        assert_eq!(
+            claim_creating(&mut *tx, one_step, "pod-g", NAMESPACE).await?,
+            None
+        );
+        tx.commit().await?;
+        assert_eq!(claimed_row(pool, one_step).await?, live);
+    }
     Ok(())
 }
 

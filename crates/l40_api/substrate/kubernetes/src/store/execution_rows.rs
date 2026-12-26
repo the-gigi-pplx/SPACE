@@ -15,10 +15,15 @@ type AbandonAt = ((SandboxId, i64), RedriveOwner, Option<time::OffsetDateTime>);
 impl K8sStore {
     pub(crate) fn execution_pod_name(sandbox_id: SandboxId, generation: i64) -> String {
         format!(
-            "space-sbx-{}-g{}",
-            sandbox_id.as_uuid().simple(),
-            generation
+            "{}{generation}",
+            Self::execution_pod_name_prefix(sandbox_id)
         )
+    }
+
+    /// The pod name of `sandbox_id`'s execution without its generation,
+    /// which follows it.
+    fn execution_pod_name_prefix(sandbox_id: SandboxId) -> String {
+        format!("space-sbx-{}-g", sandbox_id.as_uuid().simple())
     }
 
     /// Record generation 1 of a freshly inserted sandbox as already retired,
@@ -72,24 +77,14 @@ impl K8sStore {
         conn: &mut Tx<'_>,
         sandbox_id: SandboxId,
     ) -> Result<SandboxExecutionClaim, SubstrateError> {
-        let sandbox_uuid = sandbox_id;
         // The minted generation is correct only under the caller's sandbox
-        // row lock with the insert below run next in this transaction; see
-        // `pplx_space_sandbox_store::k8s_executions::claim::mint_generation`.
-        let generation = pplx_space_sandbox_store::k8s_executions::claim::mint_generation(
-            &mut *conn,
-            sandbox_uuid,
-        )
-        .await
-        .db_context("failed to allocate Kubernetes execution generation")?;
-        let pod_name = Self::execution_pod_name(sandbox_uuid, generation);
-
+        // row lock, in this transaction; see
+        // `pplx_space_sandbox_store::k8s_executions::claim::claim_creating`.
         let what = "failed to insert Kubernetes execution row";
-        let row = pplx_space_sandbox_store::k8s_executions::claim::insert_creating_claim(
+        let row = pplx_space_sandbox_store::k8s_executions::claim::claim_creating(
             &mut *conn,
-            sandbox_uuid,
-            generation,
-            &pod_name,
+            sandbox_id,
+            &Self::execution_pod_name_prefix(sandbox_id),
             &self.namespace,
         )
         .await
@@ -102,7 +97,7 @@ impl K8sStore {
         let row = match row {
             Some(row) => row,
             None => self
-                .active_execution_row(conn, sandbox_uuid)
+                .active_execution_row(conn, sandbox_id)
                 .await?
                 .ok_or_else(|| SubstrateError::Failed {
                     message: "failed to create active Kubernetes execution row".to_string(),

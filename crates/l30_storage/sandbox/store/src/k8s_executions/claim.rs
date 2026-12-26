@@ -1,10 +1,12 @@
 //! Claims of a sandbox's execution generations: the retired generation 1 a
 //! warm-pool reservation leaves behind, the generation minter, the `creating`
-//! claim insert that follows it, and the reset of a claim back to `creating`.
+//! claim insert that follows it, the two as one update ([`claim_creating`],
+//! what the Kubernetes substrate runs), and the reset of a claim back to
+//! `creating`.
 //!
 //! The minter and the claim are one claim: the minter is correct only under
 //! the caller's lock on the `sandboxes` row, with the claim run next in the
-//! same transaction. The execution is the sandbox row's execution_* columns,
+//! same transaction, or in the same statement. The execution is the sandbox row's execution_* columns,
 //! so a claim is an update of that row; its own filter (no active execution,
 //! and no generation at or past the claimed one) is the backstop it reports
 //! as `None`.
@@ -177,6 +179,251 @@ struct OpenedMint {
     generation: i64,
 }
 
+/// [`mint_generation`] and [`insert_creating_claim`] in one update of the
+/// row: mint `sandbox_id`'s next generation and make the active `creating`
+/// execution at it, named `pod_name_prefix` followed by the generation in
+/// `pod_namespace`, the current one. A deferred start or restore opens in the
+/// same statement. `None` when the sandbox already has an active execution,
+/// which it leaves as it is (an open still lands).
+///
+/// The generation is [`mint_generation`]'s, and the same contract holds:
+/// correct only under the caller's `FOR UPDATE` lock on the sandbox's
+/// `sandboxes` row, in its open transaction. A token the lease has moved past
+/// is refused with [`crate::lifecycle_lease::FENCE_REFUSED_SQLSTATE`] and
+/// nothing is claimed.
+pub async fn claim_creating<C>(
+    conn: &mut C,
+    sandbox_id: SandboxId,
+    pod_name_prefix: &str,
+    pod_namespace: &str,
+) -> Result<Option<ActiveExecutionRecord>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    if let Some(mut first) = crate::lifecycle_lease::first_write::take(sandbox_id) {
+        loop {
+            let row: Result<Option<OpenedClaim>, DbError> = first
+                .bind(sqlx::query_as(OPEN_MINT_AND_CLAIM_SQL))
+                .bind(sandbox_id)
+                .bind(pod_name_prefix)
+                .bind(pod_namespace)
+                .fetch_optional((&mut *conn).into_sqlx())
+                .await
+                .map_err(DbError::from);
+            let (opened, claimed) = match row {
+                Ok(Some(row)) => (
+                    Ok(Some((row.opened_epoch, row.opened_in))),
+                    row.claimed.then_some(row.record),
+                ),
+                Ok(None) => (Ok(None), None),
+                Err(error) => (Err(error), None),
+            };
+            match first
+                .resolve_in(&mut *conn, sandbox_id, opened, None)
+                .await?
+            {
+                Resolved::Opened => return Ok(claimed),
+                // Gone: the claim below reports it, as before.
+                Resolved::Missed => break,
+                Resolved::Retry(again) => first = again,
+            }
+        }
+    }
+    let opened = crate::lifecycle_lease::open_pending_here(&mut *conn, sandbox_id).await?;
+    let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
+    // An open that landed here set the epoch under this transaction's row
+    // lock, so only an operation opened earlier (or a scope fenced without
+    // opening) needs the fence, in the claim's own predicate.
+    let fenced = !opened && epoch.is_some();
+    let claimed = sqlx::query_as::<_, ActiveExecutionRecord>(MINT_AND_CLAIM_SQL)
+        .bind(sandbox_id)
+        .bind(epoch)
+        .bind(fenced)
+        .bind(pod_name_prefix)
+        .bind(pod_namespace)
+        .fetch_optional((&mut *conn).into_sqlx())
+        .await?;
+    if claimed.is_none() && fenced {
+        // Refused, active, or gone: the fence answers a refusal (`LF001`)
+        // as the mint did; an active execution passes it.
+        crate::lifecycle_lease::assert_fence(&mut *conn, sandbox_id).await?;
+    }
+    Ok(claimed)
+}
+
+/// [`claim_creating`]'s update when it opens the operation: `$1` to `$7`
+/// the open ([`crate::lifecycle_lease::first_write::FirstOpen::bind`]), `$8`
+/// the sandbox, `$9` the pod name prefix, `$10` the namespace. `minted`
+/// reads the row before the update: the generation the open's epoch mints,
+/// as [`mint_generation`]'s fused open does, and whether an execution was
+/// already active, in which case only the open lands.
+const OPEN_MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
+    "UPDATE sandboxes s SET ",
+    crate::open_set!("s"),
+    ", ",
+    crate::claim_set!(
+        "NOT minted.was_active",
+        "minted.generation",
+        "$9 || minted.generation::TEXT",
+        "$10"
+    ),
+    "
+       FROM (SELECT o.execution_active AS was_active,
+                    CASE
+                        WHEN o.execution_generation IS NULL THEN 1
+                        ELSE GREATEST(o.execution_generation + 1, ",
+    crate::open_epoch!("o"),
+    ")
+                    END AS generation
+               FROM sandboxes o
+              WHERE o.id = $8) minted
+      WHERE s.id = $8
+        AND ",
+    crate::open_guard!("s"),
+    "
+      RETURNING ",
+    crate::open_returning!("s"),
+    ", NOT minted.was_active AS claimed, ",
+    crate::claim_returning!()
+);
+
+#[derive(sqlx::FromRow)]
+struct OpenedClaim {
+    opened_epoch: i64,
+    opened_in: Option<String>,
+    claimed: bool,
+    #[sqlx(flatten)]
+    record: ActiveExecutionRecord,
+}
+
+/// [`claim_creating`]'s update outside an open: `$1` the sandbox, `$2` its
+/// [`crate::lifecycle_lease::fence_epoch`], `$3` whether the claim checks
+/// the fence ([`crate::fence_row!`]) at it, `$4` the pod name prefix, `$5`
+/// the namespace. The generation is [`mint_generation`]'s outside an open.
+const MINT_AND_CLAIM_SQL: &str = crate::lease_sql!(
+    "UPDATE sandboxes s SET ",
+    crate::claim_set!(
+        "TRUE",
+        "minted.generation",
+        "$4 || minted.generation::TEXT",
+        "$5"
+    ),
+    "
+       FROM (SELECT CASE
+                        WHEN o.execution_generation IS NULL THEN 1
+                        ELSE GREATEST(o.execution_generation + 1, COALESCE($2::BIGINT, 0))
+                    END AS generation
+               FROM sandboxes o
+              WHERE o.id = $1) minted
+      WHERE s.id = $1
+        AND NOT s.execution_active
+        AND (NOT $3::BOOLEAN OR ",
+    crate::fence_row!("s", "$2"),
+    ")
+      RETURNING ",
+    crate::claim_returning!()
+);
+
+/// The `SET` items of a `creating` claim of sandbox row `sandboxes`
+/// (unaliased or aliased, its columns unqualified), each landing only while
+/// `$claim` holds and otherwise keeping the column as it is: the execution at
+/// generation `$generation`, named `$pod_name` in `$pod_namespace` (SQL
+/// expressions), becomes the active `creating` one. The execution it
+/// replaces, if it recorded a node, moves that node to the end of
+/// `stopped_residue_k8s_node_names`, and leaves what the supersession fence
+/// needs of it in `superseded_below_generation` (when it materialized a pod)
+/// and `replaced_generations` (when it was retired as `replaced`). Every
+/// expression reads the row as it was before the update.
+#[macro_export]
+macro_rules! claim_set {
+    ($claim:literal, $generation:literal, $pod_name:literal, $pod_namespace:literal) => {
+        concat!(
+            "execution_generation = CASE WHEN ", $claim, " THEN ", $generation,
+            " ELSE execution_generation END,
+             execution_active = CASE WHEN ", $claim, " THEN TRUE ELSE execution_active END,
+             execution_pod_name = CASE WHEN ", $claim, " THEN ", $pod_name,
+            " ELSE execution_pod_name END,
+             execution_pod_namespace = CASE WHEN ", $claim, " THEN ", $pod_namespace,
+            " ELSE execution_pod_namespace END,
+             execution_pod_uid = CASE WHEN ", $claim, " THEN NULL ELSE execution_pod_uid END,
+             execution_pod_ip = CASE WHEN ", $claim, " THEN NULL ELSE execution_pod_ip END,
+             execution_k8s_node_name = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_k8s_node_name END,
+             execution_state = CASE WHEN ", $claim, " THEN 'creating' ELSE execution_state END,
+             execution_created_at = CASE WHEN ", $claim,
+            " THEN NOW() ELSE execution_created_at END,
+             execution_updated_at = CASE WHEN ", $claim,
+            " THEN NOW() ELSE execution_updated_at END,
+             execution_terminated_at = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_terminated_at END,
+             execution_activation_attempt_id = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_activation_attempt_id END,
+             execution_activation_attempt_expires_at = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_activation_attempt_expires_at END,
+             execution_activation_attempt_target_state = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_activation_attempt_target_state END,
+             execution_route_activation_id = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_route_activation_id END,
+             execution_pod_materialized_at = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_pod_materialized_at END,
+             execution_runtime_upgrade_operation_id = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_runtime_upgrade_operation_id END,
+             execution_runtime_upgrade_target_environment_ref = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_runtime_upgrade_target_environment_ref END,
+             execution_runtime_upgrade_authorization_id = CASE WHEN ", $claim,
+            " THEN NULL ELSE execution_runtime_upgrade_authorization_id END,
+             stopped_residue_k8s_node_names = CASE
+                 WHEN NOT (", $claim, ")
+                   OR NULLIF(BTRIM(execution_k8s_node_name), '') IS NULL
+                     THEN stopped_residue_k8s_node_names
+                 ELSE array_remove(
+                          stopped_residue_k8s_node_names,
+                          BTRIM(execution_k8s_node_name)
+                      ) || BTRIM(execution_k8s_node_name)
+             END,
+             superseded_below_generation = CASE
+                 WHEN (", $claim, ")
+                  AND (execution_pod_materialized_at IS NOT NULL
+                       OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL)
+                     THEN GREATEST(superseded_below_generation, execution_generation)
+                 ELSE superseded_below_generation
+             END,
+             replaced_generations = CASE WHEN NOT (", $claim, ") THEN replaced_generations
+                 ELSE ARRAY(
+                     SELECT g
+                       FROM UNNEST(
+                                replaced_generations
+                                || CASE WHEN execution_state = 'replaced'
+                                        THEN ARRAY[execution_generation]
+                                        ELSE '{}'::BIGINT[] END
+                            ) AS g
+                      WHERE g >= COALESCE(
+                                CASE WHEN execution_pod_materialized_at IS NOT NULL
+                                       OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL
+                                         THEN GREATEST(superseded_below_generation, execution_generation)
+                                     ELSE superseded_below_generation END,
+                                0)
+                      ORDER BY g
+                 )
+             END"
+        )
+    };
+}
+
+/// The `RETURNING` items of a `creating` claim, in
+/// [`super::active_execution`]'s shape, over the claimed row.
+#[macro_export]
+macro_rules! claim_returning {
+    () => {
+        "execution_generation AS generation, execution_pod_name AS pod_name,
+         NULL::TEXT AS pod_uid, FALSE AS pod_materialized,
+         execution_state AS state, FALSE AS create_age_expired,
+         execution_updated_at AS updated_at,
+         execution_activation_attempt_id AS activation_attempt_id,
+         execution_route_activation_id AS route_activation_id"
+    };
+}
+
 /// Make the active `creating` execution at the `generation`
 /// [`mint_generation`] minted, named `pod_name` in `pod_namespace`, the
 /// current execution of `sandbox_id`, and return it in
@@ -195,73 +442,24 @@ pub async fn insert_creating_claim(
     pod_name: &str,
     pod_namespace: &str,
 ) -> Result<Option<ActiveExecutionRecord>, DbError> {
-    Ok(sqlx::query_as::<_, ActiveExecutionRecord>(sql!(
-        "UPDATE sandboxes
-             SET execution_generation = $2,
-                 execution_active = TRUE,
-                 execution_pod_name = $3,
-                 execution_pod_namespace = $4,
-                 execution_pod_uid = NULL,
-                 execution_pod_ip = NULL,
-                 execution_k8s_node_name = NULL,
-                 execution_state = 'creating',
-                 execution_created_at = NOW(),
-                 execution_updated_at = NOW(),
-                 execution_terminated_at = NULL,
-                 execution_activation_attempt_id = NULL,
-                 execution_activation_attempt_expires_at = NULL,
-                 execution_activation_attempt_target_state = NULL,
-                 execution_route_activation_id = NULL,
-                 execution_pod_materialized_at = NULL,
-                 execution_runtime_upgrade_operation_id = NULL,
-                 execution_runtime_upgrade_target_environment_ref = NULL,
-                 execution_runtime_upgrade_authorization_id = NULL,
-                 stopped_residue_k8s_node_names = CASE
-                     WHEN NULLIF(BTRIM(execution_k8s_node_name), '') IS NULL
-                         THEN stopped_residue_k8s_node_names
-                     ELSE array_remove(
-                              stopped_residue_k8s_node_names,
-                              BTRIM(execution_k8s_node_name)
-                          ) || BTRIM(execution_k8s_node_name)
-                 END,
-                 superseded_below_generation = CASE
-                     WHEN execution_pod_materialized_at IS NOT NULL
-                       OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL
-                         THEN GREATEST(superseded_below_generation, execution_generation)
-                     ELSE superseded_below_generation
-                 END,
-                 replaced_generations = ARRAY(
-                     SELECT g
-                       FROM UNNEST(
-                                replaced_generations
-                                || CASE WHEN execution_state = 'replaced'
-                                        THEN ARRAY[execution_generation]
-                                        ELSE '{}'::BIGINT[] END
-                            ) AS g
-                      WHERE g >= COALESCE(
-                                CASE WHEN execution_pod_materialized_at IS NOT NULL
-                                       OR NULLIF(BTRIM(execution_pod_uid), '') IS NOT NULL
-                                         THEN GREATEST(superseded_below_generation, execution_generation)
-                                     ELSE superseded_below_generation END,
-                                0)
-                      ORDER BY g
-                 )
-             WHERE id = $1
-               AND NOT execution_active
-               AND (execution_generation IS NULL OR execution_generation < $2)
-             RETURNING execution_generation AS generation, execution_pod_name AS pod_name,
-                       NULL::TEXT AS pod_uid, FALSE AS pod_materialized,
-                       execution_state AS state, FALSE AS create_age_expired,
-                       execution_updated_at AS updated_at,
-                       execution_activation_attempt_id AS activation_attempt_id,
-                       execution_route_activation_id AS route_activation_id"
-    ))
-    .bind(sandbox_id)
-    .bind(generation)
-    .bind(pod_name)
-    .bind(pod_namespace)
-    .fetch_optional(executor.into_sqlx())
-    .await?)
+    Ok(
+        sqlx::query_as::<_, ActiveExecutionRecord>(crate::lease_sql!(
+            "UPDATE sandboxes SET ",
+            crate::claim_set!("TRUE", "$2", "$3", "$4"),
+            "
+          WHERE id = $1
+            AND NOT execution_active
+            AND (execution_generation IS NULL OR execution_generation < $2)
+          RETURNING ",
+            crate::claim_returning!()
+        ))
+        .bind(sandbox_id)
+        .bind(generation)
+        .bind(pod_name)
+        .bind(pod_namespace)
+        .fetch_optional(executor.into_sqlx())
+        .await?,
+    )
 }
 
 /// Reset `sandbox_id`'s active execution at `generation`, still held by

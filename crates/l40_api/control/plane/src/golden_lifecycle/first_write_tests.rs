@@ -308,6 +308,74 @@ async fn a_start_mint_opens_in_the_update_that_returns_its_generation() -> TestR
     Ok(())
 }
 
+/// A start's claim opens the operation, mints the generation and claims the
+/// `creating` execution in one update: the generation is the epoch that mints
+/// it (a first execution is still 1), and an already active execution keeps
+/// the open but claims nothing.
+#[tokio::test]
+async fn a_start_claim_opens_mints_and_claims_in_one_update() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let first = insert_sandbox(pool, "stopped").await?;
+    let again = insert_sandbox(pool, "stopped").await?;
+    let active = insert_sandbox(pool, "stopped").await?;
+    for (id, live) in [(again, false), (active, true)] {
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET execution_generation = 3, execution_active = $2,
+                    execution_pod_name = 'pod-3', execution_pod_namespace = 'ns',
+                    execution_state = CASE WHEN $2 THEN 'running' ELSE 'terminated' END,
+                    execution_created_at = now(), execution_updated_at = now()
+              WHERE id = $1"
+        ))
+        .bind(id)
+        .bind(live)
+        .execute(pool)
+        .await?;
+    }
+    for (id, expect) in [(first, Some(1)), (again, None), (active, Some(0))] {
+        let (claimed, end) = lease::deferred(id, pending(OperationKind::Start), async {
+            let mut tx = db.begin().await?;
+            let claimed = pplx_space_sandbox_store::k8s_executions::claim::claim_creating(
+                &mut tx, id, "pod-g", "ns",
+            )
+            .await?;
+            tx.commit().await?;
+            Ok::<_, DbError>(claimed)
+        })
+        .await;
+        let claimed = claimed?;
+        let epoch = opened_at(&end);
+        assert_eq!(row(pool, id).await?.1.as_deref(), Some("start"));
+        match expect {
+            Some(0) => {
+                assert_eq!(claimed, None, "an active execution claims nothing");
+                let (generation, state): (i64, String) = sqlx::query_as(sql!(
+                    "SELECT execution_generation, execution_state FROM sandboxes WHERE id = $1"
+                ))
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+                assert_eq!((generation, state.as_str()), (3, "running"));
+            }
+            expect => {
+                let claimed = claimed.expect("the claim took the row");
+                let generation = expect.unwrap_or(epoch);
+                if expect.is_none() {
+                    assert!(epoch > 3, "the epoch jumped past generation 3: {epoch}");
+                }
+                assert_eq!(claimed.generation, generation);
+                assert_eq!(claimed.pod_name, format!("pod-g{generation}"));
+                assert_eq!(claimed.state, "creating");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A user restore's claim opens the operation in the claim's own update.
 #[tokio::test]
 async fn a_restore_claim_opens_in_its_own_update() -> TestResult {

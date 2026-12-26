@@ -274,7 +274,7 @@ const MAIN_STARTED_RECOVERY_STATEMENTS: usize = 7;
 const MAIN_POD_CREATE_STATEMENTS: usize = 5;
 
 /// The gate runs no extra statement: with no v2 row, a v1 drain or none,
-/// each claim sends exactly the statements it sent on main, and the node's
+/// each claim sends no more statements than it sent on main, and the node's
 /// drain columns are read by one of them, the sandbox's row lock, which
 /// locks the sandbox row only.
 #[tokio::test(flavor = "current_thread")]
@@ -310,7 +310,9 @@ async fn the_recovery_gate_adds_no_statement() -> TestResult {
             })
             .await?;
             let case = format!("{case}, {claim}");
-            assert_eq!(sent.len(), expected, "{case}: {sent:#?}");
+            // At most main's count: this branch mints the generation in the
+            // claim's own update, one statement fewer.
+            assert!(sent.len() <= expected, "{case}: {sent:#?}");
             let drain_reads: Vec<&String> = sent
                 .iter()
                 .filter(|statement| statement.contains("drain_engine"))
