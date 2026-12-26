@@ -10657,13 +10657,26 @@ mod kubernetes_tests {
                 }
             }
         };
-        let rename_auto_lifecycle_column = |from: &'static str, to: &'static str| {
+        // Makes the sandbox's auto-lifecycle policy undecodable, so the
+        // create's reload of it fails, and returns what it replaced. It
+        // changes the value, not the column: `sandboxes_set_updated_at`'s
+        // function names the columns, so a renamed column would fail every
+        // `sandboxes` write, the claim release's included.
+        let swap_auto_lifecycle_json = |sandbox_id: SandboxId, value: serde_json::Value| {
             let pool = pool.clone();
             async move {
-                let statement = format!("ALTER TABLE sandboxes RENAME COLUMN {from} TO {to}");
-                sqlx::query(sqlx::AssertSqlSafe(sql!(statement.as_str())))
-                    .execute(&pool)
-                    .await
+                sqlx::query_scalar::<_, sqlx::types::Json<serde_json::Value>>(sql!(
+                    "UPDATE sandboxes s SET auto_lifecycle_json = $2
+                       FROM (SELECT id, auto_lifecycle_json AS replaced
+                               FROM sandboxes WHERE id = $1 FOR UPDATE) o
+                      WHERE s.id = o.id
+                  RETURNING o.replaced"
+                ))
+                .bind(sandbox_id)
+                .bind(sqlx::types::Json(value))
+                .fetch_one(&pool)
+                .await
+                .map(|replaced| replaced.0)
             }
         };
         // Background releases and pod cleanups run on the substrate's task
@@ -10689,15 +10702,16 @@ mod kubernetes_tests {
             | CreateEnd::NetworkPolicyAnnotationTooLarge
             | CreateEnd::ForkRestoreWithoutArtifactUri => {
                 let reload_fails = matches!(end, CreateEnd::AutoLifecycleReloadFails);
-                // The column is unreadable only for this one create; the
+                // The policy is unreadable only for this one create; the
                 // retry below sees the database healthy again.
-                if reload_fails {
-                    rename_auto_lifecycle_column(
-                        "auto_lifecycle_json",
-                        "auto_lifecycle_json_unreadable",
+                let readable_policy = if reload_fails {
+                    Some(
+                        swap_auto_lifecycle_json(sandbox_id, serde_json::json!("unreadable"))
+                            .await?,
                     )
-                    .await?;
-                }
+                } else {
+                    None
+                };
                 let failed = tokio::time::timeout(
                     Duration::from_secs(30),
                     substrate.create_execution(request(sandbox_id, Some(end))),
@@ -10712,12 +10726,8 @@ mod kubernetes_tests {
                     "{end:?}: the claim must be released by the create itself, not in \
                      the background"
                 );
-                if reload_fails {
-                    rename_auto_lifecycle_column(
-                        "auto_lifecycle_json_unreadable",
-                        "auto_lifecycle_json",
-                    )
-                    .await?;
+                if let Some(policy) = readable_policy {
+                    swap_auto_lifecycle_json(sandbox_id, policy).await?;
                 }
                 if let Ok(outcome) = failed {
                     panic!(
@@ -10790,11 +10800,8 @@ mod kubernetes_tests {
                 // The claim takes the sandbox row lock too, so hold a lock
                 // only the release needs: its port-exposure invalidation
                 // waits on this one, inside the release transaction.
-                rename_auto_lifecycle_column(
-                    "auto_lifecycle_json",
-                    "auto_lifecycle_json_unreadable",
-                )
-                .await?;
+                let readable_policy =
+                    swap_auto_lifecycle_json(sandbox_id, serde_json::json!("unreadable")).await?;
                 let mut exposure_lock = pool.begin().await?;
                 sqlx::query(sql!("LOCK TABLE sandbox_port_exposures IN SHARE MODE"))
                     .execute(&mut *exposure_lock)
@@ -10815,11 +10822,7 @@ mod kubernetes_tests {
                 );
                 exposure_lock.commit().await?;
                 background_work_finished(&substrate).await?;
-                rename_auto_lifecycle_column(
-                    "auto_lifecycle_json_unreadable",
-                    "auto_lifecycle_json",
-                )
-                .await?;
+                swap_auto_lifecycle_json(sandbox_id, readable_policy).await?;
             }
             CreateEnd::CancelledDuringPodCreate => {
                 let mut create =

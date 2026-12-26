@@ -250,6 +250,13 @@ and other bookkeeping don't move it, and a value the update sets itself is
 kept. `tests/trigger_guards_tests.rs` checks the function's comparison
 against the catalog's columns and pins each of those cases.
 
+One difference from the `WHEN`: PL/pgSQL resolves `NEW.<column>` by name
+when it runs, where the `WHEN` bound columns by position. A migration that
+renames a `sandboxes` column must update the function in the same
+transaction, or every `sandboxes` update fails; the catalog test fails first.
+A substrate test that renamed `auto_lifecycle_json` to make the create's
+policy reload fail now stores an undecodable value instead.
+
 ## Lock mechanisms
 
 Lifecycle serialization only, as in C1's table.
