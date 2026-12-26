@@ -1,8 +1,9 @@
-//! The `sandboxes` BEFORE UPDATE triggers' WHEN guards
+//! The `sandboxes` BEFORE UPDATE trigger: one unguarded trigger
+//! (`20261226000302_sandboxes_one_before_update_trigger`) whose function runs
+//! the five old triggers' bodies, each under its old WHEN guard
 //! (`20261226000255_sandboxes_trigger_guards`): `updated_at` compares every
-//! column but the bookkeeping ones (in its function's body since
-//! `20261226000301_sandboxes_updated_at_compare_in_body`), and each other
-//! guard lets its function run exactly when it changes the row.
+//! column but the bookkeeping ones, and each other block changes the row
+//! exactly when its old trigger did.
 
 use super::*;
 
@@ -41,46 +42,56 @@ async fn updated_at_compares_every_column_but_the_bookkeeping_ones() -> TestResu
     ))
     .fetch_all(&db.pool)
     .await?;
-    let (trigger, body): (String, String) = sqlx::query_as(sql!(
+    let triggers: Vec<(String, String)> = sqlx::query_as(sql!(
         "SELECT pg_get_triggerdef(t.oid), p.prosrc
            FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
-          WHERE t.tgrelid = 'public.sandboxes'::regclass AND t.tgname = 'sandboxes_set_updated_at'"
+          WHERE t.tgrelid = 'public.sandboxes'::regclass AND NOT t.tgisinternal
+            AND (t.tgtype & 19) = 19"
     ))
-    .fetch_one(&db.pool)
+    .fetch_all(&db.pool)
     .await?;
+    // One BEFORE UPDATE row trigger with no WHEN: a WHEN compiles on every
+    // statement execution, while the function's plans are cached.
+    let [(trigger, body)] = triggers.as_slice() else {
+        return Err(format!("sandboxes has one BEFORE UPDATE row trigger: {triggers:?}").into());
+    };
+    assert!(
+        trigger.contains("sandboxes_before_update") && !trigger.to_lowercase().contains(" when "),
+        "sandboxes_before_update has no WHEN: {trigger}"
+    );
     let referenced = |text: &str, prefix: &str| -> std::collections::BTreeSet<String> {
         text.to_lowercase()
             .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
             .filter_map(|token| token.strip_prefix(prefix).map(str::to_owned))
             .collect()
     };
-    // The WHEN checks only that the update left updated_at as it was, so
-    // its per-statement compile stays small; the function compares the rest.
-    let when = trigger.to_lowercase();
-    let when = when
-        .split_once(" when ")
-        .and_then(|(_, rest)| rest.split_once(" execute function "))
-        .map(|(when, _)| when.to_owned())
+    // Only the updated_at comparison counts: the other blocks read columns
+    // (lifecycle, say) that the comparison must name on its own.
+    let body = body.to_lowercase();
+    let comparison = body
+        .split_once("if row(")
+        .and_then(|(_, rest)| rest.split_once(" then"))
+        .map(|(comparison, _)| comparison.to_owned())
         .unwrap_or_default();
-    let only_updated_at = std::collections::BTreeSet::from(["updated_at".to_owned()]);
     assert!(
-        referenced(&when, "new.") == only_updated_at
-            && referenced(&when, "old.") == only_updated_at
-            && when.contains("is distinct from"),
-        "sandboxes_set_updated_at's WHEN checks only updated_at: {trigger}"
+        comparison.contains("is distinct from row("),
+        "sandboxes_before_update compares a row for updated_at: {body}"
     );
-    let (new_side, old_side) = (referenced(&body, "new."), referenced(&body, "old."));
+    let (new_side, old_side) = (
+        referenced(&comparison, "new."),
+        referenced(&comparison, "old."),
+    );
     let compared = |column: &str| new_side.contains(column) && old_side.contains(column);
     for column in &columns {
         let bookkeeping = BOOKKEEPING.contains(&column.as_str());
         assert!(
             bookkeeping || compared(column),
-            "sandboxes.{column} is neither bookkeeping nor in sandboxes_set_updated_at's \
+            "sandboxes.{column} is neither bookkeeping nor in sandboxes_before_update's \
              comparison; add it to one of them"
         );
         assert!(
             !(bookkeeping && column != "updated_at" && compared(column)),
-            "sandboxes.{column} is bookkeeping but sandboxes_set_updated_at compares it"
+            "sandboxes.{column} is bookkeeping but sandboxes_before_update compares it"
         );
     }
     for column in BOOKKEEPING {

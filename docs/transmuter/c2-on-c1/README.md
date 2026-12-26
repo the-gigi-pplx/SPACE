@@ -275,6 +275,29 @@ transaction, or every `sandboxes` update fails; the catalog test fails first.
 A substrate test that renamed `auto_lifecycle_json` to make the create's
 policy reload fail now stores an undecodable value instead.
 
+## One BEFORE UPDATE trigger (P7)
+
+After P5, `sandboxes` still had five `BEFORE UPDATE` triggers, each with a
+`WHEN`. At 64 workers the API-shaped A/B put the tip's user-facing p99 above
+main's with CPU per op 2.6% higher, and the profile's biggest excess was
+trigger `WHEN` evaluation and the per-statement compile of those quals.
+`20261226000302_sandboxes_one_before_update_trigger` replaces the five with
+one unguarded trigger, `sandboxes_before_update`. Its function runs the five
+bodies in the order PostgreSQL fired the triggers (by name), each under its
+old `WHEN`, so every block sees `NEW` as the blocks before it left it, as
+the triggers did. Each block is labeled with the trigger it replaces, which
+code comments still cite. The old functions stay for the down migration.
+
+`tests/trigger_guards_tests.rs` now checks that `sandboxes` has exactly one
+`BEFORE UPDATE` row trigger with no `WHEN`, and checks its comparison
+against the catalog. The behavior tests are unchanged. A test can no longer
+disable only the lifecycle stamp; the one drain test that did only wrote
+`lifecycle_changed_at` without a lifecycle change, so it didn't need to.
+
+The CHECK constraints stay: the branch adds three to `sandboxes` (the epoch
+floor, the op slot's all-or-none and the outcome pair), and none is implied
+by another constraint.
+
 ## Lock mechanisms
 
 Lifecycle serialization only, as in C1's table.

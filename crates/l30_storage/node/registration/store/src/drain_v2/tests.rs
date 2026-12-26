@@ -359,23 +359,14 @@ async fn sandbox(pool: &PgPool, lifecycle: &str, age: std::time::Duration) -> Te
     .bind(lifecycle)
     .fetch_one(pool)
     .await?;
-    // The lifecycle trigger stamps an update; a direct one sets the age.
-    sqlx::query(sql!(
-        "ALTER TABLE sandboxes DISABLE TRIGGER sandboxes_lifecycle_changed_at"
-    ))
-    .execute(pool)
-    .await?;
+    // The lifecycle stamp moves only on a lifecycle change, so a direct
+    // update of it sets the age.
     sqlx::query(sql!(
         "UPDATE sandboxes SET lifecycle_changed_at = NOW() - make_interval(secs => $2)
           WHERE id = $1::UUID"
     ))
     .bind(&id)
     .bind(age.as_secs_f64())
-    .execute(pool)
-    .await?;
-    sqlx::query(sql!(
-        "ALTER TABLE sandboxes ENABLE TRIGGER sandboxes_lifecycle_changed_at"
-    ))
     .execute(pool)
     .await?;
     Ok(id)
