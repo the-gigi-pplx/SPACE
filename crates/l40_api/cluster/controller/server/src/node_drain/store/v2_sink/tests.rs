@@ -357,7 +357,13 @@ async fn suspended_with_id(pool: &PgPool, id: SandboxId, node: NodeId) -> TestRe
         {
             return Err(format!("sandbox {id} must exist").into());
         }
-        sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, id).await?;
+        sandbox_store::restore_lease::revert_restore_claim(
+            &mut *tx,
+            id,
+            sandbox_store::restore_lease::RevertPlacement::Keep,
+            false,
+        )
+        .await?;
         tx.commit().await?;
         TestResult::Ok(())
     })

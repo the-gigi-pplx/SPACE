@@ -1387,9 +1387,11 @@ async fn a_drop_that_lost_its_seal_on_the_same_pin_keeps_its_prefix() -> TestRes
                 .await
                 .expect("claim the row")
                 .expect("the wake claims the row");
-            restore_lease::revert_restore_claim_lifecycle(
+            restore_lease::revert_restore_claim(
                 &mut *pool.acquire().await.expect("a connection"),
                 sandbox_id,
+                restore_lease::RevertPlacement::Keep,
+                false,
             )
             .await
             .expect("revert the claim");

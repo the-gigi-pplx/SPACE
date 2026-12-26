@@ -1090,21 +1090,26 @@ where
 ///   published by a failed restore branch can't become the snapshot a later
 ///   suspended restore selects.
 ///
-/// It also clears `placement_changed_at` (see the sweeper's
-/// `SweepSink::revert_to_suspended`), and repeats the select's
+/// With `retire_execution` it also clears `placement_changed_at` (see the
+/// sweeper's `SweepSink::revert_to_suspended`). It repeats the select's
 /// `activation_owner_guard`, for the same reason as
 /// [`converge_restoring_query`]: a row whose restore lease was cleared may
 /// still have a live wake's activation attempt. An overdue episode
 /// (`restoring_episode_overdue`) waives the lease and owner guards, as in the
 /// select; the converge CAS never does, since only a restore that reached a
 /// pod IP can converge.
-pub(crate) fn revert_to_suspended_query() -> String {
+///
+/// Without `retire_execution` (abandoned-restore retirement disabled) it
+/// moves only the lifecycle: the execution, placement and placement clock
+/// stay, and the cleanup that follows retires the execution under the
+/// candidate's fence, refusing a pod that came up since.
+pub(crate) fn revert_to_suspended_query(retire_execution: bool) -> String {
     let ready_snapshot = restore_retry_suspended_revert_capture_exists("sandboxes");
     let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
-    let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", false);
+    let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", !retire_execution);
     let ownership_guards = restoring_ownership_guards("$3", Some(REVERT_EPISODE_DEADLINE));
-    crate::lifecycle_lease::idle_write_reclaiming(
-        &format!(
+    let statement = if retire_execution {
+        format!(
             "UPDATE sandboxes
             SET lifecycle = 'suspended',
                 placement_changed_at = NULL
@@ -1116,23 +1121,9 @@ pub(crate) fn revert_to_suspended_query() -> String {
                  OR ($1 = $6 AND {k8s_agreed})){ownership_guards}
             AND id = $4
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
-        ),
-        "sandboxes",
-        "NOW() - make_interval(secs => $3::BIGINT)",
-    )
-}
-
-/// [`revert_to_suspended_query`] with abandoned-restore retirement disabled:
-/// the same guards, moving only the lifecycle. The execution, placement and
-/// placement clock stay, and the cleanup that follows retires the execution
-/// under the candidate's fence, refusing a pod that came up since.
-fn revert_to_suspended_lifecycle_only_query() -> String {
-    let ready_snapshot = restore_retry_suspended_revert_capture_exists("sandboxes");
-    let pinnable_revert_snapshot = restore_retry_pinnable_revert_snapshot_exists("sandboxes");
-    let k8s_agreed = restore_retry_suspended_revert_agreed("sandboxes", true);
-    let ownership_guards = restoring_ownership_guards("$3", Some(REVERT_EPISODE_DEADLINE));
-    crate::lifecycle_lease::idle_write_reclaiming(
-        &format!(
+        )
+    } else {
+        format!(
             "UPDATE sandboxes
             SET lifecycle = 'suspended'
           WHERE managed_by = $1
@@ -1143,17 +1134,22 @@ fn revert_to_suspended_lifecycle_only_query() -> String {
                  OR ($1 = $6 AND {k8s_agreed})){ownership_guards}
             AND id = $4
           RETURNING {LIFECYCLE_WRITE_TOKEN}"
-        ),
+        )
+    };
+    crate::lifecycle_lease::idle_write_reclaiming(
+        &statement,
         "sandboxes",
         "NOW() - make_interval(secs => $3::BIGINT)",
     )
 }
 
-/// Revert an abandoned `restoring` row to `suspended` and clear its
-/// `placement_changed_at` (`revert_to_suspended_query`), the form used when
-/// the caller retires the restore's execution in the same transaction.
-/// Returns the revert's write token (`LIFECYCLE_WRITE_TOKEN`), or `None`
-/// when the row no longer qualifies.
+/// Revert an abandoned `restoring` row to `suspended`
+/// (`revert_to_suspended_query`). With `retire_execution` it also clears
+/// `placement_changed_at`, the form used when the caller retires the
+/// restore's execution in the same transaction; without it only the
+/// lifecycle moves, and the caller leaves the execution for its cleanup to
+/// retire under the candidate's fence. Returns the revert's write token
+/// (`LIFECYCLE_WRITE_TOKEN`), or `None` when the row no longer qualifies.
 ///
 /// Writes an **inference**: the sweeper concluding the restore is abandoned
 /// and its pre-restore snapshot is what the row should rest on.
@@ -1161,13 +1157,13 @@ fn revert_to_suspended_lifecycle_only_query() -> String {
 /// through the lease and owner guards (`restoring_episode_overdue`).
 ///
 /// The caller holds the sandbox row lock, and the active execution's lock
-/// when there is one, before this runs. In the same transaction it then
-/// retires the execution its candidate observed and, once that retire
-/// matches, calls [`unplace_reverted_restore`]; for a candidate that observed
-/// no execution it only checks that none is active. It rolls the revert back
-/// when the execution is not the one its candidate observed, or when the
-/// candidate has no usable record of it. The caller must pass its open
-/// transaction.
+/// when there is one, before this runs. With `retire_execution`, in the same
+/// transaction it then retires the execution its candidate observed and,
+/// once that retire matches, calls [`unplace_reverted_restore`]; for a
+/// candidate that observed no execution it only checks that none is active.
+/// It rolls the revert back when the execution is not the one its candidate
+/// observed, or when the candidate has no usable record of it. The caller
+/// must pass its open transaction.
 pub async fn revert_to_suspended<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -1175,52 +1171,24 @@ pub async fn revert_to_suspended<C>(
     lifecycle: SandboxLifecycle,
     age: PositiveDuration,
     restoring_episode_deadline: Option<PositiveDuration>,
+    retire_execution: bool,
 ) -> Result<Option<String>, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
     Ok(
-        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql!(revert_to_suspended_query())))
-            .bind(managed_by)
-            .bind(lifecycle.to_string())
-            .bind(secs_bind(age))
-            .bind(sandbox_id)
-            .bind(restoring_episode_deadline.map(secs_bind))
-            .bind(SubstrateKind::Kubernetes)
-            .fetch_optional(tx.into_sqlx())
-            .await?,
+        sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql!(revert_to_suspended_query(
+            retire_execution
+        ))))
+        .bind(managed_by)
+        .bind(lifecycle.to_string())
+        .bind(secs_bind(age))
+        .bind(sandbox_id)
+        .bind(restoring_episode_deadline.map(secs_bind))
+        .bind(SubstrateKind::Kubernetes)
+        .fetch_optional(tx.into_sqlx())
+        .await?,
     )
-}
-
-/// [`revert_to_suspended`] moving only the lifecycle
-/// (`revert_to_suspended_lifecycle_only_query`), the form used when the
-/// caller leaves the execution for its cleanup to retire under the
-/// candidate's fence. The same guards and binds, the same write token.
-///
-/// Writes an **inference**, as [`revert_to_suspended`] does. The caller takes
-/// the same locks first. The caller must pass its open transaction.
-pub async fn revert_to_suspended_lifecycle_only<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    managed_by: &str,
-    lifecycle: SandboxLifecycle,
-    age: PositiveDuration,
-    restoring_episode_deadline: Option<PositiveDuration>,
-) -> Result<Option<String>, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    Ok(sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql!(
-        revert_to_suspended_lifecycle_only_query()
-    )))
-    .bind(managed_by)
-    .bind(lifecycle.to_string())
-    .bind(secs_bind(age))
-    .bind(sandbox_id)
-    .bind(restoring_episode_deadline.map(secs_bind))
-    .bind(SubstrateKind::Kubernetes)
-    .fetch_optional(tx.into_sqlx())
-    .await?)
 }
 
 /// Unplace a row [`revert_to_suspended`] just reverted, once its caller has

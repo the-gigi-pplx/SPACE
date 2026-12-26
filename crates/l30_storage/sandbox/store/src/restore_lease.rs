@@ -780,62 +780,35 @@ pub async fn complete_owned_user_restore(
     Ok(completed == 1)
 }
 
-/// Revert an abandoned restore claim to `suspended` whose execution the
-/// caller retired in this transaction: unplace the row and clear
-/// `placement_changed_at`. Writes an **operation step** (the claim's
+/// What a restore claim's revert does to the row's placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevertPlacement {
+    /// The caller retired the claim's execution in this transaction: unplace
+    /// the row and clear `placement_changed_at`.
+    RetireExecution,
+    /// The claim left no execution at all: clear `placement_changed_at`.
+    ClearClock,
+    /// Leave the execution, placement and placement clock as the restore
+    /// left them; only the lifecycle moves.
+    Keep,
+}
+
+/// Revert an abandoned restore claim to `suspended`, doing `placement` to
+/// its placement. With `keep_restoring` the row stays `restoring` (and a
+/// cleared placement clock keeps a value older than the lifecycle's last
+/// change), so the next restore operation re-drives it and bumps the epoch
+/// past this claim's. Writes an **operation step** (the claim's
 /// compensation).
 ///
-/// No lifecycle or lease predicate of its own; it relies on the caller's row
-/// lock, taken on `restoring` (and, when the claim wrote a lease token, on
-/// that token), and on the caller's proof that the pre-restore source is still restorable.
+/// No lifecycle or lease predicate of its own beyond the fence: it relies on
+/// the caller's row lock, taken on `restoring`, and, for
+/// [`RevertPlacement::RetireExecution`] and [`RevertPlacement::ClearClock`],
+/// on the caller's proof that the pre-restore source is still restorable.
 /// The caller must pass its open transaction.
-pub async fn revert_restore_claim_retiring_placement<C>(
+pub async fn revert_restore_claim<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
-) -> Result<(), DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    revert_restore_claim_retiring_placement_preserving_window(tx, sandbox_id, false).await
-}
-
-/// Revert an abandoned restore claim with no execution at all to
-/// `suspended`, clearing `placement_changed_at`. Writes an **operation step**
-/// (the claim's compensation).
-///
-/// No lifecycle or lease predicate of its own; it relies on the caller's row
-/// lock and on the caller's proof that the pre-restore source is still
-/// restorable. The caller must pass its open transaction.
-pub async fn revert_restore_claim_clearing_placement_clock<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-) -> Result<(), DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    revert_restore_claim_clearing_placement_clock_preserving_window(tx, sandbox_id, false).await
-}
-
-/// Revert an abandoned restore claim's lifecycle to `suspended`, leaving
-/// its execution, placement and placement clock as the restore left them.
-/// Writes an **operation step** (the claim's compensation).
-///
-/// No lifecycle or lease predicate of its own; it relies on the caller's row
-/// lock. The caller must pass its open transaction.
-pub async fn revert_restore_claim_lifecycle<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-) -> Result<(), DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    revert_restore_claim_lifecycle_preserving_window(tx, sandbox_id, false).await
-}
-
-/// Window-preserving variant of [`revert_restore_claim_retiring_placement`].
-pub async fn revert_restore_claim_retiring_placement_preserving_window<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
+    placement: RevertPlacement,
     keep_restoring: bool,
 ) -> Result<(), DbError>
 where
@@ -845,82 +818,20 @@ where
     // gone row, which the fence answers as before (`LF001`); a row the
     // fence takes after all (it moved since) gets the update under the lock
     // the fence now holds.
-    let q = crate::lease_sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
-        crate::fence_row!("sandboxes", "$3")
-    );
-    let revert = || {
-        sqlx::query(q)
-            .bind(sandbox_id)
-            .bind(keep_restoring)
-            .bind(lifecycle_lease::fence_epoch(sandbox_id))
+    let q = match placement {
+        RevertPlacement::RetireExecution => crate::lease_sql!(
+            "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
+            crate::fence_row!("sandboxes", "$3")
+        ),
+        RevertPlacement::ClearClock => crate::lease_sql!(
+            "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
+            crate::fence_row!("sandboxes", "$3")
+        ),
+        RevertPlacement::Keep => crate::lease_sql!(
+            "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END WHERE id = $1 AND ",
+            crate::fence_row!("sandboxes", "$3")
+        ),
     };
-    if revert()
-        .execute((&mut *tx).into_sqlx())
-        .await?
-        .rows_affected()
-        == 0
-    {
-        lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
-        revert().execute((&mut *tx).into_sqlx()).await?;
-    }
-    Ok(())
-}
-
-/// Window-preserving variant of [`revert_restore_claim_clearing_placement_clock`].
-pub async fn revert_restore_claim_clearing_placement_clock_preserving_window<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    keep_restoring: bool,
-) -> Result<(), DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    // The fence in the update's own predicate. No row is a refusal or a
-    // gone row, which the fence answers as before (`LF001`); a row the
-    // fence takes after all (it moved since) gets the update under the lock
-    // the fence now holds.
-    let q = crate::lease_sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
-        crate::fence_row!("sandboxes", "$3")
-    );
-    let revert = || {
-        sqlx::query(q)
-            .bind(sandbox_id)
-            .bind(keep_restoring)
-            .bind(lifecycle_lease::fence_epoch(sandbox_id))
-    };
-    if revert()
-        .execute((&mut *tx).into_sqlx())
-        .await?
-        .rows_affected()
-        == 0
-    {
-        lifecycle_lease::assert_fence(&mut *tx, sandbox_id).await?;
-        revert().execute((&mut *tx).into_sqlx()).await?;
-    }
-    Ok(())
-}
-
-/// Window-preserving variant of [`revert_restore_claim_lifecycle`]. A row
-/// kept `restoring` is re-driven by the next restore operation, which bumps
-/// the epoch past this claim's.
-pub async fn revert_restore_claim_lifecycle_preserving_window<C>(
-    tx: &mut C,
-    sandbox_id: SandboxId,
-    keep_restoring: bool,
-) -> Result<(), DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    // The fence in the update's own predicate. No row is a refusal or a
-    // gone row, which the fence answers as before (`LF001`); a row the
-    // fence takes after all (it moved since) gets the update under the lock
-    // the fence now holds.
-    let q = crate::lease_sql!(
-        "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END WHERE id = $1 AND ",
-        crate::fence_row!("sandboxes", "$3")
-    );
     let revert = || {
         sqlx::query(q)
             .bind(sandbox_id)

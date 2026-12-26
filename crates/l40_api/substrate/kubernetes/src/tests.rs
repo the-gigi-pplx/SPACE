@@ -1549,8 +1549,11 @@ mod kubernetes_tests {
 
     async fn revert_to_suspended(pool: &PgPool, sandbox_id: SandboxId) -> Result<(), BoxError> {
         let mut tx = pool.begin().await?;
-        pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
-            &mut *tx, sandbox_id,
+        pplx_space_sandbox_store::restore_lease::revert_restore_claim(
+            &mut *tx,
+            sandbox_id,
+            pplx_space_sandbox_store::restore_lease::RevertPlacement::Keep,
+            false,
         )
         .await?;
         tx.commit().await?;

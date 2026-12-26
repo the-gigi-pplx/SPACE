@@ -197,7 +197,7 @@ async fn insert_started_without_placement_clock(
 ) -> TestResult {
     use pplx_space_sandbox_store::lifecycle_lease::{Settle, settle};
     use pplx_space_sandbox_store::restore_lease::{
-        claim_user_restore, revert_restore_claim_clearing_placement_clock,
+        RevertPlacement, claim_user_restore, revert_restore_claim,
     };
     pplx_space_sandbox_store::insert_pooled(
         &mut *pool.acquire().await?,
@@ -229,7 +229,13 @@ async fn insert_started_without_placement_clock(
     claim_user_restore(pool, sandbox_id, 30)
         .await?
         .ok_or("the suspended row takes a restore claim")?;
-    revert_restore_claim_clearing_placement_clock(&mut *pool.acquire().await?, sandbox_id).await?;
+    revert_restore_claim(
+        &mut *pool.acquire().await?,
+        sandbox_id,
+        RevertPlacement::ClearClock,
+        false,
+    )
+    .await?;
     claim_user_restore(pool, sandbox_id, 30)
         .await?
         .ok_or("the reverted row takes a second restore claim")?;

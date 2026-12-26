@@ -1605,7 +1605,7 @@ async fn pin_active_and_age(
 }
 
 /// Seed `sandbox_id` (a suspended row) suspended and still active on `node`,
-/// as a restore claim's revert leaves it (`revert_restore_claim_lifecycle`
+/// as a restore claim's revert leaves it (`revert_restore_claim` with `RevertPlacement::Keep`
 /// keeps the placement): a user restore claims it, its pod is scheduled on
 /// `node`, and the abandoned claim is reverted under the row lock.
 async fn suspended_still_active_on(
@@ -1624,7 +1624,13 @@ async fn suspended_still_active_on(
     {
         return Err(format!("sandbox {sandbox_id} must exist").into());
     }
-    sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, sandbox_id).await?;
+    sandbox_store::restore_lease::revert_restore_claim(
+        &mut *tx,
+        sandbox_id,
+        sandbox_store::restore_lease::RevertPlacement::Keep,
+        false,
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -1633,7 +1639,7 @@ async fn suspended_still_active_on(
 /// execution on the Kubernetes node `k8s_node_name`: a user restore claims
 /// it and claims its next generation, the pod watcher records the node its
 /// pod was scheduled on, and the claim is reverted before the pod placement
-/// moves the row there (`revert_restore_claim_lifecycle` leaves the
+/// moves the row there (`revert_restore_claim` with `RevertPlacement::Keep` leaves the
 /// execution).
 async fn restore_scheduled_then_reverted(
     pool: &PgPool,
@@ -1665,7 +1671,13 @@ async fn restore_scheduled_then_reverted(
     sandbox_store::row_locks::lock_id(&mut *tx, sandbox_id)
         .await?
         .ok_or_else(|| format!("sandbox {sandbox_id} must exist"))?;
-    sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, sandbox_id).await?;
+    sandbox_store::restore_lease::revert_restore_claim(
+        &mut *tx,
+        sandbox_id,
+        sandbox_store::restore_lease::RevertPlacement::Keep,
+        false,
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }

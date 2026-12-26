@@ -32,9 +32,10 @@ pub fn converge_restoring_query() -> String {
     crate::sweeper::converge_restoring_query()
 }
 
-/// [`crate::sweeper::revert_to_suspended`]'s revert CAS.
+/// [`crate::sweeper::revert_to_suspended`]'s revert CAS, retiring the
+/// execution.
 pub fn revert_to_suspended_query() -> String {
-    crate::sweeper::revert_to_suspended_query()
+    crate::sweeper::revert_to_suspended_query(true)
 }
 
 /// [`crate::sweeper::undo_revert_to_suspended`]'s compensation.

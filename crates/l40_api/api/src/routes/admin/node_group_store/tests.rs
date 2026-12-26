@@ -501,7 +501,13 @@ async fn group_occupancy_counts_inflight_uploads_from_group_nodes() -> TestResul
     claim_user_restore(pool, sandbox).await?;
     let mut tx = pool.begin().await?;
     wake::record_pod_node_placement(&mut *tx, sandbox, off_group_node).await?;
-    restore_lease::revert_restore_claim_retiring_placement(&mut *tx, sandbox).await?;
+    restore_lease::revert_restore_claim(
+        &mut *tx,
+        sandbox,
+        restore_lease::RevertPlacement::RetireExecution,
+        false,
+    )
+    .await?;
     tx.commit().await?;
     let row = pplx_space_sandbox_store::get(pool, sandbox)
         .await?

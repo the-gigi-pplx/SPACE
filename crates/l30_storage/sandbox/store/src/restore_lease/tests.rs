@@ -1,11 +1,10 @@
 //! Concurrency, clock-skew, and mixed-reader agreement coverage for restore claims.
 use super::{
-    RestoreClaimError, SandboxId, SandboxLifecycle as Lc, SubstrateKind as Sub, Uuid,
-    advance_fresh_restore_claim_cutoff as adv_cut, claim_evacuation_restore_checked as claim_e,
-    claim_user_restore_checked as claim_u, complete_owned_user_restore as complete_u,
-    lock_restore_claim as lock_cl, restore_revert_evidence,
-    revert_restore_claim_lifecycle_preserving_window as rev_lc,
-    revert_restore_claim_retiring_placement_preserving_window as rev_win, sql,
+    RestoreClaimError, RevertPlacement as Rp, SandboxId, SandboxLifecycle as Lc,
+    SubstrateKind as Sub, Uuid, advance_fresh_restore_claim_cutoff as adv_cut,
+    claim_evacuation_restore_checked as claim_e, claim_user_restore_checked as claim_u,
+    complete_owned_user_restore as complete_u, lock_restore_claim as lock_cl,
+    restore_revert_evidence, revert_restore_claim as rev, sql,
 };
 use crate::{direct, drain as dr, ingest as ig, pod_less_giveup as plg, quarantine as qrt};
 use crate::{quarantine_publication as qp, ready_suspend_projection as pr, sweeper as sw};
@@ -351,7 +350,7 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
     if idx == 6 {
         // A revert that keeps the window leaves the row `restoring`, still
         // owned at the claim's epoch: the owner can lock and complete it.
-        rev_lc(&mut *tx, id, true).await?;
+        rev(&mut *tx, id, Rp::Keep, true).await?;
         assert_eq!(row_state(&mut *tx, id).await?.0, "restoring");
         tx.commit().await?;
         let mut ttx = pool.begin().await?;
@@ -448,7 +447,13 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
             assert!(qrt::converge_activation_rollback(&mut *sp_q, nid, id, susp, false).await?);
             assert_eq!(row_state(&mut *sp_q, id).await?.0, "suspended");
             sp_q.rollback().await?;
-            rev_lc(&mut *sp, id, ev_r.forfeits_window_retaining_placement).await?;
+            rev(
+                &mut *sp,
+                id,
+                Rp::Keep,
+                ev_r.forfeits_window_retaining_placement,
+            )
+            .await?;
             assert_eq!(row_state(&mut *sp, id).await?.0, "suspended");
             assert_eq!(
                 rs::suspend_restore_storage_uri(&mut *sp, id, SnapMode::PlacementFresh)
@@ -462,7 +467,13 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
             ));
             sp.rollback().await?;
             let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
-            rev_lc(&mut *sp, id, ev.forfeits_window_retaining_placement).await?;
+            rev(
+                &mut *sp,
+                id,
+                Rp::Keep,
+                ev.forfeits_window_retaining_placement,
+            )
+            .await?;
             assert_eq!(row_state(&mut *sp, id).await?.0, "restoring");
             sp.rollback().await?;
             let mut sp = sqlx::Acquire::begin(&mut *tx).await?;
@@ -470,13 +481,14 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
             exec_sql(&mut *sp, q_age, id).await?;
             let dur = PosDur::new_panic(Duration::from_secs(60));
             assert!(
-                sw::revert_to_suspended_lifecycle_only(
+                sw::revert_to_suspended(
                     &mut *sp,
                     id,
                     Sub::Kubernetes.as_str(),
                     Lc::Restoring,
                     dur,
-                    Some(dur)
+                    Some(dur),
+                    false
                 )
                 .await?
                 .is_none()
@@ -485,7 +497,7 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
         }
         match idx {
             2 => {
-                rev_lc(&mut *tx, id, ev.forfeits_window).await?;
+                rev(&mut *tx, id, Rp::Keep, ev.forfeits_window).await?;
                 tx.commit().await?;
                 let st = rpin::restore_pin_state(pool, id).await?.unwrap();
                 let (db_h, a0) = (Db::from(pool.clone()), st.captures[0].local_artifact_id);
@@ -494,10 +506,10 @@ async fn run_revert_evidence_case(pool: &PgPool, idx: usize) -> TestResult {
                 tx = pool.begin().await?;
                 let ev2 = restore_revert_evidence(&mut *tx, id, Some(tok), None).await?;
                 assert!(ev2.source_proven && !ev2.forfeits_window && ev2.retry_source_proven);
-                rev_win(&mut *tx, id, ev2.forfeits_window).await?;
+                rev(&mut *tx, id, Rp::RetireExecution, ev2.forfeits_window).await?;
             }
-            4 | 12 => rev_win(&mut *tx, id, ev.forfeits_window).await?,
-            _ => rev_lc(&mut *tx, id, ev.forfeits_window).await?,
+            4 | 12 => rev(&mut *tx, id, Rp::RetireExecution, ev.forfeits_window).await?,
+            _ => rev(&mut *tx, id, Rp::Keep, ev.forfeits_window).await?,
         }
         tx.commit().await?;
         assert_eq!(row_state(pool, id).await?.0, want_lc);
@@ -630,7 +642,7 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
             let ev_ok = restore_revert_evidence(&mut *sp, id, Some(tok), None).await?;
             assert!(ev_ok.source_proven && qrt::rollback_restore_retirable(&mut *sp, id, 1).await?);
             exec_sql(&mut *sp, q_inact, id).await?;
-            rev_win(&mut *sp, id, ev_ok.forfeits_window).await?;
+            rev(&mut *sp, id, Rp::RetireExecution, ev_ok.forfeits_window).await?;
             assert!(claim_u(&mut *sp, id, 60).await?.is_some());
             assert_eq!(
                 rs::suspend_restore_storage_uri(&mut *sp, id, SnapMode::RestoreRetrySource)
@@ -653,7 +665,7 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
         );
         if pre_ready {
             exec_sql(&mut *tx, q_inact, id).await?;
-            rev_win(&mut *tx, id, ev.forfeits_window).await?;
+            rev(&mut *tx, id, Rp::RetireExecution, ev.forfeits_window).await?;
             tx.commit().await?;
             assert!(claim_u(pool, id, 60).await?.is_some());
             assert_eq!(
@@ -683,7 +695,13 @@ async fn restore_revert_evidence_pinned_and_placement_fresh_guards() -> TestResu
             && !mev.forfeits_window_retaining_placement
             && mev.retry_source_proven
     );
-    rev_lc(&mut *mtx, mid, mev.forfeits_window_retaining_placement).await?;
+    rev(
+        &mut *mtx,
+        mid,
+        Rp::Keep,
+        mev.forfeits_window_retaining_placement,
+    )
+    .await?;
     mtx.commit().await?;
     assert_eq!(row_state(pool, mid).await?.0, "suspended");
     assert!(

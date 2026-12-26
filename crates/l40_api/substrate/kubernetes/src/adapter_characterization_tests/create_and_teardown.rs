@@ -950,9 +950,11 @@ async fn without_retirement_the_sweeper_cleanup_keeps_a_restore_pod_that_came_up
     // What the lifecycle-only revert leaves: the restore's execution still
     // active and the row still placed.
     let mut revert = db.pool.begin().await?;
-    pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
+    pplx_space_sandbox_store::restore_lease::revert_restore_claim(
         &mut *revert,
         sandbox_id,
+        pplx_space_sandbox_store::restore_lease::RevertPlacement::Keep,
+        false,
     )
     .await?;
     revert.commit().await?;
@@ -1048,9 +1050,11 @@ async fn sweeper_revert_cleanup_deletes_a_restore_pod_that_bound_after_its_check
     if !retired {
         return Err("no restore execution to retire".into());
     }
-    pplx_space_sandbox_store::restore_lease::revert_restore_claim_clearing_placement_clock(
+    pplx_space_sandbox_store::restore_lease::revert_restore_claim(
         &mut *revert,
         sandbox_id,
+        pplx_space_sandbox_store::restore_lease::RevertPlacement::ClearClock,
+        false,
     )
     .await?;
     revert.commit().await?;

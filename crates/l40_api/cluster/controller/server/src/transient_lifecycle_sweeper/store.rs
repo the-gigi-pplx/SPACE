@@ -642,15 +642,10 @@ impl SweepSink for SubstrateSweepSink {
         // rather than racing one.
         let retire = self.abandoned_restore_retirement.is_enabled();
         let deadline = self.restoring_episode_deadline;
-        let claimed = if retire {
-            sweeper::revert_to_suspended(&mut tx, sandbox_id, managed_by, lifecycle, age, deadline)
-                .await?
-        } else {
-            sweeper::revert_to_suspended_lifecycle_only(
-                &mut tx, sandbox_id, managed_by, lifecycle, age, deadline,
-            )
-            .await?
-        };
+        let claimed = sweeper::revert_to_suspended(
+            &mut tx, sandbox_id, managed_by, lifecycle, age, deadline, retire,
+        )
+        .await?;
         let Some(write_token) = claimed else {
             tx.rollback().await?;
             return Ok(None);

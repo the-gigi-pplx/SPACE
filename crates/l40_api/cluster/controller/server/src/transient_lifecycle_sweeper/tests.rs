@@ -4537,6 +4537,7 @@ mod postgres_backed {
             lifecycle,
             secs(60),
             None,
+            true,
         )
         .await?)
     }

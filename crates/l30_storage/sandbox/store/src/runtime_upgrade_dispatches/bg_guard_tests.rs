@@ -241,10 +241,10 @@ async fn r1b_all_paths_enforce_three_state_and_ordinary_behavior() -> TestResult
         let _ = seed_snap(p, rlo, n, "full", "suspend", 10_800).await?;
         let mut stx = p.begin().await?;
         let c = sw::converge_restoring(&mut *stx, conv, K8S, Life::Started, age).await?;
-        let r1 = sw::revert_to_suspended(&mut *stx, rev, K8S, Life::Restoring, age, None).await?;
+        let r1 =
+            sw::revert_to_suspended(&mut *stx, rev, K8S, Life::Restoring, age, None, true).await?;
         let r2 =
-            sw::revert_to_suspended_lifecycle_only(&mut *stx, rlo, K8S, Life::Restoring, age, None)
-                .await?;
+            sw::revert_to_suspended(&mut *stx, rlo, K8S, Life::Restoring, age, None, false).await?;
         stx.commit().await?;
         let run_ended: bool = sqlx::query_scalar(sql!(
             "SELECT failing_run IS NULL FROM sandboxes WHERE id = $1"
@@ -719,7 +719,7 @@ async fn r1b_explain_plans_use_pk_probe_in_both_cache_modes() -> TestResult {
     check_all!(["qr::converge_rb[SEL]", "qr::converge_rb[UPD]"]; [format!("'{e}', '{nu}'"), format!("'{e}', '{nu}', 'suspended', false, false")]; tx => qr::converge_activation_rollback(&mut *tx, n, s_exec, RecTarget::Suspended, false));
     check!("sw::fail_aged"; format!("'k8s', 'restoring', 60, '{s}'"); tx => sw::fail_aged_candidate(&mut *tx, sample, K8S, Life::Restoring, age, FailGuard::Aged));
     check!("sw::converge_restoring"; format!("'k8s', 60, '{s}', 'started', 'k8s'"); tx => sw::converge_restoring(&mut *tx, sample, K8S, Life::Started, age));
-    check!("sw::revert_to_suspended"; format!("'k8s', 'restoring', 60, '{s}', NULL, 'k8s'"); tx => sw::revert_to_suspended(&mut *tx, sample, K8S, Life::Restoring, age, None));
+    check!("sw::revert_to_suspended"; format!("'k8s', 'restoring', 60, '{s}', NULL, 'k8s'"); tx => sw::revert_to_suspended(&mut *tx, sample, K8S, Life::Restoring, age, None, true));
     check!("dr::fail_gone_node"; format!("'{nu}', ARRAY['stopping'], 'k8s-uid-exp', ARRAY['{stp}'::uuid], 60, 'draining', 'k8s', ARRAY[]::uuid[]"); tx => dr::fail_resident_sandboxes_on_gone_node(&mut *tx, n, "draining", &["stopping"], Some("k8s-uid-exp"), &stop_arr, D60));
     check!("dr::lock_failable_gone"; format!("'{nu}', ARRAY['stopping'], 'k8s', ARRAY['{stp}'::uuid]"); tx => dr::lock_failable_residents_on_gone_node(&mut *tx, n, &["stopping"]));
     check!("ig::mark_failed"; format!("'{nu}', '{jf}'::jsonb, 'k8s', ARRAY['{stp}'::uuid]"); tx => ig::mark_published_failed(&mut tx, n, jf.clone()));

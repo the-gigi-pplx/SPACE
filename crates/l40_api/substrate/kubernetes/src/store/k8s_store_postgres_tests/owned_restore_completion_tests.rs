@@ -117,8 +117,11 @@ pub(super) async fn owned_restore_completion_requires_its_lease_and_a_routable_e
             Shape::RolledBack => {
                 lifecycle_lease::fenced(sandbox_id, epoch, async {
                     let mut tx = fixture.pool.begin().await?;
-                    pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
-                        &mut *tx, sandbox_id,
+                    pplx_space_sandbox_store::restore_lease::revert_restore_claim(
+                        &mut *tx,
+                        sandbox_id,
+                        pplx_space_sandbox_store::restore_lease::RevertPlacement::Keep,
+                        false,
                     )
                     .await?;
                     tx.commit().await?;

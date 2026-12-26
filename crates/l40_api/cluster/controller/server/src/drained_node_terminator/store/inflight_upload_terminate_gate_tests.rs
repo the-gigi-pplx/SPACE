@@ -38,8 +38,8 @@ use pplx_space_sandbox_store::lost::{
 };
 use pplx_space_sandbox_store::node_local_backup_pending;
 use pplx_space_sandbox_store::restore_lease::{
-    claim_evacuation_restore, claim_user_restore, lock_restore_claim,
-    revert_restore_claim_lifecycle,
+    RevertPlacement, claim_evacuation_restore, claim_user_restore, lock_restore_claim,
+    revert_restore_claim,
 };
 use pplx_space_sandbox_store::wake::record_pod_node_placement;
 use pplx_space_snapshot_store::listing::{StoredSnapshot, stored_for_sandbox};
@@ -373,7 +373,7 @@ async fn leave_placed_by_reverted_restore(
     if !lock_restore_claim(&mut *tx, sandbox_id, Some(token)).await? {
         return Err(format!("{sandbox_id} is no longer restoring under its claim").into());
     }
-    revert_restore_claim_lifecycle(&mut *tx, sandbox_id).await?;
+    revert_restore_claim(&mut *tx, sandbox_id, RevertPlacement::Keep, false).await?;
     tx.commit().await?;
     Ok(())
 }

@@ -244,7 +244,7 @@ async fn insert_sandbox(
 /// restore claims the row, its pod is recorded on the node
 /// (`wake::record_pod_node_placement`, active and target node), and the
 /// claim is reverted to `suspended` with the placement the restore left
-/// (`restore_lease::revert_restore_claim_lifecycle`, the revert's arm for a
+/// (`restore_lease::revert_restore_claim` with `RevertPlacement::Keep`, the revert's arm for a
 /// source it can't prove or a retirement that is off).
 async fn suspend_keeping_nodes(
     pool: &PgPool,
@@ -266,7 +266,13 @@ async fn suspend_keeping_nodes(
     }
     let mut tx = pool.begin().await?;
     sandbox_store::wake::record_pod_node_placement(&mut *tx, sandbox_id, node).await?;
-    sandbox_store::restore_lease::revert_restore_claim_lifecycle(&mut *tx, sandbox_id).await?;
+    sandbox_store::restore_lease::revert_restore_claim(
+        &mut *tx,
+        sandbox_id,
+        sandbox_store::restore_lease::RevertPlacement::Keep,
+        false,
+    )
+    .await?;
     tx.commit().await?;
     let record = sandbox_store::get(pool, sandbox_id)
         .await?

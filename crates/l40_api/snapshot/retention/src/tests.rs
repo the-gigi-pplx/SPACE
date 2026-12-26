@@ -1745,8 +1745,11 @@ mod postgres {
         let sandbox_id = SandboxId::new();
         create_sandbox(pool, sandbox_id, "space", None).await?;
         let mut tx = pool.begin().await?;
-        pplx_space_sandbox_store::restore_lease::revert_restore_claim_clearing_placement_clock(
-            &mut *tx, sandbox_id,
+        pplx_space_sandbox_store::restore_lease::revert_restore_claim(
+            &mut *tx,
+            sandbox_id,
+            pplx_space_sandbox_store::restore_lease::RevertPlacement::ClearClock,
+            false,
         )
         .await?;
         tx.commit().await?;

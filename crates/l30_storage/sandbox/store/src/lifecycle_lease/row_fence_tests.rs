@@ -64,8 +64,11 @@ async fn a_restore_revert_at_a_stale_epoch_is_refused_and_writes_nothing() -> Te
     let refused = fenced(
         id,
         epoch.next(),
-        restore_lease::revert_restore_claim_retiring_placement_preserving_window(
-            &mut *tx, id, false,
+        restore_lease::revert_restore_claim(
+            &mut *tx,
+            id,
+            restore_lease::RevertPlacement::RetireExecution,
+            false,
         ),
     )
     .await
@@ -90,8 +93,11 @@ async fn a_restore_revert_at_the_current_epoch_writes() -> TestResult {
     fenced(
         id,
         epoch,
-        restore_lease::revert_restore_claim_retiring_placement_preserving_window(
-            &mut *tx, id, false,
+        restore_lease::revert_restore_claim(
+            &mut *tx,
+            id,
+            restore_lease::RevertPlacement::RetireExecution,
+            false,
         ),
     )
     .await?;
@@ -116,7 +122,12 @@ async fn a_fenced_restore_revert_of_a_gone_sandbox_is_refused_as_before() -> Tes
     let refused = fenced(
         id,
         Epoch::new(3),
-        restore_lease::revert_restore_claim_lifecycle_preserving_window(&mut *tx, id, false),
+        restore_lease::revert_restore_claim(
+            &mut *tx,
+            id,
+            restore_lease::RevertPlacement::Keep,
+            false,
+        ),
     )
     .await
     .expect_err("the fence refuses a gone row, as the assert did");

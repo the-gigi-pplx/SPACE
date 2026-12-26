@@ -342,9 +342,10 @@ impl K8sStore {
                 // pre-restore source, and both the suspended selector and
                 // `durably_restorable` take a markerless snapshot only when
                 // it is newer than the last placement.
-                restore_lease::revert_restore_claim_retiring_placement_preserving_window(
+                restore_lease::revert_restore_claim(
                     &mut tx,
                     sandbox_id,
+                    restore_lease::RevertPlacement::RetireExecution,
                     forfeits_window,
                 )
                 .await
@@ -356,9 +357,10 @@ impl K8sStore {
                 // clear as above. An execution the claim reused rather than
                 // created keeps the clock, since nothing proves its pod
                 // holds no state of its own.
-                restore_lease::revert_restore_claim_clearing_placement_clock_preserving_window(
+                restore_lease::revert_restore_claim(
                     &mut tx,
                     sandbox_id,
+                    restore_lease::RevertPlacement::ClearClock,
                     forfeits_window,
                 )
                 .await
@@ -366,9 +368,10 @@ impl K8sStore {
                 RestoreClaimRevert::LifecycleOnly
             }
             (claimed, _) => {
-                restore_lease::revert_restore_claim_lifecycle_preserving_window(
+                restore_lease::revert_restore_claim(
                     &mut tx,
                     sandbox_id,
+                    restore_lease::RevertPlacement::Keep,
                     forfeits_window_retaining_placement,
                 )
                 .await

@@ -4172,8 +4172,11 @@ async fn activation_rollback_receipts_converge_stable_targets_with_attempt_fence
                     if central_lifecycle == "suspended" {
                         // Another writer took the row back off `restoring`.
                         let mut tx = Db::from(db.pool.clone()).begin().await?;
-                        pplx_space_sandbox_store::restore_lease::revert_restore_claim_lifecycle(
-                            &mut tx, sandbox_id,
+                        pplx_space_sandbox_store::restore_lease::revert_restore_claim(
+                            &mut tx,
+                            sandbox_id,
+                            pplx_space_sandbox_store::restore_lease::RevertPlacement::Keep,
+                            false,
                         )
                         .await?;
                         tx.commit().await?;
