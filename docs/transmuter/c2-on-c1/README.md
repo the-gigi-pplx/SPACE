@@ -231,6 +231,25 @@ Child-only sub-selects inside a write (the activation owner guard, the
 restoring-episode sweeps' `overdue` and `unrestorable`) read the statement
 snapshot, as their self-join sub-selects did on the wide row.
 
+## The updated_at trigger (P5)
+
+`20261226000255_sandboxes_trigger_guards` gave `sandboxes_set_updated_at`
+a `WHEN` that compares 48 columns of `NEW` and `OLD`, so the function runs
+only when a non-bookkeeping column changed. PostgreSQL compiles a trigger's
+`WHEN` once per statement execution, whether or not the trigger fires; the
+perf harness measured that at about 78 µs per single-row `UPDATE` of
+`sandboxes`. `20261226000301_sandboxes_updated_at_compare_in_body` keeps the
+behavior and moves the cost: the `WHEN` checks only that the update left
+`updated_at` as it was, and the new function
+`sandboxes_touch_updated_at_if_changed` does the 48-column comparison in its
+body, whose plan PL/pgSQL caches for the session.
+
+`updated_at` still moves to `NOW()` exactly when an update leaves it as it
+was and changes a compared column; activity stamps, the op slot, the epoch
+and other bookkeeping don't move it, and a value the update sets itself is
+kept. `tests/trigger_guards_tests.rs` checks the function's comparison
+against the catalog's columns and pins each of those cases.
+
 ## Lock mechanisms
 
 Lifecycle serialization only, as in C1's table.

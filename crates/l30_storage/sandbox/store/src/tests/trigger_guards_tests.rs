@@ -1,7 +1,8 @@
 //! The `sandboxes` BEFORE UPDATE triggers' WHEN guards
 //! (`20261226000255_sandboxes_trigger_guards`): `updated_at` compares every
-//! column but the bookkeeping ones, and each other guard lets its function
-//! run exactly when it changes the row.
+//! column but the bookkeeping ones (in its function's body since
+//! `20261226000301_sandboxes_updated_at_compare_in_body`), and each other
+//! guard lets its function run exactly when it changes the row.
 
 use super::*;
 
@@ -40,19 +41,36 @@ async fn updated_at_compares_every_column_but_the_bookkeeping_ones() -> TestResu
     ))
     .fetch_all(&db.pool)
     .await?;
-    let definition: String = sqlx::query_scalar(sql!(
-        "SELECT pg_get_triggerdef(oid)
-           FROM pg_trigger
-          WHERE tgrelid = 'public.sandboxes'::regclass AND tgname = 'sandboxes_set_updated_at'"
+    let (trigger, body): (String, String) = sqlx::query_as(sql!(
+        "SELECT pg_get_triggerdef(t.oid), p.prosrc
+           FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+          WHERE t.tgrelid = 'public.sandboxes'::regclass AND t.tgname = 'sandboxes_set_updated_at'"
     ))
     .fetch_one(&db.pool)
     .await?;
-    let definition = definition.to_lowercase();
-    // Postgres stores the row comparison expanded into one
-    // `new.c IS DISTINCT FROM old.c` per column.
-    let compared = |column: &str| {
-        definition.contains(&format!("(new.{column} is distinct from old.{column})"))
+    let referenced = |text: &str, prefix: &str| -> std::collections::BTreeSet<String> {
+        text.to_lowercase()
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+            .filter_map(|token| token.strip_prefix(prefix).map(str::to_owned))
+            .collect()
     };
+    // The WHEN checks only that the update left updated_at as it was, so
+    // its per-statement compile stays small; the function compares the rest.
+    let when = trigger.to_lowercase();
+    let when = when
+        .split_once(" when ")
+        .and_then(|(_, rest)| rest.split_once(" execute function "))
+        .map(|(when, _)| when.to_owned())
+        .unwrap_or_default();
+    let only_updated_at = std::collections::BTreeSet::from(["updated_at".to_owned()]);
+    assert!(
+        referenced(&when, "new.") == only_updated_at
+            && referenced(&when, "old.") == only_updated_at
+            && when.contains("is distinct from"),
+        "sandboxes_set_updated_at's WHEN checks only updated_at: {trigger}"
+    );
+    let (new_side, old_side) = (referenced(&body, "new."), referenced(&body, "old."));
+    let compared = |column: &str| new_side.contains(column) && old_side.contains(column);
     for column in &columns {
         let bookkeeping = BOOKKEEPING.contains(&column.as_str());
         assert!(
@@ -130,6 +148,79 @@ async fn bookkeeping_writes_leave_updated_at_and_the_lifecycle_stamp() -> TestRe
         "a lifecycle change"
     );
     assert!(stamp().await? > changed_before, "a lifecycle change");
+    Ok(())
+}
+
+/// `updated_at` moves exactly when the update leaves it as it was and changes
+/// a compared column: not on an activity stamp, a no-op rewrite or a
+/// bookkeeping write, yes on a compared change alone or beside bookkeeping,
+/// and a value the update sets itself is kept.
+#[tokio::test(flavor = "current_thread")]
+async fn updated_at_moves_exactly_on_a_compared_change() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let id = insert_sandbox(&db.pool, Some("updated-at-pin"), "started").await?;
+    let write = |statement: &'static str| {
+        let pool = db.pool.clone();
+        async move {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .bind(id)
+                .execute(&pool)
+                .await
+        }
+    };
+    let mut before = read_updated_at(&db.pool, id).await?;
+
+    for (statement, what) in [
+        (
+            sql!("UPDATE sandboxes SET last_access_at = NOW(), last_used_at = NOW() WHERE id = $1"),
+            "an activity stamp",
+        ),
+        (
+            sql!("UPDATE sandboxes SET name = name, metadata = metadata WHERE id = $1"),
+            "a no-op rewrite",
+        ),
+        (
+            sql!(
+                "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1, hold_reason = NULL WHERE id = $1"
+            ),
+            "a bookkeeping write",
+        ),
+    ] {
+        write(statement).await?;
+        assert_eq!(read_updated_at(&db.pool, id).await?, before, "{what}");
+    }
+
+    for (statement, what) in [
+        (
+            sql!("UPDATE sandboxes SET name = 'updated-at-pin-2' WHERE id = $1"),
+            "a compared change",
+        ),
+        (
+            sql!(
+                "UPDATE sandboxes SET lifecycle_epoch = lifecycle_epoch + 1, name = 'updated-at-pin-b' WHERE id = $1"
+            ),
+            "a compared change beside bookkeeping",
+        ),
+    ] {
+        write(statement).await?;
+        let after = read_updated_at(&db.pool, id).await?;
+        assert!(after > before, "{what}");
+        before = after;
+    }
+
+    write(sql!(
+        "UPDATE sandboxes SET name = 'updated-at-pin-3',
+                updated_at = TIMESTAMPTZ '2001-02-03 04:05:06+00'
+          WHERE id = $1"
+    ))
+    .await?;
+    assert_eq!(
+        read_updated_at(&db.pool, id).await?,
+        time::OffsetDateTime::from_unix_timestamp(981_173_106)?,
+        "an updated_at the update sets is kept"
+    );
     Ok(())
 }
 
