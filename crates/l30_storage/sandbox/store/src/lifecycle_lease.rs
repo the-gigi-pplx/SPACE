@@ -1692,12 +1692,18 @@ const OPEN_CONTENDED_RETRIES: u32 = 3;
 /// (`LF001`), so nothing the transaction wrote lands, and the gate answers
 /// for the refusal. Nothing to open (no deferred scope, or it already
 /// opened) does nothing, and a gone sandbox opens nothing: the operation
-/// reports its own not-found.
-pub async fn open_pending<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
+/// reports its own not-found. Answers whether the open landed in `conn`'s
+/// transaction, for a first write that folds the fence check into its own
+/// statement when it didn't ([`open_pending_fenced`] without the check).
+///
+/// The open's own update takes the sandbox's row lock, so a first write that
+/// doesn't already run under it needs no lock statement of its own: the
+/// lease is the sandbox row, with no second row to lock in order.
+pub async fn open_pending<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<bool, DbError>
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    open_with(conn, sandbox_id, None).await.map(|_| ())
+    open_with(conn, sandbox_id, None).await
 }
 
 /// [`open_pending`], then the fence check of a write with no row count to
@@ -1719,19 +1725,6 @@ where
     Ok(())
 }
 
-/// [`open_pending`], answering whether the open landed in `conn`'s
-/// transaction, for a first write that folds the fence check into its own
-/// statement when it didn't ([`open_pending_fenced`] without the check).
-pub(crate) async fn open_pending_here<C>(
-    conn: &mut C,
-    sandbox_id: SandboxId,
-) -> Result<bool, DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    open_with(conn, sandbox_id, None).await
-}
-
 /// Records that transaction `xact`, which the [`deferred`] scope for
 /// `sandbox_id` opened in, committed: its later writes and the gate's close
 /// then don't check its status ([`open_landed`]). Only the open that `xact`
@@ -1751,17 +1744,6 @@ pub fn note_open_committed(sandbox_id: SandboxId, xact: &str) {
 pub fn scope_opened(sandbox_id: SandboxId) -> bool {
     deferral(sandbox_id)
         .is_some_and(|deferral| matches!(*deferral.state(), DeferredState::Opened { .. }))
-}
-
-/// [`open_pending`] for a first write that doesn't already run under the
-/// sandbox's row lock. The open's own update takes it: the lease is the
-/// sandbox row, so there's no second row to lock in order and no lock
-/// statement of its own.
-pub async fn open_pending_locked<C>(conn: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
-where
-    for<'a> &'a mut C: Executor<'a>,
-{
-    open_with(conn, sandbox_id, None).await.map(|_| ())
 }
 
 /// [`open_pending`] for a first write that only lands from `lifecycles`

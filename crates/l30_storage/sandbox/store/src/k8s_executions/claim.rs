@@ -105,7 +105,7 @@ where
             }
         }
     }
-    let opened = crate::lifecycle_lease::open_pending_here(&mut *conn, sandbox_id).await?;
+    let opened = crate::lifecycle_lease::open_pending(&mut *conn, sandbox_id).await?;
     let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
     // An open that landed here set the epoch under this transaction's row
     // lock, so only an operation opened earlier (or a scope fenced without
@@ -235,7 +235,7 @@ where
             }
         }
     }
-    let opened = crate::lifecycle_lease::open_pending_here(&mut *conn, sandbox_id).await?;
+    let opened = crate::lifecycle_lease::open_pending(&mut *conn, sandbox_id).await?;
     let epoch = crate::lifecycle_lease::fence_epoch(sandbox_id);
     // An open that landed here set the epoch under this transaction's row
     // lock, so only an operation opened earlier (or a scope fenced without
