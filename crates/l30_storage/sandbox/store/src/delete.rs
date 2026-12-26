@@ -17,7 +17,7 @@
 
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_model::SandboxId;
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_teardown::{
@@ -42,8 +42,9 @@ use crate::StoredSandboxLifecycle;
 /// that no memory drop holds the row sealed ([`crate::memory_drop::sealed`]).
 /// Writing `deleting` would clear the seal under a drop mid-copy, so the
 /// API's delete refuses a sealed row as retryable. The API's delete parses that
-/// read as a [`SandboxLifecycle`], which has no `deleted` variant, so those
-/// rows are refused before this write
+/// read as a
+/// [`SandboxLifecycle`](pplx_space_sandbox_model::SandboxLifecycle), which
+/// has no `deleted` variant, so those rows are refused before this write
 /// runs; a caller that skips the parse would overwrite them.
 ///
 /// Once committed, `deleting` fences some writers and not others. Fork
@@ -54,7 +55,7 @@ use crate::StoredSandboxLifecycle;
 /// `lifecycle_changed_at` past any prior create-rollback delete claim
 /// ([`crate::create::CreateRollbackDeleteClaim`]) so rollback compensation
 /// cannot revert an explicit delete's intent. Other writers can still move it
-/// off `deleting` (see [`restore_lifecycle_from_deleting`]).
+/// off `deleting`.
 ///
 /// The caller must pass its open transaction.
 pub async fn mark_deleting<C>(tx: &mut C, sandbox_id: SandboxId) -> Result<(), DbError>
@@ -185,47 +186,6 @@ pub async fn has_active_execution(
     .bind(sandbox_id)
     .fetch_one(executor.into_sqlx())
     .await?)
-}
-
-/// Compensate a failed delete: put `lifecycle` back on a row still in
-/// `deleting`, unless an unsettled runtime-upgrade dispatch still owns the row.
-/// An **operation step**. Returns whether the row was restored.
-///
-/// Guarded by `lifecycle = 'deleting'` and the absence of an unsettled
-/// runtime-upgrade dispatch. Refusing to restore while a dispatch is unsettled
-/// prevents a failed unconditional delete (whose `mark_deleting` cleared the
-/// restore lease via trigger) from bouncing the row back to `restoring` with a
-/// `NULL` lease while an upgrade is still in flight. The API's compensations
-/// run it on the pool after the intent's transaction has committed, with no row
-/// lock held, so `false` means no row with this id is in `deleting` or an
-/// unsettled runtime-upgrade dispatch owns it. Telling those apart is the
-/// caller's job.
-pub async fn restore_lifecycle_from_deleting(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    lifecycle: SandboxLifecycle,
-) -> Result<bool, DbError> {
-    let changed = sqlx::query(crate::lease_sql!(
-        "UPDATE sandboxes
-         SET lifecycle = $2
-         WHERE id = $1
-           AND lifecycle = 'deleting'
-           AND (
-               SELECT 1
-                 FROM sandbox_runtime_upgrade_dispatches d
-                WHERE d.sandbox_id = sandboxes.id
-                  AND d.settled_at IS NULL
-           ) IS NULL
-           AND ",
-        crate::fence_row!("sandboxes", "$3")
-    ))
-    .bind(sandbox_id)
-    .bind(lifecycle.as_str())
-    .bind(lifecycle_lease::fence_epoch(sandbox_id))
-    .execute(executor.into_sqlx())
-    .await?
-    .rows_affected();
-    Ok(changed == 1)
 }
 
 /// Delete a central sandbox and every non-FK reconcile row in one transaction.

@@ -3020,7 +3020,7 @@ mod postgres_backed {
     ) -> TestResult {
         // A create; then, for any lifecycle but `creating`, the delete's mark
         // (`mark_deleting`) and, except for `deleting`, the compensation
-        // (`restore_lifecycle_from_deleting`) storing `lifecycle`; then the
+        // (`matrix::put_back_from_deleting`) storing `lifecycle`; then the
         // time since that change passes.
         insert_created(pool, sandbox_id, managed_by, None).await?;
         match lifecycle {

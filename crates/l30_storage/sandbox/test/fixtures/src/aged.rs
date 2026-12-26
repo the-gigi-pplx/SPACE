@@ -423,7 +423,8 @@ pub async fn direct_resident_since(
 ///
 /// Stands in for the writer of the row's lifecycle, such as a create
 /// (`create::insert_unplaced`), a suspend claim (`suspend::claim`) or a
-/// failed delete's compensation (`delete::restore_lifecycle_from_deleting`),
+/// failed delete's compensation before the delete contract
+/// ([`crate::matrix::put_back_from_deleting`]),
 /// `age` before a reader that measures the row's age against `NOW()`, as the
 /// transient-lifecycle sweeper and the suspended-execution reaper do. The
 /// lifecycle trigger stamps every change with `NOW()`, so only waiting ages

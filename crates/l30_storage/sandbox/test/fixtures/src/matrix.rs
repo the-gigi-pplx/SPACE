@@ -17,7 +17,7 @@ use std::time::Duration;
 use pplx_space_accounts::NodeId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID};
 use pplx_space_node_model::SubstrateKind;
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sql_locator::sql;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -44,6 +44,48 @@ pub async fn stored_lifecycle(
             .execute(executor.into_sqlx())
             .await?,
     )
+}
+
+/// Put `lifecycle` back on `sandbox_id`'s row while it's `deleting`, no
+/// operation is open, no hold is set and no runtime-upgrade dispatch is
+/// unsettled, and bump `lifecycle_epoch` as every background lifecycle
+/// write does. Returns whether the row matched.
+///
+/// Stands in for whichever writer moves a row off `deleting`, which no
+/// release after the delete contract does: once a delete is accepted it
+/// either finishes or is taken over. Tests use it after
+/// `delete::mark_deleting` to move a row through the triggers the move to
+/// `deleting` runs (they clear the restore lease, fork preservation, the
+/// evacuation marker and `command_ready_pending`) and land it in
+/// `lifecycle`, at a new epoch, so a writer fenced at the old epoch is
+/// refused as it would be after any other lifecycle move.
+pub async fn put_back_from_deleting(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    lifecycle: SandboxLifecycle,
+) -> Result<bool, DbError> {
+    let changed = sqlx::query(pplx_space_sql_locator::sql_concat!(
+        "UPDATE sandboxes
+            SET lifecycle = $2, ",
+        pplx_space_sandbox_store::idle_bump!("sandboxes"),
+        "
+          WHERE id = $1
+            AND lifecycle = 'deleting'
+            AND op_kind IS NULL
+            AND hold_reason IS NULL
+            AND (
+                SELECT 1
+                  FROM sandbox_runtime_upgrade_dispatches d
+                 WHERE d.sandbox_id = sandboxes.id
+                   AND d.settled_at IS NULL
+            ) IS NULL"
+    ))
+    .bind(sandbox_id)
+    .bind(lifecycle.as_str())
+    .execute(executor.into_sqlx())
+    .await?
+    .rows_affected();
+    Ok(changed == 1)
 }
 
 /// [`stored_lifecycle`], then put `lifecycle_changed_at` back to

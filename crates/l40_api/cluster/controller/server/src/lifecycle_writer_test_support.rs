@@ -25,8 +25,9 @@ use pplx_space_node_model::{NodeDrainMode, NodeRole};
 use pplx_space_node_registration_store::drain_write::{DrainColumnsUpdate, update_drain_columns};
 use pplx_space_node_registration_store::{K8sNodeRegistration, register_k8s_node};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
-use pplx_space_sandbox_store::delete::{mark_deleting, restore_lifecycle_from_deleting};
+use pplx_space_sandbox_store::delete::mark_deleting;
 use pplx_space_sandbox_test_fixtures::aged::{self, HourOldExecution};
+use pplx_space_sandbox_test_fixtures::matrix::put_back_from_deleting;
 use pplx_space_sandbox_test_fixtures::matrix::{self, WriterSweepRow};
 use pplx_space_snapshot_model::{ArtifactKind, ArtifactOrigin, LocalArtifactId};
 use pplx_space_sql_locator::sql;
@@ -411,10 +412,9 @@ pub(crate) async fn pin_local_artifact(pool: &PgPool, sandbox_id: SandboxId) -> 
 
 /// Store `lifecycle` on the row: a test construct for a lifecycle move, not
 /// a production transition. It marks the row `deleting`
-/// (`delete::mark_deleting`) and then puts `lifecycle` back
-/// (`delete::restore_lifecycle_from_deleting`), the two writes of a failed
-/// delete; but that compensation stores whatever it is given, and production
-/// only ever gives it the row's own pre-delete lifecycle. The `BEFORE UPDATE`
+/// (`delete::mark_deleting`) and then puts `lifecycle` back at a new epoch
+/// (`matrix::put_back_from_deleting`), as a failed delete did before the
+/// delete contract; the fixture stores whatever it is given. The `BEFORE UPDATE`
 /// triggers still run on both writes as on any lifecycle move: they re-stamp
 /// `lifecycle_changed_at`, and the move to `deleting` clears the restore
 /// lease, fork preservation, the evacuation marker and
@@ -435,7 +435,7 @@ pub(crate) async fn relabel_on(
     lifecycle: SandboxLifecycle,
 ) -> TestResult {
     mark_deleting(&mut *conn, sandbox_id).await?;
-    if !restore_lifecycle_from_deleting(&mut *conn, sandbox_id, lifecycle).await? {
+    if !put_back_from_deleting(&mut *conn, sandbox_id, lifecycle).await? {
         return Err("the lifecycle put back matched no row".into());
     }
     Ok(())

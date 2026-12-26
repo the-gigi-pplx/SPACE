@@ -8787,10 +8787,11 @@ async fn user_restore_redrives_a_markerless_restoring_row_without_a_lease(
     fixture: &PostgresStore,
 ) -> TestResult {
     // Arrange: a markerless `restoring` row with no lifecycle operation open
-    // and no active execution, as a failed delete leaves a user restore: the
-    // delete's intent (`delete::mark_deleting`) moves the row to `deleting`,
-    // and its compensation (`delete::restore_lifecycle_from_deleting`) puts
-    // back only the lifecycle. The user claim accepts the row through the
+    // and no active execution, as a failed delete of a release before the
+    // delete contract left a user restore: the delete's intent
+    // (`delete::mark_deleting`) moves the row to `deleting`, and the fixture
+    // for that compensation (`matrix::put_back_from_deleting`) puts back only
+    // the lifecycle, at a new epoch. The user claim accepts the row through the
     // no-open-operation arm of `claim_user_restore`'s `restoring` case.
     let sandbox_id = SandboxId::new();
     seed_sandbox(&fixture.pool, sandbox_id, SandboxLifecycle::Restoring).await?;
@@ -8799,7 +8800,7 @@ async fn user_restore_redrives_a_markerless_restoring_row_without_a_lease(
         sandbox_id,
     )
     .await?;
-    if !pplx_space_sandbox_store::delete::restore_lifecycle_from_deleting(
+    if !pplx_space_sandbox_test_fixtures::matrix::put_back_from_deleting(
         &fixture.pool,
         sandbox_id,
         SandboxLifecycle::Restoring,

@@ -400,11 +400,6 @@ async fn r1a_claims_evacuation_stamps_direct_wake_and_fences_respect_unsettled_d
             let wk = seed_k8s(pool, "restoring", Some(node), node, st).await?;
             assert_eq!(wake::complete_wake(pool, wk, fence).await?, allow);
         }
-        let del = seed_k8s(pool, "deleting", Some(node), node, st).await?;
-        assert_eq!(
-            delete::restore_lifecycle_from_deleting(pool, del, Life::Restoring).await?,
-            allow
-        );
         let rw = seed_k8s(pool, "restoring", Some(node), node, st).await?;
         seed_exec(pool, rw, "running", Some("10.0.0.14")).await?;
         assert_eq!(wake::complete_redriven_wake(pool, rw).await?, allow);
@@ -871,7 +866,7 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
             }
         });
         wait_blocked(pool, hold_pid, "pplx_space_sandbox_store").await?;
-        // Commit W1 + unsettled dispatch in `hold`, then run mark_deleting + failed-delete restore.
+        // Commit W1 + unsettled dispatch in `hold`, then run mark_deleting.
         sqlx::query(sql!(
             "UPDATE sandboxes SET lifecycle = 'restoring'
              WHERE id = $1"
@@ -883,15 +878,10 @@ async fn r1a_epq_races_w1_w2_producer_contract_and_ordering() -> TestResult {
         assert!(record_dispatch(&mut *hold, &disp).await?.is_some());
         // Keep `hold` locked through `mark_deleting` so the paused claim stays on its pre-W1 snapshot.
         delete::mark_deleting(&mut *hold, aba_id).await?;
-        // Compensating restore must refuse while the dispatch is unsettled!
-        assert!(
-            !delete::restore_lifecycle_from_deleting(&mut *hold, aba_id, Life::Restoring).await?,
-            "restore_lifecycle_from_deleting must refuse while an unsettled dispatch exists"
-        );
         hold.commit().await?;
         assert!(
             !tokio::time::timeout(LOCK_WAIT, claim_h).await???,
-            "pre-W1 claim must reject after mark_deleting + refused restore_lifecycle_from_deleting"
+            "pre-W1 claim must reject after mark_deleting"
         );
         assert_eq!(
             crate::get(pool, aba_id).await?.unwrap().lifecycle,
@@ -1160,11 +1150,8 @@ async fn r1a_explain_plans_use_pk_probe_per_candidate_in_both_cache_modes() -> T
     check!("direct::adopt_live_execution"; 1.0; &format!("'{u_dir}', '{u_nd}', 'restoring', TRUE, TRUE, 'space', NULL"); tx => direct::adopt_live_execution(&mut *tx, dir, node, Life::Restoring, true, true).await?);
     check!("drain::finalize_evacuation_restore"; 1.0; &format!("'{u_p2}', 'started'"); tx => drain::finalize_evacuation_restore(&mut *tx, p2, Life::Started).await?);
     check!("pod_tracking::recover_markerless"; 1.0; &format!("'{u_pod}'"); tx => { pod_tracking::recover_markerless_restoring_after_execution_cleanup(&mut *tx, pod).await?; true });
-    let del_id = seed_sbx(pool, Sub::Kubernetes, "deleting", Some(node)).await?;
-    let u_del = del_id.as_uuid();
     check!("wake::complete_wake"; 1.0; &format!("'{u_p2}', TRUE, NULL, NULL"); tx => wake::complete_wake(&mut *tx, p2, true).await?);
     check!("wake::complete_redriven_wake"; 1.0; &format!("'{u_p2}', '{K8S}', NULL"); tx => wake::complete_redriven_wake(&mut *tx, p2).await?);
-    check!("delete::restore_lifecycle_from_deleting"; 1.0; &format!("'{u_del}', 'restoring', NULL"); tx => delete::restore_lifecycle_from_deleting(&mut *tx, del_id, Life::Restoring).await?);
     Ok(())
 }
 

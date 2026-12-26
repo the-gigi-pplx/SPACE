@@ -10156,6 +10156,7 @@ dependencies = [
  "pplx-space-postgres-pool",
  "pplx-space-sandbox-model",
  "pplx-space-sandbox-store",
+ "pplx-space-sandbox-test-fixtures",
  "pplx-space-snapshot-model",
  "pplx-space-snapshot-store",
  "pplx-space-sql-locator",

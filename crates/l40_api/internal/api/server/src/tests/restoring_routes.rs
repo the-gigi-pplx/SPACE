@@ -6,10 +6,10 @@
 use super::*;
 use pplx_space_sandbox_model::SandboxLifecycle;
 
-/// Store `lifecycle` on `sandbox_id`'s row through two production writes: a
-/// delete's mark (`delete::mark_deleting`) and its compensation
-/// (`delete::restore_lifecycle_from_deleting`), which puts back whatever it
-/// is given. It stands in for the restore's own writes: its claim, which
+/// Store `lifecycle` on `sandbox_id`'s row through a delete's mark
+/// (`delete::mark_deleting`) and the fixture that puts a lifecycle back
+/// (`matrix::put_back_from_deleting`), which bumps the epoch as any
+/// background lifecycle write does. It stands in for the restore's own writes: its claim, which
 /// moves the row to `restoring`, and its completion, which moves it to
 /// `started`. On these rows, which hold no restore lease, evacuation marker
 /// or pending readiness, both writes leave what a direct lifecycle write
@@ -21,7 +21,7 @@ async fn relabel(
 ) -> Result<(), pplx_space_postgres_pool::DbError> {
     pplx_space_sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, sandbox_id)
         .await?;
-    if !pplx_space_sandbox_store::delete::restore_lifecycle_from_deleting(
+    if !pplx_space_sandbox_test_fixtures::matrix::put_back_from_deleting(
         pool, sandbox_id, lifecycle,
     )
     .await?

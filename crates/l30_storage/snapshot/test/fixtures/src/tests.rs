@@ -101,8 +101,8 @@ async fn lifecycle_changed_at(
         .lifecycle_changed_at)
 }
 
-/// Move `sandbox_id` into `deleting` and back to `suspended` with the
-/// sandbox store's delete verbs, in statements after the one that created
+/// Move `sandbox_id` into `deleting` with the sandbox store's delete verb
+/// and back to `suspended` with the sandbox fixtures, in statements after the one that created
 /// it, so the `sandboxes_lifecycle_changed_at` trigger stamps
 /// `lifecycle_changed_at` after `created_at`: a fixture that measured from
 /// the wrong column would land on the wrong time.
@@ -110,7 +110,7 @@ async fn change_lifecycle(pool: &sqlx::PgPool, sandbox_id: SandboxId) -> TestRes
     pplx_space_sandbox_store::delete::mark_deleting(&mut *pool.acquire().await?, sandbox_id)
         .await?;
     assert!(
-        pplx_space_sandbox_store::delete::restore_lifecycle_from_deleting(
+        pplx_space_sandbox_test_fixtures::matrix::put_back_from_deleting(
             pool,
             sandbox_id,
             SandboxLifecycle::Suspended,
