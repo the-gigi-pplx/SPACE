@@ -37,7 +37,7 @@ pub async fn retire_pool_reserved_generation(
                  execution_created_at = NOW(),
                  execution_updated_at = NOW(),
                  execution_terminated_at = NOW()
-             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+             FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                AND sx_w.execution_generation IS NULL"
     ))
     .bind(sandbox_id)
@@ -528,7 +528,7 @@ pub async fn reset_to_creating(
                  ),
                  execution_state = 'creating',
                  execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
-             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+             FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                AND sx_w.execution_active
                AND sx_w.execution_generation = $2
                AND sx_w.execution_activation_attempt_id IS NOT DISTINCT FROM $3

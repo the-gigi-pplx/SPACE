@@ -25,9 +25,9 @@ async fn activate(pool: &PgPool, id: SandboxId) -> TestResult {
     Ok(())
 }
 
-/// A child-only write in the store's shape: lock the sandbox row, then the
-/// execution row, and write the execution row only while the fence at
-/// `epoch` holds. Returns the rows written.
+/// A child-only write in the store's shape: lock the sandbox row with the
+/// columns the fence reads, then write (and so lock) the execution row only
+/// while the fence at `epoch` holds. Returns the rows written.
 async fn write_pod_ip(
     executor: impl Executor<'_>,
     id: SandboxId,
@@ -36,9 +36,9 @@ async fn write_pod_ip(
 ) -> Result<u64, DbError> {
     Ok(sqlx::query(crate::lease_sql!(
         "UPDATE sandbox_execution sx_w SET execution_pod_ip = $3::INET, execution_updated_at = NOW()
-           FROM ",
-        crate::locked_sandbox!("$1"),
-        " s WHERE sx_w.execution_sandbox_id = s.id AND ",
+           FROM (SELECT p.id, p.lifecycle_epoch, p.op_kind, p.hold_reason
+                   FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s
+          WHERE sx_w.execution_sandbox_id = s.id AND ",
         crate::fence_row!("s", "$2")
     ))
     .bind(id)
@@ -98,9 +98,8 @@ async fn retire(executor: impl Executor<'_>, id: SandboxId) -> Result<u64, DbErr
         "UPDATE sandbox_execution sx_w
             SET execution_active = FALSE, execution_state = 'replaced',
                 execution_terminated_at = NOW(), execution_updated_at = NOW()
-           FROM ",
-        crate::locked_sandbox!("$1"),
-        " s WHERE sx_w.execution_sandbox_id = s.id AND sx_w.execution_active"
+           FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s
+          WHERE sx_w.execution_sandbox_id = s.id AND sx_w.execution_active"
     ))
     .bind(id)
     .execute(executor.into_sqlx())
@@ -169,6 +168,35 @@ async fn a_child_write_at_a_superseded_epoch_is_refused_after_waiting_out_the_bu
         "the new owner writes"
     );
     assert_eq!(pod_ip(&pool, id).await?.as_deref(), Some("10.0.0.4"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_child_write_rechecks_the_execution_it_writes_after_a_wait() -> TestResult {
+    let Some(db) = fix::try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let pool = db.pool.clone();
+    let id = insert_sandbox(&pool, "started").await?;
+    activate(&pool, id).await?;
+
+    // The second retire waits on the sandbox row the first holds, then
+    // tests the execution row it writes on its newest version: already
+    // retired, so it writes nothing.
+    let mut tx = pool.begin().await?;
+    let writer = backend_pid(&mut tx).await?;
+    assert_eq!(retire(&mut *tx, id).await?, 1);
+    let second = {
+        let pool = pool.clone();
+        tokio::spawn(async move { retire(&pool, id).await })
+    };
+    wait_until_blocked_by(&pool, writer).await?;
+    tx.commit().await?;
+    assert_eq!(
+        second.await??,
+        0,
+        "the second retire sees the first's write"
+    );
     Ok(())
 }
 
@@ -330,9 +358,9 @@ async fn stress_step(pool: &PgPool, id: SandboxId, step: usize) -> Result<(), Db
 
 async fn unfenced_child_write(executor: impl Executor<'_>, id: SandboxId) -> Result<u64, DbError> {
     Ok(sqlx::query(crate::lease_sql!(
-        "UPDATE sandbox_execution sx_w SET execution_updated_at = NOW() FROM ",
-        crate::locked_sandbox!("$1"),
-        " s WHERE sx_w.execution_sandbox_id = s.id"
+        "UPDATE sandbox_execution sx_w SET execution_updated_at = NOW()
+           FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s
+          WHERE sx_w.execution_sandbox_id = s.id"
     ))
     .bind(id)
     .execute(executor.into_sqlx())

@@ -41,7 +41,7 @@ pub async fn finish_active(
                  execution_pod_ip = NULL,
                  execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                  execution_updated_at = NOW()
-             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active"
+             FROM (SELECT p.id FROM sandboxes p WHERE p.id = $2 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active"
     ))
     .bind(state)
     .bind(sandbox_id)
@@ -72,7 +72,7 @@ pub async fn finish_fenced(
                  execution_pod_ip = NULL,
                  execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                  execution_updated_at = NOW()
-             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2
+             FROM (SELECT p.id FROM sandboxes p WHERE p.id = $2 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2
                AND sx_w.execution_active
                AND sx_w.execution_generation IS NOT DISTINCT FROM $3
                AND sx_w.execution_activation_attempt_id IS NOT DISTINCT FROM $4
@@ -105,7 +105,7 @@ pub async fn finish_generation(
                  execution_pod_ip = NULL,
                  execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                  execution_updated_at = NOW()
-             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active AND sx_w.execution_generation = $3"
+             FROM (SELECT p.id FROM sandboxes p WHERE p.id = $2 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active AND sx_w.execution_generation = $3"
     ))
     .bind(state)
     .bind(sandbox_id)
@@ -131,7 +131,7 @@ pub async fn finish_generation_attempt(
                  execution_pod_ip = NULL,
                  execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                  execution_updated_at = NOW()
-             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2
+             FROM (SELECT p.id FROM sandboxes p WHERE p.id = $2 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2
                AND sx_w.execution_active
                AND sx_w.execution_generation = $3
                AND sx_w.execution_activation_attempt_id = $4"
@@ -180,7 +180,7 @@ pub async fn finish_generation_attempt_and_pod_uid(
 }
 async fn finish_att(e: impl Executor<'_>, (id, g, a): AttKey, (u, t, s): AttVal<'_>) -> DbB {
     let q = sql!(
-        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active AND sx_w.execution_generation = $3 AND sx_w.execution_activation_attempt_id = $4 AND (($5::TEXT IS NOT NULL AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $5::TEXT) OR (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND sx_w.execution_pod_ip IS NULL AND $6::TIMESTAMPTZ IS NOT NULL AND sx_w.execution_updated_at = $6))"
+        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') FROM (SELECT p.id FROM sandboxes p WHERE p.id = $2 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active AND sx_w.execution_generation = $3 AND sx_w.execution_activation_attempt_id = $4 AND (($5::TEXT IS NOT NULL AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') = $5::TEXT) OR (NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NULL AND sx_w.execution_pod_ip IS NULL AND $6::TIMESTAMPTZ IS NOT NULL AND sx_w.execution_updated_at = $6))"
     );
     let q = sqlx::query(q).bind(s).bind(id).bind(g);
     let q = q.bind(a).bind(u).bind(t);
@@ -197,7 +197,7 @@ pub async fn finish_generation_pod_uid(
     state: &str,
 ) -> Result<bool, DbError> {
     let u = sql!(
-        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active AND sx_w.execution_generation = $3 AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4::TEXT AND sx_w.execution_pod_ip IS NOT DISTINCT FROM $5::INET AND (($6::TIMESTAMPTZ IS NULL AND ($4::TEXT IS NOT NULL OR (sx_w.execution_pod_ip IS NULL AND sx_w.execution_state IN ('suspended', 'recovery_failed')))) OR ($6::TIMESTAMPTZ IS NOT NULL AND sx_w.execution_updated_at = $6)) AND ($4::TEXT IS NOT NULL OR sx_w.execution_pod_ip IS NULL OR sx_w.execution_state NOT IN ('creating', 'recovering'))"
+        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') FROM (SELECT p.id FROM sandboxes p WHERE p.id = $2 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active AND sx_w.execution_generation = $3 AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4::TEXT AND sx_w.execution_pod_ip IS NOT DISTINCT FROM $5::INET AND (($6::TIMESTAMPTZ IS NULL AND ($4::TEXT IS NOT NULL OR (sx_w.execution_pod_ip IS NULL AND sx_w.execution_state IN ('suspended', 'recovery_failed')))) OR ($6::TIMESTAMPTZ IS NOT NULL AND sx_w.execution_updated_at = $6)) AND ($4::TEXT IS NOT NULL OR sx_w.execution_pod_ip IS NULL OR sx_w.execution_state NOT IN ('creating', 'recovering'))"
     );
     let q = sqlx::query(u).bind(state).bind(id).bind(g);
     let q = q.bind(trim(exp_uid)).bind(trim(exp_ip)).bind(exp_ts);
@@ -219,7 +219,7 @@ pub async fn finish_missing_pod_generation_pod_uid(
 ) -> Result<bool, DbError> {
     let ttl = ttl.as_secs_f64().min(f64::from(i32::MAX));
     let u = sql!(
-        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $2 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active AND sx_w.execution_generation = $3 AND sx_w.execution_state NOT IN ('suspended', 'recovery_failed', 'recovering') AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4::TEXT AND ($4::TEXT IS NOT NULL OR sx_w.execution_pod_ip IS NOT DISTINCT FROM $7::INET) AND ($4::TEXT IS NOT NULL OR $7::INET IS NULL OR $5::TIMESTAMPTZ IS NOT NULL) AND ($5::TIMESTAMPTZ IS NULL OR sx_w.execution_updated_at = $5) AND ($4::TEXT IS NOT NULL OR sx_w.execution_state <> 'creating' OR sx_w.execution_updated_at <= GREATEST(NOW(), clock_timestamp()) - make_interval(secs => $6))"
+        "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = $1, execution_pod_ip = NULL, execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond') FROM (SELECT p.id FROM sandboxes p WHERE p.id = $2 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $2 AND sx_w.execution_active AND sx_w.execution_generation = $3 AND sx_w.execution_state NOT IN ('suspended', 'recovery_failed', 'recovering') AND NULLIF(BTRIM(sx_w.execution_pod_uid, E' \\t\\n\\r\\x0b\\x0c\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000'), '') IS NOT DISTINCT FROM $4::TEXT AND ($4::TEXT IS NOT NULL OR sx_w.execution_pod_ip IS NOT DISTINCT FROM $7::INET) AND ($4::TEXT IS NOT NULL OR $7::INET IS NULL OR $5::TIMESTAMPTZ IS NOT NULL) AND ($5::TIMESTAMPTZ IS NULL OR sx_w.execution_updated_at = $5) AND ($4::TEXT IS NOT NULL OR sx_w.execution_state <> 'creating' OR sx_w.execution_updated_at <= GREATEST(NOW(), clock_timestamp()) - make_interval(secs => $6))"
     );
     let q = sqlx::query(u).bind(state).bind(id).bind(g);
     let q = q.bind(trim(exp_uid)).bind(exp_ts).bind(ttl);
@@ -247,7 +247,7 @@ pub async fn abandon_unmaterialized_create_claim(
                  execution_state = 'replaced',
                  execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                  execution_updated_at = NOW()
-             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+             FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                AND sx_w.execution_active
                AND sx_w.execution_generation = $2
                AND sx_w.execution_activation_attempt_id IS NOT DISTINCT FROM $3

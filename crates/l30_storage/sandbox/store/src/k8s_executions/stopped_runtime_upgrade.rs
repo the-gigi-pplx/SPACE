@@ -137,7 +137,7 @@ where
                     execution_runtime_upgrade_target_environment_ref = $5,
                     execution_runtime_upgrade_authorization_id = $6,
                     execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
-              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1 AND sx_w.execution_generation = $2 AND sx_w.execution_active
+              FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1 AND sx_w.execution_generation = $2 AND sx_w.execution_active
                 AND sx_w.execution_activation_attempt_id = $3
                 -- Another operation's record may still owe its disk backup:
                 -- never overwrite it. Its own retry takes it over instead, and
@@ -181,7 +181,7 @@ where
                         execution_runtime_upgrade_target_environment_ref = NULL,
                         execution_runtime_upgrade_authorization_id = NULL,
                         execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
-                  FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                  FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                     AND sx_w.execution_generation = $2
                     AND sx_w.execution_active"
     ))
@@ -216,7 +216,7 @@ pub async fn expire_attempt_keeping_record(
                             ELSE sx_w.execution_activation_attempt_target_state
                         END,
                         execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
-                  FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1 AND sx_w.execution_generation = $2 AND sx_w.execution_active
+                  FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1 AND sx_w.execution_generation = $2 AND sx_w.execution_active
                     AND sx_w.execution_activation_attempt_id = $3"
     ))
     .bind(sandbox_id)
@@ -270,7 +270,7 @@ where
                     execution_activation_attempt_expires_at =
                         GREATEST(NOW(), clock.sample_now) + make_interval(secs => $5),
                     execution_updated_at = GREATEST(NOW(), clock.sample_now, sx_w.execution_updated_at + INTERVAL '1 microsecond')
-               FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes, (SELECT clock_timestamp() AS sample_now) AS clock
+               FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes, (SELECT clock_timestamp() AS sample_now) AS clock
               WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                 AND sx_w.execution_active
                 AND sx_w.execution_generation = $2
@@ -313,7 +313,7 @@ where
     Ok(sqlx::query(sql!(
         "UPDATE sandbox_execution sx_w SET execution_activation_attempt_expires_at = LEAST(sx_w.execution_activation_attempt_expires_at, GREATEST(NOW(), clock_timestamp())),
                  execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
-             FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+             FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                AND sx_w.execution_active
                AND sx_w.execution_generation = $2
                AND sx_w.execution_activation_attempt_id IS NOT DISTINCT FROM $3
@@ -409,7 +409,7 @@ where
                     execution_pod_ip = NULL,
                     execution_activation_attempt_expires_at = LEAST(sx_w.execution_activation_attempt_expires_at, GREATEST(NOW(), clock.sample_now)),
                     execution_updated_at = GREATEST(NOW(), clock.sample_now, sx_w.execution_updated_at + INTERVAL '1 microsecond')
-               FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes, (SELECT clock_timestamp() AS sample_now) AS clock
+               FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes, (SELECT clock_timestamp() AS sample_now) AS clock
               WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                 AND sx_w.execution_active
                 AND sx_w.execution_generation = $2

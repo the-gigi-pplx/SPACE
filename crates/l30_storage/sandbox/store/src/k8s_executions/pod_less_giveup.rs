@@ -49,10 +49,10 @@ where
         "UPDATE sandbox_execution sx_w SET execution_active = FALSE,\n\
                 execution_state = 'suspended',\n\
                 execution_pod_ip = NULL,\n\
-                execution_terminated_at = COALESCE(e.execution_terminated_at, NOW()),\n\
+                execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),\n\
                 execution_updated_at = NOW()
-          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) e WHERE sx_w.execution_sandbox_id = e.id AND e.id = $1
-            AND e.execution_active"
+          FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) e WHERE sx_w.execution_sandbox_id = e.id AND e.id = $1
+            AND sx_w.execution_active"
     ))
     .bind(sandbox_id)
     .execute(tx.into_sqlx())

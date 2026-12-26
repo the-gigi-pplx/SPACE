@@ -2474,12 +2474,17 @@ pub fn fence_xact(sandbox_id: SandboxId) -> Option<String> {
 }
 
 /// Sandbox `$id`'s row and its execution as one derived row, for a write
-/// that reads execution columns: `UPDATE sandboxes s_w SET ... FROM
-/// locked_sandbox!("$1") s WHERE s_w.id = s.id AND ...`, or `UPDATE
-/// sandbox_execution` from it. It locks the sandbox row (`FOR NO KEY
-/// UPDATE`) and then the execution row (`FOR SHARE`), the order every
-/// execution writer takes, so the write's filter reads the newest committed
-/// execution and nothing changes it before the statement commits.
+/// of the sandbox row that reads execution columns: `UPDATE sandboxes s_w
+/// SET ... FROM locked_sandbox!("$1") s WHERE s_w.id = s.id AND ...`. It
+/// locks the sandbox row (`FOR NO KEY UPDATE`) and then the execution row
+/// (`FOR SHARE`), the order every execution writer takes, so the write's
+/// filter reads the newest committed execution and nothing changes it
+/// before the statement commits. A write of the execution row doesn't need
+/// it: `UPDATE sandbox_execution sx_w SET ... FROM (SELECT p.id FROM
+/// sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s WHERE
+/// sx_w.execution_sandbox_id = s.id AND ...` locks the sandbox row first
+/// the same way, and the `UPDATE` itself then locks the execution row and
+/// rechecks its filter on the newest version.
 #[macro_export]
 macro_rules! locked_sandbox {
     ($id:literal) => {

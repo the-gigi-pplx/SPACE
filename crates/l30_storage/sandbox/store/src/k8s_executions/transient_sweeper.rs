@@ -32,7 +32,7 @@ where
                 execution_pod_ip = NULL,
                 execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()),
                 execution_updated_at = NOW()
-          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+          FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
             AND sx_w.execution_active
             AND sx_w.execution_pod_name = $2
             AND sx_w.execution_generation IS NOT DISTINCT FROM $3

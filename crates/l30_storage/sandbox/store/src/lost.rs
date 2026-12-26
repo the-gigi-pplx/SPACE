@@ -253,10 +253,10 @@ where
     sqlx::query(sql!(
         "UPDATE sandbox_execution sx_w SET execution_active = FALSE, execution_state = 'forgotten', execution_pod_ip = NULL,
                 execution_terminated_at = COALESCE(sx_w.execution_terminated_at, NOW()), execution_updated_at = NOW()
-          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = ANY($1) FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = ANY($1) AND sx_w.execution_active
+          FROM (SELECT p.id FROM sandboxes p WHERE p.id = ANY($1) FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = ANY($1) AND sx_w.execution_active
             AND (sx_w.execution_k8s_node_name IS NULL OR EXISTS (
                 SELECT 1 FROM node_k8s nk
-                 WHERE nk.node_id = $2 AND nk.k8s_node_name = sandboxes.execution_k8s_node_name
+                 WHERE nk.node_id = $2 AND nk.k8s_node_name = sx_w.execution_k8s_node_name
             ))"
     ))
     .bind(ids)

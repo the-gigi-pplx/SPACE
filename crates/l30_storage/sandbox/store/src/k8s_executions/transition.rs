@@ -48,7 +48,7 @@ pub async fn compare_and_set_active_state(
     Ok(sqlx::query_scalar(sql!(
         "UPDATE sandbox_execution sx_w SET execution_state = $3,
                      execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
-                 FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1 AND sx_w.execution_generation = $2 AND sx_w.execution_active AND sx_w.execution_state = $4
+                 FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1 AND sx_w.execution_generation = $2 AND sx_w.execution_active AND sx_w.execution_state = $4
                   RETURNING sx_w.execution_updated_at AS updated_at"
     ))
     .bind(sandbox_id)

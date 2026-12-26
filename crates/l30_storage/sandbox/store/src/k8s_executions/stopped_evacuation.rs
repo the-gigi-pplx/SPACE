@@ -89,12 +89,12 @@ static REFRESH_UPGRADE_RESERVATION: LazyLock<String> = LazyLock::new(|| {
     let durable = current_disk_artifact_backup_ready("s");
     sql!(format!(
         "UPDATE sandbox_execution sx_w SET execution_activation_attempt_expires_at = GREATEST(NOW(), clock_timestamp()) + make_interval(secs => $10),
-                execution_updated_at = GREATEST(NOW(), clock_timestamp(), s.execution_updated_at + INTERVAL '1 microsecond')
-          FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) s WHERE sx_w.execution_sandbox_id = s.id AND s.id = $1 AND s.execution_active AND s.execution_generation = $7
-            AND s.execution_activation_attempt_id = $8
-            AND s.execution_activation_attempt_target_state = 'stopped'
-            AND s.execution_runtime_upgrade_operation_id = $9
-            AND s.execution_activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp())
+                execution_updated_at = GREATEST(NOW(), clock_timestamp(), sx_w.execution_updated_at + INTERVAL '1 microsecond')
+          FROM (SELECT p.* FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s WHERE sx_w.execution_sandbox_id = s.id AND s.id = $1 AND sx_w.execution_active AND sx_w.execution_generation = $7
+            AND sx_w.execution_activation_attempt_id = $8
+            AND sx_w.execution_activation_attempt_target_state = 'stopped'
+            AND sx_w.execution_runtime_upgrade_operation_id = $9
+            AND sx_w.execution_activation_attempt_expires_at > GREATEST(NOW(), clock_timestamp())
             AND (($2::UUID IS NULL AND NOT (
                     s.lifecycle = 'stopped'
                     AND s.evacuation_restore_target IS NOT DISTINCT FROM 'stopped'

@@ -57,7 +57,7 @@ pub async fn mark_committed(
     Ok(sqlx::query(sql!(
         "UPDATE sandbox_execution sx_w SET execution_state = $4,
                     execution_updated_at = NOW()
-              FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+              FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                 AND sx_w.execution_generation = $2
                 AND sx_w.execution_active
                 AND sx_w.execution_pod_uid = $3
@@ -88,7 +88,7 @@ pub async fn mark_forgotten_committed(
     Ok(sqlx::query(sql!(
         "UPDATE sandbox_execution sx_w SET execution_state = $4,
                         execution_updated_at = NOW()
-                  FROM (SELECT p.*, x.* FROM sandboxes p JOIN sandbox_execution x ON x.execution_sandbox_id = p.id WHERE p.id = $1 FOR NO KEY UPDATE OF p FOR SHARE OF x) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
+                  FROM (SELECT p.id, p.lifecycle FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) sandboxes WHERE sx_w.execution_sandbox_id = sandboxes.id AND id = $1
                     -- The row holds only the newest execution, so matching
                     -- the generation already rules out a successor.
                     AND sx_w.execution_generation = $2

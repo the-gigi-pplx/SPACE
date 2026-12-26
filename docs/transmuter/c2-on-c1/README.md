@@ -180,19 +180,34 @@ production statement writes through it.
 ### Lock order
 
 Every statement that writes the child, or writes the parent from the
-child's values, takes both rows in one statement, parent first:
+child's values, takes both rows in one statement, parent first. A parent
+write that reads execution columns locks both in a derived table:
 
 ```sql
-(SELECT p.*, x.* FROM sandboxes p
-   JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
-  WHERE p.id = $1
-  FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+UPDATE sandboxes s_w SET ...
+  FROM (SELECT p.*, x.* FROM sandboxes p
+          JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+         WHERE p.id = $1
+         FOR NO KEY UPDATE OF p FOR SHARE OF x) s
+ WHERE s_w.id = s.id AND ...
 ```
 
-(`locked_sandbox!`). A child write is `UPDATE sandbox_execution sx_w SET
-... FROM <that> s WHERE sx_w.execution_sandbox_id = s.id AND <fence on s>`;
-it writes no parent version. A parent write that reads execution columns is
-`UPDATE sandboxes s_w ... FROM <that> s WHERE s_w.id = s.id`. The rules:
+(`locked_sandbox!`). A child write locks only the parent in its derived
+table, with the parent columns it reads, and reads the child from the row it
+writes; it writes no parent version:
+
+```sql
+UPDATE sandbox_execution sx_w SET ...
+  FROM (SELECT p.id FROM sandboxes p WHERE p.id = $1 FOR NO KEY UPDATE) s
+ WHERE sx_w.execution_sandbox_id = s.id AND <fence on s> AND <tests on sx_w>
+```
+
+The `UPDATE` locks the child after the derived table locked the parent, so
+the order is the same, and PostgreSQL rechecks a written row's tests on its
+newest version after a wait. Locking the child in the derived table as well
+(P4's first form) scanned it twice, joined it and copied the whole joined
+row for the recheck, for nothing the `UPDATE`'s own lock doesn't give. The
+rules:
 
 1. Parent before child, everywhere. The parent's `FOR NO KEY UPDATE`
    serializes a sandbox's writers the way the single row's lock did, so the
