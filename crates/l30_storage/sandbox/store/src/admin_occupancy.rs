@@ -1266,11 +1266,6 @@ fn pinned_local_only_sandboxes_statement_with_limit(limit: NonZeroUsize) -> Stri
 /// present, and on the test fixture a generic plan does exactly that. The
 /// `CASE` and the scalar-subquery fences below each rule that plan out.
 ///
-/// The planner may still pick the narrow `idx_sandboxes_target_node` plus a
-/// sort when the table is small enough that the two cost the same. That plan
-/// is node-bounded too, which is the property that matters, so the sort's
-/// absence is the common case rather than an invariant.
-///
 /// Without that index the planner takes the ordering from the primary key's
 /// own index instead, expecting the `LIMIT` to stop early. For a node whose
 /// non-durable set is empty there is nothing to stop early on, so that plan

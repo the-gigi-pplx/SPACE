@@ -45,7 +45,7 @@ pub struct SandboxesHeld {
 /// statement. One expression with counted repetitions would say the same,
 /// but Postgres evaluates it many times slower than this pair.
 ///
-/// Cost: the org's rows through `idx_sandboxes_org_id`, `deleted`
+/// Cost: the org's rows through `idx_sandboxes_org_created_id`, `deleted`
 /// tombstones included; the org's queued or running operations, of any
 /// kind or product, through `idx_public_operations_org_state`, which has
 /// neither of those columns, so the native-create filter applies after the

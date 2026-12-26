@@ -502,7 +502,7 @@ const _: () = assert!(
 /// `target_node_id` is a placement diagnostic that suspend does not clear, so
 /// it accumulates every sandbox ever suspended from a node.
 ///
-/// The cap biases the outer driver toward `idx_sandboxes_target_node` rather
+/// The cap biases the outer driver toward `idx_sandboxes_target_node_ordered` rather
 /// than a bitmap intersection with all suspended rows in the cluster. It does
 /// not bound rows examined: an empty result still probes every candidate in
 /// the node's lifetime history. Sequential draining nodes pay that cost on

@@ -1,0 +1,26 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- idx_sandboxes_lifecycle keys sandboxes by lifecycle alone. Its key is the
+-- leading column of idx_sandboxes_lifecycle_changed_at (lifecycle,
+-- lifecycle_changed_at), which serves every equality, IN and range read on
+-- lifecycle the narrow index does, in the same order. Dropping it changes no
+-- update's HOT eligibility, since lifecycle stays a key of the wider index.
+--
+-- sandboxes is the busiest table, and every update that isn't HOT adds an
+-- entry to each of its indexes, so an index no plan needs is pure write cost.
+--
+-- CONCURRENTLY because sandboxes takes writes on every lifecycle change: a
+-- plain DROP INDEX takes ACCESS EXCLUSIVE on the table and blocks every read
+-- and write queued behind it. That makes this a single-statement
+-- `-- no-transaction` migration, which the migrator does not retry. IF EXISTS
+-- so a rerun, or a database whose index was already dropped by hand, drops
+-- nothing and still records the migration. A failure leaves the index,
+-- possibly INVALID, and no history row, so the next migrator run drops it
+-- again.
+--
+-- The statement must be the file's only one, so it runs under the session's
+-- lock and statement timeouts (see db/README.md). Dropping concurrently takes
+-- SHARE UPDATE EXCLUSIVE, which doesn't block writers, and waits for every
+-- transaction that holds a lock on sandboxes.
+-- squawk-ignore require-lock-timeout, require-statement-timeout
+DROP INDEX CONCURRENTLY IF EXISTS public.idx_sandboxes_lifecycle;

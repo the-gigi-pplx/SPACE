@@ -26,6 +26,7 @@ mod read_modules_tests;
 mod row_locks_tests;
 mod sibling_tables_tests;
 mod suspend_projection_plan_tests;
+mod trigger_guards_tests;
 mod uuid_codec_tests;
 mod widened_reads_tests;
 

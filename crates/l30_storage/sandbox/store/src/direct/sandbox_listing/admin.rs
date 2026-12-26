@@ -12,7 +12,7 @@
 //! The node predicate ($10) is TRUE iff the response reports the row on that
 //! node, FALSE otherwise, never NULL. Its first conjunct only narrows: the
 //! sandboxes whose row or route names the node. A plan that knows the node
-//! can find them by index, through `idx_sandboxes_active_node` and an index
+//! can find them by index, through `idx_sandboxes_active_node_ordered` and an index
 //! on `sandboxes.id`, instead of testing every row in a list's order, so a
 //! node with few sandboxes costs few. Nothing guarantees that plan: the
 //! filter is optional (`$10 IS NULL OR` the predicate), and under a generic

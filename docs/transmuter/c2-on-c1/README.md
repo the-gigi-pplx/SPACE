@@ -357,8 +357,8 @@ fillfactor 100):
 The new index's HOT effect is on node-name and `execution_active` changes
 only: about 0.9 HOT without it, about 0.02 with it. Those change once per
 placement or retirement, not per tick. A lifecycle change was never HOT
-(`idx_sandboxes_lifecycle` and the other lifecycle indexes from the
-baseline). The rest stays HOT once a page has free space; the first update
+(`idx_sandboxes_lifecycle_changed_at` and the other lifecycle indexes from
+the baseline). The rest stays HOT once a page has free space; the first update
 after a bulk load mostly isn't, since the table has no fillfactor headroom.
 C1's lease row had fillfactor 70 and its own HOT ratio; the fold gives that
 up.
