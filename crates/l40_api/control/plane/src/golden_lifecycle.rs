@@ -1418,27 +1418,29 @@ async fn refused(
 }
 
 /// The answer for a pause or a resume whose own open, before its node call,
-/// found the row outside the lifecycles it opens from: what the lease shows
-/// now. An open operation or a hold that moved the row there answers as the
-/// gate's refused open does ([`refused`]): the typed busy `409`, a hold's
-/// plain `409`, or not-found for a sandbox an accepted delete holds. With
-/// nothing open and no hold (a finished result, a retired row or a row
-/// that's gone), the row just isn't one `kind` runs on any more, and it's
-/// retryable contention (`503`), as is a lease it can't read. The node is
-/// untouched either way. Reads by `until` when the caller brings its own
-/// deadline.
+/// found the row outside the lifecycles it opens from, when what the lease
+/// shows now explains it: an open operation or a hold that moved the row
+/// there answers as the gate's refused open does ([`refused`]), with the
+/// typed busy `409`, a hold's plain `409`, or not-found for a sandbox an
+/// accepted delete holds; a retired row or one that's gone answers
+/// not-found, as a delete that finished does to every later operation; a
+/// lease it can't read is retryable contention. `None` when nothing holds
+/// a live row (another operation's finished result), which the caller
+/// answers. Reads by `until` when the caller brings its own deadline.
 pub(crate) async fn missed_open_refusal(
     db: &Db,
     sandbox_id: SandboxId,
     kind: OperationKind,
     until: Option<tokio::time::Instant>,
-) -> ControllerError {
+) -> Option<ControllerError> {
     let peeked = match until {
         Some(until) => tokio::time::timeout_at(until, lease::peek(db, sandbox_id)).await,
         None => Ok(lease::peek(db, sandbox_id).await),
     };
     let Ok(peeked) = peeked else {
-        return ControllerError::service_unavailable("the caller's lifecycle deadline elapsed");
+        return Some(ControllerError::service_unavailable(
+            "the caller's lifecycle deadline elapsed",
+        ));
     };
     let (held, refusal) = match peeked {
         Ok(lease::Peeked::Refused(Acquired::Busy {
@@ -1451,13 +1453,14 @@ pub(crate) async fn missed_open_refusal(
             true,
             format!("sandbox {sandbox_id} is held for an operator: {reason}"),
         ),
-        Ok(_) => return ControllerError::lock_contention(),
+        Ok(lease::Peeked::Refused(Acquired::NotFound)) => return Some(deleted(sandbox_id)),
+        Ok(_) => return None,
         Err(error) => {
             tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
-            return ControllerError::lock_contention();
+            return Some(ControllerError::lock_contention());
         }
     };
-    refused(db, sandbox_id, kind, held, refusal, until).await
+    Some(refused(db, sandbox_id, kind, held, refusal, until).await)
 }
 
 /// A refused delete's `Retry-After`: the time left until the open

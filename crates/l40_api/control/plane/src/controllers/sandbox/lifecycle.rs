@@ -1406,7 +1406,7 @@ impl super::lifecycle_controller::LifecycleController {
             // one refused as busy leaves none. Outside an operation's scope
             // it opens nothing.
             if opens_before_node_call(action) {
-                open_before_node_call(db, id, action, connect_start).await?;
+                open_before_node_call(db, id, action, entry_lifecycle, connect_start).await?;
             }
 
             // Gate cluster activation admission BEFORE emitting the `*_requested`
@@ -2051,7 +2051,11 @@ impl super::lifecycle_controller::LifecycleController {
                             // calls here, not the gate around them: the
                             // resume opened before them, and a gate dropped
                             // after that open couldn't close it. Cut off
-                            // here, the resume fails and the gate closes it.
+                            // here, the node may still be resuming the VM
+                            // (its work outlives a waiter that goes), so
+                            // the operation is left open for the reconciler
+                            // rather than closed as failed, which would let
+                            // another operation open while the VM thaws.
                             let remaining = DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(
                                 connect_start
                                     .map_or(std::time::Duration::ZERO, |start| start.elapsed()),
@@ -2061,6 +2065,7 @@ impl super::lifecycle_controller::LifecycleController {
                             tokio::time::timeout(remaining, resume)
                                 .await
                                 .unwrap_or_else(|_| {
+                                    lifecycle_lease::leave_open_for_reconciler();
                                     Err(ControllerError::service_unavailable(
                                         "connect deadline elapsed",
                                     ))
@@ -2493,11 +2498,14 @@ impl super::lifecycle_controller::LifecycleController {
 /// An open that finds the row outside the lifecycles it opens from answers
 /// with what the lease shows ([`crate::golden_lifecycle::missed_open_refusal`]):
 /// the operation or hold that moved it there, as the gate's refused open
-/// does, or retryable contention when nothing holds it.
+/// does. When nothing holds it, a request that read the row (`entry`)
+/// stopped or suspended fails for good with a `412`, and one that read it
+/// in a lifecycle it opens from lost a race and gets retryable contention.
 async fn open_before_node_call(
     db: &Db,
     id: SandboxId,
     action: SandboxAction,
+    entry: Option<SandboxLifecycle>,
     connect_start: Option<std::time::Instant>,
 ) -> Result<(), ControllerError> {
     let failed = |error: &DbError| {
@@ -2553,7 +2561,24 @@ async fn open_before_node_call(
         };
         let until =
             connect_start.map(|start| tokio::time::Instant::now() + connect_budget_left(start));
-        return Err(crate::golden_lifecycle::missed_open_refusal(db, id, kind, until).await);
+        if let Some(refusal) =
+            crate::golden_lifecycle::missed_open_refusal(db, id, kind, until).await
+        {
+            return Err(refusal);
+        }
+        // Nothing holds the row. A request that read it stopped or
+        // suspended was never one this action runs on, and no retry makes it
+        // one, so it fails for good with a `412`, which a durable operation
+        // records as a failed precondition instead of requeueing it. A row
+        // that moved there after the request read it is a lost race the
+        // caller retries.
+        if let Some(entry @ (SandboxLifecycle::Stopped | SandboxLifecycle::Suspended)) = entry {
+            return Err(ControllerError::new(
+                StatusCode::PRECONDITION_FAILED,
+                format!("sandbox {id} is {entry}; {action} needs a resident VM"),
+            ));
+        }
+        return Err(ControllerError::lock_contention());
     }
     Ok(())
 }

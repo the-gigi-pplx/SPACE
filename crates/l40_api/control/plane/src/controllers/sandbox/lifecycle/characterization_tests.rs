@@ -918,10 +918,17 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
         let refused = matches!(action, SandboxAction::Resume | SandboxAction::Pause)
             && (tombstone || matches!(landed, Some("stopped" | "suspended" | "restoring")));
         if refused {
+            // A retired row answers as a finished delete does; one that
+            // moved to a live lifecycle after the read is a lost race.
             let error = result.expect_err("refused before the node call");
+            let expected = if tombstone {
+                (StatusCode::NOT_FOUND, false)
+            } else {
+                (StatusCode::SERVICE_UNAVAILABLE, true)
+            };
             assert_eq!(
                 (error.status(), error.is_lock_contention()),
-                (StatusCode::SERVICE_UNAVAILABLE, true),
+                expected,
                 "{action:?} with {landed:?}: {error:?}"
             );
             let rt_status = worker.state().get(&sandbox_id.to_string()).await?.status;

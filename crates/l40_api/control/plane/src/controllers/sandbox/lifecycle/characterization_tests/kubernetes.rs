@@ -658,8 +658,8 @@ enum Landing {
 /// `stopped` before they run, and pause a `restoring`: each contradicts the
 /// action's result (`Settle::opens_from`), so its open before the node call
 /// opens nothing and the action is refused there as a retryable conflict
-/// (a 503), without dialing the pod, and the row keeps what landed. So is a
-/// retired stored value.
+/// (a 503), without dialing the pod, and the row keeps what landed. A
+/// retired stored value is refused there too, as not-found.
 ///
 /// A kept row keeps its placement too, except after start's Wake: the
 /// substrate itself records the pod's node placement
@@ -842,9 +842,22 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             (Some(_), SandboxAction::Pause | SandboxAction::Resume, Landing::BeforeAction)
                 if opens_nothing =>
             {
+                // A retired row answers as a finished delete does; one that
+                // moved to a live lifecycle after the read is a lost race.
                 let error = result.expect_err("refused before the node call");
-                assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
-                assert!(error.is_lock_contention(), "{case}: {error:?}");
+                let tombstone = landed.is_some_and(|lifecycle| {
+                    StoredSandboxLifecycle::tombstones_as_str().any(|retired| retired == lifecycle)
+                });
+                let expected = if tombstone {
+                    (StatusCode::NOT_FOUND, false)
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, true)
+                };
+                assert_eq!(
+                    (error.status(), error.is_lock_contention()),
+                    expected,
+                    "{case}: {error:?}"
+                );
             }
             (Some(_), SandboxAction::Suspend, Landing::BeforeAction) => {
                 let error = result.expect_err("suspend cannot claim a terminal lifecycle");

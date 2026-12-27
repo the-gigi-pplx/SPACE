@@ -1,13 +1,14 @@
 //! Stop, pause and resume hold their lifecycle operation across the node
 //! call: each opens before the call, an operation racing it is refused as
 //! busy while the call is in flight, and its result is the closing write at
-//! the epoch it opened. A connect's resume that its budget cuts off still
-//! closes what it opened, and one whose result write waits for the row's
-//! lock past its budget still closes it. One whose open waits past its
+//! the epoch it opened. A connect's resume that its budget cuts off during
+//! its node call leaves what it opened for the reconciler, and one whose
+//! result write waits for the row's lock past its budget still closes it. One whose open waits past its
 //! budget, or past a shorter database bound, or whose lock waits add up
 //! past its budget, opens nothing, and one that can't get a connection
 //! answers at its budget. One whose open finds the row moved by another
-//! operation or a hold answers with that, as a refused open does.
+//! operation or a hold answers with that, as a refused open does, and one
+//! of a row the request already read stopped or suspended fails for good.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -261,6 +262,60 @@ async fn an_open_the_row_moved_away_from_answers_with_what_moved_it(
     Ok(())
 }
 
+/// A pause or a resume of a sandbox the request already read stopped or
+/// suspended, with nothing holding the row, fails for good with a `412`:
+/// no retry makes the row one the action runs on, so a durable operation
+/// isn't requeued for it. The VM and the row are untouched.
+#[rstest::rstest]
+#[case::resume_of_stopped(SandboxAction::Resume, "paused", "paused", "stopped")]
+#[case::resume_of_suspended(SandboxAction::Resume, "paused", "paused", "suspended")]
+#[case::pause_of_stopped(SandboxAction::Pause, "started", "running", "stopped")]
+#[case::pause_of_suspended(SandboxAction::Pause, "started", "running", "suspended")]
+#[tokio::test(flavor = "current_thread")]
+async fn an_action_on_a_row_it_read_stopped_or_suspended_fails_for_good(
+    #[case] action: SandboxAction,
+    #[case] prior: &str,
+    #[case] resident: &str,
+    #[case] read: &str,
+) -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    seed_sandbox(pool, sandbox_id, "space", prior, Placed::OnNode(node_id)).await?;
+    insert_resident(worker.state(), sandbox_id, resident).await?;
+    land_lifecycle(pool, sandbox_id, node_id, read).await?;
+    // The handler's read, after the row landed there.
+    let sandbox = tracked(pool, sandbox_id).await?;
+    assert_eq!(sandbox.lifecycle, read);
+    let landed = lease_row(pool, sandbox_id).await?;
+
+    let result = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None).await;
+    let error = result.expect_err("refused before the node call");
+    assert_eq!(
+        error.status(),
+        StatusCode::PRECONDITION_FAILED,
+        "{action:?} of {read}: {error:?}"
+    );
+    assert!(!error.is_lock_contention(), "{error:?}");
+    assert_eq!(error.retry_after_header(), None, "{error:?}");
+    assert_eq!(
+        lease_row(pool, sandbox_id).await?,
+        landed,
+        "{action:?} of {read}"
+    );
+    assert_eq!(
+        worker.state().get(&sandbox_id.to_string()).await?.status,
+        resident,
+        "{action:?} of {read}: the VM is untouched"
+    );
+    Ok(())
+}
+
 /// A paused sandbox and its simulated VM at the execution the row tracks,
 /// which a connect resumes in place.
 async fn seed_paused_resident(
@@ -313,11 +368,11 @@ async fn connect_with_left(
 }
 
 /// A connect's resume that its budget cuts off while the node call is in
-/// flight fails, and its gate closes the operation it opened before the
-/// call: nothing is left open until the deadline, so the next operation
-/// runs.
+/// flight fails, and leaves the operation it opened before the call open
+/// for the reconciler: the node may still be resuming the VM, so the next
+/// operation is refused as busy rather than run over it.
 #[tokio::test(flavor = "current_thread")]
-async fn a_connect_resume_past_its_budget_closes_its_operation() -> TestResult {
+async fn a_connect_resume_past_its_budget_leaves_its_operation_for_the_reconciler() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -352,14 +407,23 @@ async fn a_connect_resume_past_its_budget_closes_its_operation() -> TestResult {
     let error = connected.expect_err("the budget cut the resume off");
     assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-    // The failed resume closed the operation it opened, and the row stays
-    // where it was.
-    let (epoch, op_kind, lifecycle) = lease_row(pool, sandbox_id).await?;
-    assert!(epoch > before, "{epoch} past {before}");
-    assert_eq!((op_kind, lifecycle.as_str()), (None, "paused"));
+    // The resume's operation is still open, and the row stays where it
+    // was.
+    let open = lease_row(pool, sandbox_id).await?;
+    assert!(open.0 > before, "{open:?} past {before}");
+    assert_eq!(
+        (open.1.as_deref(), open.2.as_str()),
+        (Some("resume"), "paused")
+    );
     let (next, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
-    next?;
-    assert!(ran, "the next operation ran");
+    let error = next.expect_err("busy");
+    assert!(!ran, "the next operation never ran");
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        error.retry_after_cause(),
+        Some(ControllerRetryAfterCause::LifecycleOperationOpen)
+    );
+    assert_eq!(lease_row(pool, sandbox_id).await?, open);
     Ok(())
 }
 
