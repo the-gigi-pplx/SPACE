@@ -425,23 +425,25 @@ impl SimState {
         (held_rx, release)
     }
 
-    /// Fail the next `call` of `sandbox_id` with `code`, after any stall
-    /// [`Self::stall_next`] set for it and before it changes anything.
-    pub async fn fail_next(&self, call: StalledCall, sandbox_id: String, code: tonic::Code) {
+    /// Fail every `call` of `sandbox_id` from now on with `code`, after any
+    /// stall [`Self::stall_next`] set for it and before it changes anything.
+    /// Every one, so a client that retries the failure gets it again.
+    pub async fn fail_calls(&self, call: StalledCall, sandbox_id: String, code: tonic::Code) {
         self.failed_calls
             .lock()
             .await
             .insert((call, sandbox_id), code);
     }
 
-    /// The failure [`Self::fail_next`] set for `call` of `sandbox_id`, if any.
-    pub(crate) async fn take_failure(
+    /// The failure [`Self::fail_calls`] set for `call` of `sandbox_id`, if
+    /// any.
+    pub(crate) async fn failure(
         &self,
         call: StalledCall,
         sandbox_id: &str,
     ) -> Result<(), tonic::Status> {
         let key = (call, sandbox_id.to_owned());
-        match self.failed_calls.lock().await.remove(&key) {
+        match self.failed_calls.lock().await.get(&key).copied() {
             Some(code) => Err(tonic::Status::new(code, "sim: call failed as set")),
             None => Ok(()),
         }

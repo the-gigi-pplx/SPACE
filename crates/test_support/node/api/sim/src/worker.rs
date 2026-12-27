@@ -616,6 +616,7 @@ impl WorkerApi for SimWorkerApiService {
             .await;
         for id in &ids {
             self.state.wait_out_stall(StalledCall::Stop, id).await;
+            self.state.failure(StalledCall::Stop, id).await?;
             self.state
                 .set_status(id, status::STOPPED)
                 .await
@@ -667,6 +668,7 @@ impl WorkerApi for SimWorkerApiService {
         let req = request.into_inner();
         for id in &req.sandbox_ids {
             self.state.wait_out_stall(StalledCall::State, id).await;
+            self.state.failure(StalledCall::State, id).await?;
         }
         let (found, missing) = self.state.state_of(&req.sandbox_ids).await;
         let pins = self.state.stalled_promotions.lock().await;
@@ -728,7 +730,7 @@ impl WorkerApi for SimWorkerApiService {
             .wait_out_stall(StalledCall::Pause, &req.sandbox_id)
             .await;
         self.state
-            .take_failure(StalledCall::Pause, &req.sandbox_id)
+            .failure(StalledCall::Pause, &req.sandbox_id)
             .await?;
         self.state
             .transition(&req.sandbox_id, &[status::RUNNING], status::PAUSED)
@@ -746,7 +748,7 @@ impl WorkerApi for SimWorkerApiService {
             .wait_out_stall(StalledCall::Resume, &req.sandbox_id)
             .await;
         self.state
-            .take_failure(StalledCall::Resume, &req.sandbox_id)
+            .failure(StalledCall::Resume, &req.sandbox_id)
             .await?;
         if req.activation_auto_lifecycle.is_some() {
             let row = self

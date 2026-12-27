@@ -2604,11 +2604,18 @@ async fn open_before_node_call(
 }
 
 /// Whether a pause or a resume call to the node that failed with `status`
-/// may still be changing the VM: its answer was lost on the way (the
-/// connection, a deadline or a cancel), rather than a refusal the node
-/// answered. A call that never left (its connection never opened), or
-/// that the node marked as refused before it started or before its
-/// handoff to a successor, did nothing.
+/// may still be changing the VM: its answer was lost on the way, so the
+/// node's work may still be running. That's a deadline or a cancel, a
+/// transport failure on this side or one a relay reports, or the
+/// connection closing under the call. A call that never left (its
+/// connection never opened), or that the node marked as refused before it
+/// started or before its handoff to a successor, did nothing.
+///
+/// Any other failure is an answer from the node, whose handler has
+/// returned, so nothing is still changing the VM. That answer doesn't say
+/// whether the VM changed before it (sandbox-manager can fail a state
+/// write after pausing or thawing it), which leaves the row where it was,
+/// as a failed pause or resume did before it opened first.
 fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
     use pplx_space_native_files::FileCallFailure as _;
     if pplx_space_common_grpc::is_client_connect_failure(status) {
@@ -2618,14 +2625,12 @@ fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
     if failure.is_refused_before_start() || failure.is_refused_for_successor() {
         return false;
     }
-    failure.is_transport_lost()
-        || matches!(
-            status.code(),
-            tonic::Code::Unavailable
-                | tonic::Code::DeadlineExceeded
-                | tonic::Code::Cancelled
-                | tonic::Code::Unknown
-        )
+    matches!(
+        status.code(),
+        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    ) || failure.is_transport_lost()
+        || pplx_space_common_grpc::is_client_transport_failure(status)
+        || pplx_space_node_api_client::is_transport_close_status(status)
 }
 
 /// The error for a pause or a resume call to the node that failed with

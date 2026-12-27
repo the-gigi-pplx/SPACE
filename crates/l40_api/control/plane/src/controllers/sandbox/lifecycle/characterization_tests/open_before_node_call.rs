@@ -492,11 +492,12 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
 }
 
 /// A pause or a resume whose node call fails with `code` from `prior` (the
-/// simulated VM `resident`). A lost answer (a deadline here; the client
-/// retries a lost connection itself) leaves the operation it opened as
-/// `op_kind` for the reconciler, since the node may still be changing the
-/// VM, so the next operation is refused as busy. A refusal the node
-/// answered closes it, and the next operation runs.
+/// simulated VM `resident`). A lost answer (a deadline or a cancel here)
+/// leaves the operation it opened as `op_kind` for the reconciler, since
+/// the node may still be changing the VM, so the next operation is refused
+/// as busy. A failure the node answered, an `Unavailable` or an `Internal`
+/// included, closes it, since the node's handler has returned, and the next
+/// operation runs.
 #[rstest::rstest]
 #[case::pause_lost(
     SandboxAction::Pause,
@@ -515,6 +516,42 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "resume",
     tonic::Code::DeadlineExceeded,
     true
+)]
+#[case::pause_cancelled(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    tonic::Code::Cancelled,
+    true
+)]
+#[case::pause_answered_unavailable(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    tonic::Code::Unavailable,
+    false
+)]
+#[case::resume_answered_unavailable(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    tonic::Code::Unavailable,
+    false
+)]
+#[case::pause_answered_internal(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    tonic::Code::Internal,
+    false
 )]
 #[case::pause_refused(
     SandboxAction::Pause,
@@ -560,7 +597,7 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
 
     worker
         .state()
-        .fail_next(call, sandbox_id.to_string(), code)
+        .fail_calls(call, sandbox_id.to_string(), code)
         .await;
     // The timeout only bounds the failure.
     let ran = tokio::time::timeout(
@@ -620,7 +657,7 @@ async fn a_connect_resume_cut_off_after_its_refusal_closes_its_operation() -> Te
         .await;
     worker
         .state()
-        .fail_next(
+        .fail_calls(
             StalledCall::Resume,
             sandbox_id.to_string(),
             tonic::Code::FailedPrecondition,
@@ -678,7 +715,7 @@ async fn a_connect_resume_whose_answer_is_lost_leaves_its_operation() -> TestRes
 
     worker
         .state()
-        .fail_next(
+        .fail_calls(
             StalledCall::Resume,
             sandbox_id.to_string(),
             tonic::Code::DeadlineExceeded,
