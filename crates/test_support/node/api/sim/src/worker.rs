@@ -728,6 +728,9 @@ impl WorkerApi for SimWorkerApiService {
             .wait_out_stall(StalledCall::Pause, &req.sandbox_id)
             .await;
         self.state
+            .take_failure(StalledCall::Pause, &req.sandbox_id)
+            .await?;
+        self.state
             .transition(&req.sandbox_id, &[status::RUNNING], status::PAUSED)
             .await
             .map_err(map_state_error)?;
@@ -742,6 +745,9 @@ impl WorkerApi for SimWorkerApiService {
         self.state
             .wait_out_stall(StalledCall::Resume, &req.sandbox_id)
             .await;
+        self.state
+            .take_failure(StalledCall::Resume, &req.sandbox_id)
+            .await?;
         if req.activation_auto_lifecycle.is_some() {
             let row = self
                 .state

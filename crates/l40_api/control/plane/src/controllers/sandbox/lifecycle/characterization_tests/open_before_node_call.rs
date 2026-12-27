@@ -4,7 +4,9 @@
 //! the epoch it opened. A connect's resume that its budget cuts off after
 //! its resume call went to the node leaves what it opened for the
 //! reconciler, one cut off before that call closes it, and one whose result
-//! write waits for the row's lock past its budget still closes it. One whose open waits past its
+//! write waits for the row's lock past its budget still closes it. A pause
+//! or a resume whose node call's answer is lost leaves its operation for
+//! the reconciler too, and one the node refused closes it. One whose open waits past its
 //! budget, or past a shorter database bound, or whose lock waits add up
 //! past its budget, opens nothing, and one that can't get a connection
 //! answers at its budget. One whose open finds the row moved by another
@@ -486,6 +488,226 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     let (next, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
     next?;
     assert!(ran, "the next operation ran");
+    Ok(())
+}
+
+/// A pause or a resume whose node call fails with `code` from `prior` (the
+/// simulated VM `resident`). A lost answer (a deadline here; the client
+/// retries a lost connection itself) leaves the operation it opened as
+/// `op_kind` for the reconciler, since the node may still be changing the
+/// VM, so the next operation is refused as busy. A refusal the node
+/// answered closes it, and the next operation runs.
+#[rstest::rstest]
+#[case::pause_lost(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    tonic::Code::DeadlineExceeded,
+    true
+)]
+#[case::resume_lost(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    tonic::Code::DeadlineExceeded,
+    true
+)]
+#[case::pause_refused(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    tonic::Code::InvalidArgument,
+    false
+)]
+#[case::resume_refused(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    tonic::Code::InvalidArgument,
+    false
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
+    #[case] action: SandboxAction,
+    #[case] call: StalledCall,
+    #[case] prior: &str,
+    #[case] resident: &str,
+    #[case] op_kind: &str,
+    #[case] code: tonic::Code,
+    #[case] left_open: bool,
+) -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    seed_sandbox(pool, sandbox_id, "space", prior, Placed::OnNode(node_id)).await?;
+    insert_resident(worker.state(), sandbox_id, resident).await?;
+    let sandbox = tracked(pool, sandbox_id).await?;
+    let (before, ..) = lease_row(pool, sandbox_id).await?;
+
+    worker
+        .state()
+        .fail_next(call, sandbox_id.to_string(), code)
+        .await;
+    // The timeout only bounds the failure.
+    let ran = tokio::time::timeout(
+        Duration::from_secs(60),
+        run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None),
+    )
+    .await
+    .map_err(|_| format!("the {action:?} didn't finish within 60s"))?;
+    let _ = ran.expect_err("the node call failed");
+
+    let (epoch, open_kind, lifecycle) = lease_row(pool, sandbox_id).await?;
+    assert!(epoch > before, "{action:?}: {epoch} past {before}");
+    assert_eq!(lifecycle, prior, "{action:?}: the row stays where it was");
+    assert_eq!(
+        worker.state().get(&sandbox_id.to_string()).await?.status,
+        resident,
+        "{action:?}: the VM is untouched"
+    );
+    let (next, next_ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+    if left_open {
+        assert_eq!(open_kind.as_deref(), Some(op_kind), "{action:?}");
+        let error = next.expect_err("busy");
+        assert!(!next_ran, "{action:?}: the next operation never ran");
+        assert_eq!(error.status(), StatusCode::CONFLICT, "{action:?}");
+        assert_eq!(
+            error.retry_after_cause(),
+            Some(ControllerRetryAfterCause::LifecycleOperationOpen)
+        );
+    } else {
+        assert_eq!(open_kind, None, "{action:?}");
+        next?;
+        assert!(next_ran, "{action:?}: the next operation ran");
+    }
+    Ok(())
+}
+
+/// A connect's resume whose resume call the node refused, cut off by its
+/// budget in the state read that follows the refusal, fails and closes the
+/// operation it opened: the node answered, so nothing is resuming the VM.
+#[tokio::test(flavor = "current_thread")]
+async fn a_connect_resume_cut_off_after_its_refusal_closes_its_operation() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    let sandbox = seed_paused_resident(pool, worker.state(), node_id, sandbox_id).await?;
+    let before = lease_row(pool, sandbox_id).await?.0;
+
+    let (held, release) = worker
+        .state()
+        .stall_next(StalledCall::Resume, sandbox_id.to_string())
+        .await;
+    worker
+        .state()
+        .fail_next(
+            StalledCall::Resume,
+            sandbox_id.to_string(),
+            tonic::Code::FailedPrecondition,
+        )
+        .await;
+    let connect = connect_with_left(&controller, &db, &sandbox, Duration::from_secs(2));
+    let mut connect = std::pin::pin!(connect);
+    // The timeouts only bound the failure.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            reached = held => reached.map_err(|_| "the stall went away".to_owned()),
+            connected = &mut connect => Err(format!("ended before its resume call: {connected:?}")),
+        }
+    })
+    .await
+    .map_err(|_| "the resume never reached the node")??;
+    // Never released: only the connect's budget ends the state read the
+    // refusal leads to.
+    let (_read, _release_read) = worker
+        .state()
+        .stall_next(StalledCall::State, sandbox_id.to_string())
+        .await;
+    let _ = release.send(());
+    let connected = tokio::time::timeout(Duration::from_secs(60), connect)
+        .await
+        .map_err(|_| "the connect didn't end within 60s")?;
+    let error = connected.expect_err("the budget cut the resume off");
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let (epoch, op_kind, lifecycle) = lease_row(pool, sandbox_id).await?;
+    assert!(epoch > before, "{epoch} past {before}");
+    assert_eq!((op_kind, lifecycle.as_str()), (None, "paused"));
+    let (next, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+    next?;
+    assert!(ran, "the next operation ran");
+    Ok(())
+}
+
+/// A connect's resume whose resume call's answer is lost fails, and leaves
+/// the operation it opened before the call for the reconciler, as when its
+/// budget cuts the call off: the node may still be resuming the VM.
+#[tokio::test(flavor = "current_thread")]
+async fn a_connect_resume_whose_answer_is_lost_leaves_its_operation() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    let sandbox = seed_paused_resident(pool, worker.state(), node_id, sandbox_id).await?;
+    let before = lease_row(pool, sandbox_id).await?.0;
+
+    worker
+        .state()
+        .fail_next(
+            StalledCall::Resume,
+            sandbox_id.to_string(),
+            tonic::Code::DeadlineExceeded,
+        )
+        .await;
+    // The timeout only bounds the failure.
+    let connected = tokio::time::timeout(
+        Duration::from_secs(60),
+        connect_with_left(&controller, &db, &sandbox, Duration::from_secs(30)),
+    )
+    .await
+    .map_err(|_| "the connect didn't end within 60s")?;
+    let _ = connected.expect_err("the resume call failed");
+
+    let open = lease_row(pool, sandbox_id).await?;
+    assert!(open.0 > before, "{open:?} past {before}");
+    assert_eq!(
+        (open.1.as_deref(), open.2.as_str()),
+        (Some("resume"), "paused")
+    );
+    let (next, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+    let error = next.expect_err("busy");
+    assert!(!ran, "the next operation never ran");
+    assert_eq!(error.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        error.retry_after_cause(),
+        Some(ControllerRetryAfterCause::LifecycleOperationOpen)
+    );
+    assert_eq!(lease_row(pool, sandbox_id).await?, open);
     Ok(())
 }
 

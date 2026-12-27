@@ -158,6 +158,7 @@ pub struct SimState {
     refused_resource_updates: Arc<Mutex<HashMap<String, tonic::Code>>>,
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
     stalled_calls: Arc<Mutex<HashMap<(StalledCall, String), Stalled>>>,
+    failed_calls: Arc<Mutex<HashMap<(StalledCall, String), tonic::Code>>>,
     snapshot_dir: PathBuf,
     node_id: String,
     fs: crate::fs::SandboxFs,
@@ -231,6 +232,7 @@ impl SimState {
             refused_resource_updates: Default::default(),
             refused_create: Default::default(),
             stalled_calls: Default::default(),
+            failed_calls: Default::default(),
             snapshot_dir,
             node_id,
             fs: crate::fs::SandboxFs::new(sandbox_fs_dir),
@@ -421,6 +423,28 @@ impl SimState {
             .await
             .insert((call, sandbox_id), Stalled { held, released });
         (held_rx, release)
+    }
+
+    /// Fail the next `call` of `sandbox_id` with `code`, after any stall
+    /// [`Self::stall_next`] set for it and before it changes anything.
+    pub async fn fail_next(&self, call: StalledCall, sandbox_id: String, code: tonic::Code) {
+        self.failed_calls
+            .lock()
+            .await
+            .insert((call, sandbox_id), code);
+    }
+
+    /// The failure [`Self::fail_next`] set for `call` of `sandbox_id`, if any.
+    pub(crate) async fn take_failure(
+        &self,
+        call: StalledCall,
+        sandbox_id: &str,
+    ) -> Result<(), tonic::Status> {
+        let key = (call, sandbox_id.to_owned());
+        match self.failed_calls.lock().await.remove(&key) {
+            Some(code) => Err(tonic::Status::new(code, "sim: call failed as set")),
+            None => Ok(()),
+        }
     }
 
     /// Waits out a stall [`Self::stall_next`] set for `call` of `sandbox_id`.

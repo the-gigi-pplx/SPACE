@@ -643,15 +643,15 @@ pub(super) async fn charge_control_wake_activation(
 }
 
 impl super::lifecycle_controller::LifecycleController {
-    /// Resumes the resident VM in place. `dispatched` is set just before
-    /// the resume call goes to the node, so a caller that cuts this off can
+    /// Resumes the resident VM in place. `in_flight` is set while the
+    /// resume call to the node is out, so a caller that cuts this off can
     /// tell whether the VM may be resuming.
     async fn resume_resident(
         &self,
         db: &Db,
         sandbox: &Sandbox,
         options: crate::controllers::substrate::ActivationOptions,
-        dispatched: &std::sync::atomic::AtomicBool,
+        in_flight: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
         let id = sandbox.id;
@@ -665,12 +665,17 @@ impl super::lifecycle_controller::LifecycleController {
                 "resident generation changed",
             ));
         }
-        dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
-        let error = match client.resume_sandbox(request).await {
+        in_flight.store(true, std::sync::atomic::Ordering::SeqCst);
+        let resumed = client.resume_sandbox(request).await;
+        in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+        let error = match resumed {
             Ok(response) => {
                 return Ok(pplx_space_substrate::AppliedSandboxResources::from_proto(
                     response.into_inner().effective_shape,
                 ));
+            }
+            Err(error) if node_call_outcome_unknown(&error) => {
+                return Err(node_call_failed(error));
             }
             Err(error) => error,
         };
@@ -2049,35 +2054,36 @@ impl super::lifecycle_controller::LifecycleController {
                                 })
                                 .await
                                 .map(|_| (Some(SandboxLifecycleStatus::Paused), body))
-                                .map_err(ControllerError::from)
+                                .map_err(node_call_failed)
                         }
                         SandboxAction::Resume if connect_start.is_some() => {
                             // A connect's budget bounds its resume's node
                             // calls here, not the gate around them: the
                             // resume opened before them, and a gate dropped
                             // after that open couldn't close it. Cut off
-                            // before the resume call goes out, the resume
-                            // fails and the gate closes it. Cut off after,
-                            // the node may still be resuming the VM (its
-                            // work outlives a waiter that goes), so the
-                            // operation is left open for the reconciler
-                            // rather than closed as failed, which would let
-                            // another operation open while the VM thaws.
+                            // while the resume call is out, the node may
+                            // still be resuming the VM (its work outlives a
+                            // waiter that goes), so the operation is left
+                            // open for the reconciler rather than closed as
+                            // failed, which would let another operation open
+                            // while the VM thaws. Cut off before that call
+                            // or after it answered, the resume fails and the
+                            // gate closes it.
                             let remaining = DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(
                                 connect_start
                                     .map_or(std::time::Duration::ZERO, |start| start.elapsed()),
                             );
-                            let dispatched = std::sync::atomic::AtomicBool::new(false);
+                            let in_flight = std::sync::atomic::AtomicBool::new(false);
                             let resume = Box::pin(self.resume_resident(
                                 db,
                                 sandbox,
                                 activation_options,
-                                &dispatched,
+                                &in_flight,
                             ));
                             tokio::time::timeout(remaining, resume)
                                 .await
                                 .unwrap_or_else(|_| {
-                                    if dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                                    if in_flight.load(std::sync::atomic::Ordering::SeqCst) {
                                         lifecycle_lease::leave_open_for_reconciler();
                                     }
                                     Err(ControllerError::service_unavailable(
@@ -2120,7 +2126,7 @@ impl super::lifecycle_controller::LifecycleController {
                                         );
                                     (Some(SandboxLifecycleStatus::Started), body)
                                 })
-                                .map_err(ControllerError::from)
+                                .map_err(node_call_failed)
                         }
                         SandboxAction::Checkpoint => {
                             let mut client = self
@@ -2595,6 +2601,44 @@ async fn open_before_node_call(
         return Err(ControllerError::lock_contention());
     }
     Ok(())
+}
+
+/// Whether a pause or a resume call to the node that failed with `status`
+/// may still be changing the VM: its answer was lost on the way (the
+/// connection, a deadline or a cancel), rather than a refusal the node
+/// answered. A call that never left (its connection never opened), or
+/// that the node marked as refused before it started or before its
+/// handoff to a successor, did nothing.
+fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
+    use pplx_space_native_files::FileCallFailure as _;
+    if pplx_space_common_grpc::is_client_connect_failure(status) {
+        return false;
+    }
+    let failure = pplx_space_native_files::WorkerFailure::from_status(status);
+    if failure.is_refused_before_start() || failure.is_refused_for_successor() {
+        return false;
+    }
+    failure.is_transport_lost()
+        || matches!(
+            status.code(),
+            tonic::Code::Unavailable
+                | tonic::Code::DeadlineExceeded
+                | tonic::Code::Cancelled
+                | tonic::Code::Unknown
+        )
+}
+
+/// The error for a pause or a resume call to the node that failed with
+/// `status`. One whose outcome is unknown ([`node_call_outcome_unknown`])
+/// leaves its operation, which opened before the call, open for the
+/// reconciler rather than closed as failed: the node may still be pausing
+/// or resuming the VM, and closing would let another operation open over
+/// it. Outside an operation that leaves nothing.
+fn node_call_failed(status: tonic::Status) -> ControllerError {
+    if node_call_outcome_unknown(&status) {
+        lifecycle_lease::leave_open_for_reconciler();
+    }
+    ControllerError::from(status)
 }
 
 /// What's left of the budget of a connect that started at `start`.
