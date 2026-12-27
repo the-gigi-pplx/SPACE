@@ -96,6 +96,10 @@ pub enum Acquired {
     Exhausted,
     /// No live sandbox has the ID.
     NotFound,
+    /// The open's key is a suspend's that a wake superseded after its
+    /// capture ([`supersede::supersede_captured_suspend`]): a redelivery of
+    /// that suspend, refused for good whatever the row holds now.
+    Superseded,
     /// The lease was free on the statement's snapshot, but a racing opener
     /// took it first; the caller may retry.
     Contended,
@@ -222,7 +226,8 @@ macro_rules! acquire_sql {
                     $6::TEXT IS NOT NULL
                     AND s.op_key IS NOT DISTINCT FROM $6
                     AND s.op_key_epoch IS NOT DISTINCT FROM s.lifecycle_epoch
-                    AND s.last_outcome IS NOT DISTINCT FROM 'failed' AS retry
+                    AND s.last_outcome IS NOT DISTINCT FROM 'failed' AS retry,
+                    COALESCE($6 = ANY(s.op_superseded_keys), FALSE) AS superseded
                FROM sandboxes s
               WHERE s.id = $1
                 AND ($8::TEXT[] IS NULL OR LOWER(TRIM(s.lifecycle)) = ANY($8))
@@ -251,6 +256,7 @@ macro_rules! acquire_sql {
                 AND s.hold_reason IS NULL
                 AND s.lifecycle_epoch = prior.lifecycle_epoch
                 AND s.last_outcome_at IS NOT DISTINCT FROM prior.last_outcome_at
+                AND NOT COALESCE($6 = ANY(s.op_superseded_keys), FALSE)
                 AND s.lifecycle = ANY($5)
                 AND ($8::TEXT[] IS NULL OR LOWER(TRIM(s.lifecycle)) = ANY($8))
                 AND NOT ",
@@ -261,7 +267,7 @@ macro_rules! acquire_sql {
          SELECT opened.lifecycle_epoch AS opened_epoch, opened.retry, opened.op_origin AS opened_origin,
                 prior.lifecycle_epoch AS prior_epoch, prior.op_kind AS prior_kind,
                 prior.op_join AS prior_join, prior.hold_reason AS prior_hold, prior.lifecycle AS prior_lifecycle,
-                prior.exhausted AS prior_exhausted,
+                prior.exhausted AS prior_exhausted, prior.superseded AS prior_superseded,
                 pg_current_xact_id_if_assigned()::text AS xact
            FROM prior
            LEFT JOIN opened ON true"
@@ -370,6 +376,9 @@ fn acquired_from(sandbox_id: SandboxId, row: Option<AcquireRow>) -> Result<Acqui
     if let Some(reason) = row.prior_hold {
         return Ok(Acquired::Held { reason });
     }
+    if row.prior_superseded {
+        return Ok(Acquired::Superseded);
+    }
     if let Some(open_kind) = row.prior_kind {
         let kind = open_kind
             .parse()
@@ -410,6 +419,8 @@ struct AcquireRow {
     /// The open would continue a run of failures past its bound
     /// ([`failing_run_exhausted!`](crate::failing_run_exhausted)).
     prior_exhausted: bool,
+    /// The open's key is a superseded suspend's ([`Acquired::Superseded`]).
+    prior_superseded: bool,
     /// The transaction the statement ran in, once it wrote: an open inside
     /// a caller's transaction ([`open_pending`]) checks later that it
     /// committed.
@@ -789,6 +800,11 @@ pub(crate) fn no_op_within(row: &str, age_param: &str) -> String {
 /// ([`record_captured`]) to the new epoch, so a later scan still sees it, and
 /// gives `owner` until `now() + deadline`. `None`: someone else moved first, or the
 /// operation hasn't expired.
+///
+/// A suspend that recorded its capture keeps its key, unbound from the new
+/// epoch so it's no retry's: a wake may still supersede it, and the
+/// supersede records that key so the suspend's redelivery is refused
+/// ([`Acquired::Superseded`]).
 pub async fn take_over(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -805,7 +821,8 @@ pub async fn take_over(
         crate::epoch_floor!("sandboxes"),
         " ELSE op_captured_epoch END,
                 op_owner = $3,
-                op_key = NULL,
+                op_key = CASE WHEN op_kind = 'suspend' AND op_captured_epoch = lifecycle_epoch
+                              THEN op_key END,
                 op_key_epoch = NULL,
                 op_join = NULL,
                 op_deadline = now() + make_interval(secs => $4)
@@ -1488,7 +1505,14 @@ pub enum Peeked {
 }
 
 /// [`peek`]'s row: epoch, open kind, join, hold, lifecycle.
-type PeekRow = (i64, Option<String>, Option<String>, Option<String>, String);
+type PeekRow = (
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<Vec<String>>,
+);
 
 /// Reads `sandbox_id`'s lease, writing nothing: whether an operation could
 /// open now, as [`acquire`] would answer it. One indexed read, no lock.
@@ -1496,29 +1520,44 @@ pub async fn peek(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
 ) -> Result<Peeked, LeaseError> {
-    Ok(peek_lifecycle(executor, sandbox_id).await?.0)
+    Ok(peek_lifecycle(executor, sandbox_id).await?.peeked)
 }
 
-/// [`peek`], with the stored lifecycle of a row it found.
+/// What [`peek_lifecycle`] read.
+struct PeekedRow {
+    peeked: Peeked,
+    /// The stored lifecycle of a row it found.
+    lifecycle: Option<String>,
+    /// The keys of the suspends wakes superseded
+    /// ([`Acquired::Superseded`]).
+    superseded_keys: Vec<String>,
+}
+
+/// [`peek`], with the stored lifecycle and superseded keys of a row it found.
 async fn peek_lifecycle(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
-) -> Result<(Peeked, Option<String>), LeaseError> {
+) -> Result<PeekedRow, LeaseError> {
     let row: Option<PeekRow> = sqlx::query_as(sql!(
-        "SELECT lifecycle_epoch, op_kind, op_join, hold_reason, lifecycle
+        "SELECT lifecycle_epoch, op_kind, op_join, hold_reason, lifecycle, op_superseded_keys
                FROM sandboxes
               WHERE id = $1"
     ))
     .bind(sandbox_id)
     .fetch_optional(executor.into_sqlx())
     .await?;
-    let Some((epoch, open_kind, join, hold, lifecycle)) = row else {
-        return Ok((Peeked::Refused(Acquired::NotFound), None));
+    let Some((epoch, open_kind, join, hold, lifecycle, superseded_keys)) = row else {
+        return Ok(PeekedRow {
+            peeked: Peeked::Refused(Acquired::NotFound),
+            lifecycle: None,
+            superseded_keys: Vec::new(),
+        });
     };
-    Ok((
-        peeked(sandbox_id, epoch, open_kind, join, hold, &lifecycle)?,
-        Some(lifecycle),
-    ))
+    Ok(PeekedRow {
+        peeked: peeked(sandbox_id, epoch, open_kind, join, hold, &lifecycle)?,
+        lifecycle: Some(lifecycle),
+        superseded_keys: superseded_keys.unwrap_or_default(),
+    })
 }
 
 fn peeked(

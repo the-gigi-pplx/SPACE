@@ -4,7 +4,7 @@
 //! superseding restore back to it.
 
 use pplx_space_golden_lifecycle::graph::OperationKind;
-use pplx_space_golden_lifecycle::lease::Epoch;
+use pplx_space_golden_lifecycle::lease::{Epoch, Outcome};
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
 use pplx_space_snapshot_model::{ArtifactKind, LocalArtifactId};
 use pplx_space_sql_locator::sql;
@@ -14,11 +14,11 @@ use sqlx::PgPool;
 use pplx_space_db_test_fixtures::try_pg_test_db;
 
 use super::super::supersede::{
-    fenced_by_superseding_restore, open_suspend, supersede_captured_suspend,
+    SUPERSEDED_KEYS_KEPT, fenced_by_superseding_restore, open_suspend, supersede_captured_suspend,
 };
 use super::super::{
-    CapturedStep, acquire, fence_epoch, fenced, idle_write_reclaiming, record_captured, take_over,
-    write_lifecycle_fenced,
+    Acquired, CapturedStep, acquire, close, fence_epoch, fenced, idle_write_reclaiming,
+    record_captured, take_over, write_lifecycle_fenced,
 };
 use super::{MINUTE, insert_sandbox, let_deadline_pass, lifecycle_of, opened};
 use crate::restore_lease::{RevertPlacement, revert_restore_claim};
@@ -259,5 +259,132 @@ async fn the_wake_policy_judges_a_supersedable_suspend() -> TestResult {
     assert!(crate::set_auto_lifecycle_policy(pool, id, &waking).await?);
     let allowed = check_superseding_wake_policy_in(pool, id, ImplicitWakePolicyCheck::Access).await;
     assert!(matches!(allowed, Ok(())), "{allowed:?}");
+    Ok(())
+}
+
+/// Runs one suspend of the started sandbox `id` under `key` through its
+/// capture and a wake's supersede, the reconciler taking the expired
+/// suspend over first when `taken_over`, and closes the wake's restore with
+/// the sandbox started again. Returns the restore's epoch.
+async fn superseded_suspend(
+    pool: &PgPool,
+    id: SandboxId,
+    key: &str,
+    taken_over: bool,
+) -> TestResult<Epoch> {
+    let deadline = if taken_over {
+        std::time::Duration::ZERO
+    } else {
+        MINUTE
+    };
+    let suspend =
+        opened(&acquire(pool, id, OperationKind::Suspend, "api", Some(key), deadline).await?)
+            .ok_or("the suspend opens")?;
+    assert!(write_lifecycle_fenced(pool, id, suspend, L::Started, L::Suspending).await?);
+    assert_eq!(
+        fenced(id, suspend, record_captured(pool, id, None)).await?,
+        CapturedStep::Recorded
+    );
+    if taken_over {
+        let_deadline_pass().await;
+        take_over(pool, id, suspend, "reconciler", MINUTE)
+            .await?
+            .ok_or("the takeover lands")?;
+    }
+    let restore = supersede_captured_suspend(pool, id, "waker", Some("wake"), MINUTE, None)
+        .await?
+        .ok_or("the restore opens")?;
+    assert!(write_lifecycle_fenced(pool, id, restore, L::Suspending, L::Started).await?);
+    assert!(close(pool, id, restore, Outcome::Completed).await?);
+    Ok(restore)
+}
+
+/// The supersede keeps the suspend's key, the reconciler's takeover of the
+/// captured suspend included: once the wake's restore closed, an open with
+/// that key, a redelivery of the superseded suspend, is refused as
+/// [`Acquired::Superseded`] and lands nothing, while the lease is free for
+/// any other key.
+#[tokio::test]
+async fn a_superseded_suspends_key_never_opens_again() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    for taken_over in [false, true] {
+        let id = insert_sandbox(pool, "started").await?;
+        let restore = superseded_suspend(pool, id, "suspend-operation", taken_over).await?;
+        assert_eq!(
+            acquire(
+                pool,
+                id,
+                OperationKind::Suspend,
+                "api",
+                Some("suspend-operation"),
+                MINUTE
+            )
+            .await?,
+            Acquired::Superseded,
+            "taken over: {taken_over}"
+        );
+        let (epoch, op_kind): (i64, Option<String>) = sqlx::query_as(sql!(
+            "SELECT lifecycle_epoch, op_kind FROM sandboxes WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!((epoch, op_kind), (restore.get(), None));
+        assert_eq!(lifecycle_of(pool, id).await?, "started");
+        assert!(
+            opened(
+                &acquire(
+                    pool,
+                    id,
+                    OperationKind::Suspend,
+                    "api",
+                    Some("another"),
+                    MINUTE
+                )
+                .await?
+            )
+            .is_some()
+        );
+    }
+    Ok(())
+}
+
+/// A row keeps the last [`SUPERSEDED_KEYS_KEPT`] superseded suspends' keys:
+/// each of them is refused, and the one before them opens again.
+#[tokio::test]
+async fn a_row_keeps_the_last_superseded_suspends_keys() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "started").await?;
+    let keys: Vec<String> = (0..=SUPERSEDED_KEYS_KEPT)
+        .map(|n| format!("suspend-{n}"))
+        .collect();
+    for key in &keys {
+        superseded_suspend(pool, id, key, false).await?;
+    }
+    let kept: Option<Vec<String>> = sqlx::query_scalar(sql!(
+        "SELECT op_superseded_keys FROM sandboxes WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(kept.as_deref(), keys.get(1..));
+    for key in keys.iter().skip(1) {
+        assert_eq!(
+            acquire(pool, id, OperationKind::Suspend, "api", Some(key), MINUTE).await?,
+            Acquired::Superseded,
+            "{key}"
+        );
+    }
+    let first = keys.first().ok_or("a first key")?;
+    assert!(
+        opened(&acquire(pool, id, OperationKind::Suspend, "api", Some(first), MINUTE).await?)
+            .is_some()
+    );
     Ok(())
 }

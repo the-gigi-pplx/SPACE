@@ -23,6 +23,11 @@ use super::{Acquired, LeaseError, secs};
 /// operator clears the hold.
 pub const SUPERSEDED_RESTORE_FAILED_HOLD: &str = "superseded_restore_failed";
 
+/// How many superseded suspends' keys a row keeps, newest last
+/// ([`supersede_captured_suspend`]); the statement spells it as the `14`
+/// it slices from (`cardinality - (kept - 2)`).
+pub const SUPERSEDED_KEYS_KEPT: usize = 16;
+
 /// Opens a restore over the open suspend of `sandbox_id`, at a new epoch,
 /// only while that suspend has recorded its capture at its current epoch
 /// (`op_captured_epoch = lifecycle_epoch`), the row is `suspending` and no
@@ -46,6 +51,13 @@ pub const SUPERSEDED_RESTORE_FAILED_HOLD: &str = "superseded_restore_failed";
 /// and the superseded capture's backup registered before the node answered
 /// the suspend, so no backup of it, the in-flight upload's included, can
 /// project the row to `suspended` from here.
+///
+/// The restore takes over `op_key`, so the write appends the suspend's key
+/// to `op_superseded_keys`, which keeps the last [`SUPERSEDED_KEYS_KEPT`]:
+/// an open with that key, a redelivery of the suspend's durable operation
+/// once the restore closes, is refused as [`Acquired::Superseded`] instead
+/// of suspending the woken sandbox again. A reconciler takeover of a
+/// captured suspend keeps its key ([`super::take_over`]) for this.
 ///
 /// A wake opens it as its deferred first write ([`super::PendingOpen::supersede`],
 /// [`open_superseding`]), so a wake refused before it dispatches (a drain,
@@ -96,6 +108,11 @@ async fn superseded(
                 op_opened_at = clock_timestamp(),
                 op_deadline = clock_timestamp() + make_interval(secs => $3),
                 op_key = $4,
+                op_superseded_keys = CASE
+                    WHEN s.op_key IS NULL THEN s.op_superseded_keys
+                    ELSE (array_append(COALESCE(s.op_superseded_keys, '{}'::TEXT[]), s.op_key))[
+                        GREATEST(1, COALESCE(cardinality(s.op_superseded_keys), 0) - 14):]
+                END,
                 op_join = $5,
                 lifecycle_changed_at = clock_timestamp(),
                 ",

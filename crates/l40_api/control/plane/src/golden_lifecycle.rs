@@ -831,6 +831,20 @@ impl Gate {
                     held = true;
                     format!("sandbox {sandbox_id} is held for an operator: {reason}")
                 }
+                // A redelivery of a suspend a wake superseded after its
+                // capture: the wake took the sandbox over, so the suspend
+                // fails for good (a `409` without a `Retry-After`) instead
+                // of suspending the woken sandbox again.
+                Ok(Acquired::Superseded) => {
+                    tracing::info!(
+                        %sandbox_id, op = kind.as_str(),
+                        "golden lifecycle: refused a superseded suspend's redelivery"
+                    );
+                    return Err(ControllerError::conflict(format!(
+                        "sandbox {sandbox_id}: a wake superseded this suspend after its capture; \
+                         it doesn't run again"
+                    )));
+                }
                 // The retry bound refused this attempt. It answers as held
                 // only once the hold is recorded; otherwise nothing holds
                 // the row yet, so it answers retryable and the next attempt
@@ -1164,8 +1178,13 @@ impl Gate {
                     );
                     // Closing it could release a capture with no durable
                     // copy for a retry over it. Left open, it expires, and
-                    // the reconciler quarantines a `suspending` row.
-                    return result;
+                    // the reconciler quarantines a `suspending` row. It's
+                    // answered final: a retry could land after a wake
+                    // superseded it, over the woken sandbox.
+                    return Err(ControllerError::conflict(format!(
+                        "sandbox {sandbox_id}: the suspend at epoch {epoch} failed and its \
+                         quarantine couldn't be written; it's left to its deadline"
+                    )));
                 }
             }
         }

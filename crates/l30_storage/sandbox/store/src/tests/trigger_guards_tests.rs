@@ -30,6 +30,7 @@ const BOOKKEEPING: &[&str] = &[
     "failing_run",
     "failing_run_vetted",
     "op_captured_epoch",
+    "op_superseded_keys",
 ];
 
 #[tokio::test(flavor = "current_thread")]

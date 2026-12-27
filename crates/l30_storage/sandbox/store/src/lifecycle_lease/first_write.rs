@@ -31,8 +31,8 @@ use sqlx::postgres::PgArguments;
 use sqlx::query::QueryAs;
 
 use super::{
-    Acquired, Deferral, DeferredState, LeaseError, OPEN_CONTENDED_RETRIES, Peeked, PendingOpen,
-    deferral, fence_unheld, known_lifecycles, peek_lifecycle, refuse, secs,
+    Acquired, Deferral, DeferredState, LeaseError, OPEN_CONTENDED_RETRIES, Peeked, PeekedRow,
+    PendingOpen, deferral, fence_unheld, known_lifecycles, peek_lifecycle, refuse, secs,
 };
 
 /// The epoch the open in [`open_set!`](crate::open_set) takes on sandbox
@@ -83,6 +83,22 @@ macro_rules! open_guard {
             $row,
             ".lifecycle = ANY($6::TEXT[]) AND ($7::DOUBLE PRECISION IS NULL \
              OR clock_timestamp() < statement_timestamp() + make_interval(secs => $7::DOUBLE PRECISION)))"
+        )
+    };
+}
+
+/// The `WHERE` test that the open's key (`$4`) isn't a superseded
+/// suspend's ([`Acquired::Superseded`]), on sandbox row `$row`, which reads
+/// `op_superseded_keys`. Only a suspend's key is ever recorded, so it joins
+/// [`open_guard!`](crate::open_guard) only in a suspend's fused open; a
+/// miss on it is refused as [`Acquired::Superseded`] ([`FirstOpen::resolve_in`]).
+#[macro_export]
+macro_rules! open_unsuperseded {
+    ($row:literal) => {
+        concat!(
+            "NOT COALESCE($4::TEXT = ANY(",
+            $row,
+            ".op_superseded_keys), FALSE)"
         )
     };
 }
@@ -288,10 +304,14 @@ impl FirstOpen {
     fn classify(
         mut self,
         sandbox_id: SandboxId,
-        peeked: Result<(Peeked, Option<String>), LeaseError>,
+        peeked: Result<PeekedRow, LeaseError>,
         from: Option<&[&str]>,
     ) -> Result<Miss, DbError> {
-        let (peeked, lifecycle) = match peeked {
+        let PeekedRow {
+            peeked,
+            lifecycle,
+            superseded_keys,
+        } = match peeked {
             Ok(peeked) => peeked,
             Err(LeaseError::Db(error)) => return Err(error),
             Err(other) => return Ok(self.refused(Some(Err(other)))),
@@ -299,6 +319,17 @@ impl FirstOpen {
         let lifecycle = match peeked {
             Peeked::Refused(Acquired::NotFound) => None,
             Peeked::Refused(refusal) => return Ok(self.refused(Some(Ok(refusal)))),
+            // A redelivery of a superseded suspend, whatever the row holds
+            // now ([`open_unsuperseded!`](crate::open_unsuperseded)).
+            Peeked::Free
+                if self
+                    .pending()
+                    .key
+                    .as_ref()
+                    .is_some_and(|key| superseded_keys.contains(key)) =>
+            {
+                return Ok(self.refused(Some(Ok(Acquired::Superseded))));
+            }
             Peeked::Free => lifecycle,
         };
         let lands = lifecycle.as_deref().is_some_and(|lifecycle| {

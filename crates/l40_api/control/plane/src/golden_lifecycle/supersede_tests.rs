@@ -3,13 +3,14 @@
 //! and every later write of the suspend is stale.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use pplx_space_db_test_fixtures::try_pg_test_db;
 use pplx_space_golden_lifecycle::graph::OperationKind;
-use pplx_space_golden_lifecycle::lease::Epoch;
+use pplx_space_golden_lifecycle::lease::{Epoch, Outcome};
+use pplx_space_k8s_ids::PodUid;
 use pplx_space_postgres_pool::Db;
-use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
+use pplx_space_sandbox_model::{ExecutionGeneration, SandboxId, SandboxLifecycle as L};
 use pplx_space_sandbox_store::lifecycle_lease::{self as lease, Acquired, CapturedStep};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -437,5 +438,108 @@ async fn an_unrecorded_capture_taken_over_fails_for_good() -> TestResult {
     let after = row(pool, id).await?;
     assert_eq!(after.lifecycle, "suspending");
     assert_eq!(after.op_kind.as_deref(), Some("suspend"), "{after:?}");
+    Ok(())
+}
+
+/// A redelivery of a suspend's durable operation after a wake superseded
+/// it and the wake's restore closed finds the lease free, but its key is
+/// the superseded suspend's: its first write, the suspend claim that opens
+/// the lease, is refused, and the suspend fails for good (a `409` without a
+/// `Retry-After`) instead of suspending the woken sandbox. A suspend with
+/// another key still opens.
+#[tokio::test]
+async fn a_superseded_suspends_redelivery_never_runs_again() -> TestResult {
+    const SUSPEND_KEY: &str = "suspend-operation";
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    run_execution(pool, id).await?;
+    let Acquired::Opened { epoch: suspend, .. } = lease::acquire(
+        &db,
+        id,
+        OperationKind::Suspend,
+        "suspender",
+        Some(SUSPEND_KEY),
+        MINUTE,
+    )
+    .await?
+    else {
+        return Err("the suspend didn't open".into());
+    };
+    assert!(lease::write_lifecycle_fenced(&db, id, suspend, L::Started, L::Suspending).await?);
+    let step = lease::fenced(id, suspend, lease::record_captured(&db, id, None)).await?;
+    assert_eq!(step, CapturedStep::Recorded);
+    let restore = lease::supersede::supersede_captured_suspend(
+        &db,
+        id,
+        "waker",
+        Some("wake-operation"),
+        MINUTE,
+        None,
+    )
+    .await?
+    .ok_or("the supersede didn't open")?;
+    assert!(lease::write_lifecycle_fenced(&db, id, restore, L::Suspending, L::Started).await?);
+    assert!(lease::close(&db, id, restore, Outcome::Completed).await?);
+
+    let claimed = Arc::new(AtomicBool::new(false));
+    let seen = claimed.clone();
+    let claimer = db.clone();
+    let error = pplx_space_fencing_token::claimant_scope(
+        Some(SUSPEND_KEY.to_owned()),
+        super::Gate::new(super::Config::default()).guard(
+            &db,
+            id,
+            Some(OperationKind::Suspend),
+            async move {
+                let flipped = pplx_space_sandbox_store::suspend::claim_from(
+                    &claimer,
+                    id,
+                    ExecutionGeneration::new(1)
+                        .map_err(|error| ControllerError::internal(error.to_string()))?,
+                    &PodUid::parse("uid-1")
+                        .map_err(|error| ControllerError::internal(error.to_string()))?,
+                    &[L::Started, L::Paused],
+                )
+                .await
+                .map_err(|error| ControllerError::internal(error.to_string()))?;
+                seen.store(flipped, Ordering::SeqCst);
+                Ok::<(), ControllerError>(())
+            },
+        ),
+    )
+    .await
+    .expect_err("the redelivered suspend is refused");
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{error}");
+    assert!(error.retry_after_header().is_none(), "{error}");
+    assert!(
+        !claimed.load(Ordering::SeqCst),
+        "the claim didn't flip the row"
+    );
+    assert_eq!(
+        row(pool, id).await?,
+        Row {
+            lifecycle: "started".into(),
+            lifecycle_epoch: restore.get(),
+            op_kind: None,
+            hold_reason: None,
+            last_outcome: Some("completed".into()),
+        }
+    );
+    assert!(matches!(
+        lease::acquire(
+            &db,
+            id,
+            OperationKind::Suspend,
+            "suspender",
+            Some("another"),
+            MINUTE
+        )
+        .await?,
+        Acquired::Opened { .. }
+    ));
     Ok(())
 }

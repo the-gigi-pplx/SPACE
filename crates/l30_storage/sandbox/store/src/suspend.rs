@@ -181,7 +181,7 @@ static OPEN_AND_CLAIM_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
         "
           FROM (SELECT p.id, p.hold_reason, p.last_outcome, p.last_outcome_at, p.failing_run,
                        p.lifecycle, p.lifecycle_epoch,
-                       p.op_key, p.op_key_epoch, p.op_kind, x.execution_active,
+                       p.op_key, p.op_key_epoch, p.op_kind, p.op_superseded_keys, x.execution_active,
                        x.execution_generation, x.execution_pod_uid, x.execution_state
                   FROM sandboxes p
                   JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
@@ -191,6 +191,9 @@ static OPEN_AND_CLAIM_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
             AND (s.lifecycle = ANY($11::TEXT[]) OR s.lifecycle = 'suspending')
             AND ",
         crate::open_guard!("s"),
+        "
+            AND ",
+        crate::open_unsuperseded!("s"),
         "
          RETURNING ",
         crate::open_returning!("s_w"),
