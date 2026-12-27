@@ -2481,14 +2481,19 @@ impl super::lifecycle_controller::LifecycleController {
 /// lifecycle.
 ///
 /// A connect's in-place resume spends at most what's left of its budget
-/// getting there: its wait for a connection is cut off here, before
-/// anything has begun, and its wait for the row's lock is bounded in the
-/// database ([`lifecycle_lease::open_pending_in`]), so an open past the
-/// budget fails there and rolls back, where a timeout here could drop it
-/// with its commit in flight. The open is a keyed row update with no work
-/// of its own, so a wait that reaches `statement_timeout` is the same lost
-/// race as one that reaches `lock_timeout`, and both are answered as
-/// retryable contention.
+/// getting there: its wait for a connection and its open are cut off here
+/// at the deadline, before anything commits, and each of its row-lock waits
+/// is bounded in the database too ([`lifecycle_lease::open_pending_in`]).
+/// The commit runs outside the cutoff, so no open is dropped with its
+/// commit in flight. The open is a keyed row update with no work of its
+/// own, so a wait that reaches `statement_timeout` is the same lost race as
+/// one that reaches `lock_timeout`, and both are answered as retryable
+/// contention.
+///
+/// An open that finds the row outside the lifecycles it opens from answers
+/// with what the lease shows ([`crate::golden_lifecycle::missed_open_refusal`]):
+/// the operation or hold that moved it there, as the gate's refused open
+/// does, or retryable contention when nothing holds it.
 async fn open_before_node_call(
     db: &Db,
     id: SandboxId,
@@ -2519,15 +2524,21 @@ async fn open_before_node_call(
             .map_err(|error| failed(&error))?,
         Some(start) => {
             let begun = async { db.begin().await.map_err(|error| failed(&error)) };
-            let tx = within_connect_budget(Some(start), begun).await?;
+            let mut tx = within_connect_budget(Some(start), begun).await?;
             let lock_wait = connect_budget_left(start);
             if lock_wait.is_zero() {
                 // Dropping `tx` rolls back a transaction that wrote nothing.
                 return Err(connect_deadline_elapsed());
             }
-            lifecycle_lease::open_pending_in(tx, id, lock_wait, &from)
-                .await
-                .map_err(|error| failed(&error))?;
+            // Cut off, the open is pending again and dropping `tx` rolls
+            // back what it wrote, none of it committed.
+            let opened = async {
+                lifecycle_lease::open_pending_in(&mut tx, id, lock_wait, &from)
+                    .await
+                    .map_err(|error| failed(&error))
+            };
+            within_connect_budget(Some(start), opened).await?;
+            tx.commit().await.map_err(|error| failed(&error))?;
         }
     }
     if lifecycle_lease::open_must_run(id) {
@@ -2536,7 +2547,13 @@ async fn open_before_node_call(
             %action,
             "lifecycle operation not opened: the row left the lifecycles it opens from"
         );
-        return Err(ControllerError::lock_contention());
+        let kind = match action {
+            SandboxAction::Pause => pplx_space_golden_lifecycle::graph::OperationKind::Pause,
+            _ => pplx_space_golden_lifecycle::graph::OperationKind::Resume,
+        };
+        let until =
+            connect_start.map(|start| tokio::time::Instant::now() + connect_budget_left(start));
+        return Err(crate::golden_lifecycle::missed_open_refusal(db, id, kind, until).await);
     }
     Ok(())
 }

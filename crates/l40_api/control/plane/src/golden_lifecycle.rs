@@ -1417,6 +1417,49 @@ async fn refused(
         .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
 }
 
+/// The answer for a pause or a resume whose own open, before its node call,
+/// found the row outside the lifecycles it opens from: what the lease shows
+/// now. An open operation or a hold that moved the row there answers as the
+/// gate's refused open does ([`refused`]): the typed busy `409`, a hold's
+/// plain `409`, or not-found for a sandbox an accepted delete holds. With
+/// nothing open and no hold (a finished result, a retired row or a row
+/// that's gone), the row just isn't one `kind` runs on any more, and it's
+/// retryable contention (`503`), as is a lease it can't read. The node is
+/// untouched either way. Reads by `until` when the caller brings its own
+/// deadline.
+pub(crate) async fn missed_open_refusal(
+    db: &Db,
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+    until: Option<tokio::time::Instant>,
+) -> ControllerError {
+    let peeked = match until {
+        Some(until) => tokio::time::timeout_at(until, lease::peek(db, sandbox_id)).await,
+        None => Ok(lease::peek(db, sandbox_id).await),
+    };
+    let Ok(peeked) = peeked else {
+        return ControllerError::service_unavailable("the caller's lifecycle deadline elapsed");
+    };
+    let (held, refusal) = match peeked {
+        Ok(lease::Peeked::Refused(Acquired::Busy {
+            kind: open, epoch, ..
+        })) => (
+            false,
+            format!("sandbox {sandbox_id} has a {open} operation open at epoch {epoch}"),
+        ),
+        Ok(lease::Peeked::Refused(Acquired::Held { reason })) => (
+            true,
+            format!("sandbox {sandbox_id} is held for an operator: {reason}"),
+        ),
+        Ok(_) => return ControllerError::lock_contention(),
+        Err(error) => {
+            tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
+            return ControllerError::lock_contention();
+        }
+    };
+    refused(db, sandbox_id, kind, held, refusal, until).await
+}
+
 /// A refused delete's `Retry-After`: the time left until the open
 /// operation's deadline, in whole seconds rounded up, and at least
 /// [`MIN_DELETE_RETRY_AFTER`].

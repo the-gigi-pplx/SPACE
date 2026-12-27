@@ -2270,16 +2270,19 @@ pub async fn open_pending_now_from(
     tx.commit().await
 }
 
-/// [`open_pending_now_from`] in `tx`, which the caller began and this
-/// commits, for a caller with a budget: the open waits at most `lock_wait`
-/// for the sandbox's row lock, or less where a shorter `lock_timeout` is
-/// already in force (two more statements, to read and lower it). One that
-/// waits longer fails with `55P03` and rolls back in the database, so a
-/// caller cut off there leaves no open whose commit is in doubt. The caller
-/// begins `tx` so it can bound its own wait for a connection, which commits
-/// nothing.
+/// [`open_pending_now_from`] in `tx`, which the caller began and commits,
+/// for a caller with a budget: the open waits at most `lock_wait` for each
+/// row lock it takes, or less where a shorter `lock_timeout` is already in
+/// force (two more statements, to read and lower it). One that waits longer
+/// fails with `55P03` and rolls back in the database. `lock_timeout` bounds
+/// each lock wait, not the open, which locks more than one row and can try
+/// again on contention, so a caller bounds the whole open by cutting this
+/// future off at its deadline. That's safe because nothing commits here:
+/// dropped, the open is pending again and `tx` rolls back when dropped. The
+/// caller commits outside its cutoff, so no open is left with its commit in
+/// doubt.
 pub async fn open_pending_in(
-    mut tx: pplx_space_postgres_pool::Tx<'_>,
+    tx: &mut pplx_space_postgres_pool::Tx<'_>,
     sandbox_id: SandboxId,
     lock_wait: Duration,
     lifecycles: &[&str],
@@ -2292,8 +2295,7 @@ pub async fn open_pending_in(
     let _ = tx
         .lower_local_lock_timeout(lock_wait.max(Duration::from_millis(1)))
         .await?;
-    open_pending_from(&mut tx, sandbox_id, lifecycles).await?;
-    tx.commit().await
+    open_pending_from(tx, sandbox_id, lifecycles).await
 }
 
 /// Whether a write to `sandbox_id` must run [`open_pending`] first: the
