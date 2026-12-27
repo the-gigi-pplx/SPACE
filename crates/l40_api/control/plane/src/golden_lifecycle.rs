@@ -520,8 +520,13 @@ impl Gate {
             || ControllerError::service_unavailable("the caller's lifecycle deadline elapsed");
         // The operation can run once: a refusal its first write met comes
         // back here after it ran, and anything that would run it again
-        // answers with that refusal instead.
-        let again = |refusal: &str| ControllerError::conflict(refusal.to_owned());
+        // answers with that refusal instead. The write landed nothing, so
+        // it's the typed busy result, which a caller retries.
+        let again = |refusal: &str| {
+            ControllerError::conflict(refusal.to_owned())
+                .with_retry_after_header(BUSY_RETRY_AFTER)
+                .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
+        };
         // The first check answers from the row the caller read, when it
         // read one; a check after a refusal reads the row again.
         let mut seen =
@@ -1243,11 +1248,21 @@ fn is_deleting(lifecycle: &str) -> bool {
 /// The shortest `Retry-After` a refused delete answers with.
 const MIN_DELETE_RETRY_AFTER: Duration = Duration::from_secs(1);
 
+/// The `Retry-After` a request refused as busy answers with, other than a
+/// delete's ([`delete_retry_after`]): operations on one sandbox close in
+/// milliseconds to seconds, so the caller comes back soon rather than wait
+/// out the open operation's deadline.
+pub(crate) const BUSY_RETRY_AFTER: Duration = Duration::from_secs(1);
+
 /// Answers a request the lease refused with `refusal`. On a row whose delete
 /// was accepted (`deleting`, a tombstone, or gone), every operation answers
-/// not-found. Otherwise it's `409`; a delete's carries a `Retry-After` until
-/// the open operation's deadline (at least a second), except a hold's
-/// (`held`), which only an operator clears. Reads the row only on this path.
+/// not-found. Otherwise it's the typed busy result: a `409` with a
+/// `Retry-After` and [`ControllerRetryAfterCause::LifecycleOperationOpen`],
+/// which the public API answers with the `sandbox_busy` reason and the
+/// dispatcher polls as workflow progress. A delete's `Retry-After` runs to
+/// the open operation's deadline (at least a second), any other's is
+/// [`BUSY_RETRY_AFTER`]. A hold's (`held`) is a plain `409`, since only an
+/// operator clears it. Reads the row only on this path.
 async fn refused(
     db: &Db,
     sandbox_id: SandboxId,
@@ -1269,11 +1284,16 @@ async fn refused(
         return deleted(sandbox_id);
     }
     let conflict = ControllerError::conflict(refusal);
-    if kind != OperationKind::Delete || held {
+    if held {
         return conflict;
     }
+    let retry_after = if kind == OperationKind::Delete {
+        delete_retry_after(facts.op_deadline, facts.now)
+    } else {
+        BUSY_RETRY_AFTER
+    };
     conflict
-        .with_retry_after_header(delete_retry_after(facts.op_deadline, facts.now))
+        .with_retry_after_header(retry_after)
         .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
 }
 
@@ -1293,8 +1313,13 @@ pub(crate) fn delete_retry_after(
 
 /// What a wake the lease refuses for an open suspend answers: the `503` a
 /// wake that found the suspend finalizing always has, so it retries shortly.
-fn suspend_in_flight(sandbox_id: SandboxId) -> ControllerError {
-    crate::controllers::substrate::SubstrateError::suspend_in_flight(sandbox_id).into()
+/// It's marked as the lease's refusal, so a queued wake waits for the
+/// suspend without spending its retry budget.
+pub(crate) fn suspend_in_flight(sandbox_id: SandboxId) -> ControllerError {
+    ControllerError::from(
+        crate::controllers::substrate::SubstrateError::suspend_in_flight(sandbox_id),
+    )
+    .refused_by_open_suspend()
 }
 
 #[cfg(test)]
@@ -1302,6 +1327,9 @@ mod tests;
 
 #[cfg(test)]
 mod first_write_tests;
+
+#[cfg(test)]
+mod busy_tests;
 
 #[cfg(test)]
 mod delete_tests;

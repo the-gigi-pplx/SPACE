@@ -52,6 +52,8 @@ A sandbox list page holds at most `limit` sandboxes, and ends early once it reac
 
 Error samples are illustrative, not exhaustive. Messages can change, and the same HTTP status can have different codes or retryability. Follow the returned `retryable` flag and `Retry-After`, not the sample.
 
+A request that meets another lifecycle operation on the same sandbox returns `409` `conflict` with the detail `{"key": "reason", "value": "sandbox_busy"}`, `retryable` `true` and a `Retry-After`. Nothing of it ran; send it again after that wait, with the same `Idempotency-Key` for a mutation. It's the one retryable `conflict`. A queued lifecycle operation waits its turn instead and never returns it.
+
 Only endpoints that declare a required `Idempotency-Key` deduplicate mutations, and not all for the same time:
 
 - **Sandbox lifecycle operations and command creation:** the API keeps the key for 24 hours. Reuse the same method, path, body, and key within that window. Replaying the creation of a command whose session was revoked returns `409` `conflict` with the detail `{"key": "reason", "value": "session_ended"}` and no session token; create a new command with a new key instead.

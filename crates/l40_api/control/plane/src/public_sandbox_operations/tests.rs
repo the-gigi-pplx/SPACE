@@ -1780,6 +1780,71 @@ fn a_delete_behind_an_open_operation_polls_as_workflow_progress() {
     }
 }
 
+#[test]
+fn a_busy_kind_without_a_native_deadline_is_deferred_instead() {
+    // A stop or a start has no Native deadline of its own, so the deferral
+    // window bounds its wait for the open operation; a suspend's deadline
+    // bounds its own. Neither spends an attempt.
+    let base = claimed_delete_operation(SandboxId::new(), OrgId::new(), None, ApiProduct::Native);
+    for (kind, expected) in [
+        (
+            OperationKind::StopSandbox,
+            PublicOperationRequeueReason::RetryDeferred,
+        ),
+        (
+            OperationKind::StartSandbox,
+            PublicOperationRequeueReason::RetryDeferred,
+        ),
+        (
+            OperationKind::SuspendSandbox,
+            PublicOperationRequeueReason::WorkflowProgress,
+        ),
+    ] {
+        let mut op = base.clone();
+        op.kind = kind;
+        let err = ControllerError::conflict("another operation is open")
+            .with_retry_after_header(std::time::Duration::from_secs(1))
+            .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen);
+        let result = controller_error_result(&op, err);
+        assert_eq!(result.state, OperationState::Queued, "{kind:?}");
+        assert_eq!(result.requeue_reason, expected, "{kind:?}");
+        assert!(result.requeue_reason.preserves_retry_budget(), "{kind:?}");
+        assert_eq!(
+            result.retry_after,
+            Some(std::time::Duration::from_secs(1)),
+            "{kind:?}"
+        );
+    }
+}
+
+#[test]
+fn a_start_refused_for_an_open_suspend_waits_as_busy() {
+    // The gate's refusal keeps the wake's `503`, and the dispatcher waits
+    // for the suspend without spending an attempt. The same `503` from the
+    // substrate, not the lease, still spends one.
+    let sandbox_id = SandboxId::new();
+    let mut op = claimed_delete_operation(sandbox_id, OrgId::new(), None, ApiProduct::Native);
+    op.kind = OperationKind::StartSandbox;
+    let refused = crate::golden_lifecycle::suspend_in_flight(sandbox_id);
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let result = controller_error_result(&op, refused);
+    assert_eq!(result.state, OperationState::Queued);
+    assert_eq!(
+        result.requeue_reason,
+        PublicOperationRequeueReason::RetryDeferred
+    );
+    assert!(result.requeue_reason.preserves_retry_budget());
+
+    let substrate = ControllerError::from(
+        crate::controllers::substrate::SubstrateError::suspend_in_flight(sandbox_id),
+    );
+    let result = controller_error_result(&op, substrate);
+    assert_eq!(
+        result.requeue_reason,
+        PublicOperationRequeueReason::TransientFailure
+    );
+}
+
 #[tokio::test]
 async fn admitted_create_re_execution_after_success_does_not_create_again() -> TestResult {
     let db = pg_test_db().await?;

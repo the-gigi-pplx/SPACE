@@ -257,3 +257,152 @@ async fn each_exit_of_an_execution_returns_how_it_ended() -> TestDbResult<()> {
     }
     Ok(())
 }
+
+/// Claims `operation_id` again once its requeue is due.
+async fn reclaimed(
+    db: &pplx_space_db_test_fixtures::TestDb,
+    store: &PublicOperationStore,
+    kind: OperationKind,
+    operation_id: OperationId,
+) -> TestDbResult<(String, ClaimedPublicOperation)> {
+    // Its retry wait is the dispatcher's to keep; the claim needn't sit it out.
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE public_operations SET next_attempt_at = NOW() WHERE operation_id = $1"
+    ))
+    .bind(operation_id.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    let mut claim = store
+        .claim_operations(ClaimPublicOperations {
+            limits: ClaimLimits::any(1),
+            claim_stale_after: DEFAULT_CLAIM_STALE_AFTER,
+            claimable_kinds: &[kind],
+        })
+        .await?;
+    let operation = claim
+        .operations
+        .pop()
+        .ok_or("the operation is claimable again")?;
+    assert_eq!(operation.id, operation_id);
+    Ok((claim.claim_token, operation))
+}
+
+/// The dispatcher's answer to an operation refused as busy by another
+/// lifecycle operation, as the control plane maps it: progress for a kind
+/// with a Native deadline, a deferral for one without.
+fn busy(kind: OperationKind) -> std::future::Ready<OperationExecutionResult> {
+    let mut result: OperationExecutionResult =
+        PublicOperationExecutionResult::workflow_progress("sandbox is busy", Duration::ZERO).into();
+    if !has_native_deadline(ApiProduct::Native, kind) {
+        result.requeue_reason = PublicOperationRequeueReason::RetryDeferred;
+    }
+    std::future::ready(result)
+}
+
+/// A busy wait spends no attempt: an operation refused as busy more times
+/// than its budget allows still runs once the other operation closes. A
+/// kind with a Native deadline still fails at it; one without is bounded
+/// by the deferral window instead.
+#[tokio::test]
+async fn a_busy_wait_spends_no_attempt_and_ends_at_the_deadline() -> TestDbResult<()> {
+    let db = pg_test_db().await?;
+    let store = PublicOperationStore::new(db.pool.clone());
+    let one_attempt = OperationExecutionConfig {
+        max_retry_attempts: 1,
+        ..OperationExecutionConfig::default()
+    };
+    assert!(has_native_deadline(
+        ApiProduct::Native,
+        OperationKind::SuspendSandbox
+    ));
+    assert!(has_native_deadline(
+        ApiProduct::Native,
+        OperationKind::DeleteSandbox
+    ));
+    assert!(!has_native_deadline(
+        ApiProduct::Native,
+        OperationKind::StopSandbox
+    ));
+    assert!(!has_native_deadline(
+        ApiProduct::Native,
+        OperationKind::StartSandbox
+    ));
+
+    for kind in [OperationKind::SuspendSandbox, OperationKind::StopSandbox] {
+        let (token, operation) = claimed(&store, kind, &format!("sbx_busy_{kind:?}")).await?;
+        let operation_id = operation.id;
+        let mut claim = (token, operation);
+        for _ in 0..3 {
+            let (report, _) = execute_and_record(
+                store.clone(),
+                claim.0,
+                one_attempt,
+                claim.1,
+                OperationExecutor::Dispatcher,
+                busy(kind),
+            )
+            .await?;
+            assert_eq!(
+                report,
+                TickReport {
+                    retried: 1,
+                    ..TickReport::default()
+                },
+                "{kind:?}"
+            );
+            claim = reclaimed(&db, &store, kind, operation_id).await?;
+        }
+        let (report, _) = execute_and_record(
+            store.clone(),
+            claim.0,
+            one_attempt,
+            claim.1,
+            OperationExecutor::Dispatcher,
+            executed(OperationState::Succeeded),
+        )
+        .await?;
+        assert_eq!(
+            report,
+            TickReport {
+                succeeded: 1,
+                ..TickReport::default()
+            },
+            "{kind:?}"
+        );
+    }
+
+    let overdue = OperationExecutionConfig {
+        native_max_age: Some(Duration::ZERO),
+        ..one_attempt
+    };
+    for (kind, expected) in [
+        (
+            OperationKind::SuspendSandbox,
+            TickReport {
+                failed: 1,
+                ..TickReport::default()
+            },
+        ),
+        (
+            OperationKind::StopSandbox,
+            TickReport {
+                retried: 1,
+                ..TickReport::default()
+            },
+        ),
+    ] {
+        let (token, operation) =
+            claimed(&store, kind, &format!("sbx_busy_overdue_{kind:?}")).await?;
+        let (report, _) = execute_and_record(
+            store.clone(),
+            token,
+            overdue,
+            operation,
+            OperationExecutor::Dispatcher,
+            busy(kind),
+        )
+        .await?;
+        assert_eq!(report, expected, "{kind:?}");
+    }
+    Ok(())
+}

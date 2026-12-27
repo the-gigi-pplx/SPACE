@@ -194,10 +194,16 @@ async fn a_delete_refused_by_an_open_operation_retries_after_its_deadline() -> T
         Some(crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen)
     );
 
+    // Any other operation is told to come back soon: open operations on
+    // one sandbox close in milliseconds to seconds.
     let (result, _) = try_kind(&gate, &db, id, OperationKind::Stop).await;
     let error = result.expect_err("refused");
     assert_eq!(error.status(), StatusCode::CONFLICT);
-    assert_eq!(error.retry_after_header(), None);
+    assert_eq!(error.retry_after_header(), Some(super::BUSY_RETRY_AFTER));
+    assert_eq!(
+        error.retry_after_cause(),
+        Some(crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen)
+    );
 
     let _ = release.send(());
     suspend.await??;

@@ -37,6 +37,7 @@ use crate::test_support::direct_substrate;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
+mod stop_open;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -806,13 +807,14 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 
 /// Every runtime action that reports a resulting lifecycle (start, resume,
 /// pause, stop, kill, suspend) settles it with `lifecycle_lease::settle`.
-/// Here the action runs outside an operation, after another write moved the
-/// row: settle never brings back a terminal row (failed, quarantined,
-/// deleting or a retired stored value), which keeps its lifecycle and
-/// placement while the action still reports success. Any live lifecycle
-/// (`stopping`, `stopped`, `suspended`, `restoring`) is written over: inside
-/// an operation no other writer can land, and outside one nothing owns the
-/// row. Direct start reserves a route generation before calling the node and
+/// Here another write moved the row before the action ran; start, resume,
+/// pause and suspend run outside an operation, while stop and kill open
+/// their own over the row as they find it. Settle never brings back a
+/// terminal row (failed, quarantined, deleting or a retired stored value),
+/// which keeps its lifecycle and placement while the action still reports
+/// success. Any live lifecycle (`stopping`, `stopped`, `suspended`,
+/// `restoring`) is written over: inside an operation no other writer can
+/// land, and outside one nothing owns the row. Direct start reserves a route generation before calling the node and
 /// refuses a landed `deleting` row with a 409. Only start also writes the
 /// placement (`on_node`), so the row is seeded `unplaced` with its active
 /// node still assigned.
@@ -871,13 +873,15 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
         }
         // A one-write result lands over a live lifecycle, except a resting
         // one it contradicts: that's another operation's finished result
-        // (`Settle::one_write_refuses`), which it keeps.
+        // (`Settle::one_write_refuses`), which it keeps. A stop or kill
+        // opened its operation after the landing, so its closing write
+        // stops the suspended sandbox it found.
         let kept = matches!(
             (action, landed),
             (
                 SandboxAction::Resume | SandboxAction::Pause,
                 Some("stopped" | "suspended" | "restoring")
-            ) | (SandboxAction::Stop | SandboxAction::Kill, Some("suspended"))
+            )
         );
         let expected = match landed {
             Some(lifecycle) if kept => Row::new(lifecycle, "unplaced"),

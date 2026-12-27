@@ -61,6 +61,11 @@ pub struct PublicApiError {
 /// `RateLimited`, but not retryable and without `Retry-After`: the limit lifts
 /// once a delete completes or an in-flight create ends, not after a delay.
 ///
+/// `Conflict` is not retryable, except a busy sandbox's
+/// ([`PublicApiError::sandbox_busy`]): its refused request landed nothing,
+/// and the operation it waits on ends without the caller's help, so it says
+/// `retryable` and carries a `Retry-After`.
+///
 /// The statuses here are what this API's own handlers answer. A rejection the
 /// framework produces before a handler runs (405 unsupported method, 413 body
 /// too large, 415 wrong `Content-Type`, 422 body not matching the schema) is
@@ -228,6 +233,23 @@ impl PublicApiError {
             key: pplx_space_public_api::CONFLICT_REASON_DETAIL_KEY.to_string(),
             value: reason.to_string(),
         });
+        error
+    }
+
+    /// The typed busy result: a `conflict` for a request on a sandbox another
+    /// lifecycle operation is running on, with the
+    /// [`pplx_space_public_api::CONFLICT_REASON_SANDBOX_BUSY`] reason and a
+    /// `Retry-After` of `retry_after`. The one retryable `conflict`: nothing
+    /// of the refused request was applied, and the open operation closes on
+    /// its own, so the identical request succeeds once it has. Every other
+    /// `conflict` needs the caller to change something first.
+    pub fn sandbox_busy(message: impl Into<String>, retry_after: Duration) -> Self {
+        let mut error = Self::conflict_with_reason(
+            message,
+            pplx_space_public_api::CONFLICT_REASON_SANDBOX_BUSY,
+        )
+        .with_retry_after(retry_after);
+        error.retryable = true;
         error
     }
 

@@ -117,3 +117,46 @@ async fn ended_session_replay_is_a_non_retryable_conflict_with_a_reason() {
         }]
     );
 }
+
+/// A controller conflict the lease refused because another operation is
+/// open is the public busy result; any other conflict stays a plain,
+/// non-retryable `409`.
+#[tokio::test]
+async fn a_lease_refusal_answers_the_retryable_sandbox_busy_conflict() {
+    use crate::controllers::{ControllerError, ControllerRetryAfterCause};
+    use axum::response::IntoResponse;
+
+    let busy = ControllerError::conflict("another operation is open")
+        .with_retry_after_header(std::time::Duration::from_secs(1))
+        .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen);
+    let response = super::conflict_error(&busy).into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let envelope: PublicErrorEnvelope = serde_json::from_slice(&body).unwrap();
+    assert_eq!(envelope.code, PublicErrorCode::Conflict);
+    assert!(envelope.retryable);
+    assert!(
+        envelope.details.iter().any(|detail| detail.key == "reason"
+            && detail.value == pplx_space_public_api::CONFLICT_REASON_SANDBOX_BUSY),
+        "{:?}",
+        envelope.details
+    );
+
+    let plain = ControllerError::conflict("name already taken");
+    let response = super::conflict_error(&plain).into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(
+        response
+            .headers()
+            .get(axum::http::header::RETRY_AFTER)
+            .is_none()
+    );
+    assert!(!renders_retryable(super::conflict_error(&plain)).await);
+}

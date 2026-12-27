@@ -154,6 +154,7 @@ pub struct SimState {
         Arc<Mutex<HashMap<String, pplx_space_sbx_mgr_client::proto::PromoteSuspendUpload>>>,
     refused_resource_updates: Arc<Mutex<HashMap<String, tonic::Code>>>,
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
+    stalled_stops: Arc<Mutex<HashMap<String, StalledStop>>>,
     snapshot_dir: PathBuf,
     node_id: String,
     fs: crate::fs::SandboxFs,
@@ -163,6 +164,13 @@ pub struct SimState {
     /// Not an async lock: no call waits for it, so a call that is dropped
     /// cannot stop between a new status and the end of the slots.
     volumes: Arc<std::sync::Mutex<crate::volumes::SimVolumes>>,
+}
+
+/// A stop [`SimState::stall_next_stop`] holds: who to tell it's held, and
+/// what releases it.
+struct StalledStop {
+    held: tokio::sync::oneshot::Sender<()>,
+    released: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,6 +216,7 @@ impl SimState {
             promotions: Default::default(),
             refused_resource_updates: Default::default(),
             refused_create: Default::default(),
+            stalled_stops: Default::default(),
             snapshot_dir,
             node_id,
             fs: crate::fs::SandboxFs::new(sandbox_fs_dir),
@@ -378,6 +387,34 @@ impl SimState {
             .get(sandbox_id)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Hold the next stop of `sandbox_id` before it changes anything, as a
+    /// node call still in flight. The returned receiver fires once the stop
+    /// is held; the stop goes on when the returned sender fires or drops.
+    pub async fn stall_next_stop(
+        &self,
+        sandbox_id: String,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (held, held_rx) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        self.stalled_stops
+            .lock()
+            .await
+            .insert(sandbox_id, StalledStop { held, released });
+        (held_rx, release)
+    }
+
+    /// Waits out a stall [`Self::stall_next_stop`] set for `sandbox_id`.
+    pub(crate) async fn wait_out_stalled_stop(&self, sandbox_id: &str) {
+        let stalled = self.stalled_stops.lock().await.remove(sandbox_id);
+        if let Some(StalledStop { held, released }) = stalled {
+            let _ = held.send(());
+            let _ = released.await;
+        }
     }
 
     pub async fn stall_promotion_on_paused_vm(&self, id: String, artifact: String) {

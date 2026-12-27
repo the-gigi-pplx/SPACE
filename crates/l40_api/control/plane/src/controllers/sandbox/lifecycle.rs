@@ -1364,7 +1364,20 @@ impl super::lifecycle_controller::LifecycleController {
             // Stop arm's runtime client below, so a stop reads the gate once,
             // as it did.
             let stop_drain_state = if matches!(action, SandboxAction::Stop | SandboxAction::Kill) {
-                Some(ensure_stop_admitted_by_v2_drain(db, id, action).await?)
+                let drain_state = ensure_stop_admitted_by_v2_drain(db, id, action).await?;
+                // The stop holds its operation before the node call, which it
+                // can't take back: an operation racing it is refused as busy
+                // instead of opening between the call and the result, which
+                // would leave the VM stopped under the other operation, and
+                // the result is the stop's closing write at its epoch. The
+                // open is a commit of its own, before the `*_requested` event,
+                // so a stop refused as busy leaves none.
+                lifecycle_lease::open_pending_now(db, id)
+                    .await
+                    .map_err(|error| {
+                        db_contention_error("failed to open the stop's lifecycle operation", &error)
+                    })?;
+                Some(drain_state)
             } else {
                 None
             };

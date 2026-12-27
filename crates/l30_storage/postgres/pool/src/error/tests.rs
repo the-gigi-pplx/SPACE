@@ -297,6 +297,7 @@ async fn sqlstate_is_the_servers_code() -> TestResult {
     .await;
     assert_eq!(error.kind(), DbErrorKind::Other, "{error:?}");
     assert_eq!(error.sqlstate(), Some("22P02"));
+    assert!(!error.is_client_raised());
     let error = classify(
         sqlx::query(sql!("INSERT INTO parents (id) VALUES (1)"))
             .execute(&test_db.pool)
@@ -306,6 +307,20 @@ async fn sqlstate_is_the_servers_code() -> TestResult {
     assert_eq!(error.sqlstate(), Some("23505"));
     assert_eq!(DbError::from(sqlx::Error::RowNotFound).sqlstate(), None);
     Ok(())
+}
+
+/// A client-raised failure carries its code as the server's would, and is
+/// told apart from one the server raised; it isn't contention, nor any other
+/// kind.
+#[test]
+fn a_client_raised_failure_carries_its_code() {
+    let raised = DbError::client_raised("LF001", "refused");
+    assert_eq!(raised.sqlstate(), Some("LF001"));
+    assert_eq!(raised.kind(), DbErrorKind::Other, "{raised:?}");
+    assert!(raised.is_client_raised());
+    assert!(!raised.is_lock_contention());
+    assert!(raised.to_string().contains("refused"), "{raised}");
+    assert!(!DbError::from(sqlx::Error::RowNotFound).is_client_raised());
 }
 
 #[tokio::test]

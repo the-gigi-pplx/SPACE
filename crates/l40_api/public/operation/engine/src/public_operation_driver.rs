@@ -1013,5 +1013,14 @@ fn is_native_terminalized_kind(api_product: ApiProduct, kind: OperationKind) -> 
         || (api_product == ApiProduct::Native && kind == OperationKind::DeleteSandbox)
 }
 
+/// Whether operations of `kind` from `api_product` fail once they're older
+/// than the Native deadline ([`OperationExecutionConfig::native_max_age`]),
+/// however they requeue. One that doesn't is bounded instead by its retry
+/// budget, or, requeued as [`PublicOperationRequeueReason::RetryDeferred`],
+/// by the deferral window from its first claim.
+pub fn has_native_deadline(api_product: ApiProduct, kind: OperationKind) -> bool {
+    is_native_terminalized_kind(api_product, kind)
+}
+
 #[cfg(test)]
 mod tests;

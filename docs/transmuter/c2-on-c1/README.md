@@ -724,6 +724,11 @@ its open to a racing opener that then failed (main answers `500`), and the
 `409` for a body that succeeded after a takeover. The raced-wake winner check
 is C1's, read from the row here.
 
+From G10 the `409` for an operation that meets another one open is the typed
+busy result: details reason `sandbox_busy`, a `Retry-After` and
+`retryable: true` (see "Concurrent ops on one sandbox" below). A hold's
+`409` stays plain.
+
 One difference from C1: a pause or a resume whose handler read a row that
 shows another operation open or a hold is refused before its node call (the
 gate's first check answers from that row, at no extra statement). In C1 it
@@ -1409,6 +1414,133 @@ thing that repairs it.
   past its deadline fails with "sandbox create outlived its deadline and was
   discarded; retry", with no retry marker, since the row may still be
   `deleting`.
+
+## Concurrent ops on one sandbox: main vs C2-on-C1
+
+What happens when 2 lifecycle operations hit one sandbox at once. The
+evidence is the perf harness's contention cell (harness 954454e545): 2% of
+steps are aimed at a sandbox where another worker has a step in flight, on
+their own connection pool, with row triggers that record every write an
+aimed step commits. It's closed loop, 16 workers, 15 s, 50k sandboxes,
+API-shaped, 3 runs of main and C2-on-C1 back to back.
+
+Main has no operation slot, so an aimed step interleaves with the op in
+flight and fails at whichever stamp, claim or lock it loses, sometimes after
+it already committed part of its work:
+
+| Aimed steps on main | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| Succeeded over an in-flight op | 131 | 100 | 122 |
+| Lost a race | 205 | 185 | 196 |
+| Lost after committing writes | 9 | 16 | 7 |
+
+The losses come from 8 different points, each with its own error, so a
+caller can't tell another op being busy from a real failure.
+
+C2-on-C1 gives each sandbox 1 operation slot behind its epoch. A second op
+is refused up front, before it writes anything, with 1 typed answer:
+
+| Aimed steps on C2-on-C1 | Run 1 | Run 2 | Run 3 |
+|---|---:|---:|---:|
+| Refused as busy | 256 | 233 | 210 |
+| Refusals with writes | 0 | 0 | 0 |
+| Refusal p50 (ms) | 0.99 | 1.07 | 0.96 |
+| Refusal p99 (ms) | 5.36 | 5.92 | 6.14 |
+
+The write audit checked every refusal: 0 landed writes. About 97% came back
+while the other op was still running, so a refusal doesn't wait for it.
+
+### The typed busy result (G10)
+
+A refusal is the client's own: the store answers it without a statement, so
+the transaction it ran in stays usable and Postgres logs no `LF001` error.
+Before G10 each refusal ran `sandbox_lifecycle_fence_assert` at epoch
+`i64::MAX`, which logged an ERROR per refusal.
+
+- A public call refused as busy answers `409` `conflict` with the details
+  reason `sandbox_busy`, a `Retry-After` (1 s, or a delete's time to the
+  open op's deadline), and `retryable: true`. It's the one retryable
+  `conflict`. Every public surface answers it the same way, files included.
+  A hold (quarantine) stays a plain, non-retryable `409`, since only an
+  operator clears it.
+- A queued public op refused as busy waits as `workflow_progress`: it spends
+  no retry attempt, polls at the `Retry-After` (capped at the poll interval),
+  and its own deadline bounds the wait. A kind with no Native deadline (stop,
+  start) is deferred instead (`retry_deferred`), which the deferral window
+  bounds. With the retry-deferral switch off, those 2 kinds spend their
+  retry budget as before.
+- A wake (start, resume, restore) refused because a suspend is open keeps
+  the `503` with a `Retry-After` that a wake finding the suspend finalizing
+  has always answered, so synchronous callers see no change. Queued, it
+  waits for the suspend the same way, without spending its retry budget.
+- An operation whose first write met another operation, and that can't run
+  again in the same request (a joined wake whose winner failed), answers the
+  same busy `409`, since that write landed nothing.
+- An E2B resume with a `timeout` or `auto_pause` writes that policy before
+  the gate, as on main, so a resume answered busy has already applied it;
+  its retry writes the same values again.
+- Native lifecycle routes (`:suspend`, `:start` and the rest) answer `202`
+  and queue, so a racing native op doesn't see the `409`; it waits its turn
+  and runs after the first one closes. The synchronous `409` is what routes
+  that run the op in the request answer.
+
+### Stop holds its operation across the node call
+
+Stop and kill now open their operation before the node call, and the result
+is the closing write at that epoch. An op racing a stop is refused as busy
+instead of opening between the node call and the result.
+
+The gap this closes is main's too. On main the node stop runs with no op
+open, so a racing op that moves the row between the node call and the
+stop's stamp leaves the VM stopped while the stop's settle loses. The
+contention cell showed this as `stop lost(settle) after UPDATE
+sandbox_execution` on C2-on-C1 before G10 (5, 7 and 8 per run). That form
+is an artifact of the harness's stop model, which retired the execution in
+a commit of its own and then settled, with no op open. It isn't what
+production's stop does; production's form of the gap is the node call
+running with no op open. After G10 the stop's op is open before the node
+call, so every write the stop makes runs under it. The harness now models
+stop as open, node call, settle.
+
+- After G10, stop-settle losses in the contention cell: pending the rerun on
+  the updated stop model. The target is 0 half-landed ops.
+- Cost: 1 more statement and 1 more transaction per stop (the open commits
+  on its own before the node call). Stop, pause, suspend and delete perf is
+  secondary, since the sandbox is going inactive. Create and wake don't run
+  this path.
+- A stop or kill that opens over a row another op already moved to
+  `suspended` now stops it, since it owns the row when it writes. Before,
+  its one-write settle kept `suspended` while the node stop had already run.
+- Pause, resume and checkpoint keep the earlier shape (their node call runs
+  before their open), unchanged here.
+
+### Tests that pin it
+
+- Store: `golden_lifecycle/busy_tests.rs`, one per caller class (open behind
+  another op in a live transaction and again on re-refusal, a held row, a
+  late open, a gone gate through the fencing token, a delete intent, a
+  suspend claim). Each checks the busy result, a usable transaction
+  afterwards and the row byte-identical. The pool's client-raised error has
+  its own tests.
+- API: `a_busy_sandbox_is_a_retryable_conflict_with_a_retry_after`,
+  `a_lease_refusal_answers_the_retryable_sandbox_busy_conflict` and
+  `every_public_translator_answers_a_busy_sandbox_alike`.
+- Dispatcher: `a_busy_wait_spends_no_attempt_and_ends_at_the_deadline` (3
+  busy requeues with a budget of 1, then success; past the deadline a
+  suspend fails and a stop is still deferred),
+  `a_busy_kind_without_a_native_deadline_is_deferred_instead` and
+  `a_start_refused_for_an_open_suspend_waits_as_busy`, with the gate side in
+  `a_wake_behind_an_open_suspend_is_the_lease_refusal`.
+- Stop: `a_stop_holds_its_operation_across_the_node_call` stalls the
+  simulated node's stop and checks the row holds the stop's operation, a
+  racing suspend gets the busy `409` and doesn't run, the stop settles at its
+  epoch, and the refused suspend's retry runs.
+- KinD: `local.golden_lifecycle_racing_operations_take_turns` races suspend
+  against suspend and start against suspend on one sandbox. One call runs, a
+  refused one gets the `409` with a `Retry-After`, its retry is answered and
+  isn't busy, and the lease settles with nothing left open. The Postgres log's
+  fence refusals over each race are recorded as evidence, not asserted on: 0
+  over every race, and 0 over the full KinD pass of 9 scenarios.
 
 ## Teardown and label GC
 

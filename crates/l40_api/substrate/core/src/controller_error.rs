@@ -78,6 +78,13 @@ enum ControllerErrorKind {
     /// the concurrency limiter's, rather than as the cluster saturation a
     /// bare 429 with a `Retry-After` would read as.
     LiveCapRefusal,
+    /// The golden lifecycle refused a wake because a suspend is open on the
+    /// sandbox. The answer stays the `503` with the restore-in-flight
+    /// `Retry-After` that a wake finding the suspend finalizing has always
+    /// had, so synchronous surfaces are unchanged; the async dispatcher reads
+    /// the kind to wait for the suspend as busy, without spending its
+    /// retry budget.
+    RefusedByOpenSuspend,
     /// Work refused because the sandbox is at rest and its wake policy does
     /// not let this request wake it. Carried so the Native translators can
     /// answer with the details `createCommand` gives the same refusal. Boxed
@@ -169,11 +176,15 @@ pub enum ControllerRetryAfterCause {
     /// that lands after the user restarts the sandbox elsewhere would stop
     /// the new execution.
     NodeDrainUntilUndrained,
-    /// The golden lifecycle refused a delete while another operation is
-    /// open. The header is the time left to that operation's deadline, the
-    /// longest the refusal can last; the operation usually closes well
-    /// before it, so the async dispatcher polls sooner, as workflow
-    /// progress, without spending its transient-error retry budget.
+    /// The golden lifecycle refused an operation while another one is open
+    /// on the sandbox: the typed busy result, a `409` the public API answers
+    /// with the `sandbox_busy` reason. Nothing of the refused operation
+    /// landed. A delete's header is the time left to the open operation's
+    /// deadline, the longest the refusal can last; any other's is a second.
+    /// The open operation usually closes well before either, so the async
+    /// dispatcher polls, as workflow progress, without spending its
+    /// transient-error retry budget; the operation's own deadline bounds
+    /// the wait.
     LifecycleOperationOpen,
 }
 
@@ -511,6 +522,19 @@ impl ControllerError {
     /// Whether the client's live-sandbox cap refused this request.
     pub const fn is_live_cap_refusal(&self) -> bool {
         matches!(self.kind, ControllerErrorKind::LiveCapRefusal)
+    }
+
+    /// Marks this error as a wake the golden lifecycle refused for an open
+    /// suspend; its status and `Retry-After` are unchanged.
+    #[must_use]
+    pub fn refused_by_open_suspend(mut self) -> Self {
+        self.kind = ControllerErrorKind::RefusedByOpenSuspend;
+        self
+    }
+
+    /// Whether the golden lifecycle refused this wake for an open suspend.
+    pub const fn is_refused_by_open_suspend(&self) -> bool {
+        matches!(self.kind, ControllerErrorKind::RefusedByOpenSuspend)
     }
 }
 
@@ -884,6 +908,10 @@ impl pplx_space_native_files::FileCallFailure for ControllerError {
     )> {
         self.sandbox_not_running_refusal()
             .map(|refusal| (refusal.sandbox_id, refusal.lifecycle))
+    }
+
+    fn is_sandbox_busy(&self) -> bool {
+        self.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
     }
 }
 

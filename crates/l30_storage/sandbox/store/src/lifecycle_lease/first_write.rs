@@ -204,8 +204,8 @@ impl FirstOpen {
     /// caller's transaction `conn`: `opened`, the
     /// [`open_returning!`](crate::open_returning) items when it updated the
     /// row. A miss reads the row once (only then) to tell a refusal, which
-    /// raises the lease's refusal (`LF001`) on `conn`, from a row the write
-    /// doesn't land on. `from`: the lifecycles the write lands from, for a
+    /// fails with the lease's typed busy result ([`super::is_busy`]), from a
+    /// row the write doesn't land on. `from`: the lifecycles the write lands from, for a
     /// claim; `None` for a write that lands from any.
     pub async fn resolve_in<C>(
         self,
@@ -224,10 +224,7 @@ impl FirstOpen {
         let peeked = peek_lifecycle(&mut *conn, sandbox_id).await;
         match missed.classify(sandbox_id, peeked, from)? {
             Miss::Resolved(resolved) => Ok(resolved),
-            Miss::Refuse => {
-                refuse(&mut *conn, sandbox_id).await?;
-                Ok(refusal_did_not_raise(sandbox_id))
-            }
+            Miss::Refuse => refuse(sandbox_id),
         }
     }
 
@@ -247,10 +244,7 @@ impl FirstOpen {
         let peeked = peek_lifecycle(db, sandbox_id).await;
         match missed.classify(sandbox_id, peeked, from)? {
             Miss::Resolved(resolved) => Ok(resolved),
-            Miss::Refuse => {
-                refuse(db, sandbox_id).await?;
-                Ok(refusal_did_not_raise(sandbox_id))
-            }
+            Miss::Refuse => refuse(sandbox_id),
         }
     }
 
@@ -347,11 +341,4 @@ enum Miss {
     Resolved(Resolved),
     /// Raise the lease's refusal.
     Refuse,
-}
-
-/// The refusal raises; were it not to, the write still lands nothing
-/// unfenced: the scope is fenced at an epoch no lease holds.
-fn refusal_did_not_raise(sandbox_id: SandboxId) -> Resolved {
-    fence_unheld(sandbox_id);
-    Resolved::Missed
 }

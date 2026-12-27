@@ -43,5 +43,24 @@ pub fn database_error(error: impl crate::controllers::DbErrorLike) -> PublicApiE
     PublicApiError::internal()
 }
 
+/// The public `409` for a controller conflict. One the lifecycle lease
+/// refused because another operation is open on the sandbox
+/// ([`ControllerRetryAfterCause::LifecycleOperationOpen`]) is the typed busy
+/// result ([`PublicApiError::sandbox_busy`]): retryable, with the
+/// [`CONFLICT_REASON_SANDBOX_BUSY`] reason and the controller's
+/// `Retry-After`. Nothing of the refused request was applied.
+///
+/// [`ControllerRetryAfterCause::LifecycleOperationOpen`]: crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen
+/// [`CONFLICT_REASON_SANDBOX_BUSY`]: pplx_space_public_api::CONFLICT_REASON_SANDBOX_BUSY
+pub(crate) fn conflict_error(error: &crate::controllers::ControllerError) -> PublicApiError {
+    if error.retry_after_cause()
+        == Some(crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen)
+        && let Some(retry_after) = error.retry_after_header()
+    {
+        return PublicApiError::sandbox_busy(error.to_string(), retry_after);
+    }
+    PublicApiError::conflict(error.to_string())
+}
+
 #[cfg(test)]
 mod tests;

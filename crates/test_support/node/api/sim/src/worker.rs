@@ -615,6 +615,7 @@ impl WorkerApi for SimWorkerApiService {
             .ids_matching_exact(&req.sandbox_id, req.template_filter.as_deref())
             .await;
         for id in &ids {
+            self.state.wait_out_stalled_stop(id).await;
             self.state
                 .set_status(id, status::STOPPED)
                 .await

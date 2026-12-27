@@ -38,6 +38,12 @@ pub trait FileCallFailure: fmt::Display {
     fn error_reason(&self) -> Option<ErrorReason> {
         None
     }
+    /// The sandbox's lifecycle lease refused the call because another
+    /// lifecycle operation is open on it: nothing of the call ran, and the
+    /// same call succeeds once that operation closes.
+    fn is_sandbox_busy(&self) -> bool {
+        false
+    }
 }
 
 /// How long a caller waits before sending again a call whose connection to
@@ -326,6 +332,12 @@ pub enum FileCallErrorKind {
         sandbox_id: SandboxId,
         lifecycle: SandboxLifecycle,
     },
+    /// Another lifecycle operation is open on the sandbox; the call ran
+    /// none of its work and may be sent again after `retry_after`.
+    SandboxBusy {
+        message: String,
+        retry_after: Duration,
+    },
     FailedPrecondition(String),
     RateLimited {
         message: String,
@@ -382,6 +394,15 @@ pub fn file_call_error(failure: &impl FileCallFailure) -> FileCallError {
         .into();
     }
     let retry_after = failure.retry_after();
+    if failure.is_sandbox_busy()
+        && let Some(retry_after) = retry_after
+    {
+        return FileCallErrorKind::SandboxBusy {
+            message: failure.to_string(),
+            retry_after,
+        }
+        .into();
+    }
     let kind = match failure.status() {
         StatusCode::BAD_REQUEST => FileCallErrorKind::InvalidRequest(failure.to_string()),
         StatusCode::FORBIDDEN => FileCallErrorKind::Forbidden(failure.to_string()),

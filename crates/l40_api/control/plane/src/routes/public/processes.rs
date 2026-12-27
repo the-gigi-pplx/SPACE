@@ -331,7 +331,7 @@ pub(in crate::routes::public) fn controller_error(error: ControllerError) -> Pub
         StatusCode::BAD_REQUEST => PublicApiError::bad_request(error.to_string()),
         StatusCode::FORBIDDEN => PublicApiError::forbidden(error.to_string()),
         StatusCode::NOT_FOUND => PublicApiError::not_found(error.to_string()),
-        StatusCode::CONFLICT => PublicApiError::conflict(error.to_string()),
+        StatusCode::CONFLICT => super::error::conflict_error(&error),
         StatusCode::PRECONDITION_FAILED => PublicApiError::failed_precondition(error.to_string()),
         StatusCode::TOO_MANY_REQUESTS => with_retry_after_hint(
             PublicApiError::rate_limited(error.to_string())

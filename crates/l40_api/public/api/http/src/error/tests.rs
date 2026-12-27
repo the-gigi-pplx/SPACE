@@ -321,3 +321,37 @@ fn a_client_error_response_carries_its_reason_outside_the_handler() {
         None
     );
 }
+
+/// A busy sandbox's `409` is the one retryable `conflict`: its envelope says
+/// `retryable`, names the `sandbox_busy` reason, and the response carries
+/// the `Retry-After` it was given.
+#[tokio::test]
+async fn a_busy_sandbox_is_a_retryable_conflict_with_a_retry_after() {
+    use axum::response::IntoResponse;
+    use std::time::Duration;
+
+    let error = PublicApiError::sandbox_busy("sandbox is busy", Duration::from_secs(1));
+    assert_eq!(error.status, StatusCode::CONFLICT);
+    assert_eq!(error.code, PublicErrorCode::Conflict);
+    assert!(error.retryable);
+    let response = error.into_response();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    let envelope: PublicErrorEnvelope =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(envelope.code, PublicErrorCode::Conflict);
+    assert!(envelope.retryable);
+    assert!(
+        envelope.details.iter().any(|detail| detail.key
+            == pplx_space_public_api::CONFLICT_REASON_DETAIL_KEY
+            && detail.value == pplx_space_public_api::CONFLICT_REASON_SANDBOX_BUSY),
+        "{:?}",
+        envelope.details
+    );
+}

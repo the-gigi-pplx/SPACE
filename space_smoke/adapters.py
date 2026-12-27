@@ -5451,6 +5451,13 @@ class KindHarness:
         items = json.loads(result.stdout or "{}").get("items", [])
         return sorted(str((pod.get("metadata") or {}).get("uid", "")) for pod in items if isinstance(pod, dict))
 
+    def postgres_log_matches(self, text: str) -> int:
+        """Lines of the stack's Postgres log, since its pod started, that contain `text`."""
+
+        result = self.kubectl("logs", "space-postgres-0", "-c", "postgres", timeout=60)
+        _require_ok(result, "read the Postgres log")
+        return sum(1 for line in (result.stdout or "").splitlines() if text in line)
+
     def clear_retry_hold(self, sandbox_id: str) -> str | None:
         """Clear the hold on the sandbox; the one it cleared, if any."""
 
@@ -12828,7 +12835,8 @@ def _race_request(
     except HTTPError as error:
         detail = error.read(2_000).decode(errors="replace").strip()
         finished = time.monotonic()
-        return RestoreCallerOutcome(error.code, finished - started, finished, detail[:300])
+        retry_after = error.headers.get("Retry-After") if error.headers else None
+        return RestoreCallerOutcome(error.code, finished - started, finished, detail[:300], retry_after)
     except (URLError, OSError) as error:
         reason = getattr(error, "reason", error)
         finished = time.monotonic()
@@ -14674,6 +14682,22 @@ class _SdkSandbox:
         headers = {k: v for k, v in self._config.api_headers().items() if k != "Content-Type"}
         request = Request(
             self._config.api_endpoint(f"/sandboxes/{quote(self.sandbox_id, safe='')}/connect"),
+            data=None,
+            headers=headers,
+            method="POST",
+        )
+        return _race_request(request, timeout=timeout, gate=gate)
+
+    def race_lifecycle(
+        self, verb: str, *, timeout: float, gate: Callable[[], None] | None = None
+    ) -> RestoreCallerOutcome:
+        # Bodiless, as `race_connect`: a `connect` body's `timeout` would
+        # rewrite the auto-lifecycle policy, and `pause` takes none.
+        if verb not in ("pause", "connect"):
+            raise ValueError(f"refusing lifecycle verb {verb!r}")
+        headers = {k: v for k, v in self._config.api_headers().items() if k != "Content-Type"}
+        request = Request(
+            self._config.api_endpoint(f"/sandboxes/{quote(self.sandbox_id, safe='')}/{verb}"),
             data=None,
             headers=headers,
             method="POST",

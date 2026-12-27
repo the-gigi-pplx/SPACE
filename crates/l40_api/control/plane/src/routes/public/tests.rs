@@ -195,6 +195,61 @@ fn every_public_translator_keeps_contention_attributed_to_this_service() {
     }
 }
 
+/// Every public translator answers a request the lifecycle lease refused
+/// because another operation is open with the retryable `sandbox_busy`
+/// conflict and its `Retry-After`.
+#[tokio::test]
+async fn every_public_translator_answers_a_busy_sandbox_alike() {
+    use axum::response::IntoResponse;
+
+    type Translator = fn(crate::controllers::ControllerError) -> super::error::PublicApiError;
+    let translators: [(&str, Translator); 5] = [
+        (
+            "sandboxes",
+            crate::routes::public::sandboxes::controller_error,
+        ),
+        ("ports", crate::routes::public::ports::controller_error),
+        ("files", crate::routes::public::files::controller_error),
+        (
+            "processes",
+            crate::routes::public::processes::controller_error,
+        ),
+        (
+            "sessions",
+            crate::routes::public::sessions::controller_error,
+        ),
+    ];
+
+    for (name, translate) in translators {
+        let busy = crate::controllers::ControllerError::conflict("another operation is open")
+            .with_retry_after_header(std::time::Duration::from_secs(1))
+            .with_retry_after_cause(
+                crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen,
+            );
+        let response = translate(busy).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{name}");
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("1"),
+            "{name}"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let envelope: pplx_space_public_api::PublicErrorEnvelope =
+            serde_json::from_slice(&body).unwrap();
+        assert!(envelope.retryable, "{name}");
+        assert!(
+            envelope.details.iter().any(|detail| detail.key
+                == pplx_space_public_api::CONFLICT_REASON_DETAIL_KEY
+                && detail.value == pplx_space_public_api::CONFLICT_REASON_SANDBOX_BUSY),
+            "{name}: {:?}",
+            envelope.details
+        );
+    }
+}
+
 /// Every public translator keeps why a controller error refused the
 /// request: the reason the sandbox's status named, and one the controller
 /// named itself, as `set_timeout`'s timeout update does.

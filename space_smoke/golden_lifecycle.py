@@ -44,6 +44,8 @@ SETTLED_OUTCOMES = frozenset({"completed", "failed", "converged", "rolled_back"}
 REPAIRED_OUTCOMES = frozenset({"converged", "rolled_back"})
 # The owner `hold()` writes, so a scenario can tell its hold from a real one.
 HOLD_OWNER = "space-smoke-hold"
+# What Postgres logs for `sandbox_lifecycle_fence_assert`'s refusal (`LF001`).
+FENCE_REFUSAL_LOG_TEXT = "lifecycle fence refuses"
 # The public-API mutation Lease a settings write holds; a scenario that waits out
 # an operation deadline under it runs well inside an hour.
 MUTATION_LEASE_SECONDS = 3600
@@ -114,6 +116,8 @@ class GoldenLifecycleControl(Protocol):
     def public_api_pod_names(self) -> list[str]: ...
 
     def sandbox_pod_uids(self, sandbox_id: str) -> list[str]: ...
+
+    def postgres_log_matches(self, text: str) -> int: ...
 
 
 def settings_values(
@@ -237,6 +241,12 @@ class GoldenLifecycle:
         can reuse a killed create's pod name, never its UID."""
 
         return self._control.sandbox_pod_uids(sandbox_id)
+
+    def fence_refusals_logged(self) -> int:
+        """`LF001` lines in the Postgres log: the fence's own refusal, which a
+        busy answer never raises."""
+
+        return self._control.postgres_log_matches(FENCE_REFUSAL_LOG_TEXT)
 
     def expect_settled(self, sandbox_id: str, *, label: str, after_epoch: int = 0, timeout: float = 180) -> LifecycleLease:
         """Wait until the sandbox's lease has no open operation and no hold."""

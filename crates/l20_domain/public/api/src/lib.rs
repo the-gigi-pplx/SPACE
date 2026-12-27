@@ -2475,6 +2475,9 @@ pub struct PublicErrorEnvelope {
     /// `not_found`, including a missing or unowned sandbox, carries none. A
     /// `conflict` from replaying a session create whose session has ended
     /// carries `{"key": "reason", "value": "session_ended"}`. A `conflict`
+    /// refusing a request because another lifecycle operation is running on
+    /// the sandbox carries `{"key": "reason", "value": "sandbox_busy"}` and
+    /// is retryable. A `conflict`
     /// refusing a command, or a file or process request, because the sandbox
     /// is not running carries `reason`
     /// (`sandbox_not_running`), `state` (the sandbox's lifecycle state) and,
@@ -2598,6 +2601,12 @@ impl fmt::Display for CommandStartField {
         formatter.write_str(self.as_str())
     }
 }
+
+/// [`CONFLICT_REASON_DETAIL_KEY`] value of a `conflict` for a request on a
+/// sandbox another lifecycle operation is running on (a start, stop, pause,
+/// suspend or delete that hasn't finished). Nothing of the refused request
+/// was applied; retry it after the `Retry-After` delay.
+pub const CONFLICT_REASON_SANDBOX_BUSY: &str = "sandbox_busy";
 
 /// [`CONFLICT_REASON_DETAIL_KEY`] value of a `conflict` for replaying a
 /// session create whose session was revoked, has expired or is no longer

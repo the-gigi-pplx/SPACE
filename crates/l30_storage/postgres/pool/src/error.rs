@@ -88,15 +88,40 @@ impl DbError {
         }
     }
 
-    /// The SQLSTATE the server reported, such as `"22P02"`; `None` for a
-    /// failure the server did not report, such as an I/O error or a missing
-    /// row. It is for a caller branching on a code no other caller needs;
-    /// once a second caller branches on a code, it gets a [`DbErrorKind`].
+    /// A failure the client decides without running a statement, under a
+    /// server-style SQLSTATE `code`, so callers branch on it as on the same
+    /// code raised by the server ([`Self::sqlstate`]). Unlike a server's
+    /// error, it leaves the transaction it was decided in live: the caller
+    /// must not commit past it, and a `?` that drops the transaction rolls
+    /// it back. It is [`DbErrorKind::Other`].
+    pub fn client_raised(code: &'static str, message: impl Into<String>) -> Self {
+        Self(sqlx::Error::Database(Box::new(ClientRaised {
+            code,
+            message: message.into(),
+        })))
+    }
+
+    /// Whether this is a [`Self::client_raised`] failure: no statement ran
+    /// for it.
+    pub fn is_client_raised(&self) -> bool {
+        self.0
+            .as_database_error()
+            .is_some_and(|database| database.try_downcast_ref::<ClientRaised>().is_some())
+    }
+
+    /// The SQLSTATE the server reported, such as `"22P02"`, or the one a
+    /// [`Self::client_raised`] failure carries; `None` for a failure the
+    /// server did not report, such as an I/O error or a missing row. It is
+    /// for a caller branching on a code no other caller needs; once a second
+    /// caller branches on a code, it gets a [`DbErrorKind`].
     pub fn sqlstate(&self) -> Option<&str> {
         // The pool's connections are Postgres's, whose error borrows its code;
         // the driver's error trait returns it as a `Cow`.
-        self.0
-            .as_database_error()?
+        let database = self.0.as_database_error()?;
+        if let Some(raised) = database.try_downcast_ref::<ClientRaised>() {
+            return Some(raised.code);
+        }
+        database
             .try_downcast_ref::<PgDatabaseError>()
             .map(PgDatabaseError::code)
     }
@@ -113,6 +138,40 @@ impl DbError {
     /// `pplx_space_postgres_contention::is_lock_contention`.
     pub fn is_lock_contention(&self) -> bool {
         pplx_space_postgres_contention::is_lock_contention(&self.0)
+    }
+}
+
+/// A [`DbError::client_raised`] failure.
+#[derive(Debug, thiserror::Error)]
+#[error("{message} (SQLSTATE {code}, raised by the client)")]
+struct ClientRaised {
+    code: &'static str,
+    message: String,
+}
+
+impl sqlx::error::DatabaseError for ClientRaised {
+    fn message(&self) -> &str {
+        &self.message
+    }
+
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some(std::borrow::Cow::Borrowed(self.code))
+    }
+
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
     }
 }
 

@@ -1537,7 +1537,7 @@ fn deferral(sandbox_id: SandboxId) -> Option<std::sync::Arc<Deferral>> {
 /// commits nothing of its own. The first transaction that opens
 /// ([`open_pending`]) opens `open` inside itself and fences the operation
 /// at the epoch from there on, for every task in the scope; a refusal
-/// raises there, so that transaction lands nothing. An operation whose only
+/// fails there as busy ([`is_busy`]), so that transaction lands nothing. An operation whose only
 /// write is its result ([`settle`]) opens and closes in that one statement.
 /// Writes before the first open run as writes outside any operation: they
 /// land only while no operation is open and no hold is set.
@@ -1622,9 +1622,10 @@ const OPEN_CONTENDED_RETRIES: u32 = 3;
 /// lands with the open in one commit. It locks only the sandbox row, like a
 /// standalone acquire. Once it opens,
 /// the scope is fenced at the epoch ([`fence_epoch`]) and the rest of the
-/// transaction writes under it. A refusal raises the lease's own refusal
-/// (`LF001`), so nothing the transaction wrote lands, and the gate answers
-/// for the refusal. Nothing to open (no deferred scope, or it already
+/// transaction writes under it. A refusal fails with the lease's typed busy
+/// result ([`is_busy`]) before any write of the operation runs, and the gate
+/// answers for it; the error rolls back the transaction as it propagates,
+/// so nothing the transaction wrote lands. Nothing to open (no deferred scope, or it already
 /// opened) does nothing, and a gone sandbox opens nothing: the operation
 /// reports its own not-found. Answers whether the open landed in `conn`'s
 /// transaction, for a first write that folds the fence check into its own
@@ -1727,7 +1728,7 @@ where
         DeferredState::Pending(_) if ended => {
             restore.state = Some(DeferredState::Refused(None));
             drop(restore);
-            return refuse(&mut *conn, sandbox_id).await.map(|()| false);
+            return refuse(sandbox_id);
         }
         DeferredState::Pending(open) => open,
         DeferredState::Opened {
@@ -1754,7 +1755,7 @@ where
             if !open_landed(&mut *conn, &xact).await? {
                 if ended {
                     drop(restore);
-                    return refuse(&mut *conn, sandbox_id).await.map(|()| false);
+                    return refuse(sandbox_id);
                 }
                 let Some(DeferredState::Opened { open, .. }) = restore.state.take() else {
                     unreachable!("the open being verified is held until it resolves");
@@ -1767,7 +1768,7 @@ where
         DeferredState::Refused(refusal) => {
             restore.state = Some(DeferredState::Refused(refusal));
             drop(restore);
-            return refuse(&mut *conn, sandbox_id).await.map(|()| false);
+            return refuse(sandbox_id);
         }
         other => {
             restore.state = Some(other);
@@ -1821,7 +1822,8 @@ where
             // The gate went away while this open waited (the request was
             // cancelled), or the caller's deadline passed: nothing would
             // close it, or the work it opens for is too late. The refusal
-            // aborts the transaction, so the open doesn't land.
+            // rolls back the transaction the open ran in as it propagates,
+            // so the open doesn't land.
             if !deferral.ended.load(std::sync::atomic::Ordering::SeqCst) {
                 deferral
                     .late
@@ -1829,7 +1831,7 @@ where
             }
             restore.state = Some(DeferredState::Refused(None));
             drop(restore);
-            refuse(&mut *conn, sandbox_id).await.map(|()| false)
+            refuse(sandbox_id)
         }
         Ok(Acquired::Opened { epoch, .. }) => {
             let token = u64::try_from(epoch.get())
@@ -1864,7 +1866,7 @@ where
         refusal => {
             restore.state = Some(DeferredState::Refused(Some(refusal)));
             drop(restore);
-            refuse(&mut *conn, sandbox_id).await.map(|()| false)
+            refuse(sandbox_id)
         }
     }
 }
@@ -2008,15 +2010,17 @@ pub async fn scope_open_status(db: &Db, sandbox_id: SandboxId) -> Result<ScopeOp
     })
 }
 
-/// Raises the lease's refusal (`LF001`) for `sandbox_id`: an epoch no lease
-/// holds.
-async fn refuse(executor: impl Executor<'_>, sandbox_id: SandboxId) -> Result<(), DbError> {
-    sqlx::query(sql!("SELECT sandbox_lifecycle_fence_assert($1, $2)"))
-        .bind(sandbox_id)
-        .bind(i64::MAX)
-        .execute(executor.into_sqlx())
-        .await?;
-    Ok(())
+/// The lease's refusal of an open for `sandbox_id` (another operation is
+/// open, a hold is set, a racing opener won, or the gate is gone): the
+/// typed busy result [`is_fence_refusal`] and [`is_busy`] read. It's decided
+/// here, before the first write runs, so no statement runs for it and the
+/// server logs no error: nothing of the operation landed, and the error
+/// rolls back the transaction it was refused in as it propagates.
+fn refuse<T>(sandbox_id: SandboxId) -> Result<T, DbError> {
+    Err(DbError::client_raised(
+        FENCE_REFUSED_SQLSTATE,
+        format!("sandbox {sandbox_id} is busy: the lifecycle lease refuses this operation's open"),
+    ))
 }
 
 /// Raises the lease's refusal (`LF001`) for `sandbox_id` while its row is
@@ -2497,9 +2501,18 @@ pub async fn open_pooled_create(
 /// The SQLSTATE `sandbox_lifecycle_fence_assert` raises for a refused write.
 pub const FENCE_REFUSED_SQLSTATE: &str = "LF001";
 
-/// Whether `error` is [`assert_fence`] refusing a write.
+/// Whether `error` is the lease refusing a write: [`assert_fence`] or a
+/// fenced statement raising it, or an open refused before its first write
+/// ran ([`is_busy`]).
 pub fn is_fence_refusal(error: &DbError) -> bool {
     error.sqlstate() == Some(FENCE_REFUSED_SQLSTATE)
+}
+
+/// Whether `error` is an open the lease refused before its first write ran:
+/// the sandbox is busy with another operation (or held, or its gate is
+/// gone). Nothing of the operation landed, and no statement ran for it.
+pub fn is_busy(error: &DbError) -> bool {
+    is_fence_refusal(error) && error.is_client_raised()
 }
 
 /// Fails with [`FENCE_REFUSED_SQLSTATE`] unless this task's lifecycle write

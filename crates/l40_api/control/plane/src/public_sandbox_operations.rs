@@ -1768,16 +1768,28 @@ fn controller_error_result(
         return PublicOperationExecutionResult::workflow_progress(error.to_string(), retry_after);
     }
     if let Some(retry_after) = error.retry_after_header()
-        && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
+        && (error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
+            || error.is_refused_by_open_suspend())
     {
-        // A delete refused by an open operation waits for it to close, which
-        // usually comes long before the deadline the header counts down to,
-        // so it polls rather than sleep the whole of it. The open operation's
-        // deadline and the reconciler's takeover bound the wait.
-        return PublicOperationExecutionResult::workflow_progress(
+        // An operation refused as busy by an open one waits for it to close,
+        // which usually comes long before a delete's header counts down, so
+        // it polls rather than sleep the whole of it. It spends no attempt:
+        // the open operation's deadline and the reconciler's takeover bound
+        // each refusal, and this operation's own deadline bounds the wait.
+        // A kind with no Native deadline (a stop, a start) is deferred
+        // instead, which the deferral window from its first claim bounds. A
+        // wake refused for an open suspend keeps its `503`, and waits alike.
+        let mut busy = PublicOperationExecutionResult::workflow_progress(
             error.to_string(),
             retry_after.min(LIFECYCLE_OPERATION_OPEN_POLL),
         );
+        if !crate::public_operation_driver::has_native_deadline(
+            operation.api_product,
+            operation.kind,
+        ) {
+            busy.requeue_reason = PublicOperationRequeueReason::RetryDeferred;
+        }
+        return busy;
     }
     // A wait for the drain to make the sandbox durable routinely outlasts the
     // attempt budget, so it is deferred: it spends no attempt and is bounded

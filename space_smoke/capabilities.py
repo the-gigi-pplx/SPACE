@@ -503,6 +503,8 @@ class RestoreCallerOutcome:
     elapsed_seconds: float
     finished_at: float
     detail: str = ""
+    # The raw `Retry-After` an error answer carried, if any.
+    retry_after: str | None = None
 
 
 class RestoreRacer(Protocol):
@@ -516,6 +518,20 @@ class RestoreRacer(Protocol):
         self, *, timeout: float, gate: Callable[[], None] | None = None
     ) -> RestoreCallerOutcome:
         """One `connect`; `gate` (a barrier wait) is called right before the request leaves."""
+        ...
+
+
+class LifecycleRacer(Protocol):
+    """Drive the public ECW `pause` and `connect` routes for a sandbox without the SDK's own retries.
+
+    One call is one `POST /sandboxes/{id}/<verb>`; its outcome, `Retry-After`
+    included, is returned rather than raised.
+    """
+
+    def race_lifecycle(
+        self, verb: str, *, timeout: float, gate: Callable[[], None] | None = None
+    ) -> RestoreCallerOutcome:
+        """One `verb` (`pause` or `connect`); `gate` is called right before the request leaves."""
         ...
 
 
