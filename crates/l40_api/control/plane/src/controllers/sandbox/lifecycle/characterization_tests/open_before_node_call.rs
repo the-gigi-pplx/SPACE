@@ -497,7 +497,9 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
 /// the node may still be changing the VM, so the next operation is refused
 /// as busy. A failure the node answered, an `Unavailable` or an `Internal`
 /// included, closes it, since the node's handler has returned, and the next
-/// operation runs.
+/// operation runs, one whose message reads like a transport failure
+/// included: sandbox-manager answers that way when its own dial to the
+/// node-manager fails, before anything runs.
 #[rstest::rstest]
 #[case::pause_lost(
     SandboxAction::Pause,
@@ -505,7 +507,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    tonic::Code::DeadlineExceeded,
+    (tonic::Code::DeadlineExceeded, "sim: call failed"),
     true
 )]
 #[case::resume_lost(
@@ -514,7 +516,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "paused",
     "paused",
     "resume",
-    tonic::Code::DeadlineExceeded,
+    (tonic::Code::DeadlineExceeded, "sim: call failed"),
     true
 )]
 #[case::pause_cancelled(
@@ -523,7 +525,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    tonic::Code::Cancelled,
+    (tonic::Code::Cancelled, "sim: call failed"),
     true
 )]
 #[case::pause_answered_unavailable(
@@ -532,7 +534,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    tonic::Code::Unavailable,
+    (tonic::Code::Unavailable, "sim: call failed"),
     false
 )]
 #[case::resume_answered_unavailable(
@@ -541,7 +543,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "paused",
     "paused",
     "resume",
-    tonic::Code::Unavailable,
+    (tonic::Code::Unavailable, "sim: call failed"),
     false
 )]
 #[case::pause_answered_internal(
@@ -550,7 +552,16 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    tonic::Code::Internal,
+    (tonic::Code::Internal, "sim: call failed"),
+    false
+)]
+#[case::pause_answered_transport_text(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    (tonic::Code::Internal, "cannot connect to node-manager: transport error"),
     false
 )]
 #[case::pause_refused(
@@ -559,7 +570,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    tonic::Code::InvalidArgument,
+    (tonic::Code::InvalidArgument, "sim: call failed"),
     false
 )]
 #[case::resume_refused(
@@ -568,7 +579,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "paused",
     "paused",
     "resume",
-    tonic::Code::InvalidArgument,
+    (tonic::Code::InvalidArgument, "sim: call failed"),
     false
 )]
 #[tokio::test(flavor = "current_thread")]
@@ -578,9 +589,10 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
     #[case] prior: &str,
     #[case] resident: &str,
     #[case] op_kind: &str,
-    #[case] code: tonic::Code,
+    #[case] failure: (tonic::Code, &str),
     #[case] left_open: bool,
 ) -> TestResult {
+    let (code, message) = failure;
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -597,7 +609,7 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
 
     worker
         .state()
-        .fail_calls(call, sandbox_id.to_string(), code)
+        .fail_calls(call, sandbox_id.to_string(), code, message)
         .await;
     // The timeout only bounds the failure.
     let ran = tokio::time::timeout(
@@ -661,6 +673,7 @@ async fn a_connect_resume_cut_off_after_its_refusal_closes_its_operation() -> Te
             StalledCall::Resume,
             sandbox_id.to_string(),
             tonic::Code::FailedPrecondition,
+            "sim: call failed",
         )
         .await;
     let connect = connect_with_left(&controller, &db, &sandbox, Duration::from_secs(2));
@@ -719,6 +732,7 @@ async fn a_connect_resume_whose_answer_is_lost_leaves_its_operation() -> TestRes
             StalledCall::Resume,
             sandbox_id.to_string(),
             tonic::Code::DeadlineExceeded,
+            "sim: call failed",
         )
         .await;
     // The timeout only bounds the failure.

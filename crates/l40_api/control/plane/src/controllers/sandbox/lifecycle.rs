@@ -2606,10 +2606,13 @@ async fn open_before_node_call(
 /// Whether a pause or a resume call to the node that failed with `status`
 /// may still be changing the VM: its answer was lost on the way, so the
 /// node's work may still be running. That's a deadline or a cancel, a
-/// transport failure on this side or one a relay reports, or the
-/// connection closing under the call. A call that never left (its
-/// connection never opened), or that the node marked as refused before it
-/// started or before its handoff to a successor, did nothing.
+/// transport failure on this side (an error of the transport's own in the
+/// status's source chain) or one a relay marks as lost. A call that never
+/// left (its connection never opened), or that the node marked as refused
+/// before it started or before its handoff to a successor, did nothing.
+/// The message text proves nothing: sandbox-manager answers with a
+/// transport error's text when its own dial to the node-manager fails,
+/// before anything runs.
 ///
 /// Any other failure is an answer from the node, whose handler has
 /// returned, so nothing is still changing the VM. That answer doesn't say
@@ -2630,7 +2633,6 @@ fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
         tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
     ) || failure.is_transport_lost()
         || pplx_space_common_grpc::is_client_transport_failure(status)
-        || pplx_space_node_api_client::is_transport_close_status(status)
 }
 
 /// The error for a pause or a resume call to the node that failed with

@@ -158,7 +158,7 @@ pub struct SimState {
     refused_resource_updates: Arc<Mutex<HashMap<String, tonic::Code>>>,
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
     stalled_calls: Arc<Mutex<HashMap<(StalledCall, String), Stalled>>>,
-    failed_calls: Arc<Mutex<HashMap<(StalledCall, String), tonic::Code>>>,
+    failed_calls: Arc<Mutex<FailedCalls>>,
     snapshot_dir: PathBuf,
     node_id: String,
     fs: crate::fs::SandboxFs,
@@ -179,6 +179,10 @@ pub enum StalledCall {
     /// A state read, which a resume makes before its resume call.
     State,
 }
+
+/// The failures [`SimState::fail_calls`] set: the code and message each
+/// call of a sandbox fails with.
+type FailedCalls = HashMap<(StalledCall, String), (tonic::Code, String)>;
 
 /// A call [`SimState::stall_next`] holds: who to tell it's held, and what
 /// releases it.
@@ -425,14 +429,21 @@ impl SimState {
         (held_rx, release)
     }
 
-    /// Fail every `call` of `sandbox_id` from now on with `code`, after any
-    /// stall [`Self::stall_next`] set for it and before it changes anything.
-    /// Every one, so a client that retries the failure gets it again.
-    pub async fn fail_calls(&self, call: StalledCall, sandbox_id: String, code: tonic::Code) {
+    /// Fail every `call` of `sandbox_id` from now on with `code` and
+    /// `message`, after any stall [`Self::stall_next`] set for it and before
+    /// it changes anything. Every one, so a client that retries the failure
+    /// gets it again.
+    pub async fn fail_calls(
+        &self,
+        call: StalledCall,
+        sandbox_id: String,
+        code: tonic::Code,
+        message: &str,
+    ) {
         self.failed_calls
             .lock()
             .await
-            .insert((call, sandbox_id), code);
+            .insert((call, sandbox_id), (code, message.to_owned()));
     }
 
     /// The failure [`Self::fail_calls`] set for `call` of `sandbox_id`, if
@@ -443,8 +454,8 @@ impl SimState {
         sandbox_id: &str,
     ) -> Result<(), tonic::Status> {
         let key = (call, sandbox_id.to_owned());
-        match self.failed_calls.lock().await.get(&key).copied() {
-            Some(code) => Err(tonic::Status::new(code, "sim: call failed as set")),
+        match self.failed_calls.lock().await.get(&key) {
+            Some((code, message)) => Err(tonic::Status::new(*code, message.clone())),
             None => Ok(()),
         }
     }
