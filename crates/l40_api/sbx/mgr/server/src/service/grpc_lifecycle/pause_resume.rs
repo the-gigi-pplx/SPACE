@@ -164,6 +164,7 @@ pub(super) async fn pause_with_reconciliation(
         {
             Ok(_) => return Ok(SandboxState::Paused),
             Err(error) => {
+                crate::service::mutation_outcome::note_node_mutation_failure(&error);
                 let reason = format!("{reason_context}: {error}");
                 last_reason = Some(reason.clone());
                 let outcome =

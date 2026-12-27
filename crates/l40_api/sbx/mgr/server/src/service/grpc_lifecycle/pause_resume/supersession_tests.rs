@@ -434,3 +434,65 @@ async fn pause_writes_only_over_its_own_pausing_row(
         check_pause(exit, Interleave::Force(state), state).await;
     }
 }
+
+/// A pause whose node-manager calls lose their answer (a deadline here)
+/// fails as of unknown outcome even though every probe saw the VM running:
+/// node-manager may still be pausing it, and a probe doesn't wait for that
+/// work. The row rolls back to `started` as for an answered failure.
+#[tokio::test]
+async fn a_pause_whose_node_answer_was_lost_fails_as_of_unknown_outcome() {
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Started);
+    let scratch = tempfile::tempdir().unwrap();
+    let node_manager = FakeNodeManager::default()
+        .unary("PauseSandbox", |_: PauseSandboxRequest| {
+            Err::<PauseSandboxResponse, _>(Status::deadline_exceeded("test pause timed out"))
+        })
+        .unary("GetVmState", |_: GetVmStateRequest| {
+            Ok(GetVmStateResponse {
+                state: WireVmState::Running as i32,
+            })
+        })
+        .serve();
+    let mut options = SandboxManagerServiceOptions::for_test_in(scratch.path());
+    options.pause_reconciliation_backoff = Some(Duration::from_millis(1));
+    options.node_manager = node_manager.connector();
+    let service = SandboxManagerService::new_with_options(conn, options);
+    let prepare: GuestPreparation = Arc::new(|_| Box::pin(async { Ok(()) }));
+
+    let status = tokio::time::timeout(
+        WAIT,
+        GUEST_PREPARATION.scope(
+            prepare,
+            <SandboxManagerService as crate::proto::sandbox_manager_server::SandboxManager>::pause(
+                &service,
+                internal_request(pplx_space_sbx_mgr_client::proto::PauseRequest {
+                    sandbox_id: id.clone(),
+                }),
+            ),
+        ),
+    )
+    .await
+    .unwrap()
+    .expect_err("the pause rolls back");
+
+    assert_eq!(status.code(), tonic::Code::Internal, "{status:?}");
+    assert_eq!(
+        pplx_space_common_grpc::MutationOutcome::from_status(&status),
+        Some(pplx_space_common_grpc::MutationOutcome::Unknown),
+        "{status:?}"
+    );
+    assert_eq!(
+        crate::db::get_sandbox(&service.db_conn().unwrap(), &id)
+            .unwrap()
+            .unwrap()
+            .state,
+        SandboxStatus::from(SandboxState::Started)
+    );
+    service.shutdown_token.cancel();
+    service.task_tracker.close();
+    tokio::time::timeout(WAIT, service.task_tracker.wait())
+        .await
+        .unwrap();
+}

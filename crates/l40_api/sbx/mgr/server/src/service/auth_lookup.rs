@@ -918,6 +918,7 @@ impl SandboxManagerService {
             AdmissionPermitOutcome::Failed
         });
         if let Err(e) = resumed {
+            super::mutation_outcome::note_node_mutation_failure(&e);
             if e.code() == tonic::Code::Unavailable
                 && pplx_space_common_grpc::is_refused_before_start(&e)
             {
@@ -984,6 +985,7 @@ impl SandboxManagerService {
                 {
                     Ok(_) => (Some(VmState::Paused), status),
                     Err(pause_error) => {
+                        super::mutation_outcome::note_node_mutation_failure(&pause_error);
                         let (vm_state, probe_error) = observe_after_failed_resident_mutation(
                             sandbox_id_typed,
                             "resident resume guest setup rollback",

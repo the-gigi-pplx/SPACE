@@ -2151,6 +2151,7 @@ mod grpc_auto_lifecycle_delete_receipts;
 mod grpc_core;
 mod grpc_lifecycle;
 mod lifecycle_epoch;
+mod mutation_outcome;
 mod ssh_route;
 /// Answers one gRPC request with a handler, for test stubs served as a
 /// `tower::Service`.
