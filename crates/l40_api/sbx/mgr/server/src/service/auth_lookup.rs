@@ -1559,6 +1559,11 @@ pub(crate) fn finish_resident_resume_after_guest_setup(
                 SandboxQuarantineReasonCode::ResidentResumeFailed,
                 failure_status.message(),
             );
+            if rollback_vm_state != Some(VmState::Running) {
+                // The rollback's pause wasn't confirmed: node-manager may
+                // still be pausing the VM.
+                return Err(pplx_space_common_grpc::OutcomeUnknown.mark(failure_status));
+            }
         }
         return Err(failure_status);
     }
@@ -1615,6 +1620,8 @@ pub(super) fn finish_resident_resume_after_rpc_error(
             }
             Err(status)
         }
+        // Neither running nor paused, or not known: node-manager may still
+        // be thawing the VM, so the answer says the outcome is unknown.
         _ => {
             mark_quarantined_best_effort(
                 db,
@@ -1623,7 +1630,7 @@ pub(super) fn finish_resident_resume_after_rpc_error(
                 SandboxQuarantineReasonCode::ResidentResumeFailed,
                 status.message(),
             );
-            Err(status)
+            Err(pplx_space_common_grpc::OutcomeUnknown.mark(status))
         }
     }
 }

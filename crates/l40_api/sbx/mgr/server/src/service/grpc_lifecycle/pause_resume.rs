@@ -369,9 +369,15 @@ impl SandboxManagerService {
         let pause_state =
             pause_state.map_err(|rejected| rejected.into_status("reconcile unconfirmed pause"))?;
         if pause_state != SandboxState::Paused {
-            return Err(Status::internal(format!(
-                "pause failed; sandbox reconciled to {pause_state}"
-            )));
+            let failed =
+                Status::internal(format!("pause failed; sandbox reconciled to {pause_state}"));
+            // Quarantined only when the last attempt's outcome couldn't be
+            // seen: node-manager may still be pausing the VM.
+            return Err(if pause_state == SandboxState::Quarantined {
+                pplx_space_common_grpc::OutcomeUnknown.mark(failed)
+            } else {
+                failed
+            });
         }
 
         {

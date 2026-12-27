@@ -822,13 +822,14 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             assert_eq!(landed_writes, 1, "{case}: the hook's write never landed");
         }
         // A pause or a resume opens only from a lifecycle its result may be
-        // written over.
+        // written over and can land on.
         let opens_nothing = landing == Landing::BeforeAction
             && matches!(action, SandboxAction::Pause | SandboxAction::Resume)
             && landed.is_some_and(|lifecycle| {
-                matches!(lifecycle, "stopped" | "suspended" | "restoring")
-                    || StoredSandboxLifecycle::tombstones_as_str()
-                        .any(|retired| retired == lifecycle)
+                matches!(
+                    lifecycle,
+                    "stopped" | "suspended" | "restoring" | "failed" | "quarantined" | "deleting"
+                ) || StoredSandboxLifecycle::tombstones_as_str().any(|retired| retired == lifecycle)
             });
         match (landed, action, landing) {
             (Some(lifecycle), SandboxAction::Start, Landing::BeforeAction) => {

@@ -500,6 +500,9 @@ enum Relay {
     Current,
     /// One from before G13, which doesn't.
     Older,
+    /// A current one relaying sandbox-manager's answer that it couldn't see
+    /// what node-manager did to the VM.
+    OutcomeUnknown,
 }
 
 /// A pause or a resume whose node call fails with `code` from `prior` (the
@@ -513,7 +516,8 @@ enum Relay {
 /// node-manager fails, before anything runs. Relayed by a node API from
 /// before G13, which doesn't mark a lost connection, an `Unknown`, an
 /// `Internal` or an `Unavailable` counts as lost too, and a refusal still
-/// closes it.
+/// closes it. An answer sandbox-manager marks as of unknown outcome counts
+/// as lost whatever its code.
 #[rstest::rstest]
 #[case::pause_lost(
     SandboxAction::Pause,
@@ -623,6 +627,28 @@ enum Relay {
     (tonic::Code::Unavailable, "sim: call failed", Relay::Older),
     true
 )]
+#[case::pause_outcome_unknown(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    (
+        tonic::Code::Internal,
+        "pause failed; sandbox reconciled to quarantined",
+        Relay::OutcomeUnknown
+    ),
+    true
+)]
+#[case::resume_outcome_unknown(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    (tonic::Code::Internal, "resume failed", Relay::OutcomeUnknown),
+    true
+)]
 #[case::resume_older_refused(
     SandboxAction::Resume,
     StalledCall::Resume,
@@ -657,8 +683,10 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
     let sandbox = tracked(pool, sandbox_id).await?;
     let (before, ..) = lease_row(pool, sandbox_id).await?;
 
-    if relay == Relay::Older {
-        worker.state().relay_as_an_older_node_api();
+    match relay {
+        Relay::Current => {}
+        Relay::Older => worker.state().relay_as_an_older_node_api(),
+        Relay::OutcomeUnknown => worker.state().answer_with_outcome_unknown(),
     }
     worker
         .state()

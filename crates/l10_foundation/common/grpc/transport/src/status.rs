@@ -144,6 +144,36 @@ impl RelayMarksTransportLoss {
     }
 }
 
+/// A server's answer that it couldn't confirm whether a mutation it started
+/// on the next hop finished: the next hop may still be making it. Its
+/// caller can't take the failure as the end of the mutation. The code stays
+/// the server's, so a caller that doesn't read the marker sees what it did
+/// before.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OutcomeUnknown;
+
+const OUTCOME_METADATA: &str = "space-outcome";
+const OUTCOME_UNKNOWN: &str = "unknown";
+
+impl OutcomeUnknown {
+    pub fn from_status(status: &Status) -> Option<Self> {
+        (status
+            .metadata()
+            .get(OUTCOME_METADATA)
+            .and_then(|value| value.to_str().ok())
+            == Some(OUTCOME_UNKNOWN))
+        .then_some(Self)
+    }
+
+    pub fn mark(self, mut status: Status) -> Status {
+        status.metadata_mut().insert(
+            OUTCOME_METADATA,
+            MetadataValue::from_static(OUTCOME_UNKNOWN),
+        );
+        status
+    }
+}
+
 /// Classify only errors from a TCP connect to an authenticated guest endpoint.
 /// Internal RPC socket errors must never pass through this boundary.
 pub fn guest_service_connect_status(error: &std::io::Error) -> Status {

@@ -1384,3 +1384,40 @@ fn the_epoch_floor_macro_and_function_agree() {
     assert_eq!(super::epoch_floor("s"), crate::epoch_floor!("s"));
     assert_eq!(super::epoch_floor("sb"), crate::epoch_floor!("sb"));
 }
+
+/// [`super::SETTLES_FROM`] is the list [`settle_filter!`] lands a result
+/// write on, so an operation that opens only from it never opens on a row
+/// its result can't land on.
+#[test]
+fn settles_from_is_the_settle_filters_list() {
+    let filter = settle_filter!();
+    let listed: Vec<&str> = filter
+        .split_once("IN (")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(list, _)| list)
+        .unwrap_or_default()
+        .split(',')
+        .map(|name| name.trim().trim_matches('\''))
+        .collect();
+    assert_eq!(listed, super::SETTLES_FROM);
+    for result in [
+        super::Settle::Started,
+        super::Settle::StartedOnNode,
+        super::Settle::Paused,
+        super::Settle::Suspended,
+        super::Settle::Stopped,
+    ] {
+        let opens = result.opens_from();
+        for terminal in ["created", "deleting", "quarantined", "failed"] {
+            assert!(
+                !opens.contains(&terminal),
+                "{result:?} opens from {terminal}"
+            );
+        }
+        assert!(
+            opens
+                .iter()
+                .all(|lifecycle| super::SETTLES_FROM.contains(lifecycle))
+        );
+    }
+}

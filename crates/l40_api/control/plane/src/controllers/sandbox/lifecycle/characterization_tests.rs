@@ -858,9 +858,10 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 /// inside an operation no other writer can land, and outside one nothing
 /// owns the row. Except that a pause or a resume doesn't open over another
 /// operation's finished result it contradicts (`stopped`, `suspended`,
-/// `restoring`, `Settle::opens_from`), nor over a retired stored value: it's
-/// refused before its node call as a retryable conflict, the VM is
-/// untouched and the row keeps what landed. Direct start reserves a route
+/// `restoring`), over a lifecycle its result can't land on (failed,
+/// quarantined, deleting; `Settle::opens_from`), nor over a retired stored
+/// value: it's refused before its node call as a retryable conflict, the VM
+/// is untouched and the row keeps what landed. Direct start reserves a route
 /// generation before calling the node and refuses a landed `deleting` row
 /// with a 409. Only start also writes the placement (`on_node`), so the row
 /// is seeded `unplaced` with its active node still assigned.
@@ -916,7 +917,18 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             StoredSandboxLifecycle::tombstones_as_str().any(|retired| retired == lifecycle)
         });
         let refused = matches!(action, SandboxAction::Resume | SandboxAction::Pause)
-            && (tombstone || matches!(landed, Some("stopped" | "suspended" | "restoring")));
+            && (tombstone
+                || matches!(
+                    landed,
+                    Some(
+                        "stopped"
+                            | "suspended"
+                            | "restoring"
+                            | "failed"
+                            | "quarantined"
+                            | "deleting"
+                    )
+                ));
         if refused {
             // A retired row answers as a finished delete does; one that
             // moved to a live lifecycle after the read is a lost race.

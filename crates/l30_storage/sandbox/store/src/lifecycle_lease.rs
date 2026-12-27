@@ -2485,15 +2485,16 @@ impl Settle {
     }
 
     /// The lifecycles an operation whose result is this may open from
-    /// before its node call ([`open_pending_now_from`]): every lifecycle
-    /// but the ones [`Self::one_write_refuses`] lists, so a row another
-    /// operation moved there after the request read it is refused before
-    /// the node call rather than written over after it.
+    /// before its node call ([`open_pending_now_from`]): the ones its result
+    /// write lands on ([`SETTLES_FROM`]) but the ones
+    /// [`Self::one_write_refuses`] lists, so a row another operation moved
+    /// out of them after the request read it is refused before the node
+    /// call rather than left for a result that can never land.
     pub fn opens_from(self) -> Vec<&'static str> {
         let refused = self.one_write_refuses();
-        SandboxLifecycle::all()
+        SETTLES_FROM
             .iter()
-            .map(|lifecycle| lifecycle.as_str())
+            .copied()
             .filter(|lifecycle| !refused.contains(lifecycle))
             .collect()
     }
@@ -2531,6 +2532,23 @@ macro_rules! settle_set {
 }
 
 /// The filter of [`settle`]'s write: `$1` the sandbox.
+/// The lifecycles [`settle_filter!`] lets a result write land on, the
+/// same list. Not `created`, `deleting`, `quarantined` or `failed`.
+pub(crate) const SETTLES_FROM: &[&str] = &[
+    "creating",
+    "starting",
+    "started",
+    "restoring",
+    "pausing",
+    "paused",
+    "resuming",
+    "suspending",
+    "suspended",
+    "stopping",
+    "stopped",
+    "checkpointing",
+];
+
 macro_rules! settle_filter {
     () => {
         "id = $1

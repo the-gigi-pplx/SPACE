@@ -361,6 +361,12 @@ fn assert_outcome(
             let status = result.expect_err(case);
             assert_eq!(status.code(), tonic::Code::Internal, "{case}: {status:?}");
             assert!(status.message().starts_with(prefix), "{case}: {status:?}");
+            // The VM was seen running: the outcome is known.
+            assert_eq!(
+                pplx_space_common_grpc::OutcomeUnknown::from_status(&status),
+                None,
+                "{case}"
+            );
         }
         Expected::Quarantined => {
             assert_eq!(
@@ -374,6 +380,11 @@ fn assert_outcome(
                 status.message(),
                 "pause failed; sandbox reconciled to quarantined",
                 "{case}"
+            );
+            // Its outcome wasn't seen: node-manager may still be pausing.
+            assert!(
+                pplx_space_common_grpc::OutcomeUnknown::from_status(&status).is_some(),
+                "{case}: {status:?}"
             );
         }
         Expected::Rejected(message) => {

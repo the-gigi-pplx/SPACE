@@ -160,6 +160,7 @@ pub struct SimState {
     stalled_calls: Arc<Mutex<HashMap<(StalledCall, String), Stalled>>>,
     failed_calls: Arc<Mutex<FailedCalls>>,
     older_relay: Arc<std::sync::atomic::AtomicBool>,
+    outcome_unknown: Arc<std::sync::atomic::AtomicBool>,
     snapshot_dir: PathBuf,
     node_id: String,
     fs: crate::fs::SandboxFs,
@@ -239,6 +240,7 @@ impl SimState {
             stalled_calls: Default::default(),
             failed_calls: Default::default(),
             older_relay: Default::default(),
+            outcome_unknown: Default::default(),
             snapshot_dir,
             node_id,
             fs: crate::fs::SandboxFs::new(sandbox_fs_dir),
@@ -456,10 +458,27 @@ impl SimState {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Answer pause and resume failures from now on as sandbox-manager does
+    /// when it couldn't see what node-manager did to the VM, marked
+    /// [`OutcomeUnknown`](pplx_space_common_grpc::OutcomeUnknown).
+    pub fn answer_with_outcome_unknown(&self) {
+        self.outcome_unknown
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// A pause or resume failure as this node API relays it: marked, as a
     /// current node API marks every one, unless
-    /// [`Self::relay_as_an_older_node_api`] was called.
+    /// [`Self::relay_as_an_older_node_api`] was called, and of unknown
+    /// outcome after [`Self::answer_with_outcome_unknown`].
     pub(crate) fn relayed(&self, status: tonic::Status) -> tonic::Status {
+        let status = if self
+            .outcome_unknown
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            pplx_space_common_grpc::OutcomeUnknown.mark(status)
+        } else {
+            status
+        };
         if self.older_relay.load(std::sync::atomic::Ordering::SeqCst) {
             status
         } else {

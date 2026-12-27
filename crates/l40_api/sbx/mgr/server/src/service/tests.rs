@@ -6171,6 +6171,13 @@ pub(crate) mod service_tests {
             .expect_err("unconfirmed environment rollback must reach the caller");
 
             assert_eq!(error.code(), tonic::Code::Unavailable);
+            // Only a rollback whose pause wasn't seen leaves the outcome
+            // unknown: node-manager may still be pausing the VM.
+            assert_eq!(
+                pplx_space_common_grpc::OutcomeUnknown::from_status(&error).is_some(),
+                rollback_vm_state.is_none(),
+                "rollback_vm_state={rollback_vm_state:?}"
+            );
             let db = db.lock().unwrap();
             let row = crate::db::get_sandbox(&db, &sandbox_id).unwrap().unwrap();
             assert_eq!(row.state, SandboxStatus::from(SandboxState::Quarantined));
@@ -6203,6 +6210,18 @@ pub(crate) mod service_tests {
             );
 
             assert_eq!(result.is_ok(), should_continue, "vm_state={vm_state:?}");
+            // Only a VM neither seen running nor paused leaves the outcome
+            // unknown: node-manager may still be thawing it.
+            assert_eq!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(pplx_space_common_grpc::OutcomeUnknown::from_status),
+                vm_state
+                    .is_none()
+                    .then_some(pplx_space_common_grpc::OutcomeUnknown),
+                "vm_state={vm_state:?}"
+            );
             assert_eq!(
                 crate::db::get_sandbox(&db.lock().unwrap(), &sandbox_id)
                     .unwrap()

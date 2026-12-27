@@ -2613,6 +2613,10 @@ async fn open_before_node_call(
 /// The message text proves nothing: sandbox-manager answers with a
 /// transport error's text when its own dial to the node-manager fails,
 /// before anything runs.
+/// An answer sandbox-manager marks as of unknown outcome
+/// ([`OutcomeUnknown`](pplx_space_common_grpc::OutcomeUnknown)) counts as
+/// lost too: it lost node-manager's answer and couldn't see what the VM
+/// did, and node-manager may still be changing it.
 /// A node API from before G13 doesn't mark a lost connection, so every
 /// failure it relays of a kind a lost connection takes counts as lost
 /// ([`relayed_by_an_older_node_api`]).
@@ -2636,6 +2640,7 @@ fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
         tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
     ) || failure.is_transport_lost()
         || pplx_space_common_grpc::is_client_transport_failure(status)
+        || pplx_space_common_grpc::OutcomeUnknown::from_status(status).is_some()
         || relayed_by_an_older_node_api(status)
 }
 
