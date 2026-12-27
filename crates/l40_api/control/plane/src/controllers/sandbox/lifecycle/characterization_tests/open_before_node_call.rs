@@ -265,17 +265,22 @@ async fn an_open_the_row_moved_away_from_answers_with_what_moved_it(
     Ok(())
 }
 
-/// A pause or a resume of a sandbox the request already read stopped or
-/// suspended, with nothing holding the row, fails for good with a `412`:
-/// no retry makes the row one the action runs on, so a durable operation
-/// isn't requeued for it. The VM and the row are untouched.
+/// A pause or a resume of a sandbox the request already read stopped,
+/// suspended, failed or quarantined, with nothing holding the row, fails
+/// for good with a `412`: no retry makes the row one the action runs on, so
+/// a durable operation isn't requeued for it. The VM and the row are
+/// untouched.
 #[rstest::rstest]
 #[case::resume_of_stopped(SandboxAction::Resume, "paused", "paused", "stopped")]
 #[case::resume_of_suspended(SandboxAction::Resume, "paused", "paused", "suspended")]
+#[case::resume_of_failed(SandboxAction::Resume, "paused", "paused", "failed")]
+#[case::resume_of_quarantined(SandboxAction::Resume, "paused", "paused", "quarantined")]
 #[case::pause_of_stopped(SandboxAction::Pause, "started", "running", "stopped")]
 #[case::pause_of_suspended(SandboxAction::Pause, "started", "running", "suspended")]
+#[case::pause_of_failed(SandboxAction::Pause, "started", "running", "failed")]
+#[case::pause_of_quarantined(SandboxAction::Pause, "started", "running", "quarantined")]
 #[tokio::test(flavor = "current_thread")]
-async fn an_action_on_a_row_it_read_stopped_or_suspended_fails_for_good(
+async fn an_action_on_a_row_it_read_outside_its_origins_fails_for_good(
     #[case] action: SandboxAction,
     #[case] prior: &str,
     #[case] resident: &str,
@@ -491,17 +496,16 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     Ok(())
 }
 
-/// Which node API relays a failure in
+/// What answers a failure in
 /// [`a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Relay {
-    /// One that marks every failure it relays as from a relay that marks a
-    /// lost connection.
-    Current,
-    /// One from before G13, which doesn't.
-    Older,
-    /// A current one relaying sandbox-manager's answer that it couldn't see
-    /// what node-manager did to the VM.
+enum Answer {
+    /// A sandbox-manager that marks the failure as of known outcome.
+    Known,
+    /// One from before G13, which doesn't mark it, or a transport that
+    /// made the failure itself from a lost connection.
+    Unmarked,
+    /// A sandbox-manager that couldn't see what node-manager did to the VM.
     OutcomeUnknown,
 }
 
@@ -513,11 +517,11 @@ enum Relay {
 /// included, closes it, since the node's handler has returned, and the next
 /// operation runs, one whose message reads like a transport failure
 /// included: sandbox-manager answers that way when its own dial to the
-/// node-manager fails, before anything runs. Relayed by a node API from
-/// before G13, which doesn't mark a lost connection, an `Unknown`, an
-/// `Internal` or an `Unavailable` counts as lost too, and a refusal still
-/// closes it. An answer sandbox-manager marks as of unknown outcome counts
-/// as lost whatever its code.
+/// node-manager fails, before anything runs. Unmarked (from a
+/// sandbox-manager from before G13, or made by a transport from a lost
+/// connection), an `Unknown`, an `Internal` or an `Unavailable` counts as
+/// lost too, and a refusal still closes it. An answer sandbox-manager marks
+/// as of unknown outcome counts as lost whatever its code.
 #[rstest::rstest]
 #[case::pause_lost(
     SandboxAction::Pause,
@@ -525,7 +529,7 @@ enum Relay {
     "started",
     "running",
     "pause",
-    (tonic::Code::DeadlineExceeded, "sim: call failed", Relay::Current),
+    (tonic::Code::DeadlineExceeded, "sim: call failed", Answer::Known),
     true
 )]
 #[case::resume_lost(
@@ -534,7 +538,7 @@ enum Relay {
     "paused",
     "paused",
     "resume",
-    (tonic::Code::DeadlineExceeded, "sim: call failed", Relay::Current),
+    (tonic::Code::DeadlineExceeded, "sim: call failed", Answer::Known),
     true
 )]
 #[case::pause_cancelled(
@@ -543,7 +547,7 @@ enum Relay {
     "started",
     "running",
     "pause",
-    (tonic::Code::Cancelled, "sim: call failed", Relay::Current),
+    (tonic::Code::Cancelled, "sim: call failed", Answer::Known),
     true
 )]
 #[case::pause_answered_unavailable(
@@ -552,7 +556,7 @@ enum Relay {
     "started",
     "running",
     "pause",
-    (tonic::Code::Unavailable, "sim: call failed", Relay::Current),
+    (tonic::Code::Unavailable, "sim: call failed", Answer::Known),
     false
 )]
 #[case::resume_answered_unavailable(
@@ -561,7 +565,7 @@ enum Relay {
     "paused",
     "paused",
     "resume",
-    (tonic::Code::Unavailable, "sim: call failed", Relay::Current),
+    (tonic::Code::Unavailable, "sim: call failed", Answer::Known),
     false
 )]
 #[case::pause_answered_internal(
@@ -570,7 +574,7 @@ enum Relay {
     "started",
     "running",
     "pause",
-    (tonic::Code::Internal, "sim: call failed", Relay::Current),
+    (tonic::Code::Internal, "sim: call failed", Answer::Known),
     false
 )]
 #[case::pause_answered_transport_text(
@@ -579,7 +583,7 @@ enum Relay {
     "started",
     "running",
     "pause",
-    (tonic::Code::Internal, "cannot connect to node-manager: transport error", Relay::Current),
+    (tonic::Code::Internal, "cannot connect to node-manager: transport error", Answer::Known),
     false
 )]
 #[case::pause_refused(
@@ -588,7 +592,7 @@ enum Relay {
     "started",
     "running",
     "pause",
-    (tonic::Code::InvalidArgument, "sim: call failed", Relay::Current),
+    (tonic::Code::InvalidArgument, "sim: call failed", Answer::Known),
     false
 )]
 #[case::resume_refused(
@@ -597,34 +601,34 @@ enum Relay {
     "paused",
     "paused",
     "resume",
-    (tonic::Code::InvalidArgument, "sim: call failed", Relay::Current),
+    (tonic::Code::InvalidArgument, "sim: call failed", Answer::Known),
     false
 )]
-#[case::pause_older_unknown(
+#[case::pause_unmarked_unknown(
     SandboxAction::Pause,
     StalledCall::Pause,
     "started",
     "running",
     "pause",
-    (tonic::Code::Unknown, "transport error", Relay::Older),
+    (tonic::Code::Unknown, "transport error", Answer::Unmarked),
     true
 )]
-#[case::resume_older_internal(
+#[case::resume_unmarked_internal(
     SandboxAction::Resume,
     StalledCall::Resume,
     "paused",
     "paused",
     "resume",
-    (tonic::Code::Internal, "h2 protocol error", Relay::Older),
+    (tonic::Code::Internal, "h2 protocol error", Answer::Unmarked),
     true
 )]
-#[case::pause_older_unavailable(
+#[case::pause_unmarked_unavailable(
     SandboxAction::Pause,
     StalledCall::Pause,
     "started",
     "running",
     "pause",
-    (tonic::Code::Unavailable, "sim: call failed", Relay::Older),
+    (tonic::Code::Unavailable, "sim: call failed", Answer::Unmarked),
     true
 )]
 #[case::pause_outcome_unknown(
@@ -636,7 +640,7 @@ enum Relay {
     (
         tonic::Code::Internal,
         "pause failed; sandbox reconciled to quarantined",
-        Relay::OutcomeUnknown
+        Answer::OutcomeUnknown
     ),
     true
 )]
@@ -646,16 +650,16 @@ enum Relay {
     "paused",
     "paused",
     "resume",
-    (tonic::Code::Internal, "resume failed", Relay::OutcomeUnknown),
+    (tonic::Code::Internal, "resume failed", Answer::OutcomeUnknown),
     true
 )]
-#[case::resume_older_refused(
+#[case::resume_unmarked_refused(
     SandboxAction::Resume,
     StalledCall::Resume,
     "paused",
     "paused",
     "resume",
-    (tonic::Code::InvalidArgument, "sim: call failed", Relay::Older),
+    (tonic::Code::InvalidArgument, "sim: call failed", Answer::Unmarked),
     false
 )]
 #[tokio::test(flavor = "current_thread")]
@@ -665,10 +669,10 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
     #[case] prior: &str,
     #[case] resident: &str,
     #[case] op_kind: &str,
-    #[case] failure: (tonic::Code, &str, Relay),
+    #[case] failure: (tonic::Code, &str, Answer),
     #[case] left_open: bool,
 ) -> TestResult {
-    let (code, message, relay) = failure;
+    let (code, message, answer) = failure;
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -683,10 +687,10 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
     let sandbox = tracked(pool, sandbox_id).await?;
     let (before, ..) = lease_row(pool, sandbox_id).await?;
 
-    match relay {
-        Relay::Current => {}
-        Relay::Older => worker.state().relay_as_an_older_node_api(),
-        Relay::OutcomeUnknown => worker.state().answer_with_outcome_unknown(),
+    match answer {
+        Answer::Known => {}
+        Answer::Unmarked => worker.state().answer_as_before_g13(),
+        Answer::OutcomeUnknown => worker.state().answer_with_outcome_unknown(),
     }
     worker
         .state()

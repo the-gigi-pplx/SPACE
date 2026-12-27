@@ -374,7 +374,7 @@ impl SandboxManagerService {
             // Quarantined only when the last attempt's outcome couldn't be
             // seen: node-manager may still be pausing the VM.
             return Err(if pause_state == SandboxState::Quarantined {
-                pplx_space_common_grpc::OutcomeUnknown.mark(failed)
+                pplx_space_common_grpc::MutationOutcome::Unknown.mark(failed)
             } else {
                 failed
             });

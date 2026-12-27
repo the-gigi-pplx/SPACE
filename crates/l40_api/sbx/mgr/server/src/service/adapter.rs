@@ -171,14 +171,14 @@ impl SandboxManager for SandboxManagerService {
         request: Request<PauseRequest>,
     ) -> Result<Response<PauseResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        let admitted = self.lifecycle_epochs.admit(
-            "Pause",
-            &request.get_ref().sandbox_id,
-            request.metadata(),
-        )?;
+        // Every failure says whether its VM mutation's outcome is known.
+        let admitted = self
+            .lifecycle_epochs
+            .admit("Pause", &request.get_ref().sandbox_id, request.metadata())
+            .map_err(pplx_space_common_grpc::MutationOutcome::known_unless_marked)?;
         let result = SandboxManagerService::pause(self, request).await;
         self.lifecycle_epochs.settle(admitted, &result);
-        result
+        result.map_err(pplx_space_common_grpc::MutationOutcome::known_unless_marked)
     }
 
     async fn resume(
@@ -186,14 +186,14 @@ impl SandboxManager for SandboxManagerService {
         request: Request<ResumeRequest>,
     ) -> Result<Response<ResumeResponse>, Status> {
         record_entry_sandbox_id(&request.get_ref().sandbox_id);
-        let admitted = self.lifecycle_epochs.admit(
-            "Resume",
-            &request.get_ref().sandbox_id,
-            request.metadata(),
-        )?;
+        // Every failure says whether its VM mutation's outcome is known.
+        let admitted = self
+            .lifecycle_epochs
+            .admit("Resume", &request.get_ref().sandbox_id, request.metadata())
+            .map_err(pplx_space_common_grpc::MutationOutcome::known_unless_marked)?;
         let result = SandboxManagerService::resume(self, request).await;
         self.lifecycle_epochs.settle(admitted, &result);
-        result
+        result.map_err(pplx_space_common_grpc::MutationOutcome::known_unless_marked)
     }
 
     async fn wake(&self, request: Request<WakeRequest>) -> Result<Response<WakeResponse>, Status> {

@@ -306,11 +306,13 @@ async fn check_pause(exit: Exit, interleave: Interleave, found: SandboxStatus) {
         WAIT,
         GUEST_PREPARATION.scope(
             prepare,
-            service.pause(internal_request(
-                pplx_space_sbx_mgr_client::proto::PauseRequest {
+            // Through the gRPC service, which marks each failure's outcome.
+            <SandboxManagerService as crate::proto::sandbox_manager_server::SandboxManager>::pause(
+                &service,
+                internal_request(pplx_space_sbx_mgr_client::proto::PauseRequest {
                     sandbox_id: id.clone(),
-                },
-            )),
+                }),
+            ),
         ),
     )
     .await
@@ -363,8 +365,8 @@ fn assert_outcome(
             assert!(status.message().starts_with(prefix), "{case}: {status:?}");
             // The VM was seen running: the outcome is known.
             assert_eq!(
-                pplx_space_common_grpc::OutcomeUnknown::from_status(&status),
-                None,
+                pplx_space_common_grpc::MutationOutcome::from_status(&status),
+                Some(pplx_space_common_grpc::MutationOutcome::Known),
                 "{case}"
             );
         }
@@ -382,8 +384,9 @@ fn assert_outcome(
                 "{case}"
             );
             // Its outcome wasn't seen: node-manager may still be pausing.
-            assert!(
-                pplx_space_common_grpc::OutcomeUnknown::from_status(&status).is_some(),
+            assert_eq!(
+                pplx_space_common_grpc::MutationOutcome::from_status(&status),
+                Some(pplx_space_common_grpc::MutationOutcome::Unknown),
                 "{case}: {status:?}"
             );
         }
@@ -392,6 +395,11 @@ fn assert_outcome(
             let status = result.expect_err(case);
             assert_eq!(status.code(), tonic::Code::Aborted, "{case}: {status:?}");
             assert_eq!(status.message(), message, "{case}");
+            assert_eq!(
+                pplx_space_common_grpc::MutationOutcome::from_status(&status),
+                Some(pplx_space_common_grpc::MutationOutcome::Known),
+                "{case}"
+            );
         }
     }
 }

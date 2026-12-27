@@ -159,7 +159,7 @@ pub struct SimState {
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
     stalled_calls: Arc<Mutex<HashMap<(StalledCall, String), Stalled>>>,
     failed_calls: Arc<Mutex<FailedCalls>>,
-    older_relay: Arc<std::sync::atomic::AtomicBool>,
+    before_g13: Arc<std::sync::atomic::AtomicBool>,
     outcome_unknown: Arc<std::sync::atomic::AtomicBool>,
     snapshot_dir: PathBuf,
     node_id: String,
@@ -239,7 +239,7 @@ impl SimState {
             refused_create: Default::default(),
             stalled_calls: Default::default(),
             failed_calls: Default::default(),
-            older_relay: Default::default(),
+            before_g13: Default::default(),
             outcome_unknown: Default::default(),
             snapshot_dir,
             node_id,
@@ -450,39 +450,36 @@ impl SimState {
             .insert((call, sandbox_id), (code, message.to_owned()));
     }
 
-    /// Answer pause and resume failures from now on as a node API from
-    /// before G13 did, without
-    /// [`RelayMarksTransportLoss`](pplx_space_common_grpc::RelayMarksTransportLoss).
-    pub fn relay_as_an_older_node_api(&self) {
-        self.older_relay
+    /// Answer pause and resume failures from now on as a sandbox-manager
+    /// from before G13 did, without a
+    /// [`MutationOutcome`](pplx_space_common_grpc::MutationOutcome) mark.
+    pub fn answer_as_before_g13(&self) {
+        self.before_g13
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Answer pause and resume failures from now on as sandbox-manager does
     /// when it couldn't see what node-manager did to the VM, marked
-    /// [`OutcomeUnknown`](pplx_space_common_grpc::OutcomeUnknown).
+    /// [`MutationOutcome::Unknown`](pplx_space_common_grpc::MutationOutcome::Unknown).
     pub fn answer_with_outcome_unknown(&self) {
         self.outcome_unknown
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// A pause or resume failure as this node API relays it: marked, as a
-    /// current node API marks every one, unless
-    /// [`Self::relay_as_an_older_node_api`] was called, and of unknown
-    /// outcome after [`Self::answer_with_outcome_unknown`].
+    /// A pause or resume failure as sandbox-manager answers it through this
+    /// node API: of known outcome, unless
+    /// [`Self::answer_with_outcome_unknown`] was called, and unmarked after
+    /// [`Self::answer_as_before_g13`].
     pub(crate) fn relayed(&self, status: tonic::Status) -> tonic::Status {
-        let status = if self
+        if self.before_g13.load(std::sync::atomic::Ordering::SeqCst) {
+            status
+        } else if self
             .outcome_unknown
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            pplx_space_common_grpc::OutcomeUnknown.mark(status)
+            pplx_space_common_grpc::MutationOutcome::Unknown.mark(status)
         } else {
-            status
-        };
-        if self.older_relay.load(std::sync::atomic::Ordering::SeqCst) {
-            status
-        } else {
-            pplx_space_common_grpc::RelayMarksTransportLoss.mark(status)
+            pplx_space_common_grpc::MutationOutcome::Known.mark(status)
         }
     }
 

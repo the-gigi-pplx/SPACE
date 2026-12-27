@@ -6174,7 +6174,8 @@ pub(crate) mod service_tests {
             // Only a rollback whose pause wasn't seen leaves the outcome
             // unknown: node-manager may still be pausing the VM.
             assert_eq!(
-                pplx_space_common_grpc::OutcomeUnknown::from_status(&error).is_some(),
+                pplx_space_common_grpc::MutationOutcome::from_status(&error)
+                    == Some(pplx_space_common_grpc::MutationOutcome::Unknown),
                 rollback_vm_state.is_none(),
                 "rollback_vm_state={rollback_vm_state:?}"
             );
@@ -6216,10 +6217,10 @@ pub(crate) mod service_tests {
                 result
                     .as_ref()
                     .err()
-                    .and_then(pplx_space_common_grpc::OutcomeUnknown::from_status),
+                    .and_then(pplx_space_common_grpc::MutationOutcome::from_status),
                 vm_state
                     .is_none()
-                    .then_some(pplx_space_common_grpc::OutcomeUnknown),
+                    .then_some(pplx_space_common_grpc::MutationOutcome::Unknown),
                 "vm_state={vm_state:?}"
             );
             assert_eq!(

@@ -114,63 +114,58 @@ impl RelayTransportLost {
     }
 }
 
-/// A relay that answers a connection to its next hop lost mid-call as a
-/// [`RelayTransportLost`] says so on every failure it relays, so its caller
-/// can trust a failure without that marker as the next hop's answer. A
-/// failure without it may come from an older relay, which relays a lost
-/// connection as a bare `Unknown` or `Internal`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RelayMarksTransportLoss;
-
-const RELAY_MARKS_TRANSPORT_LOSS_METADATA: &str = "space-relay-marks-transport-loss";
-const RELAY_MARKS_TRANSPORT_LOSS: &str = "1";
-
-impl RelayMarksTransportLoss {
-    pub fn from_status(status: &Status) -> Option<Self> {
-        (status
-            .metadata()
-            .get(RELAY_MARKS_TRANSPORT_LOSS_METADATA)
-            .and_then(|value| value.to_str().ok())
-            == Some(RELAY_MARKS_TRANSPORT_LOSS))
-        .then_some(Self)
-    }
-
-    pub fn mark(self, mut status: Status) -> Status {
-        status.metadata_mut().insert(
-            RELAY_MARKS_TRANSPORT_LOSS_METADATA,
-            MetadataValue::from_static(RELAY_MARKS_TRANSPORT_LOSS),
-        );
-        status
-    }
-}
-
-/// A server's answer that it couldn't confirm whether a mutation it started
-/// on the next hop finished: the next hop may still be making it. Its
-/// caller can't take the failure as the end of the mutation. The code stays
-/// the server's, so a caller that doesn't read the marker sees what it did
+/// What a server that mutates a VM through a next hop knows about the
+/// mutation when it fails the call: it saw how it ended (`Known`), or it
+/// couldn't, and the next hop may still be making it (`Unknown`). The server
+/// marks its own failures, so a failure without a mark of a kind a lost
+/// connection takes (`Unknown`, `Internal`, `Unavailable`) is one its
+/// caller can't take as the end of the mutation: the transport made it on
+/// the way, or a server from before the mark did. The code stays the
+/// server's, so a caller that doesn't read the mark sees what it did
 /// before.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OutcomeUnknown;
+pub enum MutationOutcome {
+    Known,
+    Unknown,
+}
 
-const OUTCOME_METADATA: &str = "space-outcome";
-const OUTCOME_UNKNOWN: &str = "unknown";
+const MUTATION_OUTCOME_METADATA: &str = "space-mutation-outcome";
 
-impl OutcomeUnknown {
+impl MutationOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Known => "known",
+            Self::Unknown => "unknown",
+        }
+    }
+
     pub fn from_status(status: &Status) -> Option<Self> {
-        (status
+        match status
             .metadata()
-            .get(OUTCOME_METADATA)
+            .get(MUTATION_OUTCOME_METADATA)
             .and_then(|value| value.to_str().ok())
-            == Some(OUTCOME_UNKNOWN))
-        .then_some(Self)
+        {
+            Some("known") => Some(Self::Known),
+            Some("unknown") => Some(Self::Unknown),
+            _ => None,
+        }
     }
 
     pub fn mark(self, mut status: Status) -> Status {
         status.metadata_mut().insert(
-            OUTCOME_METADATA,
-            MetadataValue::from_static(OUTCOME_UNKNOWN),
+            MUTATION_OUTCOME_METADATA,
+            MetadataValue::from_static(self.as_str()),
         );
         status
+    }
+
+    /// `status` marked `Known`, unless the server already marked it.
+    pub fn known_unless_marked(status: Status) -> Status {
+        if Self::from_status(&status).is_some() {
+            status
+        } else {
+            Self::Known.mark(status)
+        }
     }
 }
 

@@ -670,32 +670,6 @@ macro_rules! fwd {
     };
 }
 
-/// What node-api answers for a pause or a resume whose own call to
-/// sandbox-manager failed with `status`. A connection lost after the call
-/// went out carries its transport error only as a local source, which
-/// doesn't cross the wire: relayed as it is, the caller reads it as
-/// sandbox-manager's own answer, when the VM may still be pausing or
-/// thawing. So it's answered as a
-/// [`RelayTransportLost`](pplx_space_common_grpc::RelayTransportLost). A
-/// dial that never connected sent nothing and is relayed as it is, as is
-/// every answer sandbox-manager gave. Each failure carries
-/// [`RelayMarksTransportLoss`](pplx_space_common_grpc::RelayMarksTransportLoss),
-/// so the caller can tell this relay's answers from an older one's, which
-/// relays a lost connection as a bare `Unknown`.
-fn lost_in_relay(status: Status) -> Status {
-    let status = if pplx_space_common_grpc::is_client_transport_failure(&status)
-        && !pplx_space_common_grpc::is_client_connect_failure(&status)
-    {
-        pplx_space_common_grpc::RelayTransportLost.into_status(format!(
-            "the connection to sandbox-manager was lost before it answered: {}",
-            status.message()
-        ))
-    } else {
-        status
-    };
-    pplx_space_common_grpc::RelayMarksTransportLoss.mark(status)
-}
-
 macro_rules! fwd_sbx {
     ($service:expr, $method:literal, $rpc:ident, $req:expr) => {
         $service
@@ -1077,7 +1051,7 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::PauseRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::PauseResponse>, Status> {
         record_sandbox_id(&tracing::Span::current(), &r.get_ref().sandbox_id);
-        fwd_sbx!(self, "PauseSandbox", pause, r).map_err(lost_in_relay)
+        fwd_sbx!(self, "PauseSandbox", pause, r)
     }
 
     async fn resume_sandbox(
@@ -1088,7 +1062,7 @@ impl WorkerApi for WorkerApiService {
         if r.get_ref().activation_auto_lifecycle.is_some() {
             require_policy_mutation_authority(&r)?;
         }
-        fwd_sbx!(self, "ResumeSandbox", resume, r).map_err(lost_in_relay)
+        fwd_sbx!(self, "ResumeSandbox", resume, r)
     }
 
     async fn create_sandbox_snapshot(

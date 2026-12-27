@@ -98,8 +98,8 @@ pub use retry::{
 pub use rotate::{RotatingChannel, max_connection_age_from_env};
 pub use server::{GrpcServer, grpc_server_builder};
 pub use status::{
-    GuestServiceUnavailable, OutcomeUnknown, RETRY_AFTER_MS_METADATA, RateLimited,
-    RelayMarksTransportLoss, RelayTransportLost, RetryableNotReady, UdsPerSandboxLimitExceeded,
+    GuestServiceUnavailable, MutationOutcome, RETRY_AFTER_MS_METADATA, RateLimited,
+    RelayTransportLost, RetryableNotReady, UdsPerSandboxLimitExceeded,
     guest_service_connect_status, is_refused_before_start, rate_limited_status,
     refused_before_start, retry_after, uds_per_sandbox_limit_exceeded_status, with_retry_after,
 };

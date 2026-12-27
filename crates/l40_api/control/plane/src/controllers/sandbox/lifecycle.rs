@@ -2586,13 +2586,19 @@ async fn open_before_node_call(
         {
             return Err(refusal);
         }
-        // Nothing holds the row. A request that read it stopped or
-        // suspended was never one this action runs on, and no retry makes it
-        // one, so it fails for good with a `412`, which a durable operation
-        // records as a failed precondition instead of requeueing it. A row
-        // that moved there after the request read it is a lost race the
-        // caller retries.
-        if let Some(entry @ (SandboxLifecycle::Stopped | SandboxLifecycle::Suspended)) = entry {
+        // Nothing holds the row. A request that read it stopped,
+        // suspended, failed or quarantined was never one this action runs
+        // on, and no retry makes it one, so it fails for good with a `412`,
+        // which a durable operation records as a failed precondition instead
+        // of requeueing it. A row that moved there after the request read it
+        // is a lost race the caller retries.
+        if let Some(
+            entry @ (SandboxLifecycle::Stopped
+            | SandboxLifecycle::Suspended
+            | SandboxLifecycle::Failed
+            | SandboxLifecycle::Quarantined),
+        ) = entry
+        {
             return Err(ControllerError::new(
                 StatusCode::PRECONDITION_FAILED,
                 format!("sandbox {id} is {entry}; {action} needs a resident VM"),
@@ -2607,19 +2613,20 @@ async fn open_before_node_call(
 /// may still be changing the VM: its answer was lost on the way, so the
 /// node's work may still be running. That's a deadline or a cancel, a
 /// transport failure on this side (an error of the transport's own in the
-/// status's source chain) or one a relay marks as lost. A call that never
-/// left (its connection never opened), or that the node marked as refused
-/// before it started or before its handoff to a successor, did nothing.
-/// The message text proves nothing: sandbox-manager answers with a
+/// status's source chain), a relay's lost connection, or a failure
+/// sandbox-manager marks as of unknown outcome
+/// ([`MutationOutcome::Unknown`](pplx_space_common_grpc::MutationOutcome::Unknown)):
+/// it lost node-manager's answer and couldn't see what the VM did. A call
+/// that never left (its connection never opened), or that the node marked
+/// as refused before it started or before its handoff to a successor, did
+/// nothing. The message text proves nothing: sandbox-manager answers with a
 /// transport error's text when its own dial to the node-manager fails,
 /// before anything runs.
-/// An answer sandbox-manager marks as of unknown outcome
-/// ([`OutcomeUnknown`](pplx_space_common_grpc::OutcomeUnknown)) counts as
-/// lost too: it lost node-manager's answer and couldn't see what the VM
-/// did, and node-manager may still be changing it.
-/// A node API from before G13 doesn't mark a lost connection, so every
-/// failure it relays of a kind a lost connection takes counts as lost
-/// ([`relayed_by_an_older_node_api`]).
+///
+/// Sandbox-manager marks every pause and resume failure it answers with
+/// what it knows of the VM mutation. One with no mark wasn't its answer, or
+/// came from a sandbox-manager from before G13
+/// ([`unmarked_ambiguous_failure`]).
 ///
 /// Any other failure is an answer from the node, whose handler has
 /// returned, so nothing is still changing the VM. That answer doesn't say
@@ -2640,19 +2647,21 @@ fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
         tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
     ) || failure.is_transport_lost()
         || pplx_space_common_grpc::is_client_transport_failure(status)
-        || pplx_space_common_grpc::OutcomeUnknown::from_status(status).is_some()
-        || relayed_by_an_older_node_api(status)
+        || pplx_space_common_grpc::MutationOutcome::from_status(status)
+            == Some(pplx_space_common_grpc::MutationOutcome::Unknown)
+        || unmarked_ambiguous_failure(status)
 }
 
-/// Whether `status` is a failure of a kind a lost connection takes, relayed
-/// by a node API from before G13 (one that doesn't say it marks a lost
-/// connection). Such a relay passes its lost connection to sandbox-manager
-/// on as a bare `Unknown`, `Internal` or `Unavailable`, the same as
-/// sandbox-manager's own answers, so during a rollout or a rollback each of
-/// those counts as lost: the operation waits for the reconciler rather than
-/// letting another open over a VM that may still be changing.
-fn relayed_by_an_older_node_api(status: &tonic::Status) -> bool {
-    pplx_space_common_grpc::RelayMarksTransportLoss::from_status(status).is_none()
+/// Whether `status` is a bare `Unknown`, `Internal` or `Unavailable` with no
+/// [`MutationOutcome`](pplx_space_common_grpc::MutationOutcome) mark. A
+/// transport makes those from a connection lost under the call (node-api's
+/// dropped connection to sandbox-manager, or an HTTP/2 stream reset), and
+/// a sandbox-manager from before G13 answers with them without saying
+/// whether the VM changed. Either way the VM may still be changing, so
+/// during a rollout or a rollback each counts as lost: the operation waits
+/// for the reconciler rather than letting another open over the VM.
+fn unmarked_ambiguous_failure(status: &tonic::Status) -> bool {
+    pplx_space_common_grpc::MutationOutcome::from_status(status).is_none()
         && matches!(
             status.code(),
             tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::Unavailable

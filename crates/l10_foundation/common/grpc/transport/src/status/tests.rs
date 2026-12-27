@@ -137,3 +137,26 @@ fn stripping_the_not_ready_mark_keeps_the_rest_of_the_status() {
     assert_eq!(RetryableNotReady::from_status(&relayed), None);
     assert_eq!(retry_after(&relayed), Some(Duration::from_millis(250)));
 }
+
+#[test]
+fn a_mutation_outcome_mark_survives_the_wire_and_known_keeps_unknown() {
+    let unknown = MutationOutcome::Unknown.mark(Status::internal("resume failed"));
+    let wire = Status::from_header_map(unknown.into_http::<()>().headers()).unwrap();
+    assert_eq!(
+        MutationOutcome::from_status(&wire),
+        Some(MutationOutcome::Unknown)
+    );
+    assert_eq!(
+        MutationOutcome::from_status(&MutationOutcome::known_unless_marked(wire)),
+        Some(MutationOutcome::Unknown)
+    );
+    let answered = MutationOutcome::known_unless_marked(Status::unavailable("refresh failed"));
+    assert_eq!(
+        MutationOutcome::from_status(&answered),
+        Some(MutationOutcome::Known)
+    );
+    assert_eq!(
+        MutationOutcome::from_status(&Status::unknown("transport error")),
+        None
+    );
+}
