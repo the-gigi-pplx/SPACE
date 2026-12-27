@@ -182,6 +182,7 @@ async fn wait_ip_with_kueue_action(
                 kueue_timeout_action,
                 refused_kueue_rvs: None,
                 kueue_gate_timer: None,
+                node_report_pod_uid: None,
             },
         )
         .await
@@ -302,6 +303,143 @@ async fn reflector_resolves_pod_ip_without_kube_gets_or_watches(
         .ok_or("no generation-1 execution")?
         .k8s_node_name;
     assert_eq!(stored_node.as_deref(), Some(WORKER_NODE));
+    Ok(())
+}
+
+/// What the wake pod's node reports in `SandboxState` before kubelet
+/// publishes the pod's IP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WakeNodeReport {
+    /// A node that reports the address for the recorded pod UID.
+    RecordedPod,
+    /// A node that reports an address for another pod at the same name.
+    OtherPod,
+    /// An older node that reports no address at all.
+    Nothing,
+}
+
+/// A wake binds the address its pod's node reports for the execution's
+/// generation and recorded pod UID without waiting for kubelet to publish
+/// `status.podIP`, and records it on the row. An address reported for another
+/// pod is never taken, and an older node that reports none still wakes once
+/// kubelet publishes the pod's IP.
+#[rstest::rstest]
+#[case::recorded_pod_binds_before_publish(WakeNodeReport::RecordedPod, false, true)]
+#[case::other_pod_waits_for_publish(WakeNodeReport::OtherPod, false, false)]
+#[case::other_pod_binds_on_publish(WakeNodeReport::OtherPod, true, true)]
+#[case::old_node_waits_for_publish(WakeNodeReport::Nothing, false, false)]
+#[case::old_node_binds_on_publish(WakeNodeReport::Nothing, true, true)]
+#[tokio::test(flavor = "current_thread")]
+async fn wake_binds_the_node_reported_address_of_its_recorded_pod(
+    #[case] report: WakeNodeReport,
+    #[case] kubelet_publishes: bool,
+    #[case] wakes: bool,
+) -> Result<(), BoxError> {
+    if !pplx_space_node_api_sim::enter_sim_worker_process_with_owned_token_files() {
+        return Ok(());
+    }
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let sandbox_id = SandboxId::new();
+    let (pod_name, pod_uid) = ("space-sbx-wake-node-ip-g1", "wake-node-ip-uid");
+    insert_unplaced_k8s_sandbox(&db.pool, sandbox_id, "restoring").await?;
+    // The restore's pod is created and recorded, without an address yet.
+    super::super::test_fixtures::insert_materialized_execution(
+        &db.pool,
+        sandbox_id,
+        1,
+        pod_name,
+        Some(pod_uid),
+        None,
+    )
+    .await?;
+
+    let worker = start_scripted_worker(ScriptedWorkerConfig::new([])).await?;
+    let mut record = pplx_space_node_api_sim::SandboxRecord::new_creating(
+        sandbox_id.to_string(),
+        "seed".into(),
+        "fc".into(),
+        "test".into(),
+        None,
+        false,
+    );
+    record = match report {
+        WakeNodeReport::RecordedPod => record.with_allocation(1, pod_uid, "127.0.0.1"),
+        WakeNodeReport::OtherPod => record.with_allocation(1, "replaced-uid", "127.0.0.1"),
+        WakeNodeReport::Nothing => record,
+    };
+    record.status = "running".into();
+    worker.sim.insert_new(record).await?;
+
+    let (client, _log) =
+        scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
+    let (substrate, writer, events_tx) =
+        build_reflector_substrate(db.pool.clone(), client, Some(&worker));
+    let driver = tokio::spawn({
+        let writer = Arc::clone(&writer);
+        let events_tx = events_tx.clone();
+        async move {
+            tokio::task::yield_now().await;
+            // Scheduled and started, but kubelet's status sync has not run.
+            apply_pod(
+                &writer,
+                &events_tx,
+                pod_name,
+                sandbox_pod(pod_name, pod_uid, sandbox_id, 1, "Pending", None),
+            );
+            if kubelet_publishes {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                apply_pod(
+                    &writer,
+                    &events_tx,
+                    pod_name,
+                    sandbox_pod(
+                        pod_name,
+                        pod_uid,
+                        sandbox_id,
+                        1,
+                        "Running",
+                        Some("127.0.0.1"),
+                    ),
+                );
+            }
+        }
+    });
+
+    let started = Instant::now();
+    let woke = substrate
+        .ensure_active_execution_pod_proxy_reachable(
+            SandboxApiMetricIdentity::ecw("resume"),
+            sandbox_id,
+            started + Duration::from_millis(1500),
+        )
+        .await;
+    let elapsed = started.elapsed();
+    driver.await?;
+    drop(events_tx);
+
+    match (wakes, woke) {
+        (true, Ok(())) => {}
+        (false, Err(SubstrateError::Timeout { .. })) => return Ok(()),
+        (_, other) => panic!("{report:?} (published: {kubelet_publishes}): {other:?}"),
+    }
+    if report == WakeNodeReport::RecordedPod {
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "a node-reported wake waited for kubelet: {elapsed:?}"
+        );
+    } else {
+        assert!(
+            elapsed >= Duration::from_millis(300),
+            "{report:?} bound before kubelet published: {elapsed:?}"
+        );
+    }
+    let recorded = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
+        .await?
+        .into_iter()
+        .find(|execution| execution.generation == 1)
+        .ok_or("no generation-1 execution")?
+        .pod_ip;
+    assert_eq!(recorded.as_deref(), Some("127.0.0.1"));
     Ok(())
 }
 
@@ -842,6 +980,7 @@ async fn unpinned_wait_revalidates_stale_cached_unschedulable_and_adopts_replace
             kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
             refused_kueue_rvs: None,
             kueue_gate_timer: None,
+            node_report_pod_uid: None,
         },
     );
     let ReflectPodIpOutcome::Assigned(resolved_ip, _) = rf.await? else {
@@ -1615,6 +1754,7 @@ async fn cleanup_kueue_admission_timed_out_create_precondition_failed_resumes_re
                 kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
                 refused_kueue_rvs: Some(&refused_rvs),
                 kueue_gate_timer: None,
+                node_report_pod_uid: None,
             },
         )
         .await?;
@@ -2417,6 +2557,7 @@ async fn kueue_admission_timeout_respects_readiness_deadline_order() -> Result<(
             kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
             refused_kueue_rvs: None,
             kueue_gate_timer: Some(&mut pre_seeded_timer),
+            node_report_pod_uid: None,
         },
     );
     tokio::pin!(wait_fut);

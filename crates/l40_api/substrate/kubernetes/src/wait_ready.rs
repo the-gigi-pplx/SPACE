@@ -90,6 +90,12 @@ pub(super) struct PreIpWaitOptions<'a> {
     pub kueue_timeout_action: KueueAdmissionTimeoutAction,
     pub refused_kueue_rvs: Option<&'a std::collections::HashSet<String>>,
     pub kueue_gate_timer: Option<&'a mut KueueGateTimer>,
+    /// The pod UID the execution row recorded, for a wait whose target names
+    /// no UID. Only the node-reported race uses it: an address the pod's node
+    /// reports for this UID and generation can bind the execution before
+    /// kubelet publishes `status.podIP`, while the kubelet path keeps the
+    /// target's own matching.
+    pub node_report_pod_uid: Option<&'a str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1145,6 +1151,7 @@ impl KubernetesSubstrate {
             kueue_timeout_action: options.kueue_timeout_action,
             refused_kueue_rvs: options.refused_kueue_rvs,
             kueue_gate_timer: options.kueue_gate_timer,
+            node_report_pod_uid: options.node_report_pod_uid,
         };
         let started_at = Instant::now();
         let recorded_refusal = || refusal.and_then(|(wait, fail_fast)| wait.recorded(*fail_fast));
@@ -1248,11 +1255,16 @@ impl KubernetesSubstrate {
                 )),
             );
             let node_reported = Box::pin(
-                self.node_reported_pod_ip(sandbox_id, generation, pod_uid, observed_by_node)
-                    .instrument(tracing::info_span!(
-                        "substrate.k8s.node_pod_ip",
-                        sandbox_id = %sandbox_id,
-                    )),
+                self.node_reported_pod_ip(
+                    sandbox_id,
+                    generation,
+                    pod_uid.or(options.node_report_pod_uid),
+                    observed_by_node,
+                )
+                .instrument(tracing::info_span!(
+                    "substrate.k8s.node_pod_ip",
+                    sandbox_id = %sandbox_id,
+                )),
             );
             tokio::select! {
                 kubernetes = kubernetes => kubernetes,
@@ -1303,6 +1315,29 @@ impl KubernetesSubstrate {
         // the outer budget swallows it into a generic phase-less one.
         phase_deadline: Instant,
     ) -> BoxedReadinessFuture<'a, (PodIp, ExecutionBinding)> {
+        self.wait_for_pod_proxy_reachable_with_node_report(
+            metric_identity,
+            sandbox_id,
+            target,
+            None,
+            phase,
+            phase_deadline,
+        )
+    }
+
+    /// [`Self::wait_for_pod_proxy_reachable`] for a `target` that names no pod
+    /// UID, letting `node_report_pod_uid` (the UID the execution row
+    /// recorded) fence the node-reported address race; see
+    /// [`PreIpWaitOptions::node_report_pod_uid`].
+    fn wait_for_pod_proxy_reachable_with_node_report<'a>(
+        &'a self,
+        metric_identity: crate::metrics::sandbox::api::SandboxApiMetricIdentity,
+        sandbox_id: SandboxId,
+        target: PodProxyWaitTarget<'a>,
+        node_report_pod_uid: Option<&'a str>,
+        phase: &'static str,
+        phase_deadline: Instant,
+    ) -> BoxedReadinessFuture<'a, (PodIp, ExecutionBinding)> {
         Box::pin(async move {
             let data_plane_deadline = Instant::now()
                 .checked_add(self.k8s.create_data_plane_ready_timeout)
@@ -1319,6 +1354,7 @@ impl KubernetesSubstrate {
                         kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
                         refused_kueue_rvs: None,
                         kueue_gate_timer: None,
+                        node_report_pod_uid,
                     },
                 )
                 .await?
@@ -1346,12 +1382,14 @@ impl KubernetesSubstrate {
                 kueue_timeout_action: KueueAdmissionTimeoutAction::DetectOwnedPod,
                 refused_kueue_rvs: kueue_wait.refused_rvs,
                 kueue_gate_timer: Some(kueue_wait.gate_timer),
+                node_report_pod_uid: None,
             },
             None => PreIpWaitOptions {
                 handoff: None,
                 kueue_timeout_action: KueueAdmissionTimeoutAction::ObserveOnly,
                 refused_kueue_rvs: None,
                 kueue_gate_timer: None,
+                node_report_pod_uid: None,
             },
         };
         Box::pin(self.wait_for_pod_proxy_reachable_unboxed(
@@ -1390,6 +1428,7 @@ impl KubernetesSubstrate {
             (self.pod_sandbox_rejections.register(pod_uid), fail_fast)
         });
         let handoff = PreIpHandoff::default();
+        let node_report_pod_uid = options.node_report_pod_uid;
         let ip_outcome = self
             .wait_for_pod_ip_assignment(
                 metric_identity,
@@ -1431,6 +1470,16 @@ impl KubernetesSubstrate {
                     phase: Some(phase),
                 });
             }
+        };
+        // An address the node reported for the row's pod UID binds that pod:
+        // from here the wait confirms and records it under the UID, as a
+        // create that knows its pod does.
+        let target = match (source, target.pod_uid) {
+            (PodIpSource::NodeReported, None) => PodProxyWaitTarget {
+                pod_uid: node_report_pod_uid,
+                ..target
+            },
+            _ => target,
         };
         let mut state = PostIpProxyState::new(self, &target, (pod_ip, source), &handoff);
 
@@ -1643,8 +1692,12 @@ impl KubernetesSubstrate {
             .pod_uid
             .as_ref()
             .map(|pod_uid| self.pod_sandbox_rejections.register(pod_uid.as_str()));
+        // The target names no UID, so a replaced pod at the name still binds
+        // through kubelet's `status.podIP`; the row's UID fences only the
+        // node-reported address, which lets the wake skip kubelet's status
+        // sync (its PLEG relist) for the pod it recorded.
         let reachable = self
-            .wait_for_pod_proxy_reachable(
+            .wait_for_pod_proxy_reachable_with_node_report(
                 metric_identity,
                 sandbox_id,
                 PodProxyWaitTarget {
@@ -1652,6 +1705,7 @@ impl KubernetesSubstrate {
                     pod_uid: None,
                     generation: execution.generation,
                 },
+                execution.pod_uid.as_ref().map(PodUid::as_str),
                 "wake",
                 phase_deadline,
             )
