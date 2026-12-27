@@ -175,7 +175,9 @@ fn reconnect_error_outcome(
             initial_lifecycle_terminal_phase(initial_lifecycle),
             ReconnectReason::LockContention,
         ),
-        SubstrateError::Failed { .. } => (
+        // Only a suspend returns `SuspendCaptureUnrecorded`, so a wake never
+        // sees it; it shares `Failed`'s arm, as it shares its 500.
+        SubstrateError::Failed { .. } | SubstrateError::SuspendCaptureUnrecorded { .. } => (
             ReconnectOutcome::WakeFailed,
             initial_lifecycle_terminal_phase(initial_lifecycle),
             ReconnectReason::Failed,

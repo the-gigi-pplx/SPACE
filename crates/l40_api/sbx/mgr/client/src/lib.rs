@@ -71,6 +71,14 @@ pub enum ConnectError {
 
 pub use pplx_space_common_grpc::GrpcRetryPolicy;
 
+/// Metadata key on a `Suspend` request whose caller reads the sandbox as
+/// suspended only once the capture is uploaded and registered (any value).
+/// sandbox-manager refuses such a suspend before it touches the runtime when
+/// it has no snapshot upload destination, since its capture could never
+/// become durable. An older sandbox-manager ignores the key and suspends;
+/// its caller then waits out its durability budget.
+pub const SUSPEND_REQUIRES_UPLOAD_METADATA_KEY: &str = "x-space-suspend-requires-upload";
+
 /// Metadata key on a sandbox-manager `FAILED_PRECONDITION` that names why a
 /// restore was refused, for a caller that must tell the refusals apart.
 pub const RESTORE_REFUSAL_METADATA_KEY: &str = "x-space-restore-refusal";

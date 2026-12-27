@@ -332,7 +332,19 @@ pub(crate) async fn repair_expired(
         return Ok(None);
     };
     let opened_at = open.opened_at;
-    let taken = OpenOperation { epoch, ..open };
+    // A capture recorded after the scan read the lease, the takeover
+    // carried forward: the facts' lease is the one the takeover wrote.
+    let captured = open.captured
+        || facts
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.open.as_ref())
+            .is_some_and(|taken| taken.captured);
+    let taken = OpenOperation {
+        epoch,
+        captured,
+        ..open
+    };
     let repair = if repairs.discard_expired_claims {
         decide_expired(&taken, &facts)
     } else {

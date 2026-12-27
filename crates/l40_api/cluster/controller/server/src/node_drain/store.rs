@@ -3537,6 +3537,7 @@ impl NodeDrainSink for SubstrateSink {
                 | SubstrateError::Unsupported { message }
                 | SubstrateError::NodeTombstoned { message }
                 | SubstrateError::EvacuationClaimLost { message }
+                | SubstrateError::SuspendCaptureUnrecorded { message }
                 | SubstrateError::Failed { message },
             ) => Err(PromoteError::NodeApi(message)),
         }

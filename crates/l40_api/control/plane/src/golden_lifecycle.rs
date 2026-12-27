@@ -990,6 +990,44 @@ impl Gate {
             );
             return result;
         }
+        // A suspend is suspended only once durable and registered. One that
+        // failed after its capture landed leaves the local copy as the only
+        // one: it's quarantined with that copy pinned, not closed for a
+        // retry over it. One that failed before its capture, or after its
+        // capture became durable (a Kubernetes pod deletion that failed
+        // after the commit, say), closes as any failure does.
+        if kind == OperationKind::Suspend && result.is_err() {
+            // A capture the node reported whose record never landed can't be
+            // quarantined by it, so the operation is held outright.
+            let quarantined = if result
+                .as_ref()
+                .is_err_and(ControllerError::is_suspend_capture_unrecorded)
+            {
+                lease::quarantine(db, sandbox_id, epoch, lease::SUSPEND_NOT_DURABLE_HOLD).await
+            } else {
+                lease::quarantine_captured(db, sandbox_id, epoch).await
+            };
+            match quarantined {
+                Ok(true) => {
+                    tracing::warn!(
+                        %sandbox_id, epoch = epoch.get(),
+                        "golden lifecycle: suspend failed after its capture; quarantined"
+                    );
+                    return result;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %sandbox_id, epoch = epoch.get(), %error,
+                        "golden lifecycle: failed suspend's quarantine unwritten; left open"
+                    );
+                    // Closing it could release a capture with no durable
+                    // copy for a retry over it. Left open, it expires, and
+                    // the reconciler quarantines a `suspending` row.
+                    return result;
+                }
+            }
+        }
         let outcome = if result.is_ok() {
             Outcome::Completed
         } else {

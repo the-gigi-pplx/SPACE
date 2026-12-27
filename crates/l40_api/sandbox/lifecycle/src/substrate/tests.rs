@@ -385,6 +385,7 @@ fn committed_suspend_response_keeps_valid_artifact_identity() {
     let local_artifact_id = LocalArtifactId::new();
     let response = sbx_proto::SuspendResponse {
         published_artifact: Some(full_artifact(local_artifact_id)),
+        upload_required: false,
     };
 
     let artifact =
@@ -398,6 +399,7 @@ fn committed_suspend_response_keeps_valid_artifact_identity() {
 fn committed_suspend_response_downgrades_unusable_artifact_identity() {
     let response = sbx_proto::SuspendResponse {
         published_artifact: None,
+        upload_required: false,
     };
 
     assert!(

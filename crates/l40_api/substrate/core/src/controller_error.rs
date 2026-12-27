@@ -85,6 +85,9 @@ enum ControllerErrorKind {
     /// the kind to wait for the suspend as busy, without spending its
     /// retry budget.
     RefusedByOpenSuspend,
+    /// A suspend failed after its capture without recording it
+    /// ([`crate::SubstrateError::SuspendCaptureUnrecorded`]).
+    SuspendCaptureUnrecorded,
     /// Work refused because the sandbox is at rest and its wake policy does
     /// not let this request wake it. Carried so the Native translators can
     /// answer with the details `createCommand` gives the same refusal. Boxed
@@ -535,6 +538,19 @@ impl ControllerError {
     /// Whether the golden lifecycle refused this wake for an open suspend.
     pub const fn is_refused_by_open_suspend(&self) -> bool {
         matches!(self.kind, ControllerErrorKind::RefusedByOpenSuspend)
+    }
+
+    /// Marks this error as a suspend that failed after its capture without
+    /// recording it; its status is unchanged.
+    #[must_use]
+    pub fn suspend_capture_unrecorded(mut self) -> Self {
+        self.kind = ControllerErrorKind::SuspendCaptureUnrecorded;
+        self
+    }
+
+    /// Whether a suspend failed after its capture without recording it.
+    pub const fn is_suspend_capture_unrecorded(&self) -> bool {
+        matches!(self.kind, ControllerErrorKind::SuspendCaptureUnrecorded)
     }
 }
 

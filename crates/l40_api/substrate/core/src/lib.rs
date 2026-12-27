@@ -720,6 +720,12 @@ pub enum SubstrateError {
     FailedPrecondition { message: String },
     #[error("{message}")]
     Failed { message: String },
+    /// A suspend failed after the node reported its capture, and the
+    /// capture's record never landed. The operation can't be quarantined by
+    /// its capture, so the gate holds it outright rather than release the
+    /// only local copy for another operation.
+    #[error("{message}")]
+    SuspendCaptureUnrecorded { message: String },
     #[error("{message}")]
     NotFound { message: String },
     /// The node refused the request as invalid, a verdict every retry and
@@ -1121,6 +1127,9 @@ impl From<SubstrateError> for ControllerError {
                 ControllerError::new(axum::http::StatusCode::PRECONDITION_FAILED, message)
             }
             SubstrateError::Failed { message } => ControllerError::internal(message),
+            SubstrateError::SuspendCaptureUnrecorded { message } => {
+                ControllerError::internal(message).suspend_capture_unrecorded()
+            }
             SubstrateError::NotFound { message } => ControllerError::not_found(message),
             SubstrateError::InvalidRequest { message } => ControllerError::bad_request(message),
             // A substrate wait that exhausted its ALB-aware budget is not a

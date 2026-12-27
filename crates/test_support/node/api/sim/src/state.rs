@@ -144,6 +144,9 @@ pub struct SimState {
     /// Optional receipt for Start, Resume and SpacedWaitReady. Unset models an older node.
     pub activation_shape:
         Arc<std::sync::OnceLock<pplx_space_sbx_mgr_client::proto::SandboxEffectiveShape>>,
+    /// Set models a node that predates durable suspends: a suspend ignores
+    /// the caller's upload requirement and doesn't say it honored it.
+    pub legacy_suspend: Arc<std::sync::atomic::AtomicBool>,
     inner: Arc<Mutex<HashMap<String, SandboxRecord>>>,
     transition_after_state_read: Arc<Mutex<HashMap<String, String>>>,
     failing_wakes: Arc<Mutex<HashSet<String>>>,
@@ -208,6 +211,7 @@ impl SimState {
         Self {
             inner: Arc::new(Mutex::new(HashMap::new())),
             activation_shape: Default::default(),
+            legacy_suspend: Default::default(),
             transition_after_state_read: Default::default(),
             failing_wakes: Default::default(),
             wakes: Default::default(),

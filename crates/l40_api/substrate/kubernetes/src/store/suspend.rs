@@ -250,6 +250,48 @@ impl K8sStore {
         }
     }
 
+    /// Records that this suspend's capture `artifact` landed on its node, at
+    /// the caller's epoch, and pins it as the row's current local artifact:
+    /// a wake may supersede the suspend from then on, and the row names the
+    /// bytes it would resume from. A node can report an artifact it already
+    /// had (a retried teardown bound to a suspended one), so the pin locks
+    /// the sandbox row and refuses an artifact whose snapshot is claimed for
+    /// deletion, as every other pin of a current local artifact does. A
+    /// sandbox that's gone has no suspend to carry on.
+    pub(crate) async fn record_suspend_captured(
+        &self,
+        sandbox_id: SandboxId,
+        artifact: pplx_space_substrate::PublishedLocalArtifact,
+    ) -> Result<pplx_space_sandbox_store::lifecycle_lease::CapturedStep, SubstrateError> {
+        use pplx_space_sandbox_store::lifecycle_lease::{CapturedStep, record_captured};
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start the suspend capture transaction")?;
+        let exists = pplx_space_sandbox_store::row_locks::lock_id(&mut tx, sandbox_id)
+            .await
+            .db_context("failed to lock the sandbox for its suspend capture")?
+            .is_some();
+        if !exists {
+            tx.rollback()
+                .await
+                .db_context("failed to close the missing sandbox's capture transaction")?;
+            return Ok(CapturedStep::Superseded);
+        }
+        pplx_space_substrate::reject_deleting_current_local_artifact(&mut tx, sandbox_id, artifact)
+            .await?;
+        let step = record_captured(&mut tx, sandbox_id, Some((artifact.id, artifact.kind)))
+            .await
+            .map_err(|error| SubstrateError::Unavailable {
+                message: format!("record the suspend's capture: {error}"),
+            })?;
+        tx.commit()
+            .await
+            .db_context("failed to commit the suspend's capture")?;
+        Ok(step)
+    }
+
     /// Match the node's exact suspend observation to an unfinished backup.
     /// The committed sandbox artifact marker is absent or from the prior cycle
     /// until finalization. This separate evidence authorizes only waiting.

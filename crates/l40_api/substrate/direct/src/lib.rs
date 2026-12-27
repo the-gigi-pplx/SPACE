@@ -366,6 +366,15 @@ const DIRECT_REMOTE_RESTORE_CANDIDATE_LIMIT: i64 = 7;
 /// cross-node restore's source cleanup it bounds only the `StateRequest`.
 const DIRECT_SOURCE_RECORD_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long a Direct suspend waits for its capture's upload and register
+/// before it fails after the capture: the Kubernetes suspend's durability
+/// budget.
+const DIRECT_SUSPEND_DURABILITY_BUDGET: Duration = Duration::from_secs(300);
+/// The first and the longest wait between a Direct suspend's durability
+/// reads.
+const DIRECT_SUSPEND_DURABILITY_POLL_MIN: Duration = Duration::from_millis(50);
+const DIRECT_SUSPEND_DURABILITY_POLL_MAX: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DirectRestoreLease {
     /// The lifecycle-lease epoch the restore claim landed at; every owner
@@ -1162,6 +1171,56 @@ fn direct_create_start_status_error(status: tonic::Status) -> SubstrateError {
 }
 
 impl DirectSubstrate {
+    /// Waits until the suspend capture `artifact` is durable and registered
+    /// (a ready suspend snapshot of exactly those bytes), the upload's
+    /// retries included, within [`DIRECT_SUSPEND_DURABILITY_BUDGET`]. Only
+    /// then may the row read `suspended`. Out of budget, the suspend fails
+    /// after its capture, and its gate quarantines it with the local copy
+    /// pinned.
+    async fn await_durable_suspend(
+        &self,
+        sandbox_id: SandboxId,
+        artifact: pplx_space_substrate::PublishedLocalArtifact,
+    ) -> Result<(), SubstrateError> {
+        let deadline = tokio::time::Instant::now() + DIRECT_SUSPEND_DURABILITY_BUDGET;
+        let mut interval = DIRECT_SUSPEND_DURABILITY_POLL_MIN;
+        loop {
+            // The read is bounded by the budget too: a stalled catalog
+            // doesn't stretch the suspend past it.
+            match tokio::time::timeout_at(
+                deadline,
+                pplx_space_sandbox_store::suspend_reads::suspend_capture_durable(
+                    &self.pool,
+                    sandbox_id,
+                    artifact.id,
+                    artifact.kind,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(true)) => return Ok(()),
+                Ok(Ok(false)) | Err(_) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    %sandbox_id, local_artifact_id = %artifact.id, %error,
+                    "direct suspend: durability read failed; retrying"
+                ),
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(SubstrateError::Timeout {
+                    message: format!(
+                        "sandbox {sandbox_id}: suspend capture {} wasn't durable and registered \
+                         within {DIRECT_SUSPEND_DURABILITY_BUDGET:?}",
+                        artifact.id
+                    ),
+                    phase: None,
+                });
+            }
+            tokio::time::sleep_until((now + interval).min(deadline)).await;
+            interval = (interval * 2).min(DIRECT_SUSPEND_DURABILITY_POLL_MAX);
+        }
+    }
+
     async fn activation_auto_lifecycle(
         &self,
         sandbox_id: SandboxId,
@@ -4777,30 +4836,86 @@ impl SubstrateAdapter for DirectSubstrate {
             .await
             .db_context("direct suspend refused by the lifecycle lease")?;
         let (_, _, mut client) = self.worker_client_for_sandbox(sandbox_id).await?;
+        let mut request = tonic::Request::new(SuspendRequest {
+            sandbox_id: sandbox_id.to_string(),
+            blocking: true,
+            // Unspecified takes the worker's default codec: btrfs-send,
+            // or Full when SPACE_SUSPEND_DEFAULT_FORMAT=full is set on
+            // that worker. A btrfs-send encode node-manager refuses
+            // before touching the rootfs falls back to Full. The
+            // substrate never asks for a codec itself.
+            format: 0,
+        });
+        // Suspended means durable: a worker with no upload destination
+        // refuses before it touches the runtime, so the sandbox stays as it
+        // was instead of waiting out the durability budget.
+        request.metadata_mut().insert(
+            pplx_space_sbx_mgr_client::SUSPEND_REQUIRES_UPLOAD_METADATA_KEY,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
         let response = client
-            .suspend_sandbox(SuspendRequest {
-                sandbox_id: sandbox_id.to_string(),
-                blocking: true,
-                // Unspecified → Full at the handler. The substrate
-                // never opts into btrfs-send; per-request codec choice
-                // is exposed only via the on-node sbx-mgr CLI today.
-                format: 0,
-            })
+            .suspend_sandbox(request)
             .await
             .map_err(pplx_space_substrate::suspend_rpc_error)?
             .into_inner();
-        self.clear_direct_route_identity(sandbox_id).await?;
+        let upload_required = response.upload_required;
+        // The node captured it. Under the durable contract, a write that
+        // fails from here leaves a capture no row records, which can't be
+        // quarantined by it, so the failure says so and the gate holds the
+        // operation outright.
+        let unrecorded = |error: SubstrateError| {
+            if upload_required {
+                SubstrateError::SuspendCaptureUnrecorded {
+                    message: format!("sandbox {sandbox_id}: suspend capture unrecorded: {error}"),
+                }
+            } else {
+                error
+            }
+        };
+        self.clear_direct_route_identity(sandbox_id)
+            .await
+            .map_err(unrecorded)?;
         let published_artifact =
             pplx_space_substrate::PublishedLocalArtifact::from_committed_suspend_response(
                 response, sandbox_id, "direct",
             );
+        // A durable suspend whose capture the node can't name has nothing to
+        // pin; the marker is left as it was, and the gate holds it.
+        if upload_required && published_artifact.is_none() {
+            return Err(SubstrateError::SuspendCaptureUnrecorded {
+                message: format!(
+                    "sandbox {sandbox_id}: the node suspended it without a usable artifact, so \
+                     the suspend can't be shown durable"
+                ),
+            });
+        }
+        // The pin records the capture's step too: from here a wake may
+        // supersede this suspend, while its upload and register run.
         pplx_space_substrate::persist_optional_current_local_artifact(
             &self.pool,
             sandbox_id,
             published_artifact,
             ArtifactOrigin::Suspend,
         )
-        .await?;
+        .await
+        .map_err(unrecorded)?;
+        // A node that predates durable suspends ignores the requirement and
+        // doesn't say it honored it. It may have nowhere to upload, so its
+        // suspend keeps the local-only contract it had: suspended once
+        // captured. Only a current node's suspend waits for durability.
+        if !upload_required {
+            tracing::info!(
+                %sandbox_id,
+                "direct suspend: the node didn't honor the upload requirement; local-only suspend"
+            );
+            return Ok(published_artifact);
+        }
+        let Some(artifact) = published_artifact else {
+            return Err(SubstrateError::SuspendCaptureUnrecorded {
+                message: format!("sandbox {sandbox_id}: the suspend's capture went unnamed"),
+            });
+        };
+        self.await_durable_suspend(sandbox_id, artifact).await?;
         Ok(published_artifact)
     }
 

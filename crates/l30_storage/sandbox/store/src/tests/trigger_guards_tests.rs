@@ -29,6 +29,7 @@ const BOOKKEEPING: &[&str] = &[
     "hold_reason",
     "failing_run",
     "failing_run_vetted",
+    "op_captured_epoch",
 ];
 
 #[tokio::test(flavor = "current_thread")]

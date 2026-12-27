@@ -24,6 +24,7 @@ from space_smoke.golden_lifecycle import (
     RETRY_HOLD_ENV,
     GoldenLifecycle,
     LifecycleLease,
+    SuspendDurability,
     settings_values,
 )
 
@@ -66,6 +67,32 @@ class HarnessTest(unittest.TestCase):
             ),
         )
         self.assertFalse(lease.open)
+
+    def test_a_durability_row_parses_its_pin_and_flags(self) -> None:
+        harness = self._harness()
+        artifact = "00000000-0000-4000-8000-0000000000aa"
+        with mock.patch.object(KindHarness, "_psql", return_value=f"row:suspending|{artifact}||true|false"):
+            row = harness.suspend_durability("00000000-0000-4000-8000-000000000001")
+        self.assertEqual(
+            row,
+            SuspendDurability(
+                lifecycle="suspending", local_artifact_id=artifact, hold_reason=None, captured=True, backed=False
+            ),
+        )
+        with mock.patch.object(KindHarness, "_psql", return_value="row:suspended||suspend_not_durable|false|true"):
+            row = harness.suspend_durability("00000000-0000-4000-8000-000000000001")
+        self.assertEqual(
+            row,
+            SuspendDurability(
+                lifecycle="suspended",
+                local_artifact_id=None,
+                hold_reason="suspend_not_durable",
+                captured=False,
+                backed=True,
+            ),
+        )
+        with mock.patch.object(KindHarness, "_psql", return_value=""):
+            self.assertIsNone(harness.suspend_durability("00000000-0000-4000-8000-000000000001"))
 
     def test_no_row_reads_as_none(self) -> None:
         harness = self._harness()

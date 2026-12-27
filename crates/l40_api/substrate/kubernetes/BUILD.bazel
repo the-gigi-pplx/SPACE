@@ -317,6 +317,7 @@ space_rust_test(
         "src/store/k8s_store_postgres_tests/stopped_evacuation_claim_tests.rs",
         "src/store/k8s_store_postgres_tests/stopped_restore_selector_tests.rs",
         "src/store/k8s_store_postgres_tests/substrate_scope_tests.rs",
+        "src/store/k8s_store_postgres_tests/suspend_capture_pin_tests.rs",
         "src/store/k8s_store_postgres_tests/suspend_lifecycle_matrix_tests.rs",
         "src/store/k8s_store_postgres_tests/unplace_lifecycle_matrix_tests.rs",
         "src/store/node_inventory.rs",

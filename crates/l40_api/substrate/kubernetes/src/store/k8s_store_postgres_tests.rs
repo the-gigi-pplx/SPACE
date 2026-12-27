@@ -44,6 +44,7 @@ mod started_recovery_observation_tests;
 mod stopped_evacuation_claim_tests;
 mod stopped_restore_selector_tests;
 mod substrate_scope_tests;
+mod suspend_capture_pin_tests;
 mod suspend_lifecycle_matrix_tests;
 mod unplace_lifecycle_matrix_tests;
 use node_registration_tests::{

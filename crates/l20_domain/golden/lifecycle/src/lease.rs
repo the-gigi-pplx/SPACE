@@ -56,6 +56,9 @@ pub struct OpenOperation {
     pub origin: SandboxLifecycle,
     pub opened_at: OffsetDateTime,
     pub deadline: OffsetDateTime,
+    /// A suspend recorded its capture under this epoch: the node holds a
+    /// local copy that may be the only one until the suspend is durable.
+    pub captured: bool,
 }
 
 /// A sandbox's lease as the classifier sees it.

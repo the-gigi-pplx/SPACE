@@ -8968,6 +8968,10 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
         return Ok(());
     }
     let db = pg_test_db().await?;
+    // Nothing uploads on the simulated node: this stands in for its upload
+    // worker, so a suspend becomes durable and completes.
+    let _uploads =
+        pplx_space_snapshot_test_fixtures::upload_worker::spawn_suspend_registrar(db.pool.clone());
     let node = NodeId::new();
     let worker = start_connect_route_sim_worker(node).await?;
     insert_connect_route_ready_worker(&db.pool, node, worker.endpoint()).await?;
@@ -9054,6 +9058,26 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
         .with_source_node_id(Some(node))
         .with_execution_metadata(execution),
     )
+    .await?;
+    // The pause's capture, registered by the stand-in upload worker, carries
+    // the execution metadata a node's register records for it: the same as
+    // this snapshot's.
+    sqlx::query(sql!(
+        "UPDATE snapshots AS registered
+            SET runtime = seeded.runtime, guest_os = seeded.guest_os,
+                guest_arch = seeded.guest_arch,
+                state_format_name = seeded.state_format_name,
+                state_format_version = seeded.state_format_version,
+                execution_metadata = seeded.execution_metadata
+           FROM snapshots AS seeded
+          WHERE seeded.id = $2
+            AND registered.sandbox_id = $1
+            AND registered.id <> seeded.id
+            AND registered.local_artifact_id IS NOT NULL"
+    ))
+    .bind(sandbox)
+    .bind(snapshot_id)
+    .execute(&db.pool)
     .await?;
     let older_activated_at = connect_ts - time::Duration::hours(1);
     sqlx::query(sql!(

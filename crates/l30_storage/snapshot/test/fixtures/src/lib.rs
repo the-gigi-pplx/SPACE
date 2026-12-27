@@ -17,6 +17,8 @@
 //!   storage location, whose writer is still to come.
 //! - [`corrupt`]: **a value no release writes**, kept because a reader has a
 //!   refusal arm that a test covers.
+//! - [`upload_worker`]: **a row a node's upload worker writes**, for tests
+//!   that suspend on a simulated node, where nothing uploads.
 //!
 //! A crash between two production writes and the stored-lifecycle sweeps
 //! are the other reasons a raw seed is kept; this crate has no module for
@@ -60,6 +62,7 @@ use sqlx::postgres::types::PgInterval;
 pub mod aged;
 pub mod corrupt;
 pub mod other_release;
+pub mod upload_worker;
 
 /// A timestamp relative to the database clock: `NOW()`, the start time of
 /// the transaction that writes it, moved back or forward by a duration. See

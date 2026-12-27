@@ -232,8 +232,8 @@ pub enum FailurePolicy {
     Retry,
     /// Undo completed steps and return to the origin state.
     Compensate,
-    /// Accept a weaker state that is still legal, such as an only-copy local
-    /// artifact that stays pinned.
+    /// Accept a weaker state that is still legal: a stop's only-copy local
+    /// disk that stays pinned. A suspend never degrades; its upload is hard.
     Degrade,
     /// Stop and hold the exact cell for an operator.
     Hold,
@@ -464,6 +464,11 @@ use FailurePolicy::{Compensate, Degrade, Hold, Retry};
 
 const ACTIVE_ORIGINS: &[GoldenState] = &[GoldenState::Started, GoldenState::Paused];
 
+/// The suspend step whose landing the lease records
+/// (`sandboxes.op_captured_epoch`): the local artifact is complete on the
+/// node, and only its upload and register remain.
+pub const SUSPEND_CAPTURED: &str = "capture";
+
 static SUSPEND: OperationSpec = OperationSpec {
     kind: OperationKind::Suspend,
     origins: ACTIVE_ORIGINS,
@@ -518,20 +523,27 @@ static SUSPEND: OperationSpec = OperationSpec {
             Independent,
             Retry,
         ),
+        // Suspended means durable: the upload and its register are hard,
+        // so the row reaches `suspended` only once the artifact is in the
+        // object store and registered. Both retry until the operation's
+        // deadline; one still failing then is quarantined with the local
+        // copy pinned ([`crate::classify::decide_expired`] quarantines a
+        // `suspending` row). Neither waits for `release`: they run outside
+        // the node's capture lock.
         step(
             "upload",
             Machine::Artifact,
             "durable",
             &["capture"],
-            Async,
-            Degrade,
+            Hard,
+            Retry,
         ),
         step(
             "register",
             Machine::Artifact,
             "registered",
             &["upload"],
-            Async,
+            Hard,
             Retry,
         ),
         step(

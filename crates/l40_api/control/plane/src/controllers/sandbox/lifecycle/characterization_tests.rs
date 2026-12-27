@@ -876,8 +876,12 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
-    let db = pg_test_db_with_max_connections(4).await?;
+    let db = pg_test_db_with_max_connections(5).await?;
     let pool = &db.pool;
+    // Nothing uploads on the simulated node: this stands in for its upload
+    // worker, so a suspend becomes durable and completes.
+    let _uploads =
+        pplx_space_snapshot_test_fixtures::upload_worker::spawn_suspend_registrar(pool.clone());
     let controller = direct_controller(pool);
     let (worker, node_id) = start_sim_worker(pool).await?;
 
@@ -937,6 +941,64 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             "{action:?} with {landed:?}"
         );
     }
+    Ok(())
+}
+
+/// Mixed versions: a Direct node that predates durable suspends ignores the
+/// upload requirement and doesn't say it honored it, so its suspend keeps the
+/// local-only contract it had. With no upload stand-in running, the suspend
+/// still completes `suspended`, with no snapshot registered, instead of
+/// waiting out the durability budget and quarantining.
+#[tokio::test(flavor = "current_thread")]
+async fn a_suspend_on_a_node_that_predates_durable_suspends_stays_local_only() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let db = pg_test_db_with_max_connections(4).await?;
+    let pool = &db.pool;
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    worker
+        .state()
+        .legacy_suspend
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let sandbox_id = SandboxId::new();
+    seed_sandbox(
+        pool,
+        sandbox_id,
+        "space",
+        "started",
+        Placed::Recorded(node_id),
+    )
+    .await?;
+    insert_resident(worker.state(), sandbox_id, "running").await?;
+    let sandbox = tracked(pool, sandbox_id).await?;
+
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        run_action(
+            &controller,
+            pool,
+            sandbox_id,
+            Some(&sandbox),
+            SandboxAction::Suspend,
+            None,
+        ),
+    )
+    .await
+    .map_err(|_| "a legacy node's suspend waited for durability")?;
+    let ok = serde_json::json!({ "ok": true, "action": "suspend", "sandbox_id": sandbox_id.to_string() });
+    assert_eq!(result?, ok);
+    assert_eq!(
+        row(pool, sandbox_id).await?,
+        Some(Row::new("suspended", "unplaced"))
+    );
+    let registered: i64 =
+        sqlx::query_scalar(sql!("SELECT count(*) FROM snapshots WHERE sandbox_id = $1"))
+            .bind(sandbox_id)
+            .fetch_one(pool)
+            .await?;
+    assert_eq!(registered, 0);
     Ok(())
 }
 
@@ -1319,9 +1381,14 @@ async fn completed_actions_do_not_wait_for_a_key_share_lock() -> TestResult {
         return Ok(());
     }
     // The open child-insert transaction holds one connection, and the
-    // lock-wait probe below takes another while suspend waits on its own.
-    let db = pg_test_db_with_max_connections(5).await?;
+    // lock-wait probe below takes another while suspend waits on its own;
+    // the upload stand-in takes one more.
+    let db = pg_test_db_with_max_connections(6).await?;
     let pool = &db.pool;
+    // Nothing uploads on the simulated node: this stands in for its upload
+    // worker, so a suspend becomes durable and completes.
+    let _uploads =
+        pplx_space_snapshot_test_fixtures::upload_worker::spawn_suspend_registrar(pool.clone());
     let controller = direct_controller(pool);
     let (worker, node_id) = start_sim_worker(pool).await?;
     let seed = async |sandbox_id: SandboxId, prior: &str, placement: &str, resident: &str| {
@@ -1705,8 +1772,12 @@ async fn untracked_actions_report_status_and_leave_the_row() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
-    let db = pg_test_db_with_max_connections(4).await?;
+    let db = pg_test_db_with_max_connections(5).await?;
     let pool = &db.pool;
+    // Nothing uploads on the simulated node: this stands in for its upload
+    // worker, so a suspend becomes durable and completes.
+    let _uploads =
+        pplx_space_snapshot_test_fixtures::upload_worker::spawn_suspend_registrar(pool.clone());
     let controller = direct_controller(pool);
     let (worker, node_id) = start_sim_worker(pool).await?;
 

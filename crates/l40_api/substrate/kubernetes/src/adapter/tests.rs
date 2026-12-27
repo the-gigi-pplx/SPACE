@@ -1,6 +1,7 @@
 use pplx_space_snapshot_model::LocalArtifactId;
 
 use super::*;
+use pplx_space_sandbox_store::lifecycle_lease::CapturedStep;
 use pplx_space_sbx_mgr_client::proto::{PrepareTeardownSuspendResponse, TeardownSuspendOutcome};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -68,6 +69,7 @@ async fn poll_suspend_responses(
         "http://node-api",
         Instant::now() + budget,
         budget,
+        |_| async { Ok(CapturedStep::Recorded) },
     )
     .await;
     let summaries: Vec<_> = capture
@@ -91,6 +93,7 @@ fn pending_suspend(reason: Option<&str>) -> Result<PrepareTeardownSuspendRespons
         outcome: TeardownSuspendOutcome::Pending as i32,
         reason: reason.map(str::to_owned),
         published_artifact: None,
+        captured_artifact: None,
     })
 }
 
@@ -235,6 +238,7 @@ async fn generation_suspend_timeout_message_names_the_budget() {
             "http://node-api",
             Instant::now() + budget,
             budget,
+            |_| async { Ok(CapturedStep::Recorded) },
         )
         .await;
         match result {
@@ -264,6 +268,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
             origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
             snapshot_name: None,
         }),
+        captured_artifact: None,
     };
     let (result, summaries) = poll_suspend_responses(
         vec![
@@ -292,6 +297,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
                 outcome: TeardownSuspendOutcome::Deleted as i32,
                 reason: None,
                 published_artifact: None,
+                captured_artifact: None,
             }),
         ],
         Duration::from_secs(2),
@@ -318,6 +324,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
                 outcome: outcome as i32,
                 reason: None,
                 published_artifact: None,
+                captured_artifact: None,
             })
         }),
     );
@@ -378,6 +385,7 @@ async fn generation_suspend_reason_change_logs_are_rate_limited_and_capped() {
             "http://node-api",
             Instant::now() + Duration::from_secs(120),
             Duration::from_secs(120),
+            |_| async { Ok(CapturedStep::Recorded) },
         )
         .await;
         assert!(matches!(result, Err(SubstrateError::Timeout { .. })));
@@ -532,6 +540,7 @@ fn generation_suspend_requires_the_exact_suspend_artifact() {
             outcome: pplx_space_sbx_mgr_client::proto::TeardownSuspendOutcome::Durable as i32,
             reason: None,
             published_artifact: Some(artifact),
+            captured_artifact: None,
         },
         "http://node-api",
     )
@@ -544,6 +553,7 @@ fn generation_suspend_requires_the_exact_suspend_artifact() {
             outcome: pplx_space_sbx_mgr_client::proto::TeardownSuspendOutcome::Durable as i32,
             reason: None,
             published_artifact: None,
+            captured_artifact: None,
         },
         "http://node-api",
     )
@@ -577,6 +587,7 @@ fn teardown_observation_maps_each_outcome() {
             outcome: outcome as i32,
             reason: None,
             published_artifact: None,
+            captured_artifact: None,
         };
         assert_eq!(
             generation_teardown_evidence(response, "http://node-api").unwrap(),
@@ -588,6 +599,7 @@ fn teardown_observation_maps_each_outcome() {
         outcome: TeardownSuspendOutcome::Unspecified as i32,
         reason: None,
         published_artifact: None,
+        captured_artifact: None,
     };
     assert!(
         generation_teardown_evidence(unspecified, "http://node-api").is_err(),
@@ -985,4 +997,222 @@ async fn access_runtime_client_fences_wake_on_access_against_open_and_committed_
     control_task.abort();
     let _ = control_task.await;
     Ok(())
+}
+
+/// A `Pending` that reports the capture records it once, with the reported
+/// artifact. A suspend that lost its epoch by then stops polling instead of
+/// waiting out its budget; an unfenced one (a node drain's) carries on.
+#[tokio::test(start_paused = true)]
+async fn generation_suspend_records_its_capture_once_and_stops_when_superseded() {
+    let capture = LocalArtifactId::new();
+    let captured = || PrepareTeardownSuspendResponse {
+        captured_artifact: Some(pplx_space_sbx_mgr_client::proto::PublishedArtifact {
+            local_artifact_id: capture.to_string(),
+            artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+            origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
+            snapshot_name: None,
+        }),
+        ..pending_suspend(None).unwrap()
+    };
+    for step in [
+        CapturedStep::Recorded,
+        CapturedStep::Unfenced,
+        CapturedStep::Superseded,
+    ] {
+        let mut answers = std::collections::VecDeque::from([
+            pending_suspend(None).unwrap(),
+            captured(),
+            captured(),
+            PrepareTeardownSuspendResponse {
+                outcome: TeardownSuspendOutcome::Deleted as i32,
+                reason: None,
+                published_artifact: None,
+                captured_artifact: None,
+            },
+        ]);
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = recorded.clone();
+        let result = poll_generation_suspend(
+            move |_| {
+                let response = answers.pop_front();
+                async move {
+                    match response {
+                        Some(response) => Ok(tonic::Response::new(response)),
+                        None => std::future::pending().await,
+                    }
+                }
+            },
+            SandboxId::new(),
+            ExecutionGeneration::new(1).unwrap(),
+            "http://node-api",
+            Instant::now() + Duration::from_secs(30),
+            Duration::from_secs(30),
+            move |artifact: PublishedLocalArtifact| {
+                seen.lock().unwrap().push(artifact.id);
+                async move { Ok(step) }
+            },
+        )
+        .await;
+        assert_eq!(*recorded.lock().unwrap(), vec![capture], "{step:?}");
+        if step == CapturedStep::Superseded {
+            assert!(matches!(result, Err(SubstrateError::Conflict { .. })));
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Ok(super::suspend::GenerationSuspendOutcome::NodeDeleted)
+                ),
+                "{step:?}"
+            );
+        }
+    }
+}
+
+/// After the capture is recorded, an observation that fails, even with a
+/// code a poll before it gives up on, is retried until the deadline: the
+/// node's upload goes on, and the suspend completes once it's durable.
+#[tokio::test(start_paused = true)]
+async fn generation_suspend_keeps_polling_a_recorded_capture_through_failed_observations() {
+    let capture = LocalArtifactId::new();
+    let artifact = || pplx_space_sbx_mgr_client::proto::PublishedArtifact {
+        local_artifact_id: capture.to_string(),
+        artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+        origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
+        snapshot_name: None,
+    };
+    let mut answers = std::collections::VecDeque::from([
+        Ok(PrepareTeardownSuspendResponse {
+            captured_artifact: Some(artifact()),
+            ..pending_suspend(None).unwrap()
+        }),
+        Err(tonic::Status::internal("observation failed")),
+        Ok(PrepareTeardownSuspendResponse {
+            outcome: TeardownSuspendOutcome::Durable as i32,
+            reason: None,
+            published_artifact: Some(artifact()),
+            captured_artifact: None,
+        }),
+    ]);
+    let result = poll_generation_suspend(
+        move |_| {
+            let response = answers.pop_front();
+            async move {
+                match response {
+                    Some(response) => response.map(tonic::Response::new),
+                    None => std::future::pending().await,
+                }
+            }
+        },
+        SandboxId::new(),
+        ExecutionGeneration::new(1).unwrap(),
+        "http://node-api",
+        Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(30),
+        |_| async { Ok(CapturedStep::Recorded) },
+    )
+    .await;
+    assert!(
+        matches!(
+            &result,
+            Ok(super::suspend::GenerationSuspendOutcome::Durable(durable)) if durable.id == capture
+        ),
+        "{result:?}"
+    );
+}
+
+/// A capture whose record failed isn't forgotten when the suspend fails:
+/// the exit path records it once more, so the gate can quarantine it.
+#[tokio::test(start_paused = true)]
+async fn a_failing_generation_suspend_records_a_capture_it_could_not_record_earlier() {
+    let capture = LocalArtifactId::new();
+    let mut answers = std::collections::VecDeque::from([PrepareTeardownSuspendResponse {
+        captured_artifact: Some(pplx_space_sbx_mgr_client::proto::PublishedArtifact {
+            local_artifact_id: capture.to_string(),
+            artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+            origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
+            snapshot_name: None,
+        }),
+        ..pending_suspend(None).unwrap()
+    }]);
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let seen = attempts.clone();
+    let result = poll_generation_suspend(
+        move |_| {
+            let response = answers.pop_front();
+            async move {
+                match response {
+                    Some(response) => Ok(tonic::Response::new(response)),
+                    None => std::future::pending().await,
+                }
+            }
+        },
+        SandboxId::new(),
+        ExecutionGeneration::new(1).unwrap(),
+        "http://node-api",
+        Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(30),
+        move |artifact: PublishedLocalArtifact| {
+            let first = {
+                let mut seen = seen.lock().unwrap();
+                seen.push(artifact.id);
+                seen.len() == 1
+            };
+            async move {
+                if first {
+                    Err(SubstrateError::Unavailable {
+                        message: "record failed".to_owned(),
+                    })
+                } else {
+                    Ok(CapturedStep::Recorded)
+                }
+            }
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(SubstrateError::Timeout { .. })),
+        "{result:?}"
+    );
+    assert_eq!(*attempts.lock().unwrap(), vec![capture, capture]);
+}
+
+/// A capture whose record fails on every attempt fails the suspend as
+/// unrecorded, so the gate holds it rather than close it for a retry.
+#[tokio::test(start_paused = true)]
+async fn a_capture_that_is_never_recorded_fails_the_suspend_as_unrecorded() {
+    let mut answers = std::collections::VecDeque::from([PrepareTeardownSuspendResponse {
+        captured_artifact: Some(pplx_space_sbx_mgr_client::proto::PublishedArtifact {
+            local_artifact_id: LocalArtifactId::new().to_string(),
+            artifact_kind: pplx_space_sbx_mgr_client::proto::ArtifactKind::Full as i32,
+            origin: pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend as i32,
+            snapshot_name: None,
+        }),
+        ..pending_suspend(None).unwrap()
+    }]);
+    let result = poll_generation_suspend(
+        move |_| {
+            let response = answers.pop_front();
+            async move {
+                match response {
+                    Some(response) => Ok(tonic::Response::new(response)),
+                    None => std::future::pending().await,
+                }
+            }
+        },
+        SandboxId::new(),
+        ExecutionGeneration::new(1).unwrap(),
+        "http://node-api",
+        Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(30),
+        |_| async {
+            Err(SubstrateError::Unavailable {
+                message: "record failed".to_owned(),
+            })
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(SubstrateError::SuspendCaptureUnrecorded { .. })),
+        "{result:?}"
+    );
 }

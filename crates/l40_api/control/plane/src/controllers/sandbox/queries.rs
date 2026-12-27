@@ -545,6 +545,7 @@ fn on_demand_create_terminal_error(
         deterministic @ (SubstrateError::Conflict { .. }
         | SubstrateError::FailedPrecondition { .. }
         | SubstrateError::Failed { .. }
+        | SubstrateError::SuspendCaptureUnrecorded { .. }
         | SubstrateError::NotFound { .. }
         | SubstrateError::InvalidRequest { .. }
         | SubstrateError::RestoreContextUnavailable { .. }

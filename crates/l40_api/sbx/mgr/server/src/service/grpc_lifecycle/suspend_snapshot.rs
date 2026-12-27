@@ -1201,28 +1201,21 @@ impl SandboxManagerService {
                     return Err(Status::internal(reason));
                 }
 
-                let staged_artifact = crate::db::LocalArtifactRow {
-                    local_artifact_id,
-                    sandbox_id: sandbox.id.clone(),
-                    artifact_kind: pplx_space_snapshot_model::ArtifactKind::Full,
-                    artifact_origin: pplx_space_snapshot_model::ArtifactOrigin::Suspend,
-                    snapshot_name: None,
-                    local_path: snapshot_dir_string.clone(),
-                };
-                // Capture/publication are finished. Remote durability can take
-                // hours; do not prevent Stop/Delete admission while waiting for it.
-                // Finalization reacquires the fence and checks the original owner.
+                // Capture and publication are finished, and the artifact is
+                // staged on the row. The teardown drive backs it up outside
+                // the capture's locks and finalizes the runtime after that
+                // (`drive_teardown_suspend_inner`), so the capture is done
+                // here. The paused runtime stays live until then, and the
+                // monitoring guard re-arms its watchdog on drop.
                 drop(cleanup_fence.take());
-                self.ensure_teardown_suspend_backup(
-                    &sandbox,
-                    TeardownSuspendBackup {
-                        execution_generation,
-                        artifact: &staged_artifact,
-                        format: published_format,
-                        origin: TeardownBackupOrigin::Captured,
-                    },
-                )
-                .await?;
+                crate::metrics::snapshot::create_completed(
+                    create_kind,
+                    create_codec,
+                    sandbox.volume_encryption,
+                    published_bytes,
+                    create_started_at,
+                );
+                return Ok(());
             }
 
             // Node-local auto-suspend must hand the exact published artifact to a

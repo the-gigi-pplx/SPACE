@@ -8,7 +8,8 @@ use crate::classify::{
     classify, decide_expired, decide_expired_retaining_claims, node_agrees,
 };
 use crate::graph::{
-    Dependency, FailurePolicy, GoldenState, GraphError, Machine, OperationKind, OperationSpec, Step,
+    Dependency, FailurePolicy, GoldenState, GraphError, Machine, OperationKind, OperationSpec,
+    SUSPEND_CAPTURED, Step,
 };
 use crate::lease::{Epoch, LeaseModel, LeaseRefusal, LeaseView, OpenOperation, Outcome};
 
@@ -77,16 +78,31 @@ fn golden_states_round_trip_through_lifecycles() {
 }
 
 #[test]
-fn suspend_reaches_user_visible_state_before_its_async_tail() {
+fn suspend_is_suspended_only_once_durable_and_registered() {
     let spec = OperationKind::Suspend.spec();
+    for id in ["upload", "register"] {
+        let step = spec
+            .steps
+            .iter()
+            .find(|s| s.id == id)
+            .expect("upload and register steps");
+        assert_eq!(step.dependency, Dependency::Hard, "{id}");
+        assert_eq!(step.on_failure, FailurePolicy::Retry, "{id}");
+    }
+    assert!(
+        spec.steps
+            .iter()
+            .all(|s| s.on_failure != FailurePolicy::Degrade),
+        "a suspend has no local-only variant"
+    );
+    // Only facet delivery trails the user-visible state.
     assert!(spec.has_async_tail());
-    let upload = spec
-        .steps
-        .iter()
-        .find(|s| s.id == "upload")
-        .expect("upload step");
-    assert_eq!(upload.dependency, Dependency::AsyncWithDeadline);
-    assert_eq!(upload.on_failure, FailurePolicy::Degrade);
+    assert!(
+        spec.steps
+            .iter()
+            .filter(|s| s.dependency == Dependency::AsyncWithDeadline)
+            .all(|s| s.machine == Machine::Facets)
+    );
     // Every machine the C1 sketch names for suspend is in the graph.
     for machine in [
         Machine::Sandbox,
@@ -112,6 +128,21 @@ fn wake_resolves_to_exactly_one_operation_that_opens_from_the_lifecycle() {
         }
     }
     assert_eq!(OperationKind::for_wake(SandboxLifecycle::Started), None);
+}
+
+/// The step the lease records as the suspend's capture is the suspend's
+/// own hard local-artifact step.
+#[test]
+fn the_recorded_capture_is_the_suspends_local_artifact_step() {
+    let captured = OperationKind::Suspend
+        .spec()
+        .steps
+        .iter()
+        .find(|s| s.id == SUSPEND_CAPTURED)
+        .expect("the captured step is in the suspend graph");
+    assert_eq!(captured.machine, Machine::Artifact);
+    assert_eq!(captured.target, "local");
+    assert_eq!(captured.dependency, Dependency::Hard);
 }
 
 const fn s(
@@ -250,6 +281,7 @@ fn leases() -> Vec<Option<LeaseView>> {
                     origin: *origin,
                     opened_at: t0(),
                     deadline: t0() + secs(30),
+                    captured: false,
                 }),
                 hold: None,
             }));
@@ -610,6 +642,7 @@ fn expired(
         origin,
         opened_at: t0(),
         deadline: t0() + secs(1),
+        captured: false,
     };
     let facts = Facts {
         stored: StoredFact::Live(stored),
@@ -618,6 +651,45 @@ fn expired(
         lease: None,
     };
     decide_expired(&open, &facts)
+}
+
+/// An expired suspend that recorded its capture is quarantined even where
+/// the row and the node rest at its origin: the capture may be the only
+/// copy. Registered, so durable, it converges as any suspend does.
+#[test]
+fn an_expired_suspend_that_recorded_its_capture_never_rolls_back() {
+    use ObservedFact::{Absent, Reported};
+    use SandboxLifecycle as L;
+    let e = Epoch::new(3);
+    let decide = |stored: L, observed: ObservedFact| {
+        let open = OpenOperation {
+            kind: OperationKind::Suspend,
+            epoch: e,
+            owner: "api".into(),
+            origin: L::Started,
+            opened_at: t0(),
+            deadline: t0() + secs(1),
+            captured: true,
+        };
+        let facts = Facts {
+            stored: StoredFact::Live(stored),
+            lifecycle_changed_at: t0(),
+            observed,
+            lease: None,
+        };
+        decide_expired(&open, &facts)
+    };
+    assert_eq!(
+        decide(L::Started, Reported(L::Started)),
+        Repair::Quarantine { epoch: e }
+    );
+    assert_eq!(
+        decide(L::Suspended, Absent),
+        Repair::Converge {
+            epoch: e,
+            to: GoldenState::Suspended
+        }
+    );
 }
 
 #[test]
@@ -1069,6 +1141,7 @@ fn a_reconciler_retaining_claims_rolls_an_expired_claim_back() {
         origin,
         opened_at: t0(),
         deadline: t0() + secs(1),
+        captured: false,
     };
     let facts = |stored: L, observed: ObservedFact| Facts {
         stored: StoredFact::Live(stored),

@@ -1,7 +1,8 @@
 //! A restore operation another request holds under the lifecycle lease,
 //! for other crates' tests whose caller joins or races it: open it, make its
 //! writes [`fenced`](crate::lifecycle_lease::fenced) at the returned epoch,
-//! then close it, as the api's lifecycle gate does around a restore.
+//! then close it, as the api's lifecycle gate does around a restore. A
+//! suspend opens the same way ([`open_suspend`]), for a test of its writes.
 
 use std::time::Duration;
 
@@ -30,6 +31,30 @@ pub async fn open_restore(
             None,
             deadline,
             Some("wake"),
+        )
+        .await?
+        {
+            Acquired::Opened { epoch, .. } => Some(epoch),
+            _ => None,
+        },
+    )
+}
+
+/// Opens a suspend operation on `sandbox_id` for `deadline`, as the api's
+/// lifecycle gate opens a suspend. `None`: the lease didn't open.
+pub async fn open_suspend(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    deadline: Duration,
+) -> Result<Option<Epoch>, LeaseError> {
+    Ok(
+        match lifecycle_lease::acquire(
+            executor,
+            sandbox_id,
+            OperationKind::Suspend,
+            "test-suspend-owner",
+            None,
+            deadline,
         )
         .await?
         {

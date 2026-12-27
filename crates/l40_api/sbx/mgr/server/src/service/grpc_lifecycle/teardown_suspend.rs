@@ -172,7 +172,55 @@ fn teardown_suspend_prepare_response(
         outcome: outcome as i32,
         reason,
         published_artifact: None,
+        captured_artifact: None,
     })
+}
+
+/// A `Pending` answer that names the capture done on this node, if any.
+fn captured_pending(
+    mut response: Response<PrepareTeardownSuspendResponse>,
+    captured: Option<crate::proto::PublishedArtifact>,
+) -> Response<PrepareTeardownSuspendResponse> {
+    response.get_mut().captured_artifact = captured;
+    response
+}
+
+/// The capture this generation's suspend staged on this node, as the
+/// `Pending` answer names it: a suspend artifact the row holds while it's
+/// `suspending` (or owned by its cleanup) or `suspended`, with this
+/// generation's operation running. A paused row's retained artifact, from a
+/// suspend that rolled back, is an earlier capture and isn't named.
+fn staged_capture(
+    status: &crate::db::TeardownSuspendStatus,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+) -> Option<crate::proto::PublishedArtifact> {
+    let artifact = status.artifact.as_ref()?;
+    let staged_state = matches!(
+        status.state.unowned(),
+        None | Some(SandboxState::Suspending | SandboxState::Suspended)
+    );
+    let this_generation = status.operation.as_ref().is_some_and(|operation| {
+        operation.status == crate::db::TeardownSuspendOperationStatus::Running
+            && operation.execution_generation == execution_generation
+    });
+    (staged_state
+        && this_generation
+        && artifact.artifact_origin == pplx_space_snapshot_model::ArtifactOrigin::Suspend)
+        .then(|| crate::proto::PublishedArtifact {
+            local_artifact_id: artifact.local_artifact_id.to_string(),
+            artifact_kind: published_artifact_kind(artifact.artifact_kind) as i32,
+            origin: crate::proto::ArtifactOrigin::Suspend as i32,
+            snapshot_name: None,
+        })
+}
+
+fn published_artifact_kind(
+    kind: pplx_space_snapshot_model::ArtifactKind,
+) -> crate::proto::ArtifactKind {
+    match kind {
+        pplx_space_snapshot_model::ArtifactKind::Disk => crate::proto::ArtifactKind::Disk,
+        pplx_space_snapshot_model::ArtifactKind::Full => crate::proto::ArtifactKind::Full,
+    }
 }
 
 fn durable_teardown_suspend_prepare_response(
@@ -182,10 +230,7 @@ fn durable_teardown_suspend_prepare_response(
     let artifact = status.artifact.as_ref().ok_or_else(|| {
         Status::internal("durable teardown suspend is missing its published artifact")
     })?;
-    let artifact_kind = match artifact.artifact_kind {
-        pplx_space_snapshot_model::ArtifactKind::Disk => crate::proto::ArtifactKind::Disk,
-        pplx_space_snapshot_model::ArtifactKind::Full => crate::proto::ArtifactKind::Full,
-    };
+    let artifact_kind = published_artifact_kind(artifact.artifact_kind);
     let mut response = teardown_suspend_prepare_response(
         TeardownSuspendOutcome::Durable,
         None,
@@ -200,6 +245,16 @@ fn durable_teardown_suspend_prepare_response(
         snapshot_name: None,
     });
     Ok(Response::new(response))
+}
+
+/// Where a teardown drive's backup starts once its capture's locks are
+/// released.
+enum TeardownBackupPhase {
+    /// This generation's capture is staged: back it up, then finalize the
+    /// runtime.
+    Captured,
+    /// The row was already suspended with this artifact: back it up only.
+    PreviouslySuspended(crate::db::LocalArtifactRow),
 }
 
 /// The wake and artifact locks the teardown driver holds for its whole run.
@@ -441,6 +496,9 @@ impl SandboxManagerService {
             ));
         }
         let state = status.state;
+        // This generation's capture is done here, and only its upload and
+        // register remain.
+        let captured = staged_capture(&status, execution_generation);
         let resume_persisted = status.operation.as_ref().is_some_and(|operation| {
             operation.status == crate::db::TeardownSuspendOperationStatus::Running
                 && operation.execution_generation == execution_generation
@@ -452,21 +510,27 @@ impl SandboxManagerService {
             );
         if begin_new || resume_persisted {
             self.spawn_teardown_suspend_driver(sandbox_id, execution_generation, event_trigger);
-            return Ok(teardown_suspend_prepare_response(
-                TeardownSuspendOutcome::Pending,
-                None,
-                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
-                metric_started_at,
+            return Ok(captured_pending(
+                teardown_suspend_prepare_response(
+                    TeardownSuspendOutcome::Pending,
+                    None,
+                    crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                    metric_started_at,
+                ),
+                captured,
             ));
         }
-        Ok(teardown_suspend_prepare_response(
-            TeardownSuspendOutcome::Pending,
-            Some(format!(
-                "sandbox is {} without a durable teardown artifact",
-                state
-            )),
-            crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
-            metric_started_at,
+        Ok(captured_pending(
+            teardown_suspend_prepare_response(
+                TeardownSuspendOutcome::Pending,
+                Some(format!(
+                    "sandbox is {} without a durable teardown artifact",
+                    state
+                )),
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                metric_started_at,
+            ),
+            captured,
         ))
     }
 
@@ -1089,77 +1153,78 @@ impl SandboxManagerService {
                 (wake_guard, artifact_guard, status)
             };
         let active_generation = Some(execution_generation);
+        // The capture runs under both locks. Its upload and register don't:
+        // they can take minutes, and nothing they write is a capture. The
+        // locks come back for the runtime's finalization, which a wake that
+        // took the row meanwhile refuses.
         // A cleanup that owns the row (`None` here) pins its artifact as a
         // suspending row does.
-        let result: Result<(), Status> = match (status.state.unowned(), status.artifact) {
-            (Some(SandboxState::Started | SandboxState::Paused), _) => {
-                if self.drain_retain_paused_capture {
-                    let row = self.lookup_sandbox(&sandbox_id_string)?;
-                    if let Some(hold) = self.automatic_suspend_hold(&row)? {
-                        // A refusal of the resident's earlier capture isn't
-                        // a teardown refusal. Never offer it to release.
-                        let owner = || {
-                            self.ensure_teardown_suspend_owner(
-                                &sandbox_id_string,
-                                execution_generation,
-                            )
-                        };
-                        if !self
-                            .resolve_retained_capture(&row, hold, owner)
-                            .await
-                            .map_err(|error| {
-                                Status::new(error.code(), error.message().to_owned())
-                            })?
-                        {
-                            return Err(Status::unavailable("resident capture backup pending"));
+        let phase: Result<TeardownBackupPhase, Status> =
+            match (status.state.unowned(), status.artifact) {
+                (Some(SandboxState::Started | SandboxState::Paused), _) => {
+                    if self.drain_retain_paused_capture {
+                        let row = self.lookup_sandbox(&sandbox_id_string)?;
+                        if let Some(hold) = self.automatic_suspend_hold(&row)? {
+                            // A refusal of the resident's earlier capture isn't
+                            // a teardown refusal. Never offer it to release.
+                            let owner = || {
+                                self.ensure_teardown_suspend_owner(
+                                    &sandbox_id_string,
+                                    execution_generation,
+                                )
+                            };
+                            if !self
+                                .resolve_retained_capture(&row, hold, owner)
+                                .await
+                                .map_err(|error| {
+                                    Status::new(error.code(), error.message().to_owned())
+                                })?
+                            {
+                                return Err(Status::unavailable("resident capture backup pending"));
+                            }
+                            owner()?;
                         }
-                        owner()?;
                     }
+                    let context = SuspendRequestContext::for_teardown(
+                        sandbox_id_string.clone(),
+                        execution_generation,
+                    );
+                    let (_, publication) = self
+                        .prepare_suspend_snapshot_publication_after_locks(
+                            &context,
+                            &wake_guard,
+                            &artifact_guard,
+                        )
+                        .await?;
+                    // A teardown publication stages its artifact and returns:
+                    // the backup below takes it from there.
+                    self.complete_suspend_snapshot_publication(publication)
+                        .await
+                        .map(|()| TeardownBackupPhase::Captured)
                 }
-                let context = SuspendRequestContext::for_teardown(
-                    sandbox_id_string.clone(),
-                    execution_generation,
-                );
-                let (_, publication) = self
-                    .prepare_suspend_snapshot_publication_after_locks(
-                        &context,
-                        &wake_guard,
-                        &artifact_guard,
-                    )
-                    .await?;
-                self.complete_suspend_snapshot_publication(publication)
+                (Some(SandboxState::Suspending) | None, Some(_))
+                    if active_generation == Some(execution_generation) =>
+                {
+                    Ok(TeardownBackupPhase::Captured)
+                }
+                (Some(SandboxState::Suspended), Some(artifact))
+                    if active_generation == Some(execution_generation) =>
+                {
+                    Ok(TeardownBackupPhase::PreviouslySuspended(artifact))
+                }
+                _ => Err(Status::failed_precondition(format!(
+                    "cannot continue teardown suspend from {}",
+                    status.state
+                ))),
+            };
+        drop(artifact_guard);
+        drop(wake_guard);
+        let result: Result<(), Status> = match phase? {
+            TeardownBackupPhase::Captured => {
+                self.back_up_and_finalize_teardown_capture(&sandbox_id_string, execution_generation)
                     .await
             }
-            (Some(SandboxState::Suspending) | None, Some(artifact))
-                if active_generation == Some(execution_generation) =>
-            {
-                let sandbox = self.lookup_sandbox(&sandbox_id_string)?;
-                let format = reupload_format_from_sidecar(&artifact.local_path)?;
-                self.ensure_teardown_suspend_backup(
-                    &sandbox,
-                    TeardownSuspendBackup {
-                        execution_generation,
-                        artifact: &artifact,
-                        format,
-                        origin: TeardownBackupOrigin::Captured,
-                    },
-                )
-                .await?;
-                self.ensure_teardown_suspend_owner(&sandbox_id_string, execution_generation)?;
-                self.finalize_suspended_runtime(
-                    &sandbox,
-                    artifact.local_artifact_id,
-                    &artifact.local_path,
-                    None,
-                    None,
-                )
-                .await?;
-                mark_sandbox_dirty(&self.db, &sandbox_id_string);
-                Ok(())
-            }
-            (Some(SandboxState::Suspended), Some(artifact))
-                if active_generation == Some(execution_generation) =>
-            {
+            TeardownBackupPhase::PreviouslySuspended(artifact) => {
                 let sandbox = self.lookup_sandbox(&sandbox_id_string)?;
                 let format = reupload_format_from_sidecar(&artifact.local_path)?;
                 self.ensure_teardown_suspend_backup(
@@ -1173,10 +1238,6 @@ impl SandboxManagerService {
                 )
                 .await
             }
-            _ => Err(Status::failed_precondition(format!(
-                "cannot continue teardown suspend from {}",
-                status.state
-            ))),
         };
         result?;
         self.complete_teardown_suspend_operation(
@@ -1185,6 +1246,81 @@ impl SandboxManagerService {
             event_trigger,
         )?;
         Ok(())
+    }
+
+    /// The upload, register and finalization of a capture this generation
+    /// staged, outside the capture's locks. The upload runs unlocked; the
+    /// locks come back for the finalization, which proceeds only while the
+    /// row still holds the same staged artifact for this generation: a wake
+    /// that took the row during the upload keeps its runtime.
+    async fn back_up_and_finalize_teardown_capture(
+        &self,
+        sandbox_id: &str,
+        execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+    ) -> Result<(), Status> {
+        self.ensure_teardown_suspend_owner(sandbox_id, execution_generation)?;
+        let artifact = self.staged_teardown_capture(sandbox_id)?;
+        let sandbox = self.lookup_sandbox(sandbox_id)?;
+        let format = reupload_format_from_sidecar(&artifact.local_path)?;
+        self.ensure_teardown_suspend_backup(
+            &sandbox,
+            TeardownSuspendBackup {
+                execution_generation,
+                artifact: &artifact,
+                format,
+                origin: TeardownBackupOrigin::Captured,
+            },
+        )
+        .await?;
+        let wake_guard = self.auto_lifecycle.wake_lock(sandbox_id).lock_owned().await;
+        let artifact_guard = self
+            .write_gate
+            .lock_for_capture(
+                sandbox_id,
+                crate::service::write_gate::DrainCompatible::TeardownSuspend,
+            )
+            .await;
+        let staged = self.staged_teardown_capture(sandbox_id)?;
+        if staged.local_artifact_id != artifact.local_artifact_id {
+            return Err(Status::aborted(
+                "the row's staged teardown capture changed during its upload",
+            ));
+        }
+        self.ensure_teardown_suspend_owner(sandbox_id, execution_generation)?;
+        self.finalize_suspended_runtime(
+            &sandbox,
+            artifact.local_artifact_id,
+            &artifact.local_path,
+            None,
+            None,
+        )
+        .await?;
+        drop(artifact_guard);
+        drop(wake_guard);
+        mark_sandbox_dirty(&self.db, sandbox_id);
+        Ok(())
+    }
+
+    /// The artifact a suspending row (or the cleanup that owns it) staged,
+    /// or `unavailable` when it holds none. The drive's owner check ties it
+    /// to the generation.
+    fn staged_teardown_capture(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<crate::db::LocalArtifactRow, Status> {
+        let db = self.db_conn()?;
+        let view = crate::db::read::sandbox_view(&db, sandbox_id);
+        let status = view
+            .teardown()
+            .status()
+            .map_err(|error| Status::internal(format!("db error: {error}")))?
+            .ok_or_else(|| Status::not_found("sandbox record no longer exists"))?;
+        match (status.state.unowned(), status.artifact) {
+            (Some(SandboxState::Suspending) | None, Some(artifact)) => Ok(artifact),
+            (state, _) => Err(Status::unavailable(format!(
+                "no staged teardown capture (state {state:?})"
+            ))),
+        }
     }
 
     /// Seal a recorded encrypted capture, then run the interrupted-publication

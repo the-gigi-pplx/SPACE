@@ -27,6 +27,7 @@ use crate::{delete, lifecycle_lease, row_locks};
 
 mod execution_split_tests;
 mod retries_tests;
+mod suspend_captured_tests;
 mod unfinished_create_tests;
 
 const MINUTE: Duration = Duration::from_secs(60);

@@ -7,6 +7,7 @@ space_rust_library(
         "src/corrupt.rs",
         "src/lib.rs",
         "src/other_release.rs",
+        "src/upload_worker.rs",
     ],
     aliases = {
         "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",
@@ -27,6 +28,7 @@ space_rust_library(
         "//crates/l20_domain/snapshot/model:lib",
         "//crates/l30_storage/postgres/pool:lib",
         "@crates//:sqlx-0.9.0",
+        "@crates//:tokio-1.53.3",
     ],
 )
 
@@ -38,6 +40,7 @@ space_rust_test(
         "src/lib.rs",
         "src/other_release.rs",
         "src/tests.rs",
+        "src/upload_worker.rs",
     ],
     aliases = {
         "//crates/l10_foundation/sql/locator:lib": "pplx_space_sql_locator",

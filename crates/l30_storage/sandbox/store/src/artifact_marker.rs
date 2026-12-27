@@ -19,6 +19,11 @@ use pplx_space_sql_locator::sql;
 /// No guard beyond the id: no lifecycle predicate of its own. It relies on
 /// the caller's row lock and deleting-snapshot check in the same
 /// transaction. The caller must pass its open transaction.
+///
+/// A suspend's pin under an open suspend is that suspend's capture landing
+/// on its node: the same write records the step (`op_captured_epoch`) at
+/// the row's epoch, which the caller's fence holds. A wake may supersede the
+/// suspend from then on, while its upload and register run.
 pub async fn set_current_local_artifact<C>(
     tx: &mut C,
     sandbox_id: SandboxId,
@@ -32,7 +37,10 @@ where
         "UPDATE sandboxes
             SET current_local_artifact_id = $2,
                 current_local_artifact_kind = $3,
-                current_local_artifact_origin = CASE WHEN $2 IS NULL THEN NULL ELSE $4 END
+                current_local_artifact_origin = CASE WHEN $2 IS NULL THEN NULL ELSE $4 END,
+                op_captured_epoch = CASE
+                    WHEN $2 IS NOT NULL AND $4 = 'suspend' AND op_kind = 'suspend'
+                    THEN lifecycle_epoch ELSE op_captured_epoch END
           WHERE id = $1"
     ))
     .bind(sandbox_id.as_uuid())

@@ -56,7 +56,61 @@ fn completed_suspend_retry_response(
             origin: crate::proto::ArtifactOrigin::Suspend as i32,
             snapshot_name: None,
         }),
+        upload_required: false,
     }))
+}
+
+impl SandboxManagerService {
+    /// Join or enqueue the upload of a committed suspend's capture that has
+    /// no completed backup, for a retry whose caller requires the upload. Only
+    /// a capture that still needs one needs a destination.
+    async fn ensure_retried_suspend_upload(
+        &self,
+        sandbox: &crate::db::SandboxRow,
+    ) -> Result<(), Status> {
+        let Some(artifact) = sandbox.current_local_artifact_id else {
+            return Err(Status::aborted("completed suspend lost its capture"));
+        };
+        let (pending, path) = {
+            let db = self.db_conn()?;
+            let pending = crate::db::scan::pending_backups(&db)
+                .map_err(|error| Status::internal(format!("read pending backups: {error}")))?
+                .iter()
+                .any(|backup| backup.local_artifact_id == artifact);
+            let path = crate::db::read::local_artifact(
+                &db,
+                crate::db::read::LocalArtifactKey::Id(artifact),
+            )
+            .map_err(|error| Status::internal(format!("read suspend capture: {error}")))?
+            .map(|row| row.local_path);
+            (pending, path)
+        };
+        // Backed up already: the control plane can show it durable whatever
+        // the upload configuration says now.
+        if !pending {
+            return Ok(());
+        }
+        let Some(path) = path else {
+            return Err(Status::aborted("completed suspend lost its capture"));
+        };
+        self.ensure_suspend_upload_destination(&sandbox.id).await?;
+        match tokio::time::timeout(
+            SUSPEND_BACKUP_HANDOFF_TIMEOUT,
+            self.enqueue_node_local_suspend_backup(sandbox, artifact, &path, None, 0),
+        )
+        .await
+        .unwrap_or(Err(ArtifactBackupSubmissionError::TimedOut))
+        {
+            Ok(SubmitSuspendSnapshotOutcome::Enqueued { .. }) => Ok(()),
+            // The destination checked above went away before the handoff.
+            Ok(SubmitSuspendSnapshotOutcome::NoUploadConfig) => Err(Status::failed_precondition(
+                "the suspend capture has no upload destination",
+            )),
+            Err(error) => Err(Status::unavailable(format!(
+                "hand off the suspend capture's upload: {error}"
+            ))),
+        }
+    }
 }
 
 pub(super) fn ensure_completed_suspend_retry_format(
@@ -238,6 +292,9 @@ impl SandboxManagerService {
         self.ensure_not_pool_sandbox_for_snapshots(&sandbox, "suspend")?;
         self.ensure_no_plaintext_pool_cow_for_snapshots(&sandbox, "suspend")?;
         self.ensure_snapshot_restore_supported("suspend")?;
+        let requires_upload = request
+            .metadata()
+            .contains_key(pplx_space_sbx_mgr_client::SUSPEND_REQUIRES_UPLOAD_METADATA_KEY);
         context.sandbox_id = sandbox.id.clone();
         let wake_lock = self.auto_lifecycle.wake_lock(&sandbox.id);
         let wake_guard = wake_lock.lock_owned().await;
@@ -292,10 +349,26 @@ impl SandboxManagerService {
         // retrying must return that exact committed artifact instead of trying
         // to suspend an already-suspended VM again.
         let sandbox = self.lookup_sandbox(&context.sandbox_id)?;
-        if let Some(response) =
+        if let Some(mut response) =
             completed_suspend_retry_response(&sandbox, context.blocking, context.requested_format)?
         {
+            // A caller that requires the upload is acknowledged only once
+            // this exact capture has one: it may have been taken without a
+            // destination (before this node required one, or for a caller
+            // that didn't), so a missing destination is refused the way a
+            // fresh capture's would be, and a capture with no backup yet
+            // gets its upload joined or enqueued here.
+            if requires_upload {
+                self.ensure_retried_suspend_upload(&sandbox).await?;
+                response.upload_required = true;
+            }
             return Ok(Response::new(response));
+        }
+        // A retry of a committed suspend returns that suspend above. A new
+        // capture whose caller reads it as suspended only once durable needs
+        // somewhere to upload, checked before the runtime is touched.
+        if requires_upload {
+            self.ensure_suspend_upload_destination(&sandbox.id).await?;
         }
         // Waiting for lifecycle locks belongs to the request. Once acquired,
         // preparation and publication share one tracked owner, including when
@@ -355,6 +428,7 @@ impl SandboxManagerService {
                 .map_err(|_| Status::internal("suspend preparation task ended"))??;
             return Ok(Response::new(SuspendResponse {
                 published_artifact: None,
+                upload_required: requires_upload,
             }));
         }
         let local_artifact_id = publication.await.map_err(|error| {
@@ -367,6 +441,7 @@ impl SandboxManagerService {
                 origin: crate::proto::ArtifactOrigin::Suspend as i32,
                 snapshot_name: None,
             }),
+            upload_required: requires_upload,
         }))
     }
 

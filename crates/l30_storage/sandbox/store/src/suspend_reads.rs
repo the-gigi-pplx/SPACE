@@ -2,7 +2,8 @@
 //! whether a suspend is claimed, committed or projected, which artifact it
 //! committed, the durable snapshot a node can no longer publish, whether a
 //! node-reported local suspend's upload is still `creating`, and whether a
-//! suspend whose pod went missing can finish from the row's current snapshot.
+//! suspend whose pod went missing can finish from the row's current snapshot,
+//! and whether a Direct suspend's capture is durable.
 //!
 //! Plain reads: none takes a lock. Each runs on the executor its caller
 //! passes, so the ones the suspend flow makes after its row locks run in
@@ -190,6 +191,37 @@ pub async fn durable_suspend_artifact(
     .bind(generation.get())
     .bind(pod_uid.as_str())
     .fetch_optional(executor.into_sqlx())
+    .await?)
+}
+
+/// Whether the suspend capture `local_artifact_id` of `sandbox_id` is
+/// durable and registered: a `ready` suspend snapshot of exactly those bytes
+/// with a live storage location. The Direct suspend waits on it before the
+/// row may read `suspended`. Placement-independent, as the bytes are
+/// immutable.
+pub async fn suspend_capture_durable(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    local_artifact_id: LocalArtifactId,
+    artifact_kind: ArtifactKind,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM snapshots sn
+               JOIN snapshot_storage_locations l ON l.snapshot_id = sn.id
+              WHERE sn.sandbox_id = $1
+                AND sn.local_artifact_id = $2
+                AND sn.artifact_kind = $3
+                AND sn.artifact_origin = 'suspend'
+                AND sn.state = 'ready'
+                AND l.orphaned_at IS NULL
+         )"
+    ))
+    .bind(sandbox_id)
+    .bind(local_artifact_id.as_uuid())
+    .bind(artifact_kind.as_str())
+    .fetch_one(executor.into_sqlx())
     .await?)
 }
 

@@ -443,3 +443,61 @@ async fn cancelled_suspend_keeps_preparation_owned_but_never_detaches_lock_waite
         );
     }
 }
+
+/// A suspend whose caller requires its capture to become durable is refused
+/// before it touches the runtime on a node with no upload destination: the
+/// row stays `started`, and node-manager is never called. A node with a
+/// destination admits it.
+#[tokio::test]
+async fn a_suspend_that_requires_an_upload_is_refused_without_a_destination() {
+    let scratch = tempfile::tempdir().unwrap();
+    let conn = crate::db::test_conn();
+    let id = SandboxId::new().to_string();
+    crate::service::reconcile::tests::insert_encrypted_test_sandbox(
+        &conn,
+        &id,
+        SandboxState::Started,
+    );
+    // No handlers: any node-manager call fails the case.
+    let node_manager = FakeNodeManager::default().serve();
+    let mut service = SandboxManagerService::new_with_options(
+        conn,
+        SandboxManagerServiceOptions {
+            node_manager: node_manager.connector(),
+            ..SandboxManagerServiceOptions::for_test_in(scratch.path())
+        },
+    );
+    assert!(service.snapshot_upload_config.is_none());
+
+    let mut request = internal_request(SuspendRequest {
+        sandbox_id: id.clone(),
+        blocking: true,
+        format: SuspendSnapshotFormat::Unspecified as i32,
+    });
+    request.metadata_mut().insert(
+        pplx_space_sbx_mgr_client::SUSPEND_REQUIRES_UPLOAD_METADATA_KEY,
+        tonic::metadata::MetadataValue::from_static("1"),
+    );
+    let refused = service.suspend(request).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition, "{refused}");
+    assert!(
+        refused.message().contains("no snapshot upload destination"),
+        "{refused}"
+    );
+    let row = crate::db::get_sandbox(&service.db.lock().unwrap(), &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, SandboxStatus::from(SandboxState::Started));
+
+    service.snapshot_upload_config = Some(Arc::new(crate::snapshot_upload::SnapshotUploadConfig {
+        bucket: "space-test".to_string(),
+        region: "us-east-1".to_string(),
+        key_prefix: String::new(),
+        endpoint: None,
+        path_style: false,
+    }));
+    service
+        .ensure_suspend_upload_destination(&id)
+        .await
+        .unwrap();
+}

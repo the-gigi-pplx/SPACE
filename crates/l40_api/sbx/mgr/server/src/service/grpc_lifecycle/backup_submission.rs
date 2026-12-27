@@ -332,6 +332,31 @@ impl SandboxManagerService {
         }))
     }
 
+    /// Refuses a suspend whose caller reads it as suspended only once its
+    /// capture is durable, when this node has nowhere to upload the capture:
+    /// no env-derived destination and no organization override. Runs before
+    /// the suspend touches the runtime, so the sandbox stays as it was.
+    pub(super) async fn ensure_suspend_upload_destination(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<(), Status> {
+        if self.snapshot_upload_config.is_some() {
+            return Ok(());
+        }
+        match self.resolve_org_snapshot_upload_config(sandbox_id).await {
+            OrgSnapshotConfigResolution::Resolved(_) => Ok(()),
+            OrgSnapshotConfigResolution::Absent
+            | OrgSnapshotConfigResolution::ClusterRowMissing => Err(Status::failed_precondition(
+                "suspend refused: no snapshot upload destination is configured, so its \
+                     capture can't become durable",
+            )),
+            OrgSnapshotConfigResolution::LookupFailed(reason) => Err(Status::unavailable(format!(
+                "suspend refused: the organization's snapshot upload destination is unknown: \
+                 {reason}"
+            ))),
+        }
+    }
+
     /// Resolve the org-level S3 override for this sandbox. Returns one
     /// of three classifications:
     ///

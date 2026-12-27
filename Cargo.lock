@@ -9618,6 +9618,7 @@ dependencies = [
  "pplx-space-sandbox-teardown",
  "pplx-space-semver",
  "pplx-space-snapshot-model",
+ "pplx-space-snapshot-test-fixtures",
  "pplx-space-sql-locator",
  "pplx-space-state-reconciliation",
  "pplx-space-tenant",

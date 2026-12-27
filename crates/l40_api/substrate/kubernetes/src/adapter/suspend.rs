@@ -3,6 +3,7 @@
 //! handoff.
 
 use super::*;
+use pplx_space_sandbox_store::lifecycle_lease::CapturedStep;
 
 pub(super) async fn await_suspend_continuation<T, F>(
     task_tracker: &TaskTracker,
@@ -204,6 +205,7 @@ impl KubernetesSubstrate {
             };
 
             let suspend_rpc_started_at = Instant::now();
+            let store = self.store.clone();
             let published_artifact = match await_generation_suspend(
                 &mut client,
                 sandbox_id,
@@ -211,6 +213,10 @@ impl KubernetesSubstrate {
                 &endpoint_addr,
                 suspend_deadline,
                 self.budgets.suspend_durability,
+                move |artifact| {
+                    let store = store.clone();
+                    async move { store.record_suspend_captured(sandbox_id, artifact).await }
+                },
             )
             .await
             {
@@ -284,6 +290,11 @@ impl KubernetesSubstrate {
     }
 }
 
+/// How long a failing suspend's last attempt to record a capture the node
+/// reported may take, past the durability deadline. The record is fenced by
+/// the suspend's epoch, so a late one can't touch a newer operation's row.
+const CAPTURE_RECORD_GRACE: Duration = Duration::from_secs(5);
+
 /// How the node answered a generation-bound suspend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GenerationSuspendOutcome {
@@ -295,14 +306,19 @@ pub(super) enum GenerationSuspendOutcome {
     NodeDeleted,
 }
 
-pub(super) async fn await_generation_suspend(
+pub(super) async fn await_generation_suspend<C, CapturedFut>(
     client: &mut RuntimeClient,
     sandbox_id: SandboxId,
     execution_generation: ExecutionGeneration,
     endpoint_addr: &str,
     deadline: Instant,
     durability_budget: Duration,
-) -> Result<GenerationSuspendOutcome, SubstrateError> {
+    on_captured: C,
+) -> Result<GenerationSuspendOutcome, SubstrateError>
+where
+    C: FnMut(PublishedLocalArtifact) -> CapturedFut,
+    CapturedFut: std::future::Future<Output = Result<CapturedStep, SubstrateError>>,
+{
     poll_generation_suspend(
         |request| {
             let mut client = client.clone();
@@ -313,11 +329,20 @@ pub(super) async fn await_generation_suspend(
         endpoint_addr,
         deadline,
         durability_budget,
+        on_captured,
     )
     .await
 }
 
-pub(super) async fn poll_generation_suspend<F, Fut>(
+/// Polls the node until the suspend is durable, refused, or out of budget.
+/// The first `Pending` that reports the capture landed calls `on_captured`
+/// with its artifact, which records the step under the suspend's epoch.
+/// [`CapturedStep::Superseded`] from it means the suspend no longer holds
+/// its epoch (a wake superseded it, or the reconciler took it over), and the
+/// poll stops; [`CapturedStep::Unfenced`] (a node drain's suspend, which has
+/// no operation) carries on. A failed record, or a captured report without a
+/// usable artifact, is retried on the next `Pending`.
+pub(super) async fn poll_generation_suspend<F, Fut, C, CapturedFut>(
     mut prepare: F,
     sandbox_id: SandboxId,
     execution_generation: ExecutionGeneration,
@@ -325,8 +350,11 @@ pub(super) async fn poll_generation_suspend<F, Fut>(
     deadline: Instant,
     // The budget `deadline` was derived from, named in the timeout error.
     durability_budget: Duration,
+    mut on_captured: C,
 ) -> Result<GenerationSuspendOutcome, SubstrateError>
 where
+    C: FnMut(PublishedLocalArtifact) -> CapturedFut,
+    CapturedFut: std::future::Future<Output = Result<CapturedStep, SubstrateError>>,
     F: FnMut(
         tonic::Request<pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendRequest>,
     ) -> Fut,
@@ -348,6 +376,15 @@ where
     let mut pending_reason_logs = 0_u8;
     let mut last_logged_pending_reason = None;
     let mut next_pending_reason_log_at = poll_started_at;
+    let mut captured_recorded = false;
+    // A capture the node reported whose record didn't land. Kept so the exit
+    // path makes one last attempt: an unrecorded capture can't be
+    // quarantined, and failing the suspend over it would leave the only
+    // local copy unprotected.
+    let mut unrecorded_capture = None;
+    // The node reported a capture, usable or not: one it reported in a
+    // shape this side can't read can't be recorded either.
+    let mut capture_reported = false;
     let result = async {
         loop {
             let mut request = tonic::Request::new(
@@ -373,7 +410,11 @@ where
                 phase: None,
             })? {
                 Ok(response) => response.into_inner(),
-                Err(error) if generation_suspend_rpc_should_retry(&error) => {
+                // Once the capture is recorded, the node's upload goes on
+                // whatever an observation answered, so any failed one is
+                // retried until the deadline: a failure here would
+                // quarantine a capture that may still become durable.
+                Err(error) if captured_recorded || generation_suspend_rpc_should_retry(&error) => {
                     retryable_errors += 1;
                     last_retryable_code = Some(error.code());
                     tracing::debug!(
@@ -408,6 +449,55 @@ where
                 }
                 pplx_space_sbx_mgr_client::proto::TeardownSuspendOutcome::Pending => {
                     pending_responses += 1;
+                    if let Some(captured) = response.captured_artifact.clone()
+                        && !captured_recorded
+                    {
+                        capture_reported = true;
+                        let recorded = match generation_suspend_artifact(
+                            Some(captured),
+                            endpoint_addr,
+                            "captured",
+                        ) {
+                            Ok(artifact) => {
+                                unrecorded_capture = Some(artifact);
+                                // The record takes a row lock; it's bounded
+                                // by the same deadline as the node calls.
+                                tokio::time::timeout_at(deadline, on_captured(artifact))
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        Err(SubstrateError::Timeout {
+                                            message: format!(
+                                                "sandbox {sandbox_id}: recording the suspend capture outlived the durability budget"
+                                            ),
+                                            phase: None,
+                                        })
+                                    })
+                            }
+                            Err(error) => Err(error),
+                        };
+                        match recorded {
+                            Ok(CapturedStep::Recorded | CapturedStep::Unfenced) => {
+                                captured_recorded = true;
+                                unrecorded_capture = None;
+                            }
+                            Ok(CapturedStep::Superseded) => {
+                                unrecorded_capture = None;
+                                capture_reported = false;
+                                return Err(SubstrateError::Conflict {
+                                    message: format!(
+                                        "sandbox {sandbox_id}: the suspend no longer holds its \
+                                         lifecycle epoch after its capture"
+                                    ),
+                                });
+                            }
+                            Err(error) => tracing::warn!(
+                                %sandbox_id,
+                                %execution_generation,
+                                %error,
+                                "suspend capture unrecorded; retried on the next observation"
+                            ),
+                        }
+                    }
                     // Keep bounded operator diagnostics out of client errors and
                     // SuspendFailed events. A reasonless tail describes the latest
                     // observation without erasing earlier reasoned Pending history.
@@ -470,6 +560,30 @@ where
         }
     }
     .await;
+    let result = match (result, unrecorded_capture) {
+        (Err(error), Some(capture)) if !captured_recorded => {
+            match tokio::time::timeout(CAPTURE_RECORD_GRACE, on_captured(capture)).await {
+                Ok(Ok(CapturedStep::Superseded)) => Err(SubstrateError::Conflict {
+                    message: format!(
+                        "sandbox {sandbox_id}: the suspend no longer holds its lifecycle epoch after its capture"
+                    ),
+                }),
+                Ok(Ok(CapturedStep::Recorded | CapturedStep::Unfenced)) => Err(error),
+                Ok(Err(record_error)) => Err(SubstrateError::SuspendCaptureUnrecorded {
+                    message: format!("{error}; its capture's record also failed: {record_error}"),
+                }),
+                Err(_) => Err(SubstrateError::SuspendCaptureUnrecorded {
+                    message: format!("{error}; recording its capture timed out"),
+                }),
+            }
+        }
+        (Err(error), None) if capture_reported && !captured_recorded => {
+            Err(SubstrateError::SuspendCaptureUnrecorded {
+                message: format!("{error}; the node reported a capture this side couldn't read"),
+            })
+        }
+        (result, _) => result,
+    };
     if let Err(error) = &result {
         // One summary for every unsuccessful exit, including terminal RPC and
         // artifact-validation failures; never one event per observation.
@@ -503,19 +617,28 @@ pub(crate) fn published_generation_suspend_artifact(
     response: pplx_space_sbx_mgr_client::proto::PrepareTeardownSuspendResponse,
     endpoint_addr: &str,
 ) -> Result<PublishedLocalArtifact, SubstrateError> {
-    let artifact = response
-        .published_artifact
-        .ok_or_else(|| SubstrateError::Failed {
-            message: format!(
-                "node-api at {endpoint_addr} reported durable generation suspend without an artifact"
-            ),
-        })?;
+    generation_suspend_artifact(response.published_artifact, endpoint_addr, "durable")
+}
+
+/// The suspend artifact a node reported for a generation-bound suspend, in
+/// the `observation` it reported (`durable`, `captured`): a full artifact of
+/// origin `suspend`.
+fn generation_suspend_artifact(
+    artifact: Option<pplx_space_sbx_mgr_client::proto::PublishedArtifact>,
+    endpoint_addr: &str,
+    observation: &str,
+) -> Result<PublishedLocalArtifact, SubstrateError> {
+    let artifact = artifact.ok_or_else(|| SubstrateError::Failed {
+        message: format!(
+            "node-api at {endpoint_addr} reported {observation} generation suspend without an artifact"
+        ),
+    })?;
     let origin = pplx_space_sbx_mgr_client::proto::ArtifactOrigin::try_from(artifact.origin)
         .unwrap_or(pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Unspecified);
     if origin != pplx_space_sbx_mgr_client::proto::ArtifactOrigin::Suspend {
         return Err(SubstrateError::Failed {
             message: format!(
-                "node-api at {endpoint_addr} reported durable generation suspend with {origin:?} artifact origin"
+                "node-api at {endpoint_addr} reported {observation} generation suspend with {origin:?} artifact origin"
             ),
         });
     }

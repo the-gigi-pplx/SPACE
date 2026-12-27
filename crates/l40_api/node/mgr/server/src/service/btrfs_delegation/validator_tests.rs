@@ -623,3 +623,48 @@ fn validate_initial_stream_subvolume_requires_instance_ro_and_single_subvol() {
         tonic::Code::InvalidArgument
     );
 }
+
+/// A suspend's rootfs stream is a diff against its template build only,
+/// never against an earlier capture: every send parent a suspend encode can
+/// take is a template build under the template cache, stamped with that
+/// build's received UUID, and none is under the sandbox's own cache, where
+/// its instance, snapshot and captures live. The encode then takes a
+/// candidate only when the instance's `parent_uuid` is that build's UUID
+/// (`first_parent_candidate` with `validated_suspend_send_parent`), and the
+/// memory image is always whole, so no capture's parent is another capture.
+#[test]
+fn a_suspend_send_parent_is_a_template_build_never_a_capture() {
+    use crate::proto::BtrfsEncodeRootfsSendRequest;
+    let hash = fixture_hash();
+    let sandbox_id = uuid::Uuid::now_v7().to_string();
+    let environment = other_environment();
+    for environment_build in [
+        None,
+        Some(EnvironmentTemplateBuild {
+            content_hash: hash.clone(),
+            environment: environment.to_string(),
+        }),
+    ] {
+        let request = BtrfsEncodeRootfsSendRequest {
+            sandbox_id: sandbox_id.clone(),
+            template_name: "seed".into(),
+            content_hash: hash.clone(),
+            environment_build,
+            ..Default::default()
+        };
+        let candidates = request.parent_candidates().unwrap();
+        assert!(!candidates.is_empty());
+        for candidate in candidates {
+            let dir = candidate.digest_dir();
+            assert!(dir.starts_with(format!("{TEMPLATE_DIR}/seed/")), "{dir:?}");
+            assert!(!dir.starts_with(sandbox_dir(&sandbox_id)), "{dir:?}");
+            assert_eq!(
+                candidate.received_uuid(),
+                pplx_space_template_model::deterministic_template_received_uuid(
+                    "seed",
+                    &candidate.dir_name()
+                )
+            );
+        }
+    }
+}

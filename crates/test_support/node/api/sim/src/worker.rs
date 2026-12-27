@@ -799,6 +799,16 @@ impl WorkerApi for SimWorkerApiService {
         &self,
         request: Request<sbx::SuspendRequest>,
     ) -> Result<Response<sbx::SuspendResponse>, Status> {
+        // The sim honors an upload requirement as a current node does,
+        // unless it models an older node; its test's registrar stands in for
+        // the upload.
+        let upload_required = !self
+            .state
+            .legacy_suspend
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && request
+                .metadata()
+                .contains_key(pplx_space_sbx_mgr_client::SUSPEND_REQUIRES_UPLOAD_METADATA_KEY);
         let req = request.into_inner();
         self.state
             .suspend_to_shared_dir(&req.sandbox_id)
@@ -808,6 +818,7 @@ impl WorkerApi for SimWorkerApiService {
             published_artifact: req
                 .blocking
                 .then(|| published_artifact(sbx::ArtifactKind::Full, sbx::ArtifactOrigin::Suspend)),
+            upload_required,
         }))
     }
 
@@ -834,6 +845,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: sbx::TeardownSuspendOutcome::Superseded as i32,
                 reason: Some("a newer simulated execution owns suspend".to_string()),
                 published_artifact: None,
+                captured_artifact: None,
             }));
         }
         if let Some(entry) = journal
@@ -849,6 +861,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: outcome as i32,
                 reason: None,
                 published_artifact: entry.published_artifact.clone(),
+                captured_artifact: None,
             }));
         }
         if action == sbx::TeardownSuspendAction::ObserveOnly {
@@ -856,6 +869,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: sbx::TeardownSuspendOutcome::Pending as i32,
                 reason: Some("generation suspend has not started".to_string()),
                 published_artifact: None,
+                captured_artifact: None,
             }));
         }
         journal.insert(
@@ -893,6 +907,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: sbx::TeardownSuspendOutcome::Pending as i32,
                 reason: None,
                 published_artifact: None,
+                captured_artifact: None,
             }));
         }
         let artifact = published_artifact(sbx::ArtifactKind::Full, sbx::ArtifactOrigin::Suspend);
@@ -905,6 +920,7 @@ impl WorkerApi for SimWorkerApiService {
                 outcome: sbx::TeardownSuspendOutcome::Superseded as i32,
                 reason: Some("a newer simulated execution owns suspend".to_string()),
                 published_artifact: None,
+                captured_artifact: None,
             }));
         };
         entry.published_artifact = Some(artifact.clone());
@@ -912,6 +928,7 @@ impl WorkerApi for SimWorkerApiService {
             outcome: sbx::TeardownSuspendOutcome::Durable as i32,
             reason: None,
             published_artifact: Some(artifact),
+            captured_artifact: None,
         }))
     }
 

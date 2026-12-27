@@ -4409,6 +4409,11 @@ class SuspendCodecAssertions:
                     "retry rebuilt the instance or downloaded the checkpoint twice",
                     prepared=prepared, running=running, downloads=pulls)
 
+    def upload_jobs(self, node_name: str) -> list[TransferJobView]:
+        """The sandbox's volume-manager transfer jobs on `node_name`, uploads and downloads alike."""
+
+        return self._control.transfer_jobs(node_name, self._fixture.sandbox.sandbox_id)
+
     def expect_streamed_upload(self, node_name: str, *, timeout: float = 120) -> TransferJobView:
         """volume-manager streamed the backup's rootfs from the retained source.
 

@@ -299,7 +299,8 @@ pub const CLAIMED_LIFECYCLE: SandboxLifecycle = SandboxLifecycle::Paused;
 ///   owner finalizes one, so a delete never converges here.
 /// - They still rest at the origin (nothing happened, or the owner's own
 ///   compensation already ran) and the graph's opening step compensates:
-///   roll back. A create never rolls back to a row: a warm claim's row is
+///   roll back. A suspend that recorded its capture never rolls back: the
+///   capture may be the only copy. A create never rolls back to a row: a warm claim's row is
 ///   born holding the adopted runtime's `paused`, and resting there isn't a
 ///   sandbox anyone asked for.
 /// - A create whose row still holds what it was born with (`creating`, a
@@ -329,7 +330,12 @@ pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
     {
         return Repair::ReleaseLegacyCreated { epoch };
     }
+    // A suspend that recorded its capture rolls nothing back: the capture
+    // may be the only copy, and the row's origin with a node that agrees
+    // (a report from before the capture, say) doesn't say otherwise. Only
+    // a converge (registered, so durable) or a quarantine settles it.
     if let Some(origin) = GoldenState::from_lifecycle(open.origin)
+        && !(open.kind == OperationKind::Suspend && open.captured)
         && spec.rolls_back()
         && !spec.rolls_back_through_delete()
         && rests_at(origin, facts)

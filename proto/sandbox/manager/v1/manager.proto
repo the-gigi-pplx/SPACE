@@ -1341,6 +1341,12 @@ message PublishedArtifact {
 // unset until state/query APIs observe completion.
 message SuspendResponse {
   optional PublishedArtifact published_artifact = 1;
+  // Set by a node that honored the caller's upload requirement (the
+  // x-space-suspend-requires-upload request metadata): it refused a new
+  // capture with nowhere to upload it, and it uploads and registers this
+  // one. Older nodes leave it unset, and their caller keeps their
+  // local-only suspend contract.
+  bool upload_required = 2;
 }
 
 message CurrentInstanceSource {}
@@ -2222,6 +2228,12 @@ message PrepareTeardownSuspendResponse {
   // Present only with DURABLE. Identifies the exact artifact published for
   // the requested execution generation.
   optional PublishedArtifact published_artifact = 3;
+  // Only with PENDING: the capture of the requested execution generation is
+  // complete on this node, and only its upload and register remain. Names
+  // that capture's published artifact. The control plane records the step
+  // and pins the artifact, after which a wake may supersede the suspend.
+  // Older nodes leave it unset, and their suspends are never superseded.
+  optional PublishedArtifact captured_artifact = 4;
 }
 message RestoreArtifactAsNewContext {
   string source_sandbox_id = 1;

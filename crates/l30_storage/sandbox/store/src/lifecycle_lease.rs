@@ -109,6 +109,7 @@ struct LeaseRow {
     op_origin: Option<String>,
     op_opened_at: Option<OffsetDateTime>,
     op_deadline: Option<OffsetDateTime>,
+    op_captured: bool,
     hold_reason: Option<String>,
 }
 
@@ -141,6 +142,7 @@ impl LeaseRow {
                         .map_err(|_| unreadable(sandbox_id, "op_origin", &origin))?,
                     opened_at,
                     deadline,
+                    captured: self.op_captured,
                 })
             }
             // The table's check keeps the columns all set or all NULL.
@@ -496,6 +498,112 @@ pub async fn quarantine(
     Ok(held.rows_affected() == 1)
 }
 
+/// What [`record_captured`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturedStep {
+    /// The step is recorded at the caller's epoch (again: a no-op).
+    Recorded,
+    /// The caller holds no lifecycle fence: an unfenced suspend (a node
+    /// drain's) has no operation to record the step on. Nothing changed, and
+    /// the suspend carries on.
+    Unfenced,
+    /// No suspend is open at the caller's epoch any more (it was superseded
+    /// or taken over). Nothing changed, and the suspend must stop.
+    Superseded,
+}
+
+/// Records that the open suspend's local capture landed on its node, under
+/// the caller's fence ([`fence_epoch`]): the step a wake may supersede the
+/// suspend after (`op_captured_epoch`). With `artifact`, the same write pins
+/// the capture as the row's current local artifact (origin `suspend`), so
+/// the row names the bytes the step refers to before they're durable. A
+/// pinning caller holds the sandbox row lock and has refused an artifact
+/// whose snapshot is claimed for deletion, in the same transaction, as every
+/// pin of a current local artifact does.
+pub async fn record_captured(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    artifact: Option<(
+        pplx_space_snapshot_model::LocalArtifactId,
+        pplx_space_snapshot_model::ArtifactKind,
+    )>,
+) -> Result<CapturedStep, LeaseError> {
+    let Some(epoch) = fence_epoch(sandbox_id) else {
+        return Ok(CapturedStep::Unfenced);
+    };
+    let recorded = sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET op_captured_epoch = lifecycle_epoch,
+                current_local_artifact_id = COALESCE($3, current_local_artifact_id),
+                current_local_artifact_kind = CASE
+                    WHEN $3 IS NULL THEN current_local_artifact_kind ELSE $4 END,
+                current_local_artifact_origin = CASE
+                    WHEN $3 IS NULL THEN current_local_artifact_origin ELSE 'suspend' END
+          WHERE id = $1
+            AND lifecycle_epoch = $2
+            AND op_kind = 'suspend'"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch)
+    .bind(artifact.map(|(id, _)| id.as_uuid()))
+    .bind(artifact.map(|(_, kind)| kind.as_str()))
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(if recorded.rows_affected() == 1 {
+        CapturedStep::Recorded
+    } else {
+        CapturedStep::Superseded
+    })
+}
+
+/// The hold a suspend that failed after its capture closes with: the row
+/// stays `suspending`, and the node keeps the local copy pinned for an
+/// operator.
+pub const SUSPEND_NOT_DURABLE_HOLD: &str = "suspend_not_durable";
+
+/// Closes a failed suspend whose capture landed as quarantined, with
+/// [`SUSPEND_NOT_DURABLE_HOLD`], only under `epoch` and only while the
+/// pinned capture isn't durable: its upload or register didn't land in
+/// time, so the local copy is the only one, and nothing may open until an
+/// operator clears the hold. `false`: the epoch is stale, the open operation
+/// isn't a suspend, its capture never landed, or the pinned capture has a
+/// ready suspend snapshot (the suspend failed after durability, as in a pod
+/// deletion), and nothing changed: the caller closes it as failed.
+pub async fn quarantine_captured(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+) -> Result<bool, LeaseError> {
+    let held = sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET op_kind = NULL, op_owner = NULL, op_origin = NULL,
+                op_opened_at = NULL, op_deadline = NULL,
+                last_outcome = 'quarantined', last_outcome_at = now(),
+                hold_reason = $3
+          WHERE id = $1
+            AND lifecycle_epoch = $2
+            AND op_kind = 'suspend'
+            AND op_captured_epoch = $2
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM snapshots sn
+                  JOIN snapshot_storage_locations l ON l.snapshot_id = sn.id
+                 WHERE sn.sandbox_id = sandboxes.id
+                   AND sn.local_artifact_id = sandboxes.current_local_artifact_id
+                   AND sn.artifact_kind = sandboxes.current_local_artifact_kind
+                   AND sn.artifact_origin = 'suspend'
+                   AND sn.state = 'ready'
+                   AND l.orphaned_at IS NULL
+            )"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
+    .bind(SUSPEND_NOT_DURABLE_HOLD)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(held.rows_affected() == 1)
+}
+
 /// Clears an operator hold. `false`: there was none.
 pub async fn clear_hold(
     executor: impl Executor<'_>,
@@ -651,7 +759,9 @@ pub(crate) fn no_op_within(row: &str, age_param: &str) -> String {
 /// [`acquire`] does), keeps the kind and origin, drops the key and the
 /// epoch it was bound to (the new epoch is the taker's, so no retry of the
 /// original operation may reuse it and no joiner of it is answered by the
-/// taker's close, [`closed_join`]), and gives `owner` until `now() + deadline`. `None`: someone else moved first, or the
+/// taker's close, [`closed_join`]), carries a capture the operation recorded
+/// ([`record_captured`]) to the new epoch, so a later scan still sees it, and
+/// gives `owner` until `now() + deadline`. `None`: someone else moved first, or the
 /// operation hasn't expired.
 pub async fn take_over(
     executor: impl Executor<'_>,
@@ -665,6 +775,9 @@ pub async fn take_over(
             SET lifecycle_epoch = ",
         crate::epoch_floor!("sandboxes"),
         ",
+                op_captured_epoch = CASE WHEN op_captured_epoch = lifecycle_epoch THEN ",
+        crate::epoch_floor!("sandboxes"),
+        " ELSE op_captured_epoch END,
                 op_owner = $3,
                 op_key = NULL,
                 op_key_epoch = NULL,
@@ -966,7 +1079,8 @@ pub async fn read(
     sandbox_id: SandboxId,
 ) -> Result<Option<LeaseView>, LeaseError> {
     let row: Option<LeaseRow> = sqlx::query_as(sql!(
-        "SELECT lifecycle_epoch AS epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline, hold_reason
+        "SELECT lifecycle_epoch AS epoch, op_kind, op_owner, op_origin, op_opened_at, op_deadline,
+                op_captured_epoch IS NOT DISTINCT FROM lifecycle_epoch AS op_captured, hold_reason
            FROM sandboxes
           WHERE id = $1"
     ))
@@ -993,6 +1107,7 @@ struct FactsRow {
     op_origin: Option<String>,
     op_opened_at: Option<OffsetDateTime>,
     op_deadline: Option<OffsetDateTime>,
+    op_captured: bool,
     hold_reason: Option<String>,
 }
 
@@ -1023,6 +1138,7 @@ impl FactsRow {
                 op_origin: self.op_origin,
                 op_opened_at: self.op_opened_at,
                 op_deadline: self.op_deadline,
+                op_captured: self.op_captured,
                 hold_reason: self.hold_reason,
             }
             .into_view(self.id)?,
@@ -1089,7 +1205,7 @@ pub async fn census(executor: impl Executor<'_> + Copy, limit: i64) -> Result<Sc
                          FALSE) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 s.lifecycle_epoch AS epoch, s.op_kind, s.op_owner, s.op_origin, s.op_opened_at, s.op_deadline,
-                s.hold_reason
+                s.op_captured_epoch IS NOT DISTINCT FROM s.lifecycle_epoch AS op_captured, s.hold_reason
            FROM sandboxes s
            LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
           ORDER BY s.lifecycle_changed_at DESC, s.id
@@ -1121,7 +1237,7 @@ pub async fn expired(
                          FALSE) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 s.lifecycle_epoch AS epoch, s.op_kind, s.op_owner, s.op_origin, s.op_opened_at, s.op_deadline,
-                s.hold_reason
+                s.op_captured_epoch IS NOT DISTINCT FROM s.lifecycle_epoch AS op_captured, s.hold_reason
            FROM sandboxes s
            LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
           WHERE s.op_deadline < now()
@@ -1232,7 +1348,7 @@ pub async fn facts_witnessed(
                          FALSE) AS observed_stale,
                 o.node_id AS observed_node_id, s.active_node_id,
                 s.lifecycle_epoch AS epoch, s.op_kind, s.op_owner, s.op_origin, s.op_opened_at, s.op_deadline,
-                s.hold_reason
+                s.op_captured_epoch IS NOT DISTINCT FROM s.lifecycle_epoch AS op_captured, s.hold_reason
            FROM sandboxes s
            LEFT JOIN sandbox_observed_states o ON o.sandbox_id = s.id
           WHERE s.id = $1"

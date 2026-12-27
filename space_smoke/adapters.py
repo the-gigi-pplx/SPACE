@@ -158,6 +158,7 @@ from space_smoke.golden_lifecycle import (
     LeaseCensus,
     LifecycleLease,
     OpenCreate,
+    SuspendDurability,
 )
 from space_smoke.environment_placement_gate import (
     GATE_ENV as ENVIRONMENT_PLACEMENT_GATE_ENV,
@@ -1486,6 +1487,25 @@ SELECT 'row:' || lifecycle_epoch || '|' || coalesce(op_kind, '') || '|' || coale
        || '|' || coalesce(extract(epoch FROM op_deadline - now())::text, '')
   FROM sandboxes
  WHERE id = '{sandbox_id}'::uuid;
+"""
+# The suspend's durability on the row: its lifecycle, the local copy it pins,
+# its hold, whether the open suspend's capture landed (`op_captured_epoch` at
+# the current epoch), and whether a `ready` snapshot of exactly that copy has
+# a live storage location.
+SUSPEND_DURABILITY_SQL = """
+SELECT 'row:' || s.lifecycle || '|' || coalesce(s.current_local_artifact_id::text, '')
+       || '|' || coalesce(s.hold_reason, '')
+       || '|' || (s.op_captured_epoch IS NOT NULL AND s.op_captured_epoch = s.lifecycle_epoch)::text
+       || '|' || EXISTS (
+            SELECT 1
+              FROM snapshots sn
+              JOIN snapshot_storage_locations l ON l.snapshot_id = sn.id
+             WHERE sn.sandbox_id = s.id
+               AND sn.local_artifact_id = s.current_local_artifact_id
+               AND sn.state = 'ready'
+               AND l.orphaned_at IS NULL)::text
+  FROM sandboxes s
+ WHERE s.id = '{sandbox_id}'::uuid;
 """
 LIFECYCLE_LEASE_CENSUS_SQL = """
 SELECT 'row:' || count(*) || '|' || count(*) FILTER (WHERE op_kind IS NOT NULL)
@@ -5371,6 +5391,24 @@ class KindHarness:
             last_outcome=outcome or None,
             hold_reason=hold or None,
             deadline_in_seconds=float(deadline) if deadline else None,
+        )
+
+    def suspend_durability(self, sandbox_id: str) -> SuspendDurability | None:
+        """The sandbox's suspend durability columns, `None` when it has no row."""
+
+        value = self._psql(
+            SUSPEND_DURABILITY_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="read the sandbox's suspend durability",
+        ).strip()
+        if not value.startswith("row:"):
+            return None
+        lifecycle, artifact, hold, captured, backed = value.removeprefix("row:").split("|")
+        return SuspendDurability(
+            lifecycle=lifecycle,
+            local_artifact_id=artifact or None,
+            hold_reason=hold or None,
+            captured=captured == "true",
+            backed=backed == "true",
         )
 
     def lifecycle_lease_census(self) -> LeaseCensus:

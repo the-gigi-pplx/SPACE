@@ -604,12 +604,14 @@ async fn suspend_execution_commits_the_durable_artifact_before_retiring_the_pod(
                 origin: sbx::ArtifactOrigin::Suspend as i32,
                 snapshot_name: None,
             }),
+            captured_artifact: None,
         },
         NodeSuspendAnswer::DeletedAfterDurableSnapshot
         | NodeSuspendAnswer::DeletedWithoutEvidence => sbx::PrepareTeardownSuspendResponse {
             outcome: sbx::TeardownSuspendOutcome::Deleted as i32,
             reason: None,
             published_artifact: None,
+            captured_artifact: None,
         },
     };
     let snapshot_pool = db.pool.clone();
@@ -785,6 +787,7 @@ async fn suspend_execution_polls_the_node_within_its_durability_budget(
         outcome: sbx::TeardownSuspendOutcome::Pending as i32,
         reason: None,
         published_artifact: None,
+        captured_artifact: None,
     });
     let durable = ScriptedReply::message(&sbx::PrepareTeardownSuspendResponse {
         outcome: sbx::TeardownSuspendOutcome::Durable as i32,
@@ -795,6 +798,7 @@ async fn suspend_execution_polls_the_node_within_its_durability_budget(
             origin: sbx::ArtifactOrigin::Suspend as i32,
             snapshot_name: None,
         }),
+        captured_artifact: None,
     });
     let suspend_reply = match durability {
         SuspendDurability::PendingThenDurable => ScriptedReply::Sequence(Arc::from([

@@ -2621,6 +2621,10 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
         return Ok(());
     }
     let db = pg_test_db().await?;
+    // Nothing uploads on the simulated node: this stands in for its upload
+    // worker, so a suspend becomes durable and completes.
+    let _uploads =
+        pplx_space_snapshot_test_fixtures::upload_worker::spawn_suspend_registrar(db.pool.clone());
     let org_id = seed_org(&db.pool).await?;
     let user_id = seed_user(&db.pool, org_id).await?;
     let node_id = NodeId::new();

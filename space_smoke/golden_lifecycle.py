@@ -93,6 +93,20 @@ class OpenCreate:
 
 
 @dataclass(frozen=True)
+class SuspendDurability:
+    """A suspend's durability, as the sandbox's row records it."""
+
+    lifecycle: str
+    # The local copy the row pins, NULL once nothing is pinned.
+    local_artifact_id: str | None
+    hold_reason: str | None
+    # The open suspend recorded its capture under the current epoch.
+    captured: bool
+    # A `ready` snapshot of exactly the pinned copy has a live storage location.
+    backed: bool
+
+
+@dataclass(frozen=True)
 class LeaseCensus:
     """Counts over every lease row on the stack."""
 
@@ -110,6 +124,8 @@ class GoldenLifecycleControl(Protocol):
     def set_golden_lifecycle_env(self, values: Mapping[str, str | None]) -> None: ...
 
     def lifecycle_lease(self, sandbox_id: str) -> LifecycleLease | None: ...
+
+    def suspend_durability(self, sandbox_id: str) -> SuspendDurability | None: ...
 
     def lifecycle_lease_census(self) -> LeaseCensus: ...
 
@@ -217,6 +233,33 @@ class GoldenLifecycle:
 
     def census(self) -> LeaseCensus:
         return self._control.lifecycle_lease_census()
+
+    def durability(self, sandbox_id: str) -> SuspendDurability | None:
+        return self._control.suspend_durability(sandbox_id)
+
+    def wait_durability(
+        self,
+        sandbox_id: str,
+        until: Callable[[SuspendDurability], bool],
+        *,
+        message: str,
+        timeout: float,
+        interval: float = 2,
+    ) -> SuspendDurability:
+        """Poll the sandbox's durability row until `until` holds; fail with `message` past `timeout`."""
+
+        deadline = time.monotonic() + timeout
+        while True:
+            row = self.durability(sandbox_id)
+            if row is not None and until(row):
+                return row
+            self._fixture.verify(
+                time.monotonic() < deadline,
+                message,
+                row=None if row is None else row.__dict__,
+                timeout_seconds=timeout,
+            )
+            self._fixture.wait(interval)
 
     def clear_retry_hold_in_cleanup(self, sandbox_id: str) -> None:
         """Arm a cleanup that clears the hold the retry bound may leave on the
