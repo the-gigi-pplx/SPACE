@@ -159,7 +159,7 @@ pub struct SimState {
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
     stalled_calls: Arc<Mutex<HashMap<(StalledCall, String), Stalled>>>,
     failed_calls: Arc<Mutex<FailedCalls>>,
-    before_g13: Arc<std::sync::atomic::AtomicBool>,
+    unmarked: Arc<std::sync::atomic::AtomicBool>,
     outcome_unknown: Arc<std::sync::atomic::AtomicBool>,
     snapshot_dir: PathBuf,
     node_id: String,
@@ -239,7 +239,7 @@ impl SimState {
             refused_create: Default::default(),
             stalled_calls: Default::default(),
             failed_calls: Default::default(),
-            before_g13: Default::default(),
+            unmarked: Default::default(),
             outcome_unknown: Default::default(),
             snapshot_dir,
             node_id,
@@ -450,11 +450,12 @@ impl SimState {
             .insert((call, sandbox_id), (code, message.to_owned()));
     }
 
-    /// Answer pause and resume failures from now on as a sandbox-manager
-    /// from before G13 did, without a
-    /// [`MutationOutcome`](pplx_space_common_grpc::MutationOutcome) mark.
-    pub fn answer_as_before_g13(&self) {
-        self.before_g13
+    /// Fail pauses and resumes from now on without a
+    /// [`MutationOutcome`](pplx_space_common_grpc::MutationOutcome) mark, as
+    /// a sandbox-manager from before G13 answers and as a transport makes a
+    /// failure from a lost connection.
+    pub fn answer_unmarked(&self) {
+        self.unmarked
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
@@ -469,9 +470,9 @@ impl SimState {
     /// A pause or resume failure as sandbox-manager answers it through this
     /// node API: of known outcome, unless
     /// [`Self::answer_with_outcome_unknown`] was called, and unmarked after
-    /// [`Self::answer_as_before_g13`].
+    /// [`Self::answer_unmarked`].
     pub(crate) fn relayed(&self, status: tonic::Status) -> tonic::Status {
-        if self.before_g13.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.unmarked.load(std::sync::atomic::Ordering::SeqCst) {
             status
         } else if self
             .outcome_unknown

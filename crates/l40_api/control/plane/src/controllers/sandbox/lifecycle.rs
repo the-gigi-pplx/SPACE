@@ -2610,23 +2610,29 @@ async fn open_before_node_call(
 }
 
 /// Whether a pause or a resume call to the node that failed with `status`
-/// may still be changing the VM: its answer was lost on the way, so the
-/// node's work may still be running. That's a deadline or a cancel, a
-/// transport failure on this side (an error of the transport's own in the
-/// status's source chain), a relay's lost connection, or a failure
-/// sandbox-manager marks as of unknown outcome
-/// ([`MutationOutcome::Unknown`](pplx_space_common_grpc::MutationOutcome::Unknown)):
-/// it lost node-manager's answer and couldn't see what the VM did. A call
-/// that never left (its connection never opened), or that the node marked
-/// as refused before it started or before its handoff to a successor, did
-/// nothing. The message text proves nothing: sandbox-manager answers with a
-/// transport error's text when its own dial to the node-manager fails,
-/// before anything runs.
+/// may still be changing the VM.
 ///
 /// Sandbox-manager marks every pause and resume failure it answers with
-/// what it knows of the VM mutation. One with no mark wasn't its answer, or
-/// came from a sandbox-manager from before G13
-/// ([`unmarked_ambiguous_failure`]).
+/// what it knows of the VM mutation
+/// ([`MutationOutcome`](pplx_space_common_grpc::MutationOutcome)), and that
+/// mark decides: `unknown` when a node-manager answer was lost or it
+/// couldn't see what the VM did, `known` otherwise, a deadline it answered
+/// included.
+///
+/// A failure with no mark wasn't sandbox-manager's answer, or came from a
+/// sandbox-manager from before G13. Its answer was lost on the way, so the
+/// node's work may still be running, when it's a deadline or a cancel, a
+/// transport failure on this side (an error of the transport's own in the
+/// status's source chain), a relay's lost connection, or a bare `Unknown`,
+/// `Internal` or `Unavailable`: a transport makes those from a connection
+/// lost under the call (node-api's dropped connection to sandbox-manager,
+/// or an HTTP/2 stream reset), and a sandbox-manager from before G13
+/// answers with them without saying whether the VM changed, so during a
+/// rollout or a rollback each counts as lost. A call that never left (its
+/// connection never opened), or that the node marked as refused before it
+/// started or before its handoff to a successor, did nothing. The message
+/// text proves nothing: sandbox-manager answers with a transport error's
+/// text when its own dial to the node-manager fails, before anything runs.
 ///
 /// Any other failure is an answer from the node, whose handler has
 /// returned, so nothing is still changing the VM. That answer doesn't say
@@ -2635,6 +2641,9 @@ async fn open_before_node_call(
 /// as a failed pause or resume did before it opened first.
 fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
     use pplx_space_native_files::FileCallFailure as _;
+    if let Some(outcome) = pplx_space_common_grpc::MutationOutcome::from_status(status) {
+        return outcome == pplx_space_common_grpc::MutationOutcome::Unknown;
+    }
     if pplx_space_common_grpc::is_client_connect_failure(status) {
         return false;
     }
@@ -2644,28 +2653,13 @@ fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
     }
     matches!(
         status.code(),
-        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+        tonic::Code::DeadlineExceeded
+            | tonic::Code::Cancelled
+            | tonic::Code::Unknown
+            | tonic::Code::Internal
+            | tonic::Code::Unavailable
     ) || failure.is_transport_lost()
         || pplx_space_common_grpc::is_client_transport_failure(status)
-        || pplx_space_common_grpc::MutationOutcome::from_status(status)
-            == Some(pplx_space_common_grpc::MutationOutcome::Unknown)
-        || unmarked_ambiguous_failure(status)
-}
-
-/// Whether `status` is a bare `Unknown`, `Internal` or `Unavailable` with no
-/// [`MutationOutcome`](pplx_space_common_grpc::MutationOutcome) mark. A
-/// transport makes those from a connection lost under the call (node-api's
-/// dropped connection to sandbox-manager, or an HTTP/2 stream reset), and
-/// a sandbox-manager from before G13 answers with them without saying
-/// whether the VM changed. Either way the VM may still be changing, so
-/// during a rollout or a rollback each counts as lost: the operation waits
-/// for the reconciler rather than letting another open over the VM.
-fn unmarked_ambiguous_failure(status: &tonic::Status) -> bool {
-    pplx_space_common_grpc::MutationOutcome::from_status(status).is_none()
-        && matches!(
-            status.code(),
-            tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::Unavailable
-        )
 }
 
 /// The error for a pause or a resume call to the node that failed with

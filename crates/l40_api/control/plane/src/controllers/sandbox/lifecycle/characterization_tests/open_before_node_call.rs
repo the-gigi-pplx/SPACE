@@ -510,18 +510,19 @@ enum Answer {
 }
 
 /// A pause or a resume whose node call fails with `code` from `prior` (the
-/// simulated VM `resident`). A lost answer (a deadline or a cancel here)
-/// leaves the operation it opened as `op_kind` for the reconciler, since
-/// the node may still be changing the VM, so the next operation is refused
-/// as busy. A failure the node answered, an `Unavailable` or an `Internal`
-/// included, closes it, since the node's handler has returned, and the next
-/// operation runs, one whose message reads like a transport failure
-/// included: sandbox-manager answers that way when its own dial to the
-/// node-manager fails, before anything runs. Unmarked (from a
-/// sandbox-manager from before G13, or made by a transport from a lost
-/// connection), an `Unknown`, an `Internal` or an `Unavailable` counts as
-/// lost too, and a refusal still closes it. An answer sandbox-manager marks
-/// as of unknown outcome counts as lost whatever its code.
+/// simulated VM `resident`). A lost answer (an unmarked deadline or cancel
+/// here, as a transport makes) leaves the operation it opened as `op_kind`
+/// for the reconciler, since the node may still be changing the VM, so the
+/// next operation is refused as busy. A failure sandbox-manager answered as
+/// of known outcome, a deadline, an `Unavailable` or an `Internal` included,
+/// closes it, since the node's handler has returned, and the next operation
+/// runs, one whose message reads like a transport failure included:
+/// sandbox-manager answers that way when its own dial to the node-manager
+/// fails, before anything runs. Unmarked (from a sandbox-manager from
+/// before G13, or made by a transport from a lost connection), an
+/// `Unknown`, an `Internal` or an `Unavailable` counts as lost too, and a
+/// refusal still closes it. An answer sandbox-manager marks as of unknown
+/// outcome counts as lost whatever its code.
 #[rstest::rstest]
 #[case::pause_lost(
     SandboxAction::Pause,
@@ -529,7 +530,7 @@ enum Answer {
     "started",
     "running",
     "pause",
-    (tonic::Code::DeadlineExceeded, "sim: call failed", Answer::Known),
+    (tonic::Code::DeadlineExceeded, "sim: call failed", Answer::Unmarked),
     true
 )]
 #[case::resume_lost(
@@ -538,7 +539,7 @@ enum Answer {
     "paused",
     "paused",
     "resume",
-    (tonic::Code::DeadlineExceeded, "sim: call failed", Answer::Known),
+    (tonic::Code::DeadlineExceeded, "sim: call failed", Answer::Unmarked),
     true
 )]
 #[case::pause_cancelled(
@@ -547,8 +548,21 @@ enum Answer {
     "started",
     "running",
     "pause",
-    (tonic::Code::Cancelled, "sim: call failed", Answer::Known),
+    (tonic::Code::Cancelled, "sim: call failed", Answer::Unmarked),
     true
+)]
+#[case::resume_answered_deadline(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    (
+        tonic::Code::DeadlineExceeded,
+        "sim: template policy fetch timed out",
+        Answer::Known
+    ),
+    false
 )]
 #[case::pause_answered_unavailable(
     SandboxAction::Pause,
@@ -689,7 +703,7 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
 
     match answer {
         Answer::Known => {}
-        Answer::Unmarked => worker.state().answer_as_before_g13(),
+        Answer::Unmarked => worker.state().answer_unmarked(),
         Answer::OutcomeUnknown => worker.state().answer_with_outcome_unknown(),
     }
     worker
@@ -811,6 +825,8 @@ async fn a_connect_resume_whose_answer_is_lost_leaves_its_operation() -> TestRes
     let sandbox = seed_paused_resident(pool, worker.state(), node_id, sandbox_id).await?;
     let before = lease_row(pool, sandbox_id).await?.0;
 
+    // Unmarked, as a deadline the transport made.
+    worker.state().answer_unmarked();
     worker
         .state()
         .fail_calls(
