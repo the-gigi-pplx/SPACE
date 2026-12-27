@@ -13,8 +13,8 @@ use sqlx::PgPool;
 use pplx_space_db_test_fixtures::try_pg_test_db;
 
 use super::super::{
-    CapturedStep, SUSPEND_NOT_DURABLE_HOLD, acquire, close, fenced, quarantine_captured, read,
-    record_captured, take_over,
+    CapturedStep, SUSPEND_NOT_DURABLE_HOLD, acquire, close, fenced, held_at, quarantine_captured,
+    read, record_captured, take_over,
 };
 use super::{MINUTE, insert_sandbox, let_deadline_pass, opened};
 use crate::artifact_marker::set_current_local_artifact;
@@ -224,10 +224,13 @@ async fn only_a_suspend_past_its_capture_is_quarantined() -> TestResult {
         CapturedStep::Recorded
     );
     assert!(!quarantine_captured(pool, id, Epoch::new(suspend.get() + 1)).await?);
+    assert!(!held_at(pool, id, suspend).await?, "open, not held");
     assert!(quarantine_captured(pool, id, suspend).await?);
     let lease = read(pool, id).await?.ok_or("the lease")?;
     assert_eq!(lease.open, None);
     assert_eq!(lease.hold.as_deref(), Some(SUSPEND_NOT_DURABLE_HOLD));
+    assert!(held_at(pool, id, suspend).await?);
+    assert!(!held_at(pool, id, Epoch::new(suspend.get() + 1)).await?);
     assert!(!quarantine_captured(pool, id, suspend).await?, "once");
     Ok(())
 }

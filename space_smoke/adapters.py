@@ -1504,6 +1504,12 @@ SELECT 'row:' || s.lifecycle || '|' || coalesce(s.current_local_artifact_id::tex
                AND sn.local_artifact_id = s.current_local_artifact_id
                AND sn.state = 'ready'
                AND l.orphaned_at IS NULL)::text
+       || '|' || EXISTS (
+            SELECT 1
+              FROM sandbox_execution x
+             WHERE x.execution_sandbox_id = s.id
+               AND x.execution_active
+               AND x.execution_activation_attempt_id IS NOT NULL)::text
   FROM sandboxes s
  WHERE s.id = '{sandbox_id}'::uuid;
 """
@@ -5416,13 +5422,14 @@ class KindHarness:
         ).strip()
         if not value.startswith("row:"):
             return None
-        lifecycle, artifact, hold, captured, backed = value.removeprefix("row:").split("|")
+        lifecycle, artifact, hold, captured, backed, activating = value.removeprefix("row:").split("|")
         return SuspendDurability(
             lifecycle=lifecycle,
             local_artifact_id=artifact or None,
             hold_reason=hold or None,
             captured=captured == "true",
             backed=backed == "true",
+            activation_pending=activating == "true",
         )
 
     def lifecycle_lease_census(self) -> LeaseCensus:

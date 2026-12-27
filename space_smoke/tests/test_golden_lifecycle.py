@@ -71,15 +71,20 @@ class HarnessTest(unittest.TestCase):
     def test_a_durability_row_parses_its_pin_and_flags(self) -> None:
         harness = self._harness()
         artifact = "00000000-0000-4000-8000-0000000000aa"
-        with mock.patch.object(KindHarness, "_psql", return_value=f"row:suspending|{artifact}||true|false"):
+        with mock.patch.object(KindHarness, "_psql", return_value=f"row:suspending|{artifact}||true|false|true"):
             row = harness.suspend_durability("00000000-0000-4000-8000-000000000001")
         self.assertEqual(
             row,
             SuspendDurability(
-                lifecycle="suspending", local_artifact_id=artifact, hold_reason=None, captured=True, backed=False
+                lifecycle="suspending",
+                local_artifact_id=artifact,
+                hold_reason=None,
+                captured=True,
+                backed=False,
+                activation_pending=True,
             ),
         )
-        with mock.patch.object(KindHarness, "_psql", return_value="row:suspended||suspend_not_durable|false|true"):
+        with mock.patch.object(KindHarness, "_psql", return_value="row:suspended||suspend_not_durable|false|true|false"):
             row = harness.suspend_durability("00000000-0000-4000-8000-000000000001")
         self.assertEqual(
             row,
@@ -89,6 +94,7 @@ class HarnessTest(unittest.TestCase):
                 hold_reason="suspend_not_durable",
                 captured=False,
                 backed=True,
+                activation_pending=False,
             ),
         )
         with mock.patch.object(KindHarness, "_psql", return_value=""):

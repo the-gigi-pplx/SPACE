@@ -1102,10 +1102,10 @@ impl Gate {
         if kind == OperationKind::Suspend && result.is_err() {
             // A capture the node reported whose record never landed can't be
             // quarantined by it, so the operation is held outright.
-            let quarantined = if result
+            let unrecorded = result
                 .as_ref()
-                .is_err_and(ControllerError::is_suspend_capture_unrecorded)
-            {
+                .is_err_and(ControllerError::is_suspend_capture_unrecorded);
+            let quarantined = if unrecorded {
                 lease::quarantine(db, sandbox_id, epoch, lease::SUSPEND_NOT_DURABLE_HOLD).await
             } else {
                 lease::quarantine_captured(db, sandbox_id, epoch).await
@@ -1116,9 +1116,47 @@ impl Gate {
                         %sandbox_id, epoch = epoch.get(),
                         "golden lifecycle: suspend failed after its capture; quarantined"
                     );
-                    return result;
+                    return Err(held_suspend(sandbox_id, epoch));
                 }
-                Ok(false) => {}
+                // The reconciler may have held it first, at the deadline.
+                Ok(false) => match lease::held_at(db, sandbox_id, epoch).await {
+                    Ok(true) => {
+                        tracing::warn!(
+                            %sandbox_id, epoch = epoch.get(),
+                            "golden lifecycle: failed suspend already held"
+                        );
+                        return Err(held_suspend(sandbox_id, epoch));
+                    }
+                    // The reconciler took the operation over before the hold
+                    // landed. Nothing records this capture, so the stale
+                    // close below can't tell the failure is final; it's
+                    // answered final here, and the reconciler's deadline
+                    // quarantines the `suspending` row.
+                    Ok(false) if unrecorded => {
+                        tracing::warn!(
+                            %sandbox_id, epoch = epoch.get(),
+                            "golden lifecycle: unrecorded capture's suspend taken over; left to the reconciler"
+                        );
+                        return Err(ControllerError::conflict(format!(
+                            "sandbox {sandbox_id}: the suspend at epoch {epoch} failed after a \
+                             capture it couldn't record, and the reconciler took it over"
+                        )));
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            %sandbox_id, epoch = epoch.get(), %error,
+                            "golden lifecycle: failed suspend's hold unreadable; left open"
+                        );
+                        // A hold it can't rule out mustn't be closed over or
+                        // retried over. Left open, the operation expires to
+                        // the reconciler.
+                        return Err(ControllerError::conflict(format!(
+                            "sandbox {sandbox_id}: the suspend at epoch {epoch} failed and \
+                             whether it's held couldn't be read; it's left to its deadline"
+                        )));
+                    }
+                },
                 Err(error) => {
                     tracing::warn!(
                         %sandbox_id, epoch = epoch.get(), %error,
@@ -1222,6 +1260,16 @@ impl Gate {
         }
         result
     }
+}
+
+/// A suspend that ended held, with its local copy pinned: final, a `409`
+/// without a `Retry-After`, so a public suspend doesn't retry it once an
+/// operator clears the hold.
+fn held_suspend(sandbox_id: SandboxId, epoch: Epoch) -> ControllerError {
+    ControllerError::conflict(format!(
+        "sandbox {sandbox_id}: the suspend at epoch {epoch} failed after its capture \
+         and is held with its local copy pinned"
+    ))
 }
 
 pub(crate) fn is_wake(kind: OperationKind) -> bool {

@@ -10,6 +10,8 @@ SUSPEND_NOT_DURABLE = "suspend_not_durable"
 EXPIRED_SUSPEND = "expired suspend"
 DURABILITY_BUDGET_SECONDS = 300
 SLACK_SECONDS = 120
+# The states a public operation ends in.
+TERMINAL_OPERATION_STATES = ("succeeded", "failed", "canceled", "expired")
 
 
 # A failed upload retries until the suspend's deadline and then quarantines
@@ -20,9 +22,15 @@ SLACK_SECONDS = 120
 # attempt); the sandbox never becomes `suspended`; and once the deadline
 # passes it's held, with no operation open, still pinning the same local
 # copy, which no snapshot backs, and the node still reports that copy as
-# pending backup. The store comes back only after, in cleanup. Scaling the
-# object store to zero stops every suspend upload on the stack, so this must
-# not run concurrently with another suspend-bearing smoke.
+# pending backup. The suspend operation then fails for good; it's waited for
+# before the scenario restores the standing env and clears the hold, since a
+# suspend operation still running then is requeued by that rollout and, once
+# the hold is cleared, takes the row over again and blocks its delete. The
+# store comes back only after all that, and the scenario waits for the held
+# copy's upload to land, since a delete is refused while a suspend upload is
+# in flight. Scaling the object store to zero stops every suspend upload on
+# the stack, so this must not run concurrently with another suspend-bearing
+# smoke.
 @smoke.scenario(
     "local.golden_lifecycle_failed_upload_quarantines_pinned",
     sandbox=smoke.SandboxConfig(timeout=1500),
@@ -33,7 +41,7 @@ def golden_lifecycle_failed_upload_quarantines_pinned(test: smoke.KindEcw) -> No
     """With object storage down past the suspend's deadline, the capture lands,
     the upload is retried, the sandbox is never `suspended`, and it's held
     with no operation open and its local copy still pinned, unbacked and
-    reported pending by its node."""
+    reported pending by its node; its suspend operation fails for good."""
 
     sid = test.sandbox.sandbox_id
     census = test.pending_backup
@@ -114,3 +122,25 @@ def golden_lifecycle_failed_upload_quarantines_pinned(test: smoke.KindEcw) -> No
                 pending=pending.artifact_id,
                 pinned=captured.local_artifact_id,
             )
+
+        with test.phase("the held suspend's operation fails for good"):
+            state = census.suspend_operation_state()
+            for _ in range(bound // 3):
+                if state in TERMINAL_OPERATION_STATES:
+                    break
+                test.wait(3)
+                state = census.suspend_operation_state()
+            test.record("suspend_operation_state", state)
+            test.verify(
+                state == "failed",
+                "the held suspend's operation didn't end failed for good",
+                state=state,
+            )
+
+        with test.phase("storage returns and the held copy's upload lands"):
+            census.restore_uploads()
+            census.expect_backed_and_dequeued()
+            # Recorded, not judged: the spec doesn't say what a held row does
+            # once its copy is backed after all.
+            row = lease.durability(sid)
+            test.record("after_upload", None if row is None else row.__dict__)

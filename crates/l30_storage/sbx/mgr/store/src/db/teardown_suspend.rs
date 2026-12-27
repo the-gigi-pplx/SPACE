@@ -22,6 +22,10 @@ pub struct TeardownSuspendOperation {
     pub execution_generation: ExecutionGeneration,
     pub published_artifact_id: Option<LocalArtifactId>,
     pub status: TeardownSuspendOperationStatus,
+    /// Failed because a newer execution's restore took the row over
+    /// ([`super::TeardownSuspendFailure::Superseded`]), read with the
+    /// status from the same job row.
+    pub superseded: bool,
 }
 
 pub type SupersededTeardownGeneration = Option<ExecutionGeneration>;
@@ -348,7 +352,7 @@ pub(super) fn active_teardown_suspend_operation(
     sandbox_id: &str,
 ) -> Result<Option<TeardownSuspendOperation>> {
     let mut statement = conn.prepare(
-        "SELECT job_id, payload, status
+        "SELECT job_id, payload, status, error
          FROM jobs
          WHERE kind = ?1
            AND subject_id = ?2
@@ -362,6 +366,7 @@ pub(super) fn active_teardown_suspend_operation(
                 row.get::<_, JobId>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -377,7 +382,9 @@ pub(super) fn active_teardown_suspend_operation(
     }
     rows.into_iter()
         .next()
-        .map(|(job_id, payload, status)| parse_teardown_suspend_operation(job_id, payload, status))
+        .map(|(job_id, payload, status, error)| {
+            parse_teardown_suspend_operation(job_id, payload, status, error)
+        })
         .transpose()
         .map_err(Error::from)
 }
@@ -515,20 +522,81 @@ pub(crate) fn resumable_teardown_suspend_rows(
     Ok(owned)
 }
 
+/// Rows a newer execution's restore took over from their teardown suspend
+/// and left `suspending`: the row's latest teardown job failed as
+/// [`super::TeardownSuspendFailure::Superseded`], for the generation the
+/// row's runtime still belongs to. The takeover closed the job before it
+/// released the runtime, so no running job owns the row; the resumer
+/// finishes the takeover. A job that doesn't decode is skipped. A takeover
+/// whose finalization keeps failing past the failed-job retention loses this
+/// marker; the next startup recovery then finishes the row as one no
+/// teardown owns.
+pub(crate) fn superseded_teardown_takeover_rows(conn: &Connection) -> Result<Vec<String>> {
+    let mut statement = conn.prepare(sql!(
+        "SELECT s.id, j.payload, s.space_api_route_execution_generation
+           FROM sandboxes AS s
+           JOIN jobs AS j
+             ON j.job_id = (SELECT l.job_id
+                              FROM jobs AS l
+                             WHERE l.kind = ?1 AND l.subject_id = s.id
+                             ORDER BY l.created_at DESC, l.job_id DESC
+                             LIMIT 1)
+          WHERE s.unowned_state = 'suspending'
+            AND j.status = 'failed'
+            AND j.error = ?2
+          ORDER BY s.id"
+    ))?;
+    let rows = statement
+        .query_map(
+            params![
+                TEARDOWN_SUSPEND_JOB_KIND,
+                super::TeardownSuspendFailure::Superseded.as_str()
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(sandbox_id, payload, route_generation)| {
+            let route_generation =
+                route_generation.and_then(|value| ExecutionGeneration::new(value).ok());
+            match serde_json::from_str::<TeardownSuspendJobPayload>(&payload) {
+                Ok(payload) if route_generation == Some(payload.execution_generation) => {
+                    Some(sandbox_id)
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::warn!(%sandbox_id, %error,
+                        "skipping a taken-over row whose teardown job doesn't decode");
+                    None
+                }
+            }
+        })
+        .collect())
+}
+
 db_private_outside_tests! {
     fn latest_teardown_suspend_operation(
         conn: &Connection,
         sandbox_id: &str,
     ) -> Result<Option<TeardownSuspendOperation>> {
         conn.query_row(
-            "SELECT job_id, payload, status
+            "SELECT job_id, payload, status, error
          FROM jobs
          WHERE kind = ?1
            AND subject_id = ?2
          ORDER BY created_at DESC, job_id DESC
          LIMIT 1",
             params![TEARDOWN_SUSPEND_JOB_KIND, sandbox_id],
-            |row| parse_teardown_suspend_operation(row.get(0)?, row.get(1)?, row.get(2)?),
+            |row| {
+                parse_teardown_suspend_operation(row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)
+            },
         )
         .optional()
     }
@@ -538,6 +606,7 @@ fn parse_teardown_suspend_operation(
     job_id: JobId,
     payload: String,
     status: String,
+    error: Option<String>,
 ) -> rusqlite::Result<TeardownSuspendOperation> {
     let payload: TeardownSuspendJobPayload = serde_json::from_str(&payload).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
@@ -550,6 +619,8 @@ fn parse_teardown_suspend_operation(
         execution_generation: payload.execution_generation,
         published_artifact_id: payload.published_artifact_id,
         status,
+        superseded: status == TeardownSuspendOperationStatus::Failed
+            && error.as_deref() == Some(super::TeardownSuspendFailure::Superseded.as_str()),
     })
 }
 

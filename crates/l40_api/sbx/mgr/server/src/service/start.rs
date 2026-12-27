@@ -1994,6 +1994,46 @@ impl SandboxManagerService {
                 (lookup, Some(stage))
             }
         };
+        // A wake that superseded a teardown suspend after its capture restores
+        // a newer execution from the local copy while the capture's upload
+        // still runs: the row is still `suspending` under the old execution.
+        // The takeover finalizes the old runtime, which leaves the row
+        // `suspended` with the capture pinned, so the restore below proceeds
+        // as from any suspended row.
+        // Only a restore of the local capture takes over: a stopped
+        // materialization or a restore from another node's or remote bytes
+        // never resumes this capture, so it mustn't retire the teardown.
+        if checkpoint == SUSPEND_CHECKPOINT
+            && !restrict_to_template_manager_owned
+            && start_ctx.restore_artifact_as_new.is_none()
+            && matches!(
+                start_ctx.restore_target,
+                CrossNodeRestoreTarget::SuspendedCheckpoint
+            )
+            && matches!(
+                start_ctx.restore_placement,
+                SuspendRestorePlacement::SourceNode | SuspendRestorePlacement::Legacy
+            )
+            && start_lookup
+                .sandbox
+                .state
+                .is_unowned(SandboxState::Suspending)
+        {
+            // A start its policy refuses mustn't retire the teardown first.
+            if let Some(policy) = &start_ctx.activation_auto_lifecycle {
+                super::validation::validate_row_lifecycle_policy(&start_lookup.sandbox, policy)?;
+            }
+            self.take_over_teardown_for_checkpoint_start(
+                &start_lookup.sandbox,
+                start_ctx.space_api_route_identity.clone(),
+                start_ctx.route_identity_provenance,
+                start_ctx.identity_free_direct_authority,
+            )
+            .await?;
+            // Reread even when this start took nothing over: the teardown may
+            // have finished on its own meanwhile.
+            start_lookup.sandbox = self.lookup_sandbox(&start_lookup.sandbox.id)?;
+        }
         let interrupted_restore_action = interrupted_restore_action(
             &checkpoint,
             start_lookup.sandbox.state,
@@ -2019,15 +2059,7 @@ impl SandboxManagerService {
             self.guest_auto_updates.activation(&sandbox.id);
         }
         if let Some(policy) = &start_ctx.activation_auto_lifecycle {
-            let runtime = sandbox
-                .runtime
-                .parse()
-                .map_err(|e| Status::failed_precondition(format!("runtime: {e}")))?;
-            super::validation::validate_runtime_lifecycle_policy(runtime, policy)?;
-            super::validation::validate_execution_lifecycle_policy(
-                sandbox.execution_metadata.as_ref(),
-                policy,
-            )?;
+            super::validation::validate_row_lifecycle_policy(&sandbox, policy)?;
         }
         let restore_cleanup_id = if checkpoint == SUSPEND_CHECKPOINT {
             self.checkpoint_restore_cleanup_episode_id(&sandbox)?

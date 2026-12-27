@@ -756,6 +756,20 @@ pub(super) fn validate_runtime_lifecycle_policy(
     Ok(())
 }
 
+/// Both lifecycle policy checks an activation applies to the row it
+/// activates: its runtime's, then its installed environment's.
+pub(super) fn validate_row_lifecycle_policy(
+    sandbox: &crate::db::SandboxRow,
+    policy: &pplx_space_auto_lifecycle::AutoLifecyclePolicy,
+) -> Result<(), Status> {
+    let runtime = sandbox
+        .runtime
+        .parse()
+        .map_err(|e| Status::failed_precondition(format!("runtime: {e}")))?;
+    validate_runtime_lifecycle_policy(runtime, policy)?;
+    validate_execution_lifecycle_policy(sandbox.execution_metadata.as_ref(), policy)
+}
+
 /// Runtime support does not qualify every installed environment for persisted
 /// state. In particular, historical cold-only CH identities remain cold-only.
 pub(super) fn validate_execution_lifecycle_policy(

@@ -94,6 +94,7 @@ fn pending_suspend(reason: Option<&str>) -> Result<PrepareTeardownSuspendRespons
         reason: reason.map(str::to_owned),
         published_artifact: None,
         captured_artifact: None,
+        capture_staged: false,
     })
 }
 
@@ -269,6 +270,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
             snapshot_name: None,
         }),
         captured_artifact: None,
+        capture_staged: false,
     };
     let (result, summaries) = poll_suspend_responses(
         vec![
@@ -298,6 +300,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
                 reason: None,
                 published_artifact: None,
                 captured_artifact: None,
+                capture_staged: false,
             }),
         ],
         Duration::from_secs(2),
@@ -325,6 +328,7 @@ async fn generation_suspend_polling_preserves_success_and_terminal_failure() {
                 reason: None,
                 published_artifact: None,
                 captured_artifact: None,
+                capture_staged: false,
             })
         }),
     );
@@ -541,6 +545,7 @@ fn generation_suspend_requires_the_exact_suspend_artifact() {
             reason: None,
             published_artifact: Some(artifact),
             captured_artifact: None,
+            capture_staged: false,
         },
         "http://node-api",
     )
@@ -554,6 +559,7 @@ fn generation_suspend_requires_the_exact_suspend_artifact() {
             reason: None,
             published_artifact: None,
             captured_artifact: None,
+            capture_staged: false,
         },
         "http://node-api",
     )
@@ -588,6 +594,7 @@ fn teardown_observation_maps_each_outcome() {
             reason: None,
             published_artifact: None,
             captured_artifact: None,
+            capture_staged: false,
         };
         assert_eq!(
             generation_teardown_evidence(response, "http://node-api").unwrap(),
@@ -600,6 +607,7 @@ fn teardown_observation_maps_each_outcome() {
         reason: None,
         published_artifact: None,
         captured_artifact: None,
+        capture_staged: false,
     };
     assert!(
         generation_teardown_evidence(unspecified, "http://node-api").is_err(),
@@ -1028,6 +1036,7 @@ async fn generation_suspend_records_its_capture_once_and_stops_when_superseded()
                 reason: None,
                 published_artifact: None,
                 captured_artifact: None,
+                capture_staged: false,
             },
         ]);
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1091,6 +1100,7 @@ async fn generation_suspend_keeps_polling_a_recorded_capture_through_failed_obse
             reason: None,
             published_artifact: Some(artifact()),
             captured_artifact: None,
+            capture_staged: false,
         }),
     ]);
     let result = poll_generation_suspend(
@@ -1215,4 +1225,44 @@ async fn a_capture_that_is_never_recorded_fails_the_suspend_as_unrecorded() {
         matches!(result, Err(SubstrateError::SuspendCaptureUnrecorded { .. })),
         "{result:?}"
     );
+}
+
+/// A capture the node reports staged, ahead of its backup handoff, isn't
+/// named for a record, but a suspend that fails after it still fails as
+/// unrecorded, so the gate holds it with the copy pinned rather than close
+/// it for a retry.
+#[tokio::test(start_paused = true)]
+async fn a_staged_capture_that_is_never_named_fails_the_suspend_as_unrecorded() {
+    let mut answers = std::collections::VecDeque::from([PrepareTeardownSuspendResponse {
+        capture_staged: true,
+        ..pending_suspend(None).unwrap()
+    }]);
+    let records = Arc::new(Mutex::new(0_u32));
+    let seen = records.clone();
+    let result = poll_generation_suspend(
+        move |_| {
+            let response = answers.pop_front();
+            async move {
+                match response {
+                    Some(response) => Ok(tonic::Response::new(response)),
+                    None => std::future::pending().await,
+                }
+            }
+        },
+        SandboxId::new(),
+        ExecutionGeneration::new(1).unwrap(),
+        "http://node-api",
+        Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(30),
+        move |_| {
+            *seen.lock().unwrap() += 1;
+            async { Ok(CapturedStep::Recorded) }
+        },
+    )
+    .await;
+    assert!(
+        matches!(result, Err(SubstrateError::SuspendCaptureUnrecorded { .. })),
+        "{result:?}"
+    );
+    assert_eq!(*records.lock().unwrap(), 0);
 }

@@ -4,6 +4,7 @@
 use super::*;
 
 mod backup_refusal;
+mod takeover;
 
 /// The target of everything this module logs, its children included, so that
 /// moving code into a child keeps the target searches select on.
@@ -124,6 +125,14 @@ pub(in crate::service) enum TerminalTeardownSuspend {
     /// The delete committed since the request's first snapshot: its receipt
     /// covers the execution and releases it.
     Deleted,
+    /// A newer execution's restore is taking the row over from this
+    /// execution's teardown (`take_over_uploading_teardown`) and hasn't yet
+    /// released this execution's runtime.
+    TakingOver,
+    /// A newer execution's restore took the row over from this execution's
+    /// teardown and released this execution's runtime: the row's cleanup
+    /// finished and left it `suspended`, or a newer execution has it since.
+    TakenOver,
 }
 
 impl TerminalTeardownSuspend {
@@ -141,6 +150,18 @@ impl TerminalTeardownSuspend {
                 started_at,
             )),
             Self::Deleted => Some(deleted_teardown_suspend_response(started_at)),
+            Self::TakingOver => Some(teardown_suspend_prepare_response(
+                TeardownSuspendOutcome::Pending,
+                Some("a newer execution is taking this execution's capture over".to_string()),
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Pending,
+                started_at,
+            )),
+            Self::TakenOver => Some(teardown_suspend_prepare_response(
+                TeardownSuspendOutcome::Superseded,
+                Some("a newer execution restored this execution's capture".to_string()),
+                crate::metrics::sandbox::worker::TeardownSuspendPrepareOutcome::Superseded,
+                started_at,
+            )),
         }
     }
 }
@@ -173,15 +194,22 @@ fn teardown_suspend_prepare_response(
         reason,
         published_artifact: None,
         captured_artifact: None,
+        capture_staged: false,
     })
 }
 
-/// A `Pending` answer that names the capture done on this node, if any.
+/// A `Pending` answer that reports the capture done on this node, if any,
+/// with whether its backup is handed off: it's staged from the capture on,
+/// and named once the handoff lands.
 fn captured_pending(
     mut response: Response<PrepareTeardownSuspendResponse>,
-    captured: Option<crate::proto::PublishedArtifact>,
+    captured: Option<(crate::proto::PublishedArtifact, bool)>,
 ) -> Response<PrepareTeardownSuspendResponse> {
-    response.get_mut().captured_artifact = captured;
+    if let Some((artifact, handed_off)) = captured {
+        let response = response.get_mut();
+        response.capture_staged = true;
+        response.captured_artifact = handed_off.then_some(artifact);
+    }
     response
 }
 
@@ -497,8 +525,24 @@ impl SandboxManagerService {
         }
         let state = status.state;
         // This generation's capture is done here, and only its upload and
-        // register remain.
-        let captured = staged_capture(&status, execution_generation);
+        // register remain. It's reported staged at once, so a suspend that
+        // fails from here on is held with the copy pinned, and named only
+        // once its backup is handed off: until then the first registration
+        // runs under this execution, which a newer one would refuse, so a
+        // wake waits as before the capture.
+        let captured = match staged_capture(&status, execution_generation) {
+            Some(captured) => {
+                let handed_off = match status.artifact.as_ref() {
+                    Some(artifact) => self.suspend_backup_handed_off(
+                        &self.lookup_sandbox(&sandbox_id_string)?,
+                        artifact.local_artifact_id,
+                    )?,
+                    None => false,
+                };
+                Some((captured, handed_off))
+            }
+            None => None,
+        };
         let resume_persisted = status.operation.as_ref().is_some_and(|operation| {
             operation.status == crate::db::TeardownSuspendOperationStatus::Running
                 && operation.execution_generation == execution_generation
@@ -551,9 +595,12 @@ impl SandboxManagerService {
         generation: pplx_space_sandbox_model::ExecutionGeneration,
     ) -> Result<TerminalTeardownSuspend, Status> {
         let db = self.db_conn()?;
-        let state = crate::db::read::sandbox(&db, sandbox_id)
-            .map_err(|error| Status::internal(format!("db error: {error}")))?
-            .map(|row| row.state);
+        let row = crate::db::read::sandbox(&db, sandbox_id)
+            .map_err(|error| Status::internal(format!("db error: {error}")))?;
+        let route_generation = row
+            .as_ref()
+            .and_then(|row| row.space_api_route_identity.execution_generation);
+        let state = row.map(|row| row.state);
         let operation = crate::db::read::sandbox_view(&db, sandbox_id)
             .teardown()
             .latest()
@@ -562,6 +609,28 @@ impl SandboxManagerService {
         let exact = operation
             .as_ref()
             .filter(|operation| operation.execution_generation == generation);
+        // A takeover closes the teardown before it releases the runtime. The
+        // row stays `suspending`, then cleanup-owned, until that release
+        // lands. Only the cleanup's own `suspended`, or a newer execution's
+        // row after it, is release evidence; a quarantine, a delete or a
+        // missing row is answered below, as for any teardown.
+        if exact.is_some_and(|operation| operation.superseded) {
+            match state.map(SandboxStatus::unowned) {
+                Some(Some(SandboxState::Suspending) | None) => {
+                    return Ok(TerminalTeardownSuspend::TakingOver);
+                }
+                Some(Some(SandboxState::Suspended)) => {
+                    return Ok(TerminalTeardownSuspend::TakenOver);
+                }
+                Some(Some(state))
+                    if !matches!(state, SandboxState::Quarantined | SandboxState::Deleting)
+                        && route_generation.is_some_and(|route| route > generation) =>
+                {
+                    return Ok(TerminalTeardownSuspend::TakenOver);
+                }
+                _ => {}
+            }
+        }
         // `None` is a missing row; a cleanup-owned one is `Some(None)`.
         let reason = match state.map(SandboxStatus::unowned) {
             Some(Some(SandboxState::Quarantined)) => {
@@ -623,6 +692,7 @@ impl SandboxManagerService {
                     _ = shutdown_token.cancelled() => return,
                     _ = interval.tick() => {
                         service.resume_teardown_suspend_drivers();
+                        service.finish_teardown_takeovers();
                     }
                 }
             }
@@ -739,7 +809,12 @@ impl SandboxManagerService {
                 return TeardownSuspendDriverAdmission::Saturated;
             }
         };
-        entry.insert(permit);
+        let superseded = tokio_util::sync::CancellationToken::new();
+        entry.insert(super::super::TeardownSuspendDriverEntry {
+            _permit: permit,
+            execution_generation,
+            superseded: superseded.clone(),
+        });
 
         let driver_slot = TeardownSuspendDriverSlot {
             drivers: Arc::clone(&self.teardown_suspend_drivers),
@@ -759,6 +834,15 @@ impl SandboxManagerService {
                         tracing::info!(
                             %sandbox_id,
                             "stopped generation suspend driver during service shutdown"
+                        );
+                    }
+                    // A takeover closed this teardown: the driver only waits
+                    // on its upload by now, which carries on without it.
+                    _ = superseded.cancelled() => {
+                        tracing::info!(
+                            %sandbox_id,
+                            %execution_generation,
+                            "stopped a taken-over generation suspend driver; its upload carries on"
                         );
                     }
                     result = service.drive_teardown_suspend_in(

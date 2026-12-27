@@ -604,6 +604,32 @@ pub async fn quarantine_captured(
     Ok(held.rows_affected() == 1)
 }
 
+/// Whether the row is held, with no operation open, at `epoch` or a later
+/// one: the operation opened at `epoch` ended in quarantine, its own or the
+/// reconciler's after a takeover moved it to a later epoch. A hold that
+/// cleared and came back for a later operation answers `true` as well,
+/// which a caller deciding whether to retry the operation over the row
+/// wants too.
+pub async fn held_at(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    epoch: Epoch,
+) -> Result<bool, LeaseError> {
+    let held: Option<i32> = sqlx::query_scalar(sql!(
+        "SELECT 1
+           FROM sandboxes
+          WHERE id = $1
+            AND lifecycle_epoch >= $2
+            AND op_kind IS NULL
+            AND hold_reason IS NOT NULL"
+    ))
+    .bind(sandbox_id)
+    .bind(epoch.get())
+    .fetch_optional(executor.into_sqlx())
+    .await?;
+    Ok(held.is_some())
+}
+
 /// Clears an operator hold. `false`: there was none.
 pub async fn clear_hold(
     executor: impl Executor<'_>,

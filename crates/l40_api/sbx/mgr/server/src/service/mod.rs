@@ -227,7 +227,16 @@ const DEFAULT_RESUME_READY_TIMEOUT_SECS: u32 = 5;
 const GRPC_TIMEOUT_METADATA_KEY: &str = "grpc-timeout";
 const SPACE_TMPLMGR_ACCOUNT: &str = user_names::SPACE_TMPLMGR;
 
-type TeardownSuspendDrivers = Arc<dashmap::DashMap<SandboxId, tokio::sync::OwnedSemaphorePermit>>;
+/// A running teardown-suspend driver's admission: its capacity permit, the
+/// execution it drives, and the signal a takeover stops it with (see
+/// [`SandboxManagerService::stop_superseded_teardown_driver`]).
+struct TeardownSuspendDriverEntry {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    execution_generation: pplx_space_sandbox_model::ExecutionGeneration,
+    superseded: CancellationToken,
+}
+
+type TeardownSuspendDrivers = Arc<dashmap::DashMap<SandboxId, TeardownSuspendDriverEntry>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TeardownSuspendDriverAdmission {
     Deferred,

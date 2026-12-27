@@ -11,3 +11,10 @@ pub fn resumable_teardown_suspends(
 ) -> Result<Vec<ResumableTeardownSuspend>> {
     crate::db::resumable_teardown_suspend_rows(conn, include_resident_captures)
 }
+
+/// Rows a newer execution's restore took over from a teardown suspend and
+/// left `suspending`, for the resumer to finish (see
+/// [`crate::db::superseded_teardown_takeover_rows`]).
+pub fn superseded_teardown_takeovers(conn: &Connection) -> Result<Vec<String>> {
+    crate::db::superseded_teardown_takeover_rows(conn)
+}

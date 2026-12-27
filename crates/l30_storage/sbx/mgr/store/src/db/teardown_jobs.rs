@@ -22,6 +22,9 @@ pub enum TeardownSuspendFailure {
     Failed,
     BackupUnavailable,
     Reconciled,
+    /// A newer execution's restore took the row over while the capture's
+    /// backup ran; the capture stays pinned and its backup intent pending.
+    Superseded,
 }
 
 impl TeardownSuspendFailure {
@@ -36,6 +39,7 @@ impl TeardownSuspendFailure {
             Self::Reconciled => {
                 "teardown suspend reconciled: sandbox missing, deleting or quarantined"
             }
+            Self::Superseded => "a newer execution restored the capture before its backup finished",
         }
     }
 }

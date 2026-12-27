@@ -104,6 +104,10 @@ class SuspendDurability:
     captured: bool
     # A `ready` snapshot of exactly the pinned copy has a live storage location.
     backed: bool
+    # The active execution still holds an activation attempt: its node's
+    # activation receipt hasn't been ingested yet. That ingest is a background
+    # write, which bumps the epoch when it lands.
+    activation_pending: bool
 
 
 @dataclass(frozen=True)

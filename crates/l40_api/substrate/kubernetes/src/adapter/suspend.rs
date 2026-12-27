@@ -383,7 +383,9 @@ where
     // local copy unprotected.
     let mut unrecorded_capture = None;
     // The node reported a capture, usable or not: one it reported in a
-    // shape this side can't read can't be recorded either.
+    // shape this side can't read can't be recorded either, and one it
+    // reported staged, ahead of its backup handoff, isn't named for a record
+    // yet.
     let mut capture_reported = false;
     let result = async {
         loop {
@@ -449,6 +451,9 @@ where
                 }
                 pplx_space_sbx_mgr_client::proto::TeardownSuspendOutcome::Pending => {
                     pending_responses += 1;
+                    if response.capture_staged && !captured_recorded {
+                        capture_reported = true;
+                    }
                     if let Some(captured) = response.captured_artifact.clone()
                         && !captured_recorded
                     {
@@ -579,7 +584,7 @@ where
         }
         (Err(error), None) if capture_reported && !captured_recorded => {
             Err(SubstrateError::SuspendCaptureUnrecorded {
-                message: format!("{error}; the node reported a capture this side couldn't read"),
+                message: format!("{error}; the node reported a capture this side couldn't record"),
             })
         }
         (result, _) => result,

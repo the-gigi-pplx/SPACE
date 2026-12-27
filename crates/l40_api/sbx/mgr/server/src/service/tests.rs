@@ -14139,9 +14139,14 @@ pub(crate) mod service_tests {
         let existing_permit = Arc::clone(&service.teardown_suspend_driver_sem)
             .try_acquire_owned()
             .unwrap();
-        service
-            .teardown_suspend_drivers
-            .insert(sandbox_id, existing_permit);
+        service.teardown_suspend_drivers.insert(
+            sandbox_id,
+            crate::service::TeardownSuspendDriverEntry {
+                _permit: existing_permit,
+                execution_generation: teardown_generation(),
+                superseded: tokio_util::sync::CancellationToken::new(),
+            },
+        );
         let mut held_permits = Vec::new();
         while let Ok(permit) = Arc::clone(&service.teardown_suspend_driver_sem).try_acquire_owned()
         {

@@ -13,6 +13,8 @@ DEADLINE_SECONDS = 300
 REQUEST_TIMEOUT_SECONDS = 300
 # How long the superseded upload gets to land once the store is back.
 UPLOAD_LANDS_SECONDS = 600
+# How long the node's activation receipt for the restore gets to be ingested.
+ACTIVATION_RECEIPT_SECONDS = 180
 # How long the row is watched after that upload landed.
 SETTLED_WATCH_SECONDS = 30
 # The states a public operation ends in.
@@ -29,11 +31,12 @@ TERMINAL_OPERATION_STATES = ("succeeded", "failed", "canceled", "expired")
 # before the suspend reads back. Then the store comes back and the
 # superseded upload lands, and the exact capture registers backed; its
 # register carries the suspend's capture, which the supersede fenced out, so
-# the row stays `started` at the restore's epoch with nothing open, and the
-# sandbox still runs commands. The suspend operation ends failed for good
-# rather than retrying over the woken sandbox. Scaling the object
-# store to zero stops every suspend upload on the stack, so this must not
-# run concurrently with another suspend-bearing smoke.
+# the row stays `started` with nothing open, at the epoch it had once the
+# restore's activation receipt was ingested, and the sandbox still runs
+# commands. The suspend operation ends failed for good rather than retrying
+# over the woken sandbox. Scaling the object store to zero stops every
+# suspend upload on the stack, so this must not run concurrently with
+# another suspend-bearing smoke.
 @smoke.scenario(
     "local.golden_lifecycle_wake_mid_upload_resumes",
     sandbox=smoke.SandboxConfig(timeout=1800),
@@ -44,8 +47,9 @@ def golden_lifecycle_wake_mid_upload_resumes(test: smoke.KindEcw) -> None:
     """With uploads blocked and a suspend's capture recorded, a connect
     resumes the sandbox under a restore at a newer epoch with its payload;
     once storage returns and the superseded capture registers backed, the
-    suspend operation has failed for good and the row stays `started` at
-    that epoch with nothing open."""
+    suspend operation has failed for good and the row stays `started` with
+    nothing open, at the epoch it had once the restore's activation receipt
+    was ingested."""
 
     sid = test.sandbox.sandbox_id
     census = test.pending_backup
@@ -109,6 +113,16 @@ def golden_lifecycle_wake_mid_upload_resumes(test: smoke.KindEcw) -> None:
                 not census.artifact_backed(captured.local_artifact_id or ""),
                 "the superseded capture was backed with uploads blocked",
             )
+            # The node's activation receipt for the restore is ingested after
+            # the restore closed, as a background write that bumps the epoch,
+            # so the row the register must leave alone is the one after it.
+            lease.wait_durability(
+                sid,
+                lambda row: not row.activation_pending,
+                message="the restore's activation receipt was never ingested",
+                timeout=ACTIVATION_RECEIPT_SECONDS,
+            )
+            restored = lease.expect_settled(sid, label="activation_ingested", after_epoch=suspend.epoch)
 
         with test.phase("the superseded upload lands; its register moves nothing"):
             census.restore_uploads()

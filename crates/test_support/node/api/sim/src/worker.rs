@@ -846,6 +846,7 @@ impl WorkerApi for SimWorkerApiService {
                 reason: Some("a newer simulated execution owns suspend".to_string()),
                 published_artifact: None,
                 captured_artifact: None,
+                capture_staged: false,
             }));
         }
         if let Some(entry) = journal
@@ -862,6 +863,7 @@ impl WorkerApi for SimWorkerApiService {
                 reason: None,
                 published_artifact: entry.published_artifact.clone(),
                 captured_artifact: None,
+                capture_staged: false,
             }));
         }
         if action == sbx::TeardownSuspendAction::ObserveOnly {
@@ -870,6 +872,7 @@ impl WorkerApi for SimWorkerApiService {
                 reason: Some("generation suspend has not started".to_string()),
                 published_artifact: None,
                 captured_artifact: None,
+                capture_staged: false,
             }));
         }
         journal.insert(
@@ -908,6 +911,7 @@ impl WorkerApi for SimWorkerApiService {
                 reason: None,
                 published_artifact: None,
                 captured_artifact: None,
+                capture_staged: false,
             }));
         }
         let artifact = published_artifact(sbx::ArtifactKind::Full, sbx::ArtifactOrigin::Suspend);
@@ -921,6 +925,7 @@ impl WorkerApi for SimWorkerApiService {
                 reason: Some("a newer simulated execution owns suspend".to_string()),
                 published_artifact: None,
                 captured_artifact: None,
+                capture_staged: false,
             }));
         };
         entry.published_artifact = Some(artifact.clone());
@@ -929,6 +934,7 @@ impl WorkerApi for SimWorkerApiService {
             reason: None,
             published_artifact: Some(artifact),
             captured_artifact: None,
+            capture_staged: false,
         }))
     }
 

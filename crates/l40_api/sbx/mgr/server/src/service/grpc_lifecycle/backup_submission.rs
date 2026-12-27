@@ -297,6 +297,23 @@ impl SandboxManagerService {
         }
     }
 
+    /// Whether `artifact`'s suspend backup handoff is established: its upload
+    /// job carries the transfer ids the upload worker persists once vol-mgr
+    /// accepted the transfer. Until then, the first registration still runs
+    /// under the capture's own execution.
+    pub(super) fn suspend_backup_handed_off(
+        &self,
+        row: &crate::db::SandboxRow,
+        artifact: LocalArtifactId,
+    ) -> Result<bool, Status> {
+        let upload = crate::db::read::local_artifact_upload(&*self.db_conn()?, artifact)
+            .map_err(|error| Status::internal(format!("read suspend handoff: {error}")))?;
+        Ok(upload.is_some_and(|upload| {
+            suspend_upload_payload(row, artifact, &upload)
+                .is_ok_and(|payload| !payload.job_ids.is_empty())
+        }))
+    }
+
     pub(super) fn settle_failed_suspend_handoff(
         &self,
         row: &crate::db::SandboxRow,

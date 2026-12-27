@@ -327,3 +327,115 @@ async fn a_superseded_suspend_fails_for_good() -> TestResult {
     assert_eq!(after.hold_reason, None);
     Ok(())
 }
+
+/// A suspend that fails after its capture ends held with its local copy
+/// pinned, and fails for good: a `409` without a `Retry-After`, whether it
+/// quarantined itself or the reconciler took it over at the deadline and
+/// held it first, so a public suspend
+/// doesn't retry it once an operator clears the hold.
+#[tokio::test]
+async fn a_held_suspend_fails_for_good() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    for reconciler_first in [false, true] {
+        let id = insert_sandbox(pool, "started").await?;
+        run_execution(pool, id).await?;
+        let error = super::Gate::new(super::Config::default())
+            .guard(&db, id, Some(OperationKind::Suspend), async {
+                let internal = |error: String| ControllerError::internal(error);
+                first_write(&db, id).await?;
+                let epoch = Epoch::new(lease::fence_epoch(id).unwrap_or_default());
+                lease::write_lifecycle_fenced(&db, id, epoch, L::Started, L::Suspending)
+                    .await
+                    .map_err(|error| internal(error.to_string()))?;
+                lease::record_captured(&db, id, None)
+                    .await
+                    .map_err(|error| internal(error.to_string()))?;
+                if reconciler_first {
+                    // The reconciler takes the expired suspend over, at a
+                    // later epoch, and quarantines it there.
+                    sqlx::query(sql!(
+                        "UPDATE sandboxes SET op_deadline = now() - interval '1 second'
+                          WHERE id = $1"
+                    ))
+                    .bind(id)
+                    .execute(pool)
+                    .await
+                    .map_err(|error| internal(error.to_string()))?;
+                    let taken = lease::take_over(&db, id, epoch, "reconciler", MINUTE)
+                        .await
+                        .map_err(|error| internal(error.to_string()))?
+                        .ok_or_else(|| internal("the reconciler took nothing over".into()))?;
+                    assert!(taken > epoch);
+                    assert!(
+                        lease::quarantine(&db, id, taken, "expired suspend")
+                            .await
+                            .map_err(|error| internal(error.to_string()))?
+                    );
+                }
+                Err::<(), _>(ControllerError::service_unavailable("the upload stopped"))
+            })
+            .await
+            .expect_err("the suspend failed");
+        assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{error}");
+        assert!(error.retry_after_header().is_none(), "{error}");
+        let after = row(pool, id).await?;
+        assert_eq!(after.lifecycle, "suspending");
+        assert_eq!(after.op_kind, None);
+        assert!(after.hold_reason.is_some(), "{after:?}");
+        assert_eq!(after.last_outcome.as_deref(), Some("quarantined"));
+    }
+    Ok(())
+}
+
+/// A suspend that fails over a capture it couldn't record, after the
+/// reconciler took it over but before that hold landed, fails for good too:
+/// nothing records the capture for the stale close to see, so the gate
+/// answers it final and leaves the row `suspending` to the reconciler.
+#[tokio::test]
+async fn an_unrecorded_capture_taken_over_fails_for_good() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    run_execution(pool, id).await?;
+    let error = super::Gate::new(super::Config::default())
+        .guard(&db, id, Some(OperationKind::Suspend), async {
+            let internal = |error: String| ControllerError::internal(error);
+            first_write(&db, id).await?;
+            let epoch = Epoch::new(lease::fence_epoch(id).unwrap_or_default());
+            lease::write_lifecycle_fenced(&db, id, epoch, L::Started, L::Suspending)
+                .await
+                .map_err(|error| internal(error.to_string()))?;
+            sqlx::query(sql!(
+                "UPDATE sandboxes SET op_deadline = now() - interval '1 second'
+                  WHERE id = $1"
+            ))
+            .bind(id)
+            .execute(pool)
+            .await
+            .map_err(|error| internal(error.to_string()))?;
+            let taken = lease::take_over(&db, id, epoch, "reconciler", MINUTE)
+                .await
+                .map_err(|error| internal(error.to_string()))?
+                .ok_or_else(|| internal("the reconciler took nothing over".into()))?;
+            assert!(taken > epoch);
+            Err::<(), _>(
+                ControllerError::internal("the upload stopped before its handoff")
+                    .suspend_capture_unrecorded(),
+            )
+        })
+        .await
+        .expect_err("the suspend failed");
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{error}");
+    assert!(error.retry_after_header().is_none(), "{error}");
+    let after = row(pool, id).await?;
+    assert_eq!(after.lifecycle, "suspending");
+    assert_eq!(after.op_kind.as_deref(), Some("suspend"), "{after:?}");
+    Ok(())
+}

@@ -2234,6 +2234,12 @@ message PrepareTeardownSuspendResponse {
   // and pins the artifact, after which a wake may supersede the suspend.
   // Older nodes leave it unset, and their suspends are never superseded.
   optional PublishedArtifact captured_artifact = 4;
+  // Only with PENDING: the capture of the requested execution generation is
+  // complete on this node, whether or not its backup is handed off yet (and
+  // captured_artifact set). A suspend that fails after this isn't closed for
+  // a retry over the capture: the control plane holds it with the local copy
+  // pinned. Older nodes leave it false.
+  bool capture_staged = 5;
 }
 message RestoreArtifactAsNewContext {
   string source_sandbox_id = 1;
