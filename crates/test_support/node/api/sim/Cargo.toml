@@ -40,6 +40,7 @@ pplx-space-accounts = { workspace = true }
 pplx-space-api-route = { workspace = true }
 pplx-space-auto-lifecycle = { workspace = true }
 pplx-space-bearer-token = { workspace = true }
+pplx-space-common-grpc = { workspace = true }
 pplx-space-node-model = { workspace = true }
 pplx-space-grpc-server = { workspace = true }
 pplx-space-guest-process = { workspace = true }

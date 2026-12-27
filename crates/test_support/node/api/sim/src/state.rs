@@ -159,6 +159,7 @@ pub struct SimState {
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
     stalled_calls: Arc<Mutex<HashMap<(StalledCall, String), Stalled>>>,
     failed_calls: Arc<Mutex<FailedCalls>>,
+    older_relay: Arc<std::sync::atomic::AtomicBool>,
     snapshot_dir: PathBuf,
     node_id: String,
     fs: crate::fs::SandboxFs,
@@ -237,6 +238,7 @@ impl SimState {
             refused_create: Default::default(),
             stalled_calls: Default::default(),
             failed_calls: Default::default(),
+            older_relay: Default::default(),
             snapshot_dir,
             node_id,
             fs: crate::fs::SandboxFs::new(sandbox_fs_dir),
@@ -444,6 +446,25 @@ impl SimState {
             .lock()
             .await
             .insert((call, sandbox_id), (code, message.to_owned()));
+    }
+
+    /// Answer pause and resume failures from now on as a node API from
+    /// before G13 did, without
+    /// [`RelayMarksTransportLoss`](pplx_space_common_grpc::RelayMarksTransportLoss).
+    pub fn relay_as_an_older_node_api(&self) {
+        self.older_relay
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A pause or resume failure as this node API relays it: marked, as a
+    /// current node API marks every one, unless
+    /// [`Self::relay_as_an_older_node_api`] was called.
+    pub(crate) fn relayed(&self, status: tonic::Status) -> tonic::Status {
+        if self.older_relay.load(std::sync::atomic::Ordering::SeqCst) {
+            status
+        } else {
+            pplx_space_common_grpc::RelayMarksTransportLoss.mark(status)
+        }
     }
 
     /// The failure [`Self::fail_calls`] set for `call` of `sandbox_id`, if

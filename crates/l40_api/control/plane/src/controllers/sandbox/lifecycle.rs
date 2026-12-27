@@ -2613,6 +2613,9 @@ async fn open_before_node_call(
 /// The message text proves nothing: sandbox-manager answers with a
 /// transport error's text when its own dial to the node-manager fails,
 /// before anything runs.
+/// A node API from before G13 doesn't mark a lost connection, so every
+/// failure it relays of a kind a lost connection takes counts as lost
+/// ([`relayed_by_an_older_node_api`]).
 ///
 /// Any other failure is an answer from the node, whose handler has
 /// returned, so nothing is still changing the VM. That answer doesn't say
@@ -2633,6 +2636,22 @@ fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
         tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
     ) || failure.is_transport_lost()
         || pplx_space_common_grpc::is_client_transport_failure(status)
+        || relayed_by_an_older_node_api(status)
+}
+
+/// Whether `status` is a failure of a kind a lost connection takes, relayed
+/// by a node API from before G13 (one that doesn't say it marks a lost
+/// connection). Such a relay passes its lost connection to sandbox-manager
+/// on as a bare `Unknown`, `Internal` or `Unavailable`, the same as
+/// sandbox-manager's own answers, so during a rollout or a rollback each of
+/// those counts as lost: the operation waits for the reconciler rather than
+/// letting another open over a VM that may still be changing.
+fn relayed_by_an_older_node_api(status: &tonic::Status) -> bool {
+    pplx_space_common_grpc::RelayMarksTransportLoss::from_status(status).is_none()
+        && matches!(
+            status.code(),
+            tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::Unavailable
+        )
 }
 
 /// The error for a pause or a resume call to the node that failed with

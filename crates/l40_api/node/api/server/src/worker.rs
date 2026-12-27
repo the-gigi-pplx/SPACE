@@ -678,17 +678,22 @@ macro_rules! fwd {
 /// thawing. So it's answered as a
 /// [`RelayTransportLost`](pplx_space_common_grpc::RelayTransportLost). A
 /// dial that never connected sent nothing and is relayed as it is, as is
-/// every answer sandbox-manager gave.
+/// every answer sandbox-manager gave. Each failure carries
+/// [`RelayMarksTransportLoss`](pplx_space_common_grpc::RelayMarksTransportLoss),
+/// so the caller can tell this relay's answers from an older one's, which
+/// relays a lost connection as a bare `Unknown`.
 fn lost_in_relay(status: Status) -> Status {
-    if pplx_space_common_grpc::is_client_transport_failure(&status)
+    let status = if pplx_space_common_grpc::is_client_transport_failure(&status)
         && !pplx_space_common_grpc::is_client_connect_failure(&status)
     {
-        return pplx_space_common_grpc::RelayTransportLost.into_status(format!(
+        pplx_space_common_grpc::RelayTransportLost.into_status(format!(
             "the connection to sandbox-manager was lost before it answered: {}",
             status.message()
-        ));
-    }
-    status
+        ))
+    } else {
+        status
+    };
+    pplx_space_common_grpc::RelayMarksTransportLoss.mark(status)
 }
 
 macro_rules! fwd_sbx {

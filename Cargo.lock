@@ -7946,6 +7946,7 @@ dependencies = [
  "pplx-space-api-route",
  "pplx-space-auto-lifecycle",
  "pplx-space-bearer-token",
+ "pplx-space-common-grpc",
  "pplx-space-grpc-server",
  "pplx-space-guest-process",
  "pplx-space-k8s-node-id",

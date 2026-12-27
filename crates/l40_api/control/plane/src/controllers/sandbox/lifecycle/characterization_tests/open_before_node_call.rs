@@ -491,6 +491,17 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     Ok(())
 }
 
+/// Which node API relays a failure in
+/// [`a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relay {
+    /// One that marks every failure it relays as from a relay that marks a
+    /// lost connection.
+    Current,
+    /// One from before G13, which doesn't.
+    Older,
+}
+
 /// A pause or a resume whose node call fails with `code` from `prior` (the
 /// simulated VM `resident`). A lost answer (a deadline or a cancel here)
 /// leaves the operation it opened as `op_kind` for the reconciler, since
@@ -499,7 +510,10 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
 /// included, closes it, since the node's handler has returned, and the next
 /// operation runs, one whose message reads like a transport failure
 /// included: sandbox-manager answers that way when its own dial to the
-/// node-manager fails, before anything runs.
+/// node-manager fails, before anything runs. Relayed by a node API from
+/// before G13, which doesn't mark a lost connection, an `Unknown`, an
+/// `Internal` or an `Unavailable` counts as lost too, and a refusal still
+/// closes it.
 #[rstest::rstest]
 #[case::pause_lost(
     SandboxAction::Pause,
@@ -507,7 +521,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    (tonic::Code::DeadlineExceeded, "sim: call failed"),
+    (tonic::Code::DeadlineExceeded, "sim: call failed", Relay::Current),
     true
 )]
 #[case::resume_lost(
@@ -516,7 +530,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "paused",
     "paused",
     "resume",
-    (tonic::Code::DeadlineExceeded, "sim: call failed"),
+    (tonic::Code::DeadlineExceeded, "sim: call failed", Relay::Current),
     true
 )]
 #[case::pause_cancelled(
@@ -525,7 +539,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    (tonic::Code::Cancelled, "sim: call failed"),
+    (tonic::Code::Cancelled, "sim: call failed", Relay::Current),
     true
 )]
 #[case::pause_answered_unavailable(
@@ -534,7 +548,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    (tonic::Code::Unavailable, "sim: call failed"),
+    (tonic::Code::Unavailable, "sim: call failed", Relay::Current),
     false
 )]
 #[case::resume_answered_unavailable(
@@ -543,7 +557,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "paused",
     "paused",
     "resume",
-    (tonic::Code::Unavailable, "sim: call failed"),
+    (tonic::Code::Unavailable, "sim: call failed", Relay::Current),
     false
 )]
 #[case::pause_answered_internal(
@@ -552,7 +566,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    (tonic::Code::Internal, "sim: call failed"),
+    (tonic::Code::Internal, "sim: call failed", Relay::Current),
     false
 )]
 #[case::pause_answered_transport_text(
@@ -561,7 +575,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    (tonic::Code::Internal, "cannot connect to node-manager: transport error"),
+    (tonic::Code::Internal, "cannot connect to node-manager: transport error", Relay::Current),
     false
 )]
 #[case::pause_refused(
@@ -570,7 +584,7 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "started",
     "running",
     "pause",
-    (tonic::Code::InvalidArgument, "sim: call failed"),
+    (tonic::Code::InvalidArgument, "sim: call failed", Relay::Current),
     false
 )]
 #[case::resume_refused(
@@ -579,7 +593,43 @@ async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() 
     "paused",
     "paused",
     "resume",
-    (tonic::Code::InvalidArgument, "sim: call failed"),
+    (tonic::Code::InvalidArgument, "sim: call failed", Relay::Current),
+    false
+)]
+#[case::pause_older_unknown(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    (tonic::Code::Unknown, "transport error", Relay::Older),
+    true
+)]
+#[case::resume_older_internal(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    (tonic::Code::Internal, "h2 protocol error", Relay::Older),
+    true
+)]
+#[case::pause_older_unavailable(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    (tonic::Code::Unavailable, "sim: call failed", Relay::Older),
+    true
+)]
+#[case::resume_older_refused(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    (tonic::Code::InvalidArgument, "sim: call failed", Relay::Older),
     false
 )]
 #[tokio::test(flavor = "current_thread")]
@@ -589,10 +639,10 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
     #[case] prior: &str,
     #[case] resident: &str,
     #[case] op_kind: &str,
-    #[case] failure: (tonic::Code, &str),
+    #[case] failure: (tonic::Code, &str, Relay),
     #[case] left_open: bool,
 ) -> TestResult {
-    let (code, message) = failure;
+    let (code, message, relay) = failure;
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -607,6 +657,9 @@ async fn a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it(
     let sandbox = tracked(pool, sandbox_id).await?;
     let (before, ..) = lease_row(pool, sandbox_id).await?;
 
+    if relay == Relay::Older {
+        worker.state().relay_as_an_older_node_api();
+    }
     worker
         .state()
         .fail_calls(call, sandbox_id.to_string(), code, message)

@@ -85,6 +85,10 @@ async fn a_pause_or_resume_cut_after_it_went_out_is_answered_as_a_lost_relay() {
             "{method}: {status:?}"
         );
         assert!(
+            pplx_space_common_grpc::RelayMarksTransportLoss::from_status(&status).is_some(),
+            "{method}: {status:?}"
+        );
+        assert!(
             !pplx_space_common_grpc::is_refused_before_start(&status),
             "{method}: the call may have reached sandbox-manager"
         );
@@ -117,6 +121,10 @@ async fn a_pause_or_resume_sandbox_manager_answered_is_relayed_as_it_is() {
                 "{method}"
             );
             assert_eq!(RelayTransportLost::from_status(&status), None, "{method}");
+            assert!(
+                pplx_space_common_grpc::RelayMarksTransportLoss::from_status(&status).is_some(),
+                "{method}: an answer this relay passes on says it marks a lost connection"
+            );
         }
         assert!(calls.load(Ordering::SeqCst) >= 2);
     }
@@ -131,4 +139,5 @@ fn a_dial_that_never_connected_is_relayed_as_it_is() {
     let relayed = lost_in_relay(status);
     assert_eq!(relayed.code(), tonic::Code::Unavailable);
     assert_eq!(RelayTransportLost::from_status(&relayed), None);
+    assert!(pplx_space_common_grpc::RelayMarksTransportLoss::from_status(&relayed).is_some());
 }

@@ -114,6 +114,36 @@ impl RelayTransportLost {
     }
 }
 
+/// A relay that answers a connection to its next hop lost mid-call as a
+/// [`RelayTransportLost`] says so on every failure it relays, so its caller
+/// can trust a failure without that marker as the next hop's answer. A
+/// failure without it may come from an older relay, which relays a lost
+/// connection as a bare `Unknown` or `Internal`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RelayMarksTransportLoss;
+
+const RELAY_MARKS_TRANSPORT_LOSS_METADATA: &str = "space-relay-marks-transport-loss";
+const RELAY_MARKS_TRANSPORT_LOSS: &str = "1";
+
+impl RelayMarksTransportLoss {
+    pub fn from_status(status: &Status) -> Option<Self> {
+        (status
+            .metadata()
+            .get(RELAY_MARKS_TRANSPORT_LOSS_METADATA)
+            .and_then(|value| value.to_str().ok())
+            == Some(RELAY_MARKS_TRANSPORT_LOSS))
+        .then_some(Self)
+    }
+
+    pub fn mark(self, mut status: Status) -> Status {
+        status.metadata_mut().insert(
+            RELAY_MARKS_TRANSPORT_LOSS_METADATA,
+            MetadataValue::from_static(RELAY_MARKS_TRANSPORT_LOSS),
+        );
+        status
+    }
+}
+
 /// Classify only errors from a TCP connect to an authenticated guest endpoint.
 /// Internal RPC socket errors must never pass through this boundary.
 pub fn guest_service_connect_status(error: &std::io::Error) -> Status {

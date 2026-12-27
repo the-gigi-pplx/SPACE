@@ -729,13 +729,18 @@ impl WorkerApi for SimWorkerApiService {
         self.state
             .wait_out_stall(StalledCall::Pause, &req.sandbox_id)
             .await;
-        self.state
-            .failure(StalledCall::Pause, &req.sandbox_id)
-            .await?;
-        self.state
-            .transition(&req.sandbox_id, &[status::RUNNING], status::PAUSED)
-            .await
-            .map_err(map_state_error)?;
+        let paused: Result<(), Status> = async {
+            self.state
+                .failure(StalledCall::Pause, &req.sandbox_id)
+                .await?;
+            self.state
+                .transition(&req.sandbox_id, &[status::RUNNING], status::PAUSED)
+                .await
+                .map_err(map_state_error)?;
+            Ok(())
+        }
+        .await;
+        paused.map_err(|status| self.state.relayed(status))?;
         Ok(Response::new(sbx::PauseResponse {}))
     }
 
@@ -747,41 +752,45 @@ impl WorkerApi for SimWorkerApiService {
         self.state
             .wait_out_stall(StalledCall::Resume, &req.sandbox_id)
             .await;
-        self.state
-            .failure(StalledCall::Resume, &req.sandbox_id)
-            .await?;
-        if req.activation_auto_lifecycle.is_some() {
-            let row = self
+        let resumed: Result<Response<sbx::ResumeResponse>, Status> = async {
+            self.state
+                .failure(StalledCall::Resume, &req.sandbox_id)
+                .await?;
+            if req.activation_auto_lifecycle.is_some() {
+                let row = self
+                    .state
+                    .get(&req.sandbox_id)
+                    .await
+                    .map_err(map_state_error)?;
+                if req.expected_execution_generation != row.execution_generation {
+                    return Err(Status::failed_precondition(
+                        "resident execution changed before resume",
+                    ));
+                }
+            }
+            let rec = self
                 .state
-                .get(&req.sandbox_id)
+                .transition(&req.sandbox_id, &[status::PAUSED], status::RUNNING)
                 .await
                 .map_err(map_state_error)?;
-            if req.expected_execution_generation != row.execution_generation {
-                return Err(Status::failed_precondition(
-                    "resident execution changed before resume",
-                ));
-            }
+            sim_install_activation_policy(
+                &self.state,
+                &req.sandbox_id,
+                req.activation_auto_lifecycle.as_ref(),
+            )
+            .await?;
+            // Resume keeps the execution the control plane already recorded, so
+            // the receipt repeats the persisted generations.
+            Ok(Response::new(sbx::ResumeResponse {
+                effective_shape: self.state.activation_shape.get().cloned(),
+                route_identity: Some(
+                    record_route_identity(self.state.node_id(), &rec)
+                        .unwrap_or_else(|| sim_direct_route_identity(self.state.node_id(), None)),
+                ),
+            }))
         }
-        let rec = self
-            .state
-            .transition(&req.sandbox_id, &[status::PAUSED], status::RUNNING)
-            .await
-            .map_err(map_state_error)?;
-        sim_install_activation_policy(
-            &self.state,
-            &req.sandbox_id,
-            req.activation_auto_lifecycle.as_ref(),
-        )
-        .await?;
-        // Resume keeps the execution the control plane already recorded, so
-        // the receipt repeats the persisted generations.
-        Ok(Response::new(sbx::ResumeResponse {
-            effective_shape: self.state.activation_shape.get().cloned(),
-            route_identity: Some(
-                record_route_identity(self.state.node_id(), &rec)
-                    .unwrap_or_else(|| sim_direct_route_identity(self.state.node_id(), None)),
-            ),
-        }))
+        .await;
+        resumed.map_err(|status| self.state.relayed(status))
     }
 
     async fn create_sandbox_snapshot(
