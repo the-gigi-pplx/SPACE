@@ -41,20 +41,37 @@ pub use sandbox_quota::{
     SandboxQuota, SandboxQuotaOutcome, SandboxQuotaRefusal, SubjectSandboxQuota,
 };
 
+/// The API surface that recorded an operation.
+///
+/// Readers parse every product before any writer records a new one: an
+/// executor that can't parse a row's product can't run it. `Ecw` is written
+/// only under the ECW verbs' deploy-time switches, which go on once every
+/// API and dispatcher process reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiProduct {
     Native,
     Admin,
+    /// The E2B compatibility wrapper. It has no user actor: the caller is
+    /// the organization's API key, and its `X-Client-ID` rides in the
+    /// operation's payload.
+    Ecw,
 }
 
 impl ApiProduct {
-    pub const ALL: [Self; 2] = [Self::Native, Self::Admin];
+    pub const ALL: [Self; 3] = [Self::Native, Self::Admin, Self::Ecw];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Native => "native",
             Self::Admin => "admin",
+            Self::Ecw => "ecw",
         }
+    }
+
+    /// A tenant's own surface (native or ECW), as opposed to the operator's
+    /// admin surface. Both run under the tenant deadlines and owner scope.
+    pub const fn is_tenant(self) -> bool {
+        matches!(self, Self::Native | Self::Ecw)
     }
 }
 
@@ -71,6 +88,7 @@ impl FromStr for ApiProduct {
         Ok(match value {
             "native" => Self::Native,
             "admin" => Self::Admin,
+            "ecw" => Self::Ecw,
             _ => return Err(()),
         })
     }
@@ -521,12 +539,14 @@ impl PublicOperationStore {
     /// without a partial index, which repository migration policy forbids.
     pub async fn create_or_join_active_sandbox_delete(
         &self,
+        api_product: ApiProduct,
         org_id: OrgId,
         target_id: &str,
         payload_json: serde_json::Value,
         traceparent: Option<String>,
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
         self.create_or_join_active_sandbox_operation(
+            api_product,
             org_id,
             OperationKind::DeleteSandbox,
             target_id,
@@ -552,6 +572,7 @@ impl PublicOperationStore {
         traceparent: Option<String>,
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
         self.create_or_join_active_sandbox_operation(
+            ApiProduct::Native,
             org_id,
             OperationKind::WakeSandbox,
             target_id,
@@ -576,9 +597,41 @@ impl PublicOperationStore {
         traceparent: Option<String>,
         offer: InlineClaimOffer<impl FnOnce() -> Option<P>>,
     ) -> Result<CreateInlinePublicOperationResult<P>, PublicOperationStoreError> {
-        let kind = OperationKind::WakeSandbox;
+        self.create_or_join_active_sandbox_operation_claimed_if_sole_active(
+            ApiProduct::Native,
+            org_id,
+            OperationKind::WakeSandbox,
+            target_id,
+            payload_json,
+            traceparent,
+            offer,
+        )
+        .await
+    }
+
+    /// The actorless operation of `kind` that `api_product` records on a
+    /// sandbox, joining one already queued or running as
+    /// [`Self::create_or_join_active_sandbox_wake`] does, and claiming one it
+    /// creates for the caller to execute when nothing else for the sandbox is
+    /// queued or running and `offer` allows it. A joined operation is never
+    /// claimed: whoever created it, or the dispatcher, runs it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the operation's identity, payload and inline offer; bundling them only moves the list"
+    )]
+    pub async fn create_or_join_active_sandbox_operation_claimed_if_sole_active<P>(
+        &self,
+        api_product: ApiProduct,
+        org_id: OrgId,
+        kind: OperationKind,
+        target_id: &str,
+        payload_json: serde_json::Value,
+        traceparent: Option<String>,
+        offer: InlineClaimOffer<impl FnOnce() -> Option<P>>,
+    ) -> Result<CreateInlinePublicOperationResult<P>, PublicOperationStoreError> {
         let (mut tx, result, superseded) = match self
             .join_or_insert_active_sandbox_operation(
+                api_product,
                 org_id,
                 kind,
                 target_id,
@@ -600,7 +653,7 @@ impl PublicOperationStore {
         };
         let creation = CreationRecord {
             superseded,
-            api_product: ApiProduct::Native,
+            api_product,
             kind,
             target_type: Some(OperationTargetType::Sandbox),
         };
@@ -621,6 +674,7 @@ impl PublicOperationStore {
     /// dispatcher orders them.
     async fn create_or_join_active_sandbox_operation(
         &self,
+        api_product: ApiProduct,
         org_id: OrgId,
         kind: OperationKind,
         target_id: &str,
@@ -629,6 +683,7 @@ impl PublicOperationStore {
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
         match self
             .join_or_insert_active_sandbox_operation(
+                api_product,
                 org_id,
                 kind,
                 target_id,
@@ -649,7 +704,7 @@ impl PublicOperationStore {
                 superseded.record();
                 if matches!(result, CreatePublicOperationResult::Created(_)) {
                     crate::metrics::operations::created(
-                        ApiProduct::Native.as_str(),
+                        api_product.as_str(),
                         kind.as_str(),
                         OperationTargetType::Sandbox.as_str(),
                     );
@@ -664,6 +719,7 @@ impl PublicOperationStore {
     /// the sandbox's locks, for the caller to claim or commit.
     async fn join_or_insert_active_sandbox_operation(
         &self,
+        api_product: ApiProduct,
         org_id: OrgId,
         kind: OperationKind,
         target_id: &str,
@@ -692,10 +748,10 @@ impl PublicOperationStore {
             &mut tx,
             CreatePublicOperation {
                 org_id,
-                // The lifecycle executor tells an ECW delete apart by this
-                // missing actor; it keeps the snapshot-upload 409 for them.
+                // The system's operations and ECW's have no user actor; the
+                // product says which surface recorded it.
                 actor_user_id: None,
-                api_product: ApiProduct::Native,
+                api_product,
                 kind,
                 target_type: Some(OperationTargetType::Sandbox),
                 target_id: Some(target_id),

@@ -22,7 +22,7 @@ use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 
 mod connect;
 mod connect_routing;
-mod suspend_fence;
+pub(crate) mod shared_core;
 
 pub(super) use connect::{connect_sandbox, connect_sandbox_v2};
 #[cfg(test)]
@@ -35,8 +35,6 @@ pub(super) use connect_routing::{
 pub(super) use connect_routing::{
     can_retry_unreachable_connect_touch, should_ensure_usable_pod_on_connect,
 };
-#[cfg(all(test, feature = "kubernetes"))]
-pub(super) use suspend_fence::FENCE_ENTERED;
 
 const DELETE_OPERATION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const DELETE_OPERATION_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -533,6 +531,7 @@ pub(super) async fn delete_sandbox(
         rollback: None,
         wake_activity: None,
         delete_if_idle: None,
+        client_id: None,
     }
     .into_json();
     let target_id = public_sandbox_id.to_string();
@@ -542,6 +541,7 @@ pub(super) async fn delete_sandbox(
         // The scope check above authorizes the caller; the store anchors and
         // coalesces the operation under the sandbox's owning organization.
         .create_or_join_active_sandbox_delete(
+            state.ecw_shared_core.product(shared_core::EcwVerb::Delete),
             sandbox.org_id,
             &target_id,
             payload,
@@ -741,6 +741,23 @@ pub(super) async fn pause_sandbox_e2b(
     body: Option<crate::e2b::E2bJson<SandboxPauseRequestE2b>>,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     validate_pause_request(body.map(|crate::e2b::E2bJson(request)| request))?;
+    let client_id = request_client_id(&headers);
+    if state.ecw_shared_core.enabled(shared_core::EcwVerb::Pause) {
+        let started = std::time::Instant::now();
+        let scope = ecw_access_scope(&org, &federated);
+        let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+        shared_core::run_lifecycle(
+            &state,
+            sandbox.org_id,
+            sandbox.id,
+            PublicSandboxLifecycleAction::Suspend,
+            client_id.as_deref(),
+            started,
+            pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT,
+        )
+        .await?;
+        return render_sandbox_e2b(&state, &scope, &sandbox_id, Some(ecw_host_pair.host)).await;
+    }
     action_sandbox_e2b(
         state,
         ecw_access_scope(&org, &federated),
@@ -748,7 +765,7 @@ pub(super) async fn pause_sandbox_e2b(
         e2b_native_pause_action(),
         SandboxApiMetricIdentity::ecw("pause"),
         Some(ecw_host_pair.host),
-        request_activation_client(request_client_id(&headers).as_deref()),
+        request_activation_client(client_id.as_deref()),
     )
     .await
 }
@@ -892,16 +909,22 @@ pub(super) async fn action_sandbox_e2b(
         Err(err) if action == SandboxAction::Restore => return Err(restore_controller_error(err)),
         Err(err) => return Err(controller_error(err)),
     }
+    render_sandbox_e2b(&state, &scope, &sandbox_id, domain).await
+}
 
-    let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    let native = match state
+/// The sandbox as the E2B wire shows it after a lifecycle action.
+async fn render_sandbox_e2b(
+    state: &AppState,
+    scope: &SandboxAccessScope,
+    sandbox_id: &str,
+    domain: Option<String>,
+) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
+    let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+    let native = state
         .sandbox_controller
         .tracked_response(&state.pool, sandbox.clone())
         .await
-    {
-        Ok(native) => native,
-        Err(err) => return Err(controller_error(err)),
-    };
+        .map_err(controller_error)?;
     let template_id = native
         .template
         .clone()

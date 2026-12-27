@@ -232,7 +232,6 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
                         &Db::from(db.pool.clone()),
                         &row,
                         SandboxApiMetricIdentity::ecw("connect"),
-                        Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
                         ActivationClient::Native,
                         std::time::Instant::now(),
                     )

@@ -1,0 +1,234 @@
+//! ECW verbs on the public operation engine: the route records the same
+//! lifecycle operation a native caller's would, as [`ApiProduct::Ecw`], runs
+//! it inline in this process when admission claims it, and waits for its
+//! outcome before it answers on the E2B wire ("submit, then wait inline").
+//! The shared executor runs the action, sets its activation and stop stamps
+//! and charges the activation to the caller's `X-Client-ID`; the route keeps
+//! only what the E2B wire needs (its shapes, the connect keepalive and
+//! timeout extension).
+//!
+//! Each verb moves behind its own deploy-time switch ([`EcwSharedCore`]),
+//! off by default; off, the verb runs in the request as before. A switch
+//! goes on only once every API and dispatcher process runs a release that
+//! reads [`ApiProduct::Ecw`] and the payload's `client_id`.
+
+use std::time::{Duration, Instant};
+
+use pplx_space_accounts::OrgId;
+use pplx_space_public_api::{
+    OperationState, PublicSandboxId, SandboxLifecycleAction as PublicSandboxLifecycleAction,
+};
+use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
+use pplx_space_sandbox_model::SandboxId;
+
+use super::{E2bApiError, StatusCode, e2b_operation_failure};
+use crate::inline_operations::Settled;
+use crate::metrics::operations::InlineAdmissionPath;
+use crate::public_operations::{ApiProduct, CreatePublicOperationResult, PublicOperationStore};
+use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
+use crate::routes::AppState;
+
+/// `pause` runs as a `SuspendSandbox` operation.
+pub const PAUSE_ENV: &str = "SPACE_ECW_SHARED_CORE_PAUSE";
+/// `connect`'s wake runs as a `WakeSandbox` operation.
+pub const CONNECT_ENV: &str = "SPACE_ECW_SHARED_CORE_CONNECT";
+/// `DELETE` records its operation as [`ApiProduct::Ecw`] rather than as an
+/// actorless native one.
+pub const DELETE_ENV: &str = "SPACE_ECW_SHARED_CORE_DELETE";
+
+/// How often a request waiting on an operation another process runs reads
+/// its state.
+const OPERATION_POLL: Duration = Duration::from_millis(50);
+/// The answer when an operation outlasts the request's wait: it keeps
+/// running, and a retry joins it.
+const IN_PROGRESS_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// An ECW verb that can run on the shared core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EcwVerb {
+    Pause,
+    Connect,
+    Delete,
+}
+
+/// Which ECW verbs run on the shared core: one deploy-time env switch per
+/// verb, each off by default, read once at startup. [`Self::enabled`] is the
+/// one accessor every route reads, so a flag store can replace the env
+/// later without touching the routes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EcwSharedCore {
+    pause: bool,
+    connect: bool,
+    delete: bool,
+}
+
+impl EcwSharedCore {
+    pub fn from_env() -> Self {
+        Self {
+            pause: pplx_space_env_vars::env_flag_var(PAUSE_ENV, false),
+            connect: pplx_space_env_vars::env_flag_var(CONNECT_ENV, false),
+            delete: pplx_space_env_vars::env_flag_var(DELETE_ENV, false),
+        }
+    }
+
+    /// Every verb on, for tests.
+    #[cfg(test)]
+    pub fn all() -> Self {
+        Self {
+            pause: true,
+            connect: true,
+            delete: true,
+        }
+    }
+
+    pub fn enabled(&self, verb: EcwVerb) -> bool {
+        match verb {
+            EcwVerb::Pause => self.pause,
+            EcwVerb::Connect => self.connect,
+            EcwVerb::Delete => self.delete,
+        }
+    }
+
+    /// The product a verb's operations are recorded as.
+    pub fn product(&self, verb: EcwVerb) -> ApiProduct {
+        if self.enabled(verb) {
+            ApiProduct::Ecw
+        } else {
+            ApiProduct::Native
+        }
+    }
+}
+
+/// Run `action` on `sandbox` as an ECW lifecycle operation and wait for its
+/// outcome until `started` is `budget` old.
+///
+/// It joins the sandbox's active operation of the same kind (two connects
+/// share one wake, two pauses one suspend), and otherwise records a new one,
+/// which admission claims for this process when nothing else for the sandbox
+/// is queued or running and a permit is free. Anything else waits for the
+/// dispatcher: a missing permit or the organization's inline limit never
+/// turns into a 429.
+pub(in crate::routes::e2b) async fn run_lifecycle(
+    state: &AppState,
+    sandbox_org: OrgId,
+    sandbox_id: SandboxId,
+    action: PublicSandboxLifecycleAction,
+    client_id: Option<&str>,
+    started: Instant,
+    budget: Duration,
+) -> Result<(), E2bApiError> {
+    let public_sandbox_id = PublicSandboxId::from(sandbox_id);
+    let target_id = public_sandbox_id.to_string();
+    let payload = SandboxLifecycleOperationPayload {
+        sandbox_id: public_sandbox_id,
+        action,
+        rollback: None,
+        wake_activity: None,
+        delete_if_idle: None,
+        client_id: client_id.map(str::to_owned),
+    }
+    .into_json();
+    let store = PublicOperationStore::new(state.pool.clone());
+    let path = InlineAdmissionPath::EcwLifecycle;
+    let recorded = store
+        // The caller's scope check authorized it; the operation is anchored
+        // under the sandbox's owning organization, as an ECW delete is.
+        .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+            ApiProduct::Ecw,
+            sandbox_org,
+            action.operation_kind(),
+            &target_id,
+            payload,
+            crate::public_operations::request_traceparent(),
+            state.inline_lifecycle.claim_offer(path),
+        )
+        .await
+        .map_err(|error| not_accepted(sandbox_id, &error))?;
+    let Settled {
+        recorded,
+        execution,
+    } = state
+        .inline_lifecycle
+        .settle_with_execution(path, &store, recorded)
+        .await
+        .map_err(|error| not_accepted(sandbox_id, &error))?;
+    let operation_id = match recorded {
+        CreatePublicOperationResult::Created(operation_id)
+        | CreatePublicOperationResult::Existing(operation_id) => operation_id,
+        CreatePublicOperationResult::IdempotencyConflict { .. }
+        | CreatePublicOperationResult::AdmissionDenied => {
+            return Err(E2bApiError::internal("Internal server error"));
+        }
+    };
+    let wait = async {
+        // This process runs it: its task ends with the execution, which has
+        // recorded the outcome, or handed the operation to the dispatcher.
+        if let Some(execution) = execution
+            && let Err(error) = execution.await
+        {
+            tracing::warn!(%operation_id, %sandbox_id, %error, "inline ecw operation task ended abnormally");
+        }
+        loop {
+            let operation = store
+                .fetch_operation(sandbox_org, operation_id)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%operation_id, %sandbox_id, %error, "failed to observe ecw operation");
+                    in_progress()
+                })?
+                .ok_or_else(|| E2bApiError::internal("Internal server error"))?;
+            match operation.state {
+                OperationState::Succeeded => return Ok(()),
+                OperationState::Failed | OperationState::Canceled | OperationState::Expired => {
+                    return Err(e2b_operation_failure(
+                        operation.terminal_error_code,
+                        operation.terminal_error.as_ref(),
+                        &operation.progress_message,
+                    ));
+                }
+                OperationState::Queued | OperationState::Running => {
+                    tokio::time::sleep(OPERATION_POLL).await;
+                }
+                OperationState::Other(_) => {
+                    return Err(E2bApiError::internal("Internal server error"));
+                }
+            }
+        }
+    };
+    let left = budget.saturating_sub(started.elapsed());
+    match tokio::time::timeout(left, wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::warn!(
+                %operation_id,
+                %sandbox_id,
+                action = action.as_str(),
+                "ecw operation remains in progress after the request's wait budget"
+            );
+            Err(in_progress())
+        }
+    }
+}
+
+fn in_progress() -> E2bApiError {
+    E2bApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Sandbox operation is still in progress; retry the request",
+    )
+    .with_classification(ResponseOrigin::Api, ResponseKind::RouteNotReady)
+    .with_retry_after(IN_PROGRESS_RETRY_AFTER)
+}
+
+/// Admission's failure: nothing durable was recorded, so a retry is safe.
+fn not_accepted(
+    sandbox_id: SandboxId,
+    error: &crate::public_operations::PublicOperationStoreError,
+) -> E2bApiError {
+    tracing::error!(%sandbox_id, %error, "failed to record ecw lifecycle operation");
+    E2bApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Sandbox operation was not accepted; retry the request",
+    )
+    .with_classification(ResponseOrigin::Api, ResponseKind::Internal)
+    .with_retry_after(IN_PROGRESS_RETRY_AFTER)
+}

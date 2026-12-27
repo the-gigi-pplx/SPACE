@@ -51,7 +51,8 @@ impl NativeExecutorKind {
             OperationKind::CreateSandbox => Some(Self::Create),
             OperationKind::WakeSandbox
             | OperationKind::ResumeSandbox
-            | OperationKind::StartSandbox => Some(Self::Lifecycle),
+            | OperationKind::StartSandbox
+            | OperationKind::SuspendSandbox => Some(Self::Lifecycle),
             _ => None,
         }
     }

@@ -1,4 +1,3 @@
-use super::upload_priority::Hint;
 use axum::http::StatusCode;
 use pplx_space_accounts::OrgId;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
@@ -1048,7 +1047,7 @@ impl super::lifecycle_controller::LifecycleController {
             Err(error) => {
                 if error.snapshot_upload_in_flight_details().is_some() {
                     if !guarded {
-                        Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
+                        Box::pin(self.promote_pending_suspends(db, id)).await;
                     }
                 } else if error.status() != StatusCode::CONFLICT
                     && error.status() != StatusCode::PRECONDITION_FAILED
@@ -1122,7 +1121,7 @@ impl super::lifecycle_controller::LifecycleController {
                 // the upload does.
                 FinalizeSandboxDbDeleteError::InFlightSuspendUpload { idle_for } => {
                     if !guarded {
-                        Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
+                        Box::pin(self.promote_pending_suspends(db, id)).await;
                     }
                     tracing::info!(
                         sandbox_id = %id,

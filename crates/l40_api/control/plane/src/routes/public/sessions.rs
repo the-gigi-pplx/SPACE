@@ -346,6 +346,7 @@ async fn enqueue_implicit_wake(
         rollback: None,
         wake_activity: record_activity.then_some(activity.into()),
         delete_if_idle: None,
+        client_id: None,
     }
     .into_json();
     let store = PublicOperationStore::new(db.clone());

@@ -389,12 +389,14 @@ async fn active_sandbox_deletes_coalesce_per_tenant_and_target() -> TestResult {
 
     let (first, second) = tokio::join!(
         store.create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(org_id),
             &target_id,
             serde_json::json!({"action": "delete"}),
             None,
         ),
         store.create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(org_id),
             &target_id,
             serde_json::json!({"action": "delete"}),
@@ -410,6 +412,7 @@ async fn active_sandbox_deletes_coalesce_per_tenant_and_target() -> TestResult {
     let other_target = PublicSandboxId::new().to_string();
     let other_target_id = match store
         .create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(org_id),
             &other_target,
             serde_json::json!({"action": "delete"}),
@@ -423,6 +426,7 @@ async fn active_sandbox_deletes_coalesce_per_tenant_and_target() -> TestResult {
     let other_org_id = seed_org(&db.pool).await?;
     let other_org_operation_id = match store
         .create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(other_org_id),
             &target_id,
             serde_json::json!({"action": "delete"}),
@@ -1328,6 +1332,7 @@ async fn queued_delete_survives_observer_loss_and_reaches_authoritative_finality
     let target_id = sandbox_id.to_string();
     let operation_id = match PublicOperationStore::new(db.pool.clone())
         .create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(org_id),
             &target_id,
             serde_json::json!({"action": "delete"}),

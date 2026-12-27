@@ -1007,10 +1007,11 @@ fn retry_budget_exhausted(attempts: i32, max_retry_attempts: i32) -> bool {
 }
 
 /// The Native kinds bound by the Native deadline while they retry: the kinds
-/// that expire unrun, and a delete.
+/// that expire unrun, and a tenant's delete, native or ECW, as an ECW delete
+/// recorded as native before [`ApiProduct::Ecw`] was.
 fn is_native_terminalized_kind(api_product: ApiProduct, kind: OperationKind) -> bool {
     expires_unrun(api_product, kind)
-        || (api_product == ApiProduct::Native && kind == OperationKind::DeleteSandbox)
+        || (api_product.is_tenant() && kind == OperationKind::DeleteSandbox)
 }
 
 /// Whether operations of `kind` from `api_product` fail once they're older

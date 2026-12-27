@@ -489,7 +489,6 @@ async fn connect_resume_reports_applied_receipt() -> TestResult {
             &Db::from(db.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("connect"),
-            Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
             ActivationClient::Native,
             std::time::Instant::now(),
         )

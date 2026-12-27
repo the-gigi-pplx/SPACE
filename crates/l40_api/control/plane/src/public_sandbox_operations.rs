@@ -202,6 +202,13 @@ pub struct SandboxLifecycleOperationPayload {
     /// operation rather than delete without the precondition.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_if_idle: Option<DeleteIfIdle>,
+    /// The `X-Client-ID` an ECW caller sent, which the executor activates
+    /// the sandbox for (`ActivationClient::Client`). Only an
+    /// [`ApiProduct::Ecw`] operation carries it, and ECW records one only
+    /// under its verbs' switches, which also gate the product itself, so
+    /// the same mixed-version rule as `wake_activity` holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,8 +743,9 @@ impl SandboxLifecycleOperationExecutor {
     /// conflict would leave a caller's cleanup delete failed for the key's
     /// lifetime. ECW deletes carry no key, so an ECW caller can retry after
     /// the 409. Admin force-deletes keep the 409 for the operator to act on.
-    /// An ECW delete is told apart by its missing actor
-    /// ([`crate::public_operations::PublicOperationStore::create_or_join_active_sandbox_delete`]).
+    /// Only a native delete with an actor waits: an ECW delete is recorded
+    /// as [`ApiProduct::Ecw`], or, by an API from before that product or
+    /// with its switch off, as an actorless native one.
     /// `actor_user_id` is cleared if the user row is deleted, so a native
     /// delete whose user is deleted while it waits fails at its next check.
     ///
@@ -1019,23 +1027,15 @@ impl SandboxLifecycleOperationExecutor {
                 "sandbox rollback completed",
             ));
         }
-        // A system wake acts for the sandbox's recorded client; a caller's
-        // own native operation is native.
-        let (controller_action, activating_client) = if is_implicit_wake(operation, payload.action)
-        {
+        let caller = OperationCaller::of(operation, &payload);
+        let controller_action = if caller == OperationCaller::System {
             let activity = implicit_wake_activity(payload.wake_activity);
             if !activity.allows_implicit_wake(&sandbox.auto_lifecycle) {
                 return Err(SandboxLifecycleExecutionError::ImplicitWakeNotAllowed);
             }
-            (
-                SandboxAction::ImplicitWake(activity),
-                pplx_space_substrate::ActivationClient::Inherit,
-            )
+            SandboxAction::ImplicitWake(activity)
         } else {
-            (
-                sandbox_action(payload.action)?,
-                pplx_space_substrate::ActivationClient::Native,
-            )
+            sandbox_action(payload.action)?
         };
         let timestamp = external_lifecycle_timestamp_for_action(payload.action, None);
         if timestamp == Some(ExternalLifecycleTimestamp::Activated) {
@@ -1049,10 +1049,10 @@ impl SandboxLifecycleOperationExecutor {
                 &self.pool,
                 sandbox_uuid.into(),
                 Some(sandbox),
-                SandboxApiMetricIdentity::native(payload.action.as_str()),
+                caller.metric_identity(payload.action),
                 controller_action,
                 None,
-                activating_client,
+                caller.activation_client(),
             )
             .await?;
         if timestamp == Some(ExternalLifecycleTimestamp::Stopped) {
@@ -1424,6 +1424,55 @@ fn is_implicit_wake(operation: &ClaimedPublicOperation, action: SandboxLifecycle
 /// no wake an older executor would run is refused here.
 fn implicit_wake_activity(recorded: Option<ImplicitWakeActivity>) -> ExecutionActivityKind {
     recorded.map_or(ExecutionActivityKind::Command, ExecutionActivityKind::from)
+}
+
+/// Whom a lifecycle operation acts for, read from the surface that recorded
+/// it: the activation it charges and the metric identity it reports under.
+/// The one place a product changes how the shared executor runs an action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OperationCaller {
+    /// A caller's native operation, or an operator's.
+    Native,
+    /// An ECW caller's, with the `X-Client-ID` it sent.
+    Ecw { client_id: Option<String> },
+    /// The system's wake for a session ([`is_implicit_wake`]), which acts
+    /// for the sandbox's recorded client.
+    System,
+}
+
+impl OperationCaller {
+    fn of(operation: &ClaimedPublicOperation, payload: &SandboxLifecycleOperationPayload) -> Self {
+        match operation.api_product {
+            ApiProduct::Ecw => Self::Ecw {
+                client_id: payload.client_id.clone(),
+            },
+            _ if is_implicit_wake(operation, payload.action) => Self::System,
+            ApiProduct::Native | ApiProduct::Admin => Self::Native,
+        }
+    }
+
+    fn activation_client(&self) -> pplx_space_substrate::ActivationClient {
+        match self {
+            Self::Native => pplx_space_substrate::ActivationClient::Native,
+            Self::System => pplx_space_substrate::ActivationClient::Inherit,
+            Self::Ecw { client_id } => pplx_space_substrate::ActivationClient::Client(
+                pplx_space_accounts::ClientId::from_header(client_id.as_deref()),
+            ),
+        }
+    }
+
+    /// ECW names its verbs as the E2B wire does: a suspend is its `pause`
+    /// and a wake its `connect`.
+    fn metric_identity(&self, action: SandboxLifecycleAction) -> SandboxApiMetricIdentity {
+        match self {
+            Self::Ecw { .. } => SandboxApiMetricIdentity::ecw(match action {
+                SandboxLifecycleAction::Suspend => "pause",
+                SandboxLifecycleAction::Wake => "connect",
+                action => action.as_str(),
+            }),
+            Self::Native | Self::System => SandboxApiMetricIdentity::native(action.as_str()),
+        }
+    }
 }
 
 fn sandbox_action(

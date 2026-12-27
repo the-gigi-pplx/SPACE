@@ -1,7 +1,7 @@
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxLifecycle;
 
-use super::suspend_fence::fenced_connect;
+use super::shared_core::{self, EcwVerb};
 use super::{
     AppState, AuthOrg, ConnectSandboxRequestE2b, ConnectTouchRecovery, E2bApiError,
     ECW_DEFAULT_TEMPLATE_ID, Extension, HeaderMap, Json, LiveKeepaliveTouchOutcome, MatchedEcwHost,
@@ -193,16 +193,11 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
         return Err(err);
     }
-    let context = (reconnect_identity, reconnect_started_at);
-    let fence = |row, view| fenced_connect(&state, &scope, row, view, context);
-    let ((sandbox, native, in_place), wakes_into_suspend) =
-        if matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
-            || should_wake_on_connect(&sandbox, &native)
-        {
-            fence(sandbox, native).await?
-        } else {
-            ((sandbox, native, None), false)
-        };
+    // A connect into a suspend still open is a wake too: the golden gate
+    // supersedes a suspend whose capture landed and answers busy to one
+    // still capturing, rather than touching a runtime being suspended.
+    let needs_wake = matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+        || should_wake_on_connect(&sandbox, &native);
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
     // preempt their answer and a refused sandbox gets no newer grant.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
@@ -226,39 +221,22 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 
     let mut touched_by_wake = false;
     let mut wake_attempted = false;
-    // A connect into a suspend still open is a wake: it supersedes a
-    // suspend whose capture landed, and is answered busy by one still
-    // capturing, rather than touching a runtime being suspended.
-    if in_place.is_some() || wakes_into_suspend || should_wake_on_connect(&sandbox, &native) {
+    if needs_wake {
         wake_attempted = true;
         wake_trace.wake_required();
-        if let Err(err) =
-            record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle).await
-        {
+        let woken = connect_wake(
+            &state,
+            &sandbox,
+            reconnect_identity,
+            client_id.as_deref(),
+            reconnect_started_at,
+        );
+        if let Err(err) = woken.await {
             wake_trace.failed();
             return Err(err);
         }
-        match state
-            .sandbox_controller
-            .connect_wake(
-                &state.pool,
-                &sandbox,
-                reconnect_identity,
-                in_place,
-                request_activation_client(client_id.as_deref()),
-                reconnect_started_at,
-            )
-            .await
-        {
-            Ok(_) => {
-                wake_trace.wake_completed();
-                touched_by_wake = true;
-            }
-            Err(err) => {
-                wake_trace.failed();
-                return Err(controller_error(err));
-            }
-        }
+        wake_trace.wake_completed();
+        touched_by_wake = true;
     }
 
     let current_policy = native
@@ -303,31 +281,19 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             };
             match connect_touch_recovery(touch_outcome, &sandbox, &native, retries_remaining) {
                 ConnectTouchRecovery::Wake => {
-                    let ((sandbox, _, in_place), _) = fence(sandbox, native).await?;
                     wake_attempted = true;
                     wake_trace.wake_required();
-                    if let Err(err) =
-                        record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle)
-                            .await
-                    {
+                    let woken = connect_wake(
+                        &state,
+                        &sandbox,
+                        reconnect_identity,
+                        client_id.as_deref(),
+                        reconnect_started_at,
+                    );
+                    if let Err(err) = woken.await {
                         wake_trace.failed();
                         return Err(err);
                     }
-                    state
-                        .sandbox_controller
-                        .connect_wake(
-                            &state.pool,
-                            &sandbox,
-                            reconnect_identity,
-                            in_place,
-                            request_activation_client(client_id.as_deref()),
-                            reconnect_started_at,
-                        )
-                        .await
-                        .map_err(|err| {
-                            wake_trace.failed();
-                            controller_error(err)
-                        })?;
                     wake_trace.wake_completed();
                     break;
                 }
@@ -419,4 +385,40 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         Some(ecw_host_pair.host),
         sandbox.ecw_credential_epoch,
     )))
+}
+
+/// The connect's wake: a `WakeSandbox` operation on the shared executor,
+/// which stamps the activation, when the connect switch is on, and otherwise
+/// the in-request wake this route ran before.
+async fn connect_wake(
+    state: &AppState,
+    sandbox: &Sandbox,
+    identity: SandboxApiMetricIdentity,
+    client_id: Option<&str>,
+    started: std::time::Instant,
+) -> Result<(), E2bApiError> {
+    if state.ecw_shared_core.enabled(EcwVerb::Connect) {
+        return shared_core::run_lifecycle(
+            state,
+            sandbox.org_id,
+            sandbox.id,
+            pplx_space_public_api::SandboxLifecycleAction::Wake,
+            client_id,
+            started,
+            pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT,
+        )
+        .await;
+    }
+    record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle).await?;
+    state
+        .sandbox_controller
+        .connect_wake(
+            &state.pool,
+            sandbox,
+            identity,
+            request_activation_client(client_id),
+            started,
+        )
+        .await
+        .map_err(controller_error)
 }

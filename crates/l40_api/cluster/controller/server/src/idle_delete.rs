@@ -207,6 +207,7 @@ impl IdleDeleteStore {
             rollback: None,
             wake_activity: None,
             delete_if_idle: Some(DeleteIfIdle { idle_since }),
+            client_id: None,
         }
         .into_json();
         let key = IdempotencyKey::parse(format!(

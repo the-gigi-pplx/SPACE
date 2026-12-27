@@ -184,3 +184,21 @@ fn exported_advisory_lock_key_equals_the_engines_copy() -> TestResult {
     assert_eq!(compared, 3 * 2 * 3 * 4 * 4);
     Ok(())
 }
+
+/// The stored product names are a cross-release contract: a reader parses
+/// every one any release writes, and a release only writes a name readers of
+/// the release before it already parse.
+#[test]
+fn every_product_reads_back_from_its_stored_name() {
+    let stored: Vec<&str> = ApiProduct::ALL
+        .iter()
+        .map(|product| product.as_str())
+        .collect();
+    assert_eq!(stored, ["native", "admin", "ecw"]);
+    for product in ApiProduct::ALL {
+        assert_eq!(product.as_str().parse::<ApiProduct>(), Ok(product));
+    }
+    assert_eq!("ECW".parse::<ApiProduct>(), Err(()));
+    assert!(ApiProduct::Ecw.is_tenant() && ApiProduct::Native.is_tenant());
+    assert!(!ApiProduct::Admin.is_tenant());
+}

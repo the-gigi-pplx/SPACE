@@ -244,104 +244,48 @@ impl SandboxController {
             .await
     }
 
+    /// An ECW connect's wake, run in the request: through the golden gate,
+    /// which supersedes a suspend whose capture landed and answers busy to
+    /// one still capturing, on the connect's own budget.
     pub(crate) async fn connect_wake(
         &self,
         db: &Db,
         sandbox: &Sandbox,
         identity: SandboxApiMetricIdentity,
-        in_place: Option<pplx_space_sbx_mgr_client::proto::SandboxLifecycleState>,
         client: ActivationClient,
         started: std::time::Instant,
     ) -> Result<(), ControllerError> {
-        use crate::metrics::sandbox::api::{
-            ReconnectOutcome as Outcome, ReconnectReason as Reason, ReconnectTerminalPhase as Phase,
-        };
-        use AutoLifecycleTouchOutcome::{AlreadyCurrent, Applied, Disabled};
-        use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
-        let lifecycle = &self.lifecycle;
-        let args = (None, client);
-        let gate = &self.golden_lifecycle;
+        let action = SandboxAction::Wake;
         let stored = stored_lifecycle(Some(sandbox));
-        refuse_unfinished_create(stored, SandboxAction::Wake)?;
-        let run = |action| {
-            let tracked = lifecycle.tracked_action(
-                db,
-                sandbox,
-                identity,
-                action,
-                args,
-                Some(started),
-                std::time::Duration::ZERO,
-            );
-            // A join waits only as long as the connect's own budget has
-            // left.
-            let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
-            // The connect's tracked action already spends from `started`.
-            let seen = sandbox.seen_lease(sandbox.id);
-            let kind = gate.operation_for(action, stored);
-            let joined = move || joined_wake_body(sandbox.id, action);
-            let wake = move |_| Box::pin(tracked);
-            async move {
-                if gate.supersedes(action) {
-                    gate.guard_waking_seen(
-                        db,
-                        sandbox.id,
-                        seen,
-                        kind,
-                        join_key(action, true),
-                        wake,
-                        within,
-                        joined,
-                    )
-                    .await
-                } else {
-                    gate.guard_joining_seen(
-                        db,
-                        sandbox.id,
-                        seen,
-                        kind,
-                        join_key(action, true),
-                        wake,
-                        within,
-                        joined,
-                    )
-                    .await
-                }
-            }
-        };
-        let now = std::time::SystemTime::now();
-        let result = match in_place {
-            Some(SandboxLifecycleState::Started) => self
-                .touch_auto_lifecycle_access_if_started(sandbox, now.into())
+        refuse_unfinished_create(stored, action)?;
+        // The connect's tracked action already spends from `started`.
+        let tracked = self.lifecycle.tracked_action(
+            db,
+            sandbox,
+            identity,
+            action,
+            (None, client),
+            Some(started),
+            std::time::Duration::ZERO,
+        );
+        // A join waits only as long as the connect's own budget has left.
+        let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
+        let joined = move || joined_wake_body(sandbox.id, action);
+        let wake = move |_| Box::pin(tracked);
+        let gate = &self.golden_lifecycle;
+        let (seen, kind, key) = (
+            sandbox.seen_lease(sandbox.id),
+            gate.operation_for(action, stored),
+            join_key(action, true),
+        );
+        let woken = if gate.supersedes(action) {
+            gate.guard_waking_seen(db, sandbox.id, seen, kind, key, wake, within, joined)
                 .await
-                .and_then(|outcome| match outcome {
-                    Applied | AlreadyCurrent | Disabled => Ok(()),
-                    _ => Err(ControllerError::service_unavailable(
-                        "resident keepalive failed",
-                    )),
-                }),
-            // The resume opens its operation before its node calls, so the
-            // connect's budget isn't a timeout around the gate, which would
-            // drop the gate after the open and leave the operation open
-            // until its deadline. It bounds the gate's reads (`within`
-            // above), the open's wait for the row's lock and the node calls
-            // (the resume's own arm), and the gate closes what opened.
-            Some(SandboxLifecycleState::Paused) => {
-                Box::pin(run(SandboxAction::Resume)).await.map(drop)
-            }
-            _ => return Box::pin(run(SandboxAction::Wake)).await.map(drop),
-        };
-        let (outcome, phase, reason) = if result.is_err() {
-            (Outcome::WakeFailed, Phase::Api, Reason::Unavailable)
-        } else if in_place == Some(SandboxLifecycleState::Started) {
-            (Outcome::Connected, Phase::NoWake, Reason::NoWakeNeeded)
         } else {
-            (Outcome::WakeSubmitted, Phase::Ready, Reason::Ok)
+            gate.guard_joining_seen(db, sandbox.id, seen, kind, key, wake, within, joined)
+                .await
         };
-        use super::record_reconnect_attempt as record;
-        let initial = &sandbox.lifecycle;
-        record(identity, initial, outcome, phase, reason, started);
-        result
+        woken.map(drop)
     }
 
     /// Forwards to `LifecycleController::stats`.

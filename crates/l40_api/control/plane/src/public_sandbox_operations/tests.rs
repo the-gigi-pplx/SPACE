@@ -1354,6 +1354,7 @@ fn wake_payload_without_an_activity_is_wire_compatible_with_old_shape() {
             rollback: None,
             wake_activity,
             delete_if_idle: None,
+            client_id: None,
         }
         .into_json()
     };
@@ -1912,6 +1913,7 @@ fn claimed_delete_operation(
             rollback: None,
             wake_activity: None,
             delete_if_idle: None,
+            client_id: None,
         })
         .expect("delete payload serializes"),
         attempts: 1,
@@ -1960,6 +1962,7 @@ async fn every_action_on_an_accepted_delete_is_not_found() -> TestResult {
                 rollback: None,
                 wake_activity: None,
                 delete_if_idle: None,
+                client_id: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
         };
@@ -2019,6 +2022,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
                 rollback: None,
                 wake_activity: None,
                 delete_if_idle: None,
+                client_id: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
         };
@@ -2075,6 +2079,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
             rollback: None,
             wake_activity: None,
             delete_if_idle: None,
+            client_id: None,
         })?,
         ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
     };
@@ -2482,6 +2487,7 @@ async fn already_completed_external_lifecycle_actions_stamp_only_stop_and_activa
                 rollback: None,
                 wake_activity: None,
                 delete_if_idle: None,
+                client_id: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), api_product)
         })
@@ -2707,6 +2713,7 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
                 rollback,
                 wake_activity: None,
                 delete_if_idle: None,
+                client_id: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), api_product)
         })
@@ -3012,4 +3019,124 @@ fn a_retried_create_does_not_confirm_a_legacy_created_row() {
         ensure_existing_row_confirms_create(None, SandboxLifecycle::Creating),
         Err(CreateSandboxExecutionError::ExistingRowNotCreateSuccess(_))
     ));
+}
+
+fn claimed_lifecycle_operation(
+    api_product: ApiProduct,
+    actor_user_id: Option<UserId>,
+    action: SandboxLifecycleAction,
+    client_id: Option<&str>,
+) -> (ClaimedPublicOperation, SandboxLifecycleOperationPayload) {
+    let public_sandbox_id = PublicSandboxId::from(SandboxId::new());
+    let payload = SandboxLifecycleOperationPayload {
+        sandbox_id: public_sandbox_id,
+        action,
+        rollback: None,
+        wake_activity: None,
+        delete_if_idle: None,
+        client_id: client_id.map(str::to_owned),
+    };
+    let operation = ClaimedPublicOperation {
+        id: OperationId::new(),
+        org_id: OrgId::new(),
+        actor_user_id,
+        api_product,
+        kind: action.operation_kind(),
+        target_type: Some(OperationTargetType::Sandbox),
+        target_id: Some(public_sandbox_id.to_string()),
+        payload: payload.clone().into_json(),
+        attempts: 1,
+        claim_generation: 1,
+        traceparent: None,
+        age_at_first_claim_secs: None,
+    };
+    (operation, payload)
+}
+
+/// The product that recorded an operation decides whom its action charges
+/// and the metric identity it reports under, and nothing else.
+#[test]
+fn operation_caller_follows_the_recording_product() {
+    use pplx_space_substrate::ActivationClient;
+    let caller = |product, actor, action, client: Option<&str>| {
+        let (operation, payload) = claimed_lifecycle_operation(product, actor, action, client);
+        OperationCaller::of(&operation, &payload)
+    };
+    let ecw = caller(
+        ApiProduct::Ecw,
+        None,
+        SandboxLifecycleAction::Wake,
+        Some("ci-runner"),
+    );
+    assert_eq!(
+        ecw,
+        OperationCaller::Ecw {
+            client_id: Some("ci-runner".to_owned())
+        }
+    );
+    assert_eq!(
+        ecw.activation_client(),
+        ActivationClient::Client(pplx_space_accounts::ClientId::from_header(Some(
+            "ci-runner"
+        )))
+    );
+    assert_eq!(
+        ecw.metric_identity(SandboxLifecycleAction::Wake),
+        SandboxApiMetricIdentity::ecw("connect")
+    );
+    assert_eq!(
+        ecw.metric_identity(SandboxLifecycleAction::Suspend),
+        SandboxApiMetricIdentity::ecw("pause")
+    );
+    // An ECW wake is never the system's, actorless as it is.
+    let native = caller(
+        ApiProduct::Native,
+        Some(UserId::new()),
+        SandboxLifecycleAction::Wake,
+        None,
+    );
+    assert_eq!(native, OperationCaller::Native);
+    assert_eq!(native.activation_client(), ActivationClient::Native);
+    assert_eq!(
+        native.metric_identity(SandboxLifecycleAction::Suspend),
+        SandboxApiMetricIdentity::native("suspend")
+    );
+    let system = caller(ApiProduct::Native, None, SandboxLifecycleAction::Wake, None);
+    assert_eq!(system, OperationCaller::System);
+    assert_eq!(system.activation_client(), ActivationClient::Inherit);
+}
+
+/// With no client recorded, a lifecycle payload is byte for byte the one a
+/// release before the field writes, and that release's payload reads back
+/// with none: rows cross releases unchanged while the ECW switches are off.
+#[test]
+fn lifecycle_payload_without_client_matches_the_previous_release() -> TestResult {
+    let sandbox_id = PublicSandboxId::from(SandboxId::new());
+    let previous = serde_json::json!({
+        "sandbox_id": sandbox_id.to_string(),
+        "action": "suspend",
+    });
+    let (_, payload) = claimed_lifecycle_operation(
+        ApiProduct::Native,
+        Some(UserId::new()),
+        SandboxLifecycleAction::Suspend,
+        None,
+    );
+    let payload = SandboxLifecycleOperationPayload {
+        sandbox_id,
+        ..payload
+    };
+    assert_eq!(
+        serde_json::to_string(&payload.clone().into_json())?,
+        serde_json::to_string(&previous)?
+    );
+    let read: SandboxLifecycleOperationPayload = serde_json::from_value(previous)?;
+    assert_eq!(read.client_id, None);
+    let with_client = SandboxLifecycleOperationPayload {
+        client_id: Some("ci-runner".to_owned()),
+        ..payload
+    }
+    .into_json();
+    assert_eq!(with_client["client_id"], "ci-runner");
+    Ok(())
 }

@@ -81,13 +81,15 @@ pub const INLINE_TEST_HOLD_SECS_ENV: &str = "SPACE_NATIVE_INLINE_TEST_HOLD_SECS"
 pub const INLINE_TEST_RELEASE_FILE_ENV: &str = "SPACE_NATIVE_INLINE_TEST_RELEASE_FILE";
 const MAX_INLINE_TEST_HOLD: Duration = Duration::from_secs(600);
 
-/// The kinds `SPACE_NATIVE_INLINE_KINDS` may name: wakes, which callers wait
-/// on, and creates. Everything else stays on the dispatcher.
+/// The kinds that can run inline, which `SPACE_NATIVE_INLINE_KINDS` may
+/// name: creates, and the lifecycle actions callers wait on (wakes, and the
+/// suspend an ECW pause waits for). Everything else stays on the dispatcher.
 pub const INLINE_CAPABLE_KINDS: &[OperationKind] = &[
     OperationKind::CreateSandbox,
     OperationKind::WakeSandbox,
     OperationKind::ResumeSandbox,
     OperationKind::StartSandbox,
+    OperationKind::SuspendSandbox,
 ];
 
 /// The environment's inline switches.
@@ -609,6 +611,18 @@ impl InlineLifecycle {
         }
     }
 
+    /// The offer for an operation whose surface admitted it for inline
+    /// execution under its own deploy-time switch, with no native env kinds
+    /// or flag consulted: this process's permits, drain state and the
+    /// organization limit still bound it. The same precondition as the
+    /// native master holds (see [`InlineOperations::kind_enabled`]).
+    pub fn claim_offer(
+        &self,
+        path: InlineAdmissionPath,
+    ) -> InlineClaimOffer<impl FnOnce() -> Option<InlinePermit> + Send + 'static> {
+        self.runner.claim_offer(path)
+    }
+
     /// Count a replay of an operation of `kind` that would have been offered.
     pub fn refuse_replay(&self, org_id: OrgId, kind: OperationKind, path: InlineAdmissionPath) {
         if self.enabled_for(org_id, kind) {
@@ -628,6 +642,22 @@ impl InlineLifecycle {
         store: &PublicOperationStore,
         recorded: CreateInlinePublicOperationResult<InlinePermit>,
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
+        self.settle_with_execution(path, store, recorded)
+            .await
+            .map(|settled| settled.recorded)
+    }
+
+    /// [`Self::settle`], also answering the inline execution's task when
+    /// this process runs it, so a caller that waits for the operation's
+    /// outcome can wait on the task instead of polling the store. The task
+    /// ends with the execution; the store holds its outcome, or the operation
+    /// went back to the dispatcher.
+    pub async fn settle_with_execution(
+        &self,
+        path: InlineAdmissionPath,
+        store: &PublicOperationStore,
+        recorded: CreateInlinePublicOperationResult<InlinePermit>,
+    ) -> Result<Settled, PublicOperationStoreError> {
         match recorded {
             CreateInlinePublicOperationResult::Claimed(claim) => {
                 let operation_id = claim.operation().id;
@@ -640,22 +670,41 @@ impl InlineLifecycle {
                     }
                     execution.await
                 };
-                self.runner
-                    .start(store.clone(), claim, execution)
-                    .committed()
-                    .await?;
-                Ok(CreatePublicOperationResult::Created(operation_id))
+                let mut start = self.runner.start(store.clone(), claim, execution);
+                start.committed().await?;
+                Ok(Settled {
+                    recorded: CreatePublicOperationResult::Created(operation_id),
+                    execution: Some(start.finished()),
+                })
             }
             CreateInlinePublicOperationResult::Queued(operation_id, reason) => {
                 self.runner.refuse_queued(path, reason);
-                Ok(CreatePublicOperationResult::Created(operation_id))
+                Ok(Settled::recorded(CreatePublicOperationResult::Created(
+                    operation_id,
+                )))
             }
             CreateInlinePublicOperationResult::NotCreated(result) => {
                 if matches!(result, CreatePublicOperationResult::Existing(_)) {
                     self.runner.refuse(path, InlineRefusal::Joined);
                 }
-                Ok(result)
+                Ok(Settled::recorded(result))
             }
+        }
+    }
+}
+
+/// What [`InlineLifecycle::settle_with_execution`] recorded, and the task
+/// running the operation when this process claimed it.
+pub struct Settled {
+    pub recorded: CreatePublicOperationResult,
+    pub execution: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Settled {
+    fn recorded(recorded: CreatePublicOperationResult) -> Self {
+        Self {
+            recorded,
+            execution: None,
         }
     }
 }
