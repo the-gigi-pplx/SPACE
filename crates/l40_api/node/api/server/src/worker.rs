@@ -670,6 +670,27 @@ macro_rules! fwd {
     };
 }
 
+/// What node-api answers for a pause or a resume whose own call to
+/// sandbox-manager failed with `status`. A connection lost after the call
+/// went out carries its transport error only as a local source, which
+/// doesn't cross the wire: relayed as it is, the caller reads it as
+/// sandbox-manager's own answer, when the VM may still be pausing or
+/// thawing. So it's answered as a
+/// [`RelayTransportLost`](pplx_space_common_grpc::RelayTransportLost). A
+/// dial that never connected sent nothing and is relayed as it is, as is
+/// every answer sandbox-manager gave.
+fn lost_in_relay(status: Status) -> Status {
+    if pplx_space_common_grpc::is_client_transport_failure(&status)
+        && !pplx_space_common_grpc::is_client_connect_failure(&status)
+    {
+        return pplx_space_common_grpc::RelayTransportLost.into_status(format!(
+            "the connection to sandbox-manager was lost before it answered: {}",
+            status.message()
+        ));
+    }
+    status
+}
+
 macro_rules! fwd_sbx {
     ($service:expr, $method:literal, $rpc:ident, $req:expr) => {
         $service
@@ -1051,7 +1072,7 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::PauseRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::PauseResponse>, Status> {
         record_sandbox_id(&tracing::Span::current(), &r.get_ref().sandbox_id);
-        fwd_sbx!(self, "PauseSandbox", pause, r)
+        fwd_sbx!(self, "PauseSandbox", pause, r).map_err(lost_in_relay)
     }
 
     async fn resume_sandbox(
@@ -1062,7 +1083,7 @@ impl WorkerApi for WorkerApiService {
         if r.get_ref().activation_auto_lifecycle.is_some() {
             require_policy_mutation_authority(&r)?;
         }
-        fwd_sbx!(self, "ResumeSandbox", resume, r)
+        fwd_sbx!(self, "ResumeSandbox", resume, r).map_err(lost_in_relay)
     }
 
     async fn create_sandbox_snapshot(

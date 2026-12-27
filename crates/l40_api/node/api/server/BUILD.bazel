@@ -143,6 +143,7 @@ space_rust_test(
         "src/uds_per_sandbox_limiter/tests.rs",
         "src/worker.rs",
         "src/worker/tests.rs",
+        "src/worker/tests/lost_relay.rs",
     ],
     aliases = {
         "//crates/l10_foundation/bearer/token:lib": "pplx_space_bearer_token",
