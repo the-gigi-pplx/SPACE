@@ -1838,6 +1838,71 @@ generations, which the row no longer names, are found by the
 
 ## Results
 
+### G11
+
+Gates on the build devbox at the G11 commit, 37 workspace packages with the
+`kubernetes` and `test-support` features (fmt and clippy also cover the
+`sbx-mgr` store):
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --check` | Clean |
+| `cargo clippy --all-targets -D warnings` | 0 warnings (cargo's manifest check reports 4 unused dependencies in the control plane's `Cargo.toml`, which G11 doesn't touch) |
+| `cargo arch` | 0 required findings |
+| `cargo nextest run` | 9,884 passed, 3 skipped |
+| Bazel build of the touched crates (golden lifecycle, sandbox store, control plane, API, cluster controller, the Kubernetes and Direct substrates, `space_smoke`) | Clean |
+| Bazel test `//space_smoke:all` | 1 of 1 passed (`inventory_test`) |
+| Migration version check | Clean |
+| Python (`space_smoke` unit tests the KinD runner selects, now with `test_golden_lifecycle.py`) | 113 passed |
+
+KinD, same setup as below:
+
+| Scenario | Result |
+|---|---|
+| `golden_lifecycle_racing_operations_take_turns` | PASS |
+| `golden_lifecycle_interrupted_restore_retries_are_bounded` | PASS |
+| `golden_lifecycle_generation_is_epoch` | PASS |
+| `golden_lifecycle_held_operation_is_repaired` | PASS |
+| `golden_lifecycle_reconnect_after_suspend_rollback` | PASS |
+| `golden_lifecycle_concurrent_restore_converges` | PASS |
+| `golden_lifecycle_interrupted_cross_node_restore` | PASS |
+| `concurrent_restore_converges_to_one_execution` | PASS |
+| `golden_lifecycle_killed_create_is_discarded` | PASS |
+| `golden_lifecycle_warm_claim_is_a_create` (new in G11) | PASS |
+
+The warm-claim scenario's first run was inconclusive: the runner didn't set
+the durable receipt directory its warm-pool setup needs
+(`SPACE_SMOKE_KIND_COLD_RECEIPTS`). It passed on a second stack with that set,
+run with the killed-create scenario, which passed again. In that run the claim
+closed its lease `completed` with no operation left open, the row it left
+`created` got a `409` on wake with no `Retry-After`, and with the cleanup
+switch on the reconciler took it over as a `create`, moved it to `deleting`
+and removed it; the lease census ended with no row open, held or expired.
+
+Create and wake performance against `main`, on a dedicated perf devbox, 50k
+sandboxes, 25 s cells, ABAB-interleaved, medians of the runs (create at 64
+workers ran 6 times, the rest 3):
+
+| Cell | main ok/s | G11 ok/s | delta | main p99 ms | G11 p99 ms | main statements/op | G11 statements/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| create, 16 workers | 1,189 | 1,196 | +0.6% | 15.68 | 15.60 | 11.00 | 11.00 |
+| create, 64 workers | 2,473 | 2,482 | +0.4% | 32.13 | 31.77 | 11.00 | 11.00 |
+| disjoint, 16 workers (every verb) | 1,572 | 1,557 | -1.0% | | | 12.99 | 11.74 |
+
+Transactions per create are 7.01 on both at 16 workers (7.02 and 7.01 at
+64). Wake in the disjoint cell, p50 then p99: start 10.16 and 11.96 ms on
+`main` against 10.25 and 12.78; restore 16.16 and 18.31 against 15.32 and
+18.22; resume 3.00 and 3.37 against 3.00 and 3.38. The first three create
+runs at 64 workers gave a p99 of 31.30 ms on `main` against 31.75; three
+more runs were added to see whether that held, and over six it doesn't. The
+harness drives the store's cold create; the pooled claim isn't in it, and
+its cost is unchanged by construction (it opens `create` in the statement
+that opened `resume`). Absolute numbers differ from G10's because the box
+differs. The raw per-run reports, the run scripts and the table script are
+kept outside the fork.
+
+### H3
+
 Gates on the build devbox at the H3 commit (the sweeper's write token is
 the epoch), with the same package set as the earlier passes: 29 workspace packages, with the
 `kubernetes` and `test-support` features:
