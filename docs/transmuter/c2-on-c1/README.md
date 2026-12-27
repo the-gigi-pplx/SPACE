@@ -2020,16 +2020,27 @@ proof; the row and its pinned capture are kept. A takeover whose
 finalization keeps failing past the node's failed-job retention loses its
 marker, and the next startup recovery finishes the row.
 
-A public suspend operation whose executor dies after a wake superseded it
-can be redelivered and suspend the woken sandbox, since the redelivery
-judges only the sandbox's current lifecycle; an older executor that
-requeues a stale suspend does the same. The hazard isn't new: a suspend that
-completed but whose operation wasn't acknowledged, followed by a wake, is
-redelivered the same way today. The supersede widens the window, and
-closing it needs the supersede recorded against the public operation.
+A suspend's durable operation can be redelivered after a wake superseded
+it: its executor dies, and the dispatcher hands the operation out again
+once the wake's restore has closed. The supersede gives the open the
+wake's key, so the lease alone would read free. It appends the suspend's
+key to `op_superseded_keys` instead, which keeps the last 16, and an open
+with one of those keys is refused as `Superseded`, whether it's a
+standalone open or the suspend's claim that opens in its own write. The
+gate answers it with a `409` and no `Retry-After`, so the redelivery fails
+for good before it claims the row. A reconciler takeover of a captured
+suspend keeps the suspend's key, unbound from the new epoch so no retry
+matches it, for the supersede to record. The guard doesn't hold across
+versions: an older executor's open doesn't read the list, and an older
+reconciler's takeover drops the key, so either can still suspend the woken
+sandbox during a rolling upgrade. A redelivery that waits out 16 later
+superseded suspends of the same sandbox isn't refused either. A suspend
+that completed but whose operation wasn't acknowledged, followed by a wake,
+is redelivered the way it is today; that hazard isn't the supersede's.
 A suspend whose close was refused at a stale epoch and whose supersede
-check can't be read fails for good, the same as a superseded one, so it
-isn't retried over a sandbox a wake may have woken.
+check can't be read fails for good, the same as a superseded one, and so
+does a suspend whose quarantine write failed, which is left to its
+deadline: neither is retried over a sandbox a wake may have woken.
 
 Concurrent wakes of the same captured suspend can each pay a restore
 charge before one opens the supersede; the others join or get the busy
@@ -2055,7 +2066,11 @@ without hydrating. The golden-lifecycle classifier's test
 pins that an expired superseding restore is converged or quarantined, never
 rolled back. A gate test pins that a held suspend fails for good, whether
 the gate or a reconciler takeover held it, and a store test that `held_at`
-reads a hold at a takeover's epoch. The node's takeover tests pin that a
+reads a hold at a takeover's epoch. Store tests pin that a superseded
+suspend's key never opens again, after a reconciler takeover too, while
+another key does, and that a row keeps the last 16 such keys; a gate test
+that a redelivered superseded suspend fails for good at its claim without
+moving the woken row. The node's takeover tests pin that a
 newer execution's start takes over an uploading teardown and leaves the row
 `suspended` with its capture pinned and backup pending, that the
 teardown's own or an older execution, a held wake lock or cleanup fence, or
@@ -2133,6 +2148,25 @@ three, `wake_completion_record_is_visible_to_next_wake_lock_holder`,
 `terminal_delete_confirmation_retires_row_on_both_sides_of_early_get_floor` and
 `settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses`, failed only
 under the full parallel run.
+
+The redelivery fix (a superseded suspend's key is refused, and a failed
+quarantine write fails the suspend for good) reran the same gates on its
+tree (`gates-g12/g12d-full.cmd`, output `gates-g12/g12d-full.log` and the
+`gates-g12/g12d-*.log` it names):
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --check` | Clean (`g12d-full.log`) |
+| `cargo clippy --all-targets -D warnings` | 0 warnings; the same 4 manifest notes (`g12d-clippy.log`) |
+| `cargo arch` | 0 required findings (`g12d-arch.log`) |
+| `cargo nextest run` | 11,598 run: 11,597 passed, 1 failed, 40 skipped; the failure is the `mkfs.ext4` one (`g12d-nextest.log`) |
+| Bazel build of the touched crates | Clean (`g12d-bazel.log`) |
+| Bazel test `//space_smoke:all` | 1 of 1 passed (`g12d-bazel-py.log`) |
+| Migration version check | Clean (`g12d-migcheck.log`) |
+
+KinD on the fix's images, with migration `20261226000307` applied, ran the
+four new scenarios and `golden_lifecycle_racing_operations_take_turns`: 5 of
+5 passed (`kind-g12/runner-kind-g12d.log`, logs in `kind-g12/final-g12d/`).
 
 KinD, same setup as below. The full pass ran on the G12c code
 (`kind-g12/runner-kind-g12c2.log`); the later runs changed only the
