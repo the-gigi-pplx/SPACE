@@ -643,11 +643,15 @@ pub(super) async fn charge_control_wake_activation(
 }
 
 impl super::lifecycle_controller::LifecycleController {
+    /// Resumes the resident VM in place. `dispatched` is set just before
+    /// the resume call goes to the node, so a caller that cuts this off can
+    /// tell whether the VM may be resuming.
     async fn resume_resident(
         &self,
         db: &Db,
         sandbox: &Sandbox,
         options: crate::controllers::substrate::ActivationOptions,
+        dispatched: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<pplx_space_substrate::AppliedSandboxResources>, ControllerError> {
         use pplx_space_sbx_mgr_client::proto::{SandboxLifecycleState, StateRequest};
         let id = sandbox.id;
@@ -661,6 +665,7 @@ impl super::lifecycle_controller::LifecycleController {
                 "resident generation changed",
             ));
         }
+        dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
         let error = match client.resume_sandbox(request).await {
             Ok(response) => {
                 return Ok(pplx_space_substrate::AppliedSandboxResources::from_proto(
@@ -2051,21 +2056,30 @@ impl super::lifecycle_controller::LifecycleController {
                             // calls here, not the gate around them: the
                             // resume opened before them, and a gate dropped
                             // after that open couldn't close it. Cut off
-                            // here, the node may still be resuming the VM
-                            // (its work outlives a waiter that goes), so
-                            // the operation is left open for the reconciler
+                            // before the resume call goes out, the resume
+                            // fails and the gate closes it. Cut off after,
+                            // the node may still be resuming the VM (its
+                            // work outlives a waiter that goes), so the
+                            // operation is left open for the reconciler
                             // rather than closed as failed, which would let
                             // another operation open while the VM thaws.
                             let remaining = DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(
                                 connect_start
                                     .map_or(std::time::Duration::ZERO, |start| start.elapsed()),
                             );
-                            let resume =
-                                Box::pin(self.resume_resident(db, sandbox, activation_options));
+                            let dispatched = std::sync::atomic::AtomicBool::new(false);
+                            let resume = Box::pin(self.resume_resident(
+                                db,
+                                sandbox,
+                                activation_options,
+                                &dispatched,
+                            ));
                             tokio::time::timeout(remaining, resume)
                                 .await
                                 .unwrap_or_else(|_| {
-                                    lifecycle_lease::leave_open_for_reconciler();
+                                    if dispatched.load(std::sync::atomic::Ordering::SeqCst) {
+                                        lifecycle_lease::leave_open_for_reconciler();
+                                    }
                                     Err(ControllerError::service_unavailable(
                                         "connect deadline elapsed",
                                     ))

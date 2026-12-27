@@ -665,6 +665,9 @@ impl WorkerApi for SimWorkerApiService {
         request: Request<sbx::StateRequest>,
     ) -> Result<Response<sbx::StateResponse>, Status> {
         let req = request.into_inner();
+        for id in &req.sandbox_ids {
+            self.state.wait_out_stall(StalledCall::State, id).await;
+        }
         let (found, missing) = self.state.state_of(&req.sandbox_ids).await;
         let pins = self.state.stalled_promotions.lock().await;
         let sandboxes = found

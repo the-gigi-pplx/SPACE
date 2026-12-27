@@ -1,9 +1,10 @@
 //! Stop, pause and resume hold their lifecycle operation across the node
 //! call: each opens before the call, an operation racing it is refused as
 //! busy while the call is in flight, and its result is the closing write at
-//! the epoch it opened. A connect's resume that its budget cuts off during
-//! its node call leaves what it opened for the reconciler, and one whose
-//! result write waits for the row's lock past its budget still closes it. One whose open waits past its
+//! the epoch it opened. A connect's resume that its budget cuts off after
+//! its resume call went to the node leaves what it opened for the
+//! reconciler, one cut off before that call closes it, and one whose result
+//! write waits for the row's lock past its budget still closes it. One whose open waits past its
 //! budget, or past a shorter database bound, or whose lock waits add up
 //! past its budget, opens nothing, and one that can't get a connection
 //! answers at its budget. One whose open finds the row moved by another
@@ -424,6 +425,67 @@ async fn a_connect_resume_past_its_budget_leaves_its_operation_for_the_reconcile
         Some(ControllerRetryAfterCause::LifecycleOperationOpen)
     );
     assert_eq!(lease_row(pool, sandbox_id).await?, open);
+    Ok(())
+}
+
+/// A connect's resume that its budget cuts off before its resume call goes
+/// to the node (here in the state read the resume makes first) fails, and
+/// its gate closes the operation it opened: the VM can't be resuming, so
+/// nothing is left open until the deadline, and the next operation runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_connect_resume_cut_off_before_its_resume_call_closes_its_operation() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    let sandbox = seed_paused_resident(pool, worker.state(), node_id, sandbox_id).await?;
+    let before = lease_row(pool, sandbox_id).await?.0;
+
+    // Never released: only the connect's budget ends the state read.
+    let (held, _release) = worker
+        .state()
+        .stall_next(StalledCall::State, sandbox_id.to_string())
+        .await;
+    let connect = connect_with_left(&controller, &db, &sandbox, Duration::from_secs(2));
+    let mut connect = std::pin::pin!(connect);
+    // The timeouts only bound the failure.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            reached = held => reached.map_err(|_| "the stall went away".to_owned()),
+            connected = &mut connect => Err(format!("ended before its state read: {connected:?}")),
+        }
+    })
+    .await
+    .map_err(|_| "the resume never read the node's state")??;
+    // The state read is the resume's, after its open.
+    let open = lease_row(pool, sandbox_id).await?;
+    assert!(open.0 > before, "{open:?} past {before}");
+    assert_eq!(
+        (open.1.as_deref(), open.2.as_str()),
+        (Some("resume"), "paused")
+    );
+    let connected = tokio::time::timeout(Duration::from_secs(60), connect)
+        .await
+        .map_err(|_| "the connect didn't end within 60s")?;
+    let error = connected.expect_err("the budget cut the resume off");
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let (epoch, op_kind, lifecycle) = lease_row(pool, sandbox_id).await?;
+    assert!(epoch >= open.0, "{epoch} at or past {}", open.0);
+    assert_eq!((op_kind, lifecycle.as_str()), (None, "paused"));
+    assert_eq!(
+        worker.state().get(&sandbox_id.to_string()).await?.status,
+        "paused",
+        "the VM is untouched"
+    );
+    let (next, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+    next?;
+    assert!(ran, "the next operation ran");
     Ok(())
 }
 

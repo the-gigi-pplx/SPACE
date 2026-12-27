@@ -175,6 +175,8 @@ pub enum StalledCall {
     Stop,
     Pause,
     Resume,
+    /// A state read, which a resume makes before its resume call.
+    State,
 }
 
 /// A call [`SimState::stall_next`] holds: who to tell it's held, and what
