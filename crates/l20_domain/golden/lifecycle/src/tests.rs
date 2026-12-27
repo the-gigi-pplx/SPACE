@@ -692,6 +692,45 @@ fn an_expired_suspend_that_recorded_its_capture_never_rolls_back() {
     );
 }
 
+/// An expired restore that superseded a captured suspend opened from
+/// `suspending`, which has no rest to roll back to: it converges once the
+/// row and the node are `started`, and is quarantined otherwise, never
+/// rolled back to `suspended`.
+#[test]
+fn an_expired_superseding_restore_never_rolls_back() {
+    use ObservedFact::{Absent, Reported};
+    use SandboxLifecycle as L;
+    let e = Epoch::new(3);
+    assert_eq!(
+        expired(
+            OperationKind::Restore,
+            L::Suspending,
+            L::Started,
+            Reported(L::Started)
+        ),
+        Repair::Converge {
+            epoch: e,
+            to: GoldenState::Started
+        }
+    );
+    for (stored, observed) in [
+        (L::Suspending, Reported(L::Suspended)),
+        (L::Restoring, Absent),
+        (L::Suspended, Absent),
+    ] {
+        assert_eq!(
+            expired(
+                OperationKind::Restore,
+                L::Suspending,
+                stored,
+                observed.clone()
+            ),
+            Repair::Quarantine { epoch: e },
+            "{stored:?} {observed:?}"
+        );
+    }
+}
+
 #[test]
 fn expired_operations_finalize_only_from_rest_and_quarantine_transitional_rows() {
     use ObservedFact::{Absent, Reported};

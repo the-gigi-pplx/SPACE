@@ -1770,8 +1770,7 @@ fn controller_error_result(
         return PublicOperationExecutionResult::workflow_progress(error.to_string(), retry_after);
     }
     if let Some(retry_after) = error.retry_after_header()
-        && (error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
-            || error.is_refused_by_open_suspend())
+        && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
     {
         // An operation refused as busy by an open one waits for it to close,
         // which usually comes long before a delete's header counts down, so
@@ -1779,8 +1778,7 @@ fn controller_error_result(
         // the open operation's deadline and the reconciler's takeover bound
         // each refusal, and this operation's own deadline bounds the wait.
         // A kind with no Native deadline (a stop, a start) is deferred
-        // instead, which the deferral window from its first claim bounds. A
-        // wake refused for an open suspend keeps its `503`, and waits alike.
+        // instead, which the deferral window from its first claim bounds.
         let mut busy = PublicOperationExecutionResult::workflow_progress(
             error.to_string(),
             retry_after.min(LIFECYCLE_OPERATION_OPEN_POLL),

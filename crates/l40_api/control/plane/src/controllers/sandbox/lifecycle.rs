@@ -831,15 +831,22 @@ impl super::lifecycle_controller::LifecycleController {
     /// - entering `suspended` or `restoring`, the restore-lease winner
     ///   charges it ([`Self::defers_to_restore_claim`]);
     /// - otherwise, an action [`Self::action_after`] charged at entry is paid;
+    /// - a wake whose supersede of a captured suspend is pending
+    ///   ([`pplx_space_sandbox_store::lifecycle_lease::supersede_is_pending`])
+    ///   enforces it too: it restores the capture to a new pod, and the
+    ///   substrate charges it before the supersede opens;
     /// - an action on a live lifecycle isn't charged, and can create a pod
     ///   only if the running one is gone.
     fn action_charge(
         &self,
-        action: SandboxAction,
+        (sandbox_id, action): (SandboxId, SandboxAction),
         lifecycle: Option<SandboxLifecycle>,
         attribution: &ActivationAttribution,
     ) -> RecoveryCharge {
-        if Self::defers_to_restore_claim(lifecycle) {
+        let supersedes = matches!(action, SandboxAction::Wake | SandboxAction::ImplicitWake(_))
+            && lifecycle == Some(SandboxLifecycle::Suspending)
+            && pplx_space_sandbox_store::lifecycle_lease::supersede_is_pending(sandbox_id);
+        if Self::defers_to_restore_claim(lifecycle) || supersedes {
             RecoveryCharge::enforce(
                 self.cluster_admission.as_ref(),
                 CapPolicy::ReserveAtClaim,
@@ -1515,7 +1522,7 @@ impl super::lifecycle_controller::LifecycleController {
                             typed_id,
                             activation,
                             self.action_charge(
-                                action,
+                                (typed_id, action),
                                 sandbox.lifecycle.parse::<SandboxLifecycle>().ok(),
                                 &attribution,
                             )
@@ -1605,7 +1612,7 @@ impl super::lifecycle_controller::LifecycleController {
                             remaining,
                             action.wake_activity(),
                             self.action_charge(
-                                action,
+                                (typed_id, action),
                                 sandbox.lifecycle.parse::<SandboxLifecycle>().ok(),
                                 &attribution,
                             )
@@ -1793,7 +1800,7 @@ impl super::lifecycle_controller::LifecycleController {
                             typed_id,
                             activation,
                             self.action_charge(
-                                action,
+                                (typed_id, action),
                                 sandbox.lifecycle.parse::<SandboxLifecycle>().ok(),
                                 &attribution,
                             )

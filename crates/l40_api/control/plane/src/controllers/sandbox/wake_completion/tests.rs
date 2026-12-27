@@ -11,6 +11,10 @@ use super::*;
 
 use pplx_space_test_env::TestResult;
 
+use pplx_space_golden_lifecycle::graph::OperationKind;
+use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_sandbox_store::lifecycle_lease::{self as lease, Acquired};
+
 #[test]
 fn guard_defuse_disarms_and_double_defuse_is_safe() {
     let mut guard = WakeCompletionGuard::unarmed(SandboxId::new(), WakeCompletionAction::Wake);
@@ -562,6 +566,73 @@ async fn redrive_cas_respects_unexpired_restore_lease() -> TestResult {
     .await;
     assert_eq!(outcome, WakeCompletionRedriveOutcome::Completed);
     assert_eq!(lifecycle_of(pool, sandbox_id).await?, "started");
+    Ok(())
+}
+
+/// A superseding wake's handoff in flight, the row still `suspending` under
+/// the wake's restore lease: the redrive waits for it, without hydrating,
+/// rather than resolving as though another actor had moved the row.
+#[tokio::test(flavor = "current_thread")]
+async fn redrive_waits_out_a_superseding_handoff() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let sandbox_id = SandboxId::new();
+    insert_k8s_sandbox(pool, sandbox_id, "started").await?;
+    let db_handle = Db::from(pool.clone());
+    let Acquired::Opened { epoch, .. } = lease::acquire(
+        &db_handle,
+        sandbox_id,
+        OperationKind::Suspend,
+        "suspender",
+        None,
+        Duration::from_secs(3600),
+    )
+    .await?
+    else {
+        return Err("the suspend opens".into());
+    };
+    assert!(
+        lease::write_lifecycle_fenced(
+            &db_handle,
+            sandbox_id,
+            epoch,
+            SandboxLifecycle::Started,
+            SandboxLifecycle::Suspending,
+        )
+        .await?
+    );
+    let step = lease::fenced(
+        sandbox_id,
+        epoch,
+        lease::record_captured(&db_handle, sandbox_id, None),
+    )
+    .await?;
+    assert_eq!(step, lease::CapturedStep::Recorded);
+    lease::supersede::supersede_captured_suspend(
+        pool,
+        sandbox_id,
+        "waker",
+        None,
+        Duration::from_secs(3600),
+        Some("wake"),
+    )
+    .await?
+    .ok_or("the wake supersedes the captured suspend")?;
+
+    let outcome = redrive_wake_completion(
+        &Db::from(pool.clone()),
+        sandbox_id,
+        WakeCompletionAction::Wake,
+        Duration::from_millis(200),
+        Duration::from_millis(20),
+        REDRIVE_HYDRATE_BUDGET,
+        || async { panic!("hydration must not run before the handoff lands") },
+    )
+    .await;
+    assert_eq!(outcome, WakeCompletionRedriveOutcome::Abandoned);
+    assert_eq!(lifecycle_of(pool, sandbox_id).await?, "suspending");
     Ok(())
 }
 

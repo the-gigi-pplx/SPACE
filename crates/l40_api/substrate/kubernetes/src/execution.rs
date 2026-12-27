@@ -1399,14 +1399,69 @@ impl KubernetesSubstrate {
         charge: RecoveryCharge,
         wake_activity: Option<ExecutionActivityKind>,
     ) -> Result<ExecutionActivation, SubstrateError> {
-        self.wake_execution_inner(
-            sandbox,
-            timeout,
-            metric_identity,
-            &RestoreIntent::user(charge, WakeTarget::started(wake_activity)),
-            RestoreClaimHandling::claim_and_cleanup_on_failure(),
-        )
-        .await
+        // A wake that superseded a suspend after its capture restores that
+        // capture: the suspended pod is retired first, and the row reads
+        // `restoring` from then on.
+        let wake_started = Instant::now();
+        let Some(superseding) = self
+            .open_superseded_suspend(sandbox, &charge, wake_activity)
+            .await?
+        else {
+            return self
+                .wake_execution_inner(
+                    sandbox,
+                    timeout,
+                    metric_identity,
+                    &RestoreIntent::user(charge, WakeTarget::started(wake_activity)),
+                    RestoreClaimHandling::claim_and_cleanup_on_failure(),
+                )
+                .await;
+        };
+        // The supersede may be open and the suspend fenced out, so the rest
+        // can't be left to the request: the handoff and its restore run on a
+        // tracked task that outlives a disconnected caller, as the restore
+        // leader does, inside the wake's one timeout. An open that joined
+        // another's restore runs the plain wake there too.
+        let substrate = self.clone();
+        let sandbox_id = sandbox.id;
+        let joined = sandbox.clone();
+        let wake_trace = pplx_space_substrate::wake_trace::current();
+        let retry_deferral = pplx_space_substrate::retry_deferral::current();
+        let fence = pplx_space_fencing_token::handle();
+        let restore = pplx_space_substrate::wake_trace::scope(
+            wake_trace,
+            pplx_space_substrate::retry_deferral::scope(retry_deferral, async move {
+                let (sandbox, charge) = match substrate
+                    .finish_superseded_handoff(sandbox_id, &superseding)
+                    .await?
+                {
+                    Some(sandbox) => (sandbox, superseding),
+                    None => (joined, charge),
+                };
+                substrate
+                    .wake_execution_inner(
+                        &sandbox,
+                        timeout.saturating_sub(wake_started.elapsed()),
+                        metric_identity,
+                        &RestoreIntent::user(charge, WakeTarget::started(wake_activity)),
+                        RestoreClaimHandling::claim_and_cleanup_on_failure(),
+                    )
+                    .await
+            }),
+        );
+        let (output, released) = self
+            .task_tracker
+            .spawn(pplx_space_fencing_token::enter_releasing(fence, restore).in_current_span())
+            .await
+            .map_err(|error| SubstrateError::Failed {
+                message: format!(
+                    "sandbox {sandbox_id}: superseding wake task stopped unexpectedly: {error}"
+                ),
+            })?;
+        if released {
+            pplx_space_fencing_token::mark_released();
+        }
+        output
     }
 
     /// One coalescing gate in front of the wake state machine, for user

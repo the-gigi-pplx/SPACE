@@ -204,21 +204,40 @@ impl SandboxController {
                 )
                 .await;
         }
+        // A wake that starts after a failed join only waits what's left of
+        // the caller's ready timeout.
+        let wake = move |left| {
+            let spent = options.ready_timeout.saturating_sub(left);
+            run(within_left(activation, options.ready_timeout, left), spent)
+        };
+        let seen = sandbox.and_then(|s| s.seen_lease(id));
+        let joined = move || joined_wake_body(id, action);
+        // Only a wake's substrate wake hands a captured suspend over to it.
+        if supersedes(action) {
+            return self
+                .golden_lifecycle
+                .guard_waking_seen(
+                    db,
+                    id,
+                    seen,
+                    kind,
+                    join_key,
+                    wake,
+                    options.ready_timeout,
+                    joined,
+                )
+                .await;
+        }
         self.golden_lifecycle
             .guard_joining_seen(
                 db,
                 id,
-                sandbox.and_then(|s| s.seen_lease(id)),
+                seen,
                 kind,
                 join_key,
-                // A wake that starts after a failed join only waits what's
-                // left of the caller's ready timeout.
-                move |left| {
-                    let spent = options.ready_timeout.saturating_sub(left);
-                    run(within_left(activation, options.ready_timeout, left), spent)
-                },
+                wake,
                 options.ready_timeout,
-                move || joined_wake_body(id, action),
+                joined,
             )
             .await
     }
@@ -256,16 +275,37 @@ impl SandboxController {
             // left.
             let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
             // The connect's tracked action already spends from `started`.
-            gate.guard_joining_seen(
-                db,
-                sandbox.id,
-                sandbox.seen_lease(sandbox.id),
-                operation_for(action, stored),
-                join_key(action, true),
-                move |_| Box::pin(tracked),
-                within,
-                move || joined_wake_body(sandbox.id, action),
-            )
+            let seen = sandbox.seen_lease(sandbox.id);
+            let kind = operation_for(action, stored);
+            let joined = move || joined_wake_body(sandbox.id, action);
+            let wake = move |_| Box::pin(tracked);
+            async move {
+                if supersedes(action) {
+                    gate.guard_waking_seen(
+                        db,
+                        sandbox.id,
+                        seen,
+                        kind,
+                        join_key(action, true),
+                        wake,
+                        within,
+                        joined,
+                    )
+                    .await
+                } else {
+                    gate.guard_joining_seen(
+                        db,
+                        sandbox.id,
+                        seen,
+                        kind,
+                        join_key(action, true),
+                        wake,
+                        within,
+                        joined,
+                    )
+                    .await
+                }
+            }
         };
         let now = std::time::SystemTime::now();
         let result = match in_place {
@@ -481,6 +521,15 @@ impl SandboxController {
 /// What a wake joins on: its action, the activity of an implicit one (each
 /// activity has its own wake policy, so an implicit wake only joins one for
 /// the same activity, never an explicit wake), and whether it blocks.
+/// Whether `action`'s wake may supersede a suspend that recorded its
+/// capture ([`crate::golden_lifecycle::Gate::guard_waking_seen`]): only a
+/// wake or an implicit wake, whose substrate wake resumes the capture under
+/// the suspend it supersedes. A start or an explicit restore takes a path
+/// that doesn't, so it stays refused as busy behind the suspend.
+fn supersedes(action: SandboxAction) -> bool {
+    matches!(action, SandboxAction::Wake | SandboxAction::ImplicitWake(_))
+}
+
 fn join_key(action: SandboxAction, blocking: bool) -> String {
     let what = match action {
         SandboxAction::ImplicitWake(activity) => format!("{}/{activity:?}", action.as_str()),

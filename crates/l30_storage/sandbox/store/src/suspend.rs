@@ -366,6 +366,90 @@ where
     Ok(())
 }
 
+/// Hands a `suspending` row a restore superseded the suspend of
+/// ([`lifecycle_lease::supersede`]) to that restore, once the suspended
+/// execution's pod is gone: the row reads `restoring`, unplaced, with the
+/// execution at `generation` on `pod_uid` retired. The current local
+/// artifact stays the suspend's capture, so the restore resumes it from the
+/// source node's local copy, and it stays pinned whatever the restore does.
+/// The superseded suspend's upload carries on and its writes are stale.
+///
+/// It lands only under the caller's superseding restore (fenced at its
+/// epoch, with the captured step carried to it), on that exact execution.
+/// Returns whether it landed. The caller must pass its open transaction.
+pub async fn hand_off_superseded_suspend<C>(
+    tx: &mut C,
+    sandbox_id: SandboxId,
+    generation: i64,
+    pod_uid: &str,
+) -> Result<bool, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let epoch = lifecycle_lease::fence_epoch(sandbox_id);
+    let handed: Option<i32> = sqlx::query_scalar(crate::lease_sql!(
+        "WITH candidate AS MATERIALIZED (
+                 SELECT p.id
+                   FROM sandboxes p
+                   JOIN sandbox_execution x ON x.execution_sandbox_id = p.id
+                  WHERE p.id = $1
+                    AND LOWER(TRIM(p.lifecycle)) = 'suspending'
+                    AND p.op_kind = 'restore'
+                    AND p.op_captured_epoch = p.lifecycle_epoch
+                    AND x.execution_active
+                    AND x.execution_generation = $2
+                    AND x.execution_pod_uid = $3
+                    AND ",
+        crate::fence_row!("p", "$4"),
+        "
+                    FOR NO KEY UPDATE OF p FOR UPDATE OF x
+             ),
+             reset_port_exposures AS (
+                 UPDATE sandbox_port_exposures spe
+                    SET apply_state = 'pending',
+                        last_applied_node_id = NULL,
+                        last_error = NULL,
+                        last_bridge_status = NULL,
+                        last_applied_bridge_generation = NULL,
+                        last_observed_at = NULL,
+                        updated_at = NOW()
+                   FROM candidate
+                  WHERE spe.sandbox_id = candidate.id
+                    AND spe.desired_state = 'open'
+                  RETURNING spe.sandbox_id
+             ),
+             handed AS (
+                 UPDATE sandboxes s
+                    SET lifecycle = 'restoring',
+                        placement = 'unplaced',
+                        active_node_id = NULL,
+                        command_ready_pending = FALSE
+                   FROM candidate
+                  WHERE s.id = candidate.id
+                    AND ",
+        crate::fence_row!("s", "$4"),
+        "
+                  RETURNING s.id
+             ),
+             retired_execution AS (
+                 UPDATE sandbox_execution x
+                    SET ",
+        crate::retire_execution_set!("x", "'suspended'"),
+        "
+                   FROM handed
+                  WHERE x.execution_sandbox_id = handed.id
+             )
+             SELECT 1 FROM handed"
+    ))
+    .bind(sandbox_id)
+    .bind(generation)
+    .bind(pod_uid)
+    .bind(epoch)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    Ok(handed.is_some())
+}
+
 /// **Inference.** Finalize a `suspending` row whose pod went missing, from
 /// the current snapshot: leave it `suspended` and unplaced, clearing the
 /// current local artifact marker when `clear_marker` (the caller's

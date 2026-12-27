@@ -104,7 +104,14 @@ Postgres rows:
   sandbox's `sandboxes` row (`hold_lifecycle_lease`): the
   lease an actor leaves when it dies mid-operation, for the
   golden-lifecycle prototype's scenarios. No API leaves an operation open.
-  The gate's reconciler repairs it once the deadline passes.
+  The gate's reconciler repairs it once the deadline passes. A suspend's
+  hold may also write the row `suspending`, as a suspend still capturing
+  leaves it: no API holds a suspend before its capture.
+- A held operation's row written back to the hold's origin at the hold's
+  epoch (`rest_held_lifecycle`), as the owner's compensation leaves a
+  suspend that wrote `suspending`, so the reconciler rolls the expired hold
+  back instead of quarantining it; the scenario that wrote `suspending`
+  runs it on failure too. No API compensates a held operation.
 - A settled scenario-owned sandbox's `sandboxes` row left `created` and
   unplaced (`leave_legacy_created`): the row an earlier release's
   activation rollback left, for the golden-lifecycle prototype's

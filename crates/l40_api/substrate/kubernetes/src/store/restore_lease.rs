@@ -4,6 +4,21 @@
 use super::*;
 use pplx_space_sandbox_store::restore_lease;
 
+/// The stored-policy check an implicit wake for `activity` runs before its
+/// restore claims anything.
+pub(super) fn implicit_wake_policy_check(
+    activity: pplx_space_substrate::ExecutionActivityKind,
+) -> restore_lease::ImplicitWakePolicyCheck {
+    match activity {
+        pplx_space_substrate::ExecutionActivityKind::Access => {
+            restore_lease::ImplicitWakePolicyCheck::Access
+        }
+        pplx_space_substrate::ExecutionActivityKind::Command => {
+            restore_lease::ImplicitWakePolicyCheck::Command
+        }
+    }
+}
+
 /// The retryable 503 a restore, wake or start of a `suspended` row gets once
 /// its memory was dropped (`pplx_space_sandbox_store::memory_drop`). Its disk
 /// artifact is durable, but no restore path boots a disk artifact into a
@@ -706,14 +721,7 @@ impl K8sStore {
         preclaimed_restore_claim: Option<RestoreClaim>,
         implicit_wake_activity: Option<pplx_space_substrate::ExecutionActivityKind>,
     ) -> Result<PreparedWakeSandbox, SubstrateError> {
-        let policy_check = implicit_wake_activity.map(|activity| match activity {
-            pplx_space_substrate::ExecutionActivityKind::Access => {
-                restore_lease::ImplicitWakePolicyCheck::Access
-            }
-            pplx_space_substrate::ExecutionActivityKind::Command => {
-                restore_lease::ImplicitWakePolicyCheck::Command
-            }
-        });
+        let policy_check = implicit_wake_activity.map(implicit_wake_policy_check);
         if super::super::is_suspended_lifecycle(&sandbox.lifecycle) {
             // Reached only by the user wake entry (the evacuation restore
             // already flipped the row to `restoring` before this point), so

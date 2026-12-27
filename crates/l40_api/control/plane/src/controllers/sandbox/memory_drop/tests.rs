@@ -2095,11 +2095,13 @@ async fn a_wake_of_a_dropped_sandbox_is_a_retryable_503_without_a_pod() -> TestR
     Ok(())
 }
 
-/// A wake of a row a memory drop holds sealed answers a retryable 503 before
-/// any pod exists, and leaves the seal for the drop to commit.
+/// A wake of a row a memory drop holds sealed answers the typed busy `409`,
+/// with a `Retry-After`, before any pod exists, and leaves the seal for the
+/// drop to commit; the substrate's own wake, which no gate fronts, still
+/// answers a retryable `503` once it bounds its wait on the seal.
 #[cfg(feature = "kubernetes")]
 #[tokio::test(flavor = "current_thread")]
-async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestResult {
+async fn a_wake_of_a_sealed_sandbox_is_answered_busy_without_a_pod() -> TestResult {
     use crate::controllers::sandbox::SandboxController;
     use crate::controllers::sandbox::lifecycle::SandboxAction;
     use crate::controllers::substrate::kubernetes::test_fixtures::{
@@ -2162,7 +2164,11 @@ async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestRe
             .expect_err("a sealed row can't restore yet");
         assert_eq!(
             error.status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::http::StatusCode::CONFLICT,
+            "{action:?}: {error:?}"
+        );
+        assert!(
+            error.retry_after_header().is_some(),
             "{action:?}: {error:?}"
         );
         assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
@@ -2187,7 +2193,8 @@ async fn a_wake_of_a_sealed_sandbox_is_a_retryable_503_without_a_pod() -> TestRe
         )
         .await
         .expect_err("a sealed row can't restore while the seal outlives ready_timeout");
-    assert_eq!(error.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+    assert!(error.retry_after_header().is_some(), "{error:?}");
     assert_eq!(fixture.lifecycle(&db.pool).await?.0, "suspended");
 
     // Also exercise `SubstrateAdapter::wake_execution` directly with an

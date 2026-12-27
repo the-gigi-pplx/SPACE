@@ -20,7 +20,9 @@
 //! run a routability-fenced completion CAS. Everything the redrive writes is
 //! guard-railed the same way the sweeper's repair is — the CAS claims
 //! nothing unless the row is still `restoring` *and* a routable execution
-//! backs it at flip time.
+//! backs it at flip time. A row still `suspending` under a superseding
+//! wake's restore lease is that wake's handoff, which a tracked task carries
+//! on to `restoring`: the redrive polls on through it.
 //!
 //! Process death during the redrive still loses the write; the sweeper
 //! remains the backstop, exactly as `CancelGuard` defers to the reconciler
@@ -83,8 +85,10 @@ pub(super) fn redrive_budget() -> Duration {
 }
 
 /// Whether the cancellation shield applies to this wake: only restore-shaped
-/// wakes (`suspended`/`restoring` pre-wake lifecycle) on a substrate that
-/// leaves `restoring -> started` to the caller's completion CAS (Kubernetes).
+/// wakes (`suspended`/`restoring` pre-wake lifecycle, or `suspending`, whose
+/// wake supersedes a captured suspend and restores its capture) on a
+/// substrate that leaves `restoring -> started` to the caller's completion
+/// CAS (Kubernetes).
 /// Everything else keeps existing semantics:
 /// * the direct substrate does not guarantee this: its worker-local
 ///   wake leaves the pre-wake lifecycle (`suspended`, or `restoring` kept by
@@ -101,7 +105,7 @@ pub(super) fn shield_applies(
 ) -> bool {
     let restore_shaped = matches!(
         pre_wake_lifecycle,
-        SandboxLifecycle::Suspended | SandboxLifecycle::Restoring
+        SandboxLifecycle::Suspended | SandboxLifecycle::Restoring | SandboxLifecycle::Suspending
     );
     restore_shaped && capabilities.caller_completes_claimed_restore
 }
@@ -506,10 +510,10 @@ where
     Fut: std::future::Future<Output = Result<bool, String>>,
 {
     loop {
-        match sandbox_store::get(db, sandbox_id)
-            .await
-            .map(|record| record.map(|record| record.lifecycle))
-        {
+        // The lifecycle, and whether it's a superseding wake's handoff
+        // still `suspending` under the wake's restore lease, which a tracked
+        // task carries on to `restoring` without the request.
+        match sandbox_store::lifecycle_lease::supersede::handoff_lifecycle(db, sandbox_id).await {
             Err(err) => {
                 // Transient read error: resolves on the next poll; fall
                 // through to the deadline check below.
@@ -524,7 +528,10 @@ where
                 // Terminal — do not sit out the budget holding a redrive slot.
                 return WakeCompletionRedriveOutcome::AlreadyResolved;
             }
-            Ok(Some(lifecycle)) if lifecycle != SandboxLifecycle::Restoring.as_str() => {
+            Ok(Some((_, true))) => {
+                // The handoff in flight: nothing to hydrate yet.
+            }
+            Ok(Some((lifecycle, false))) if lifecycle != SandboxLifecycle::Restoring.as_str() => {
                 // A client retry, the published-state convergence, or the
                 // sweeper moved the row. Nothing left to shield.
                 return WakeCompletionRedriveOutcome::AlreadyResolved;

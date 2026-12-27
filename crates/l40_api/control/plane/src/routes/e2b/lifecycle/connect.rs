@@ -195,13 +195,13 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     }
     let context = (reconnect_identity, reconnect_started_at);
     let fence = |row, view| fenced_connect(&state, &scope, row, view, context);
-    let (sandbox, native, in_place) =
+    let ((sandbox, native, in_place), wakes_into_suspend) =
         if matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
             || should_wake_on_connect(&sandbox, &native)
         {
             fence(sandbox, native).await?
         } else {
-            (sandbox, native, None)
+            ((sandbox, native, None), false)
         };
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
     // preempt their answer and a refused sandbox gets no newer grant.
@@ -226,7 +226,10 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 
     let mut touched_by_wake = false;
     let mut wake_attempted = false;
-    if in_place.is_some() || should_wake_on_connect(&sandbox, &native) {
+    // A connect into a suspend still open is a wake: it supersedes a
+    // suspend whose capture landed, and is answered busy by one still
+    // capturing, rather than touching a runtime being suspended.
+    if in_place.is_some() || wakes_into_suspend || should_wake_on_connect(&sandbox, &native) {
         wake_attempted = true;
         wake_trace.wake_required();
         if let Err(err) =
@@ -300,7 +303,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             };
             match connect_touch_recovery(touch_outcome, &sandbox, &native, retries_remaining) {
                 ConnectTouchRecovery::Wake => {
-                    let (sandbox, _, in_place) = fence(sandbox, native).await?;
+                    let ((sandbox, _, in_place), _) = fence(sandbox, native).await?;
                     wake_attempted = true;
                     wake_trace.wake_required();
                     if let Err(err) =

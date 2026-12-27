@@ -131,7 +131,11 @@ class GoldenLifecycleControl(Protocol):
 
     def clear_retry_hold(self, sandbox_id: str) -> str | None: ...
 
-    def hold_lifecycle_lease(self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int) -> int: ...
+    def hold_lifecycle_lease(
+        self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int, lifecycle: str | None = None
+    ) -> int: ...
+
+    def rest_held_lifecycle(self, sandbox_id: str, *, epoch: int) -> bool: ...
 
     def open_creates(self) -> list[OpenCreate]: ...
 
@@ -274,12 +278,28 @@ class GoldenLifecycle:
 
         self._scope.defer("clear the retry bound's hold", clear, critical=True)
 
-    def hold(self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int) -> int:
-        """Leave an open `op_kind` operation on the sandbox's lease; its epoch."""
+    def hold(
+        self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int, lifecycle: str | None = None
+    ) -> int:
+        """Leave an open `op_kind` operation on the sandbox's lease, writing
+        `lifecycle` too if given; its epoch."""
 
-        epoch = self._control.hold_lifecycle_lease(sandbox_id, op_kind=op_kind, origin=origin, seconds=seconds)
-        self._fixture.record("golden_lifecycle_hold", {"op_kind": op_kind, "epoch": epoch, "seconds": seconds})
+        epoch = self._control.hold_lifecycle_lease(
+            sandbox_id, op_kind=op_kind, origin=origin, seconds=seconds, lifecycle=lifecycle
+        )
+        self._fixture.record(
+            "golden_lifecycle_hold",
+            {"op_kind": op_kind, "epoch": epoch, "seconds": seconds, "lifecycle": lifecycle},
+        )
         return epoch
+
+    def rest_held(self, sandbox_id: str, *, epoch: int) -> bool:
+        """Write the hold at `epoch` back to its origin, as its owner's
+        compensation does; whether it landed."""
+
+        rested = self._control.rest_held_lifecycle(sandbox_id, epoch=epoch)
+        self._fixture.record("golden_lifecycle_rest_held", {"epoch": epoch, "rested": rested})
+        return rested
 
     def open_creates(self) -> list[OpenCreate]:
         return self._control.open_creates()

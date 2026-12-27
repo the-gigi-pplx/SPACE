@@ -73,6 +73,7 @@ fn pending(kind: OperationKind) -> lease::PendingOpen {
         join: None,
         open_by: None,
         retry_bound: None,
+        supersede: false,
     }
 }
 
@@ -573,13 +574,11 @@ async fn a_pause_or_a_resume_is_refused_before_its_node_call_by_the_callers_row(
                 .await
                 .expect_err("refused");
             assert!(!ran.load(Ordering::SeqCst), "{kind:?}: the node call ran");
-            // A wake refused by an open suspend answers retry-shortly.
-            let expected = if (id, kind) == (open, OperationKind::Resume) {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::CONFLICT
-            };
-            assert_eq!(refused.status(), expected, "{kind:?}");
+            // A wake refused by an open suspend gets the typed busy answer.
+            assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
+            if (id, kind) == (open, OperationKind::Resume) {
+                assert!(refused.retry_after_header().is_some(), "{kind:?}");
+            }
         }
         assert_eq!(row(pool, id).await?.3, "started", "nothing landed");
     }

@@ -944,7 +944,10 @@ pub fn idle_write(statement: &str, row: &str) -> String {
 /// window is presumed abandoned, as the retired restore lease's expiry was.
 /// Such a write closes that operation as `rolled_back` along with the epoch
 /// bump, so its stale owner can't write at its epoch again. Any other open
-/// operation, or a hold, still refuses the write.
+/// operation, or a hold, still refuses the write, and so does one past its
+/// capture: a suspend that recorded it, or the restore that superseded one
+/// ([`supersede`]). Its capture may be the only copy, so the reconciler
+/// quarantines it rather than a sweep rolling it back.
 pub fn idle_write_reclaiming(statement: &str, row: &str, cutoff: &str) -> String {
     background_write(statement, row, Some((cutoff, reclaim_failing_run(row))))
 }
@@ -966,7 +969,8 @@ fn background_write(statement: &str, row: &str, reclaim_before: Option<(&str, St
         None => (format!("{row}.op_kind IS NULL"), String::new()),
         Some((cutoff, failing)) => (
             format!(
-                "({row}.op_kind IS NULL OR ({row}.op_kind IN ('restore', 'suspend') AND {row}.op_deadline < {cutoff}))"
+                "({row}.op_kind IS NULL OR ({row}.op_kind IN ('restore', 'suspend') AND {row}.op_deadline < {cutoff} \
+                  AND {row}.op_captured_epoch IS DISTINCT FROM {row}.lifecycle_epoch))"
             ),
             format!(
                 ", op_kind = NULL, op_owner = NULL, op_origin = NULL, op_opened_at = NULL, \
@@ -1572,6 +1576,11 @@ pub struct PendingOpen {
     /// into a first write ([`first_write::take`]), whose statements don't
     /// bind it.
     pub retry_bound: Option<Duration>,
+    /// The open supersedes a suspend that recorded its capture
+    /// ([`supersede`]): a wake's restore that opens over that suspend, at a
+    /// new epoch, instead of finding the lease free. It opens on its own
+    /// ([`open_pending`]), never fused into a first write.
+    pub supersede: bool,
 }
 
 /// How a [`deferred`] operation's open went.
@@ -1632,6 +1641,10 @@ struct Deferral {
     /// Set when the open landed past the caller's deadline
     /// ([`PendingOpen::open_by`]) and was refused for it.
     late: std::sync::atomic::AtomicBool,
+    /// Set once the substrate admitted the restore a pending supersede
+    /// opens ([`admit_supersede`]). Until then the supersede is refused
+    /// busy, as one over an uncaptured suspend is.
+    admitted: std::sync::atomic::AtomicBool,
 }
 
 impl Deferral {
@@ -1667,6 +1680,7 @@ pub async fn deferred<T>(
         state: std::sync::Mutex::new(DeferredState::Pending(open)),
         ended: std::sync::atomic::AtomicBool::new(false),
         late: std::sync::atomic::AtomicBool::new(false),
+        admitted: std::sync::atomic::AtomicBool::new(false),
     });
     // Dropped before the end below (the request was cancelled), the scope
     // still refuses a pending open: detached work mustn't open without a
@@ -1898,6 +1912,10 @@ where
     };
     let mut tries = 0;
     let (acquired, opened_in) = loop {
+        if open.supersede {
+            let admitted = deferral.admitted.load(std::sync::atomic::Ordering::SeqCst);
+            break supersede::open_superseding(&mut *conn, sandbox_id, open, admitted).await?;
+        }
         let row = acquire_row(
             (&mut *conn).into_sqlx(),
             crate::lease_sql!(acquire_sql!()),
@@ -2183,6 +2201,31 @@ pub fn open_must_run(sandbox_id: SandboxId) -> bool {
     })
 }
 
+/// Whether a [`deferred`] scope for `sandbox_id` still has a supersede
+/// pending ([`PendingOpen::supersede`]): the wake that carries it hasn't
+/// opened its restore over the captured suspend yet.
+pub fn supersede_is_pending(sandbox_id: SandboxId) -> bool {
+    deferral(sandbox_id).is_some_and(
+        |deferral| matches!(&*deferral.state(), DeferredState::Pending(open) if open.supersede),
+    )
+}
+
+/// Records that the substrate admitted the restore the [`deferred`] scope
+/// for `sandbox_id`'s pending supersede opens ([`PendingOpen::supersede`]):
+/// its live slot reserved and its charge paid. A supersede opens only once
+/// admitted, so a wake the cap or the limiter refuses never opens over the
+/// suspend, and a refusal after the open can't quarantine for an ordinary
+/// admission answer. Nothing else in scope does nothing.
+pub fn admit_supersede(sandbox_id: SandboxId) {
+    if supersede_is_pending(sandbox_id)
+        && let Some(deferral) = deferral(sandbox_id)
+    {
+        deferral
+            .admitted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Whether a [`deferred`] scope for `sandbox_id` still has its open
 /// pending: its first write is still to come.
 pub fn open_is_pending(sandbox_id: SandboxId) -> bool {
@@ -2253,7 +2296,10 @@ fn take_pending_for_settle(
                 *state = DeferredState::Refused(None);
                 None
             }
-            DeferredState::Pending(open) => Some(open),
+            // A supersede opens on its own ([`open_pending`]), before any
+            // result: a result write that comes first lands only while
+            // nothing is open, so the open suspend refuses it.
+            DeferredState::Pending(open) if !open.supersede => Some(open),
             other => {
                 *state = other;
                 None
@@ -2972,6 +3018,7 @@ mod epoch_floor;
 pub mod first_write;
 mod refusal;
 pub mod retries;
+pub mod supersede;
 pub mod unfinished_create;
 pub use refusal::{RefusalFacts, refusal_facts};
 pub use unfinished_create::adopt_legacy_created;

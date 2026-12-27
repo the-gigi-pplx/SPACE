@@ -1,0 +1,329 @@
+//! A wake that finds a suspend open after the suspend recorded its capture
+//! supersedes it ([`lease::supersede`]): it runs as a restore at a new epoch,
+//! and every later write of the suspend is stale.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+
+use pplx_space_db_test_fixtures::try_pg_test_db;
+use pplx_space_golden_lifecycle::graph::OperationKind;
+use pplx_space_golden_lifecycle::lease::Epoch;
+use pplx_space_postgres_pool::Db;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle as L};
+use pplx_space_sandbox_store::lifecycle_lease::{self as lease, Acquired, CapturedStep};
+use pplx_space_sql_locator::sql;
+use pplx_space_test_env::TestResult;
+use sqlx::PgPool;
+
+use super::busy_tests::{MINUTE, insert_sandbox, run_execution};
+use crate::controllers::ControllerError;
+
+/// Opens a suspend on a started sandbox, moves it to `suspending` and, when
+/// `captured`, records its capture, all under the suspend's epoch.
+async fn suspending(db: &Db, pool: &PgPool, captured: bool) -> TestResult<(SandboxId, Epoch)> {
+    let id = insert_sandbox(pool, "started").await?;
+    run_execution(pool, id).await?;
+    let Acquired::Opened { epoch, .. } =
+        lease::acquire(db, id, OperationKind::Suspend, "suspender", None, MINUTE).await?
+    else {
+        return Err("the suspend didn't open".into());
+    };
+    assert!(lease::write_lifecycle_fenced(db, id, epoch, L::Started, L::Suspending).await?);
+    if captured {
+        let step = lease::fenced(id, epoch, lease::record_captured(db, id, None)).await?;
+        assert_eq!(step, CapturedStep::Recorded);
+    }
+    Ok((id, epoch))
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct Row {
+    lifecycle: String,
+    lifecycle_epoch: i64,
+    op_kind: Option<String>,
+    hold_reason: Option<String>,
+    last_outcome: Option<String>,
+}
+
+async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT lifecycle, lifecycle_epoch, op_kind, hold_reason, last_outcome
+           FROM sandboxes
+          WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Runs `wake` as a wake that may supersede a captured suspend
+/// ([`super::Gate::guard_waking_seen`]), as a restore of a `suspending` row.
+async fn waking<F>(db: &Db, id: SandboxId, wake: F) -> Result<(), ControllerError>
+where
+    F: std::future::Future<Output = Result<(), ControllerError>>,
+{
+    super::Gate::new(super::Config::default())
+        .guard_waking_seen(
+            db,
+            id,
+            None,
+            Some(OperationKind::Restore),
+            "wake",
+            move |_| wake,
+            MINUTE,
+            || (),
+        )
+        .await
+}
+
+/// The wake's first write: the open of its supersede, once the substrate
+/// admitted the restore.
+async fn first_write(db: &Db, id: SandboxId) -> Result<(), ControllerError> {
+    lease::admit_supersede(id);
+    lease::open_pending_now(db, id)
+        .await
+        .map_err(|error| ControllerError::internal(error.to_string()))
+}
+
+/// The wake runs fenced at a restore's new epoch, past the suspend's, and
+/// closes it. The suspend's own writes, its result write and its
+/// quarantine, are stale from then on.
+#[tokio::test]
+async fn a_wake_after_the_capture_supersedes_the_suspend() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let (id, suspend_epoch) = suspending(&db, pool, true).await?;
+    let fenced_at = Arc::new(AtomicI64::new(0));
+    let seen = fenced_at.clone();
+    let probe = db.clone();
+    let opener = db.clone();
+    waking(&db, id, async move {
+        first_write(&opener, id).await?;
+        seen.store(lease::fence_epoch(id).unwrap_or_default(), Ordering::SeqCst);
+        // While it runs, the open operation is the restore, carrying the
+        // captured step at its own epoch.
+        let epoch = Epoch::new(lease::fence_epoch(id).unwrap_or_default());
+        assert!(
+            lease::supersede::is_superseding_restore(&probe, id, epoch)
+                .await
+                .map_err(|error| ControllerError::internal(error.to_string()))?
+        );
+        Ok(())
+    })
+    .await?;
+    let restore_epoch = fenced_at.load(Ordering::SeqCst);
+    assert!(restore_epoch > suspend_epoch.get(), "{restore_epoch}");
+    let after = row(pool, id).await?;
+    assert_eq!(
+        after,
+        Row {
+            lifecycle: "suspending".into(),
+            lifecycle_epoch: restore_epoch,
+            op_kind: None,
+            hold_reason: None,
+            last_outcome: Some("completed".into()),
+        }
+    );
+    // The superseded suspend can neither land `suspended` nor quarantine.
+    assert!(
+        !lease::write_lifecycle_fenced(&db, id, suspend_epoch, L::Suspending, L::Suspended).await?
+    );
+    assert!(!lease::quarantine_captured(&db, id, suspend_epoch).await?);
+    assert_eq!(row(pool, id).await?, after);
+    Ok(())
+}
+
+/// A superseding restore that fails doesn't roll the row back or close for
+/// a retry: the capture it resumed may be the only copy, so it's
+/// quarantined with the row where it was.
+#[tokio::test]
+async fn a_failed_superseding_restore_is_quarantined() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let (id, suspend_epoch) = suspending(&db, pool, true).await?;
+    let error = waking(&db, id, async {
+        first_write(&db, id).await?;
+        Err(ControllerError::service_unavailable(
+            "node refused the wake",
+        ))
+    })
+    .await
+    .expect_err("the restore failed");
+    assert_eq!(
+        error.status(),
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "the restore's own error"
+    );
+    let after = row(pool, id).await?;
+    assert!(after.lifecycle_epoch > suspend_epoch.get(), "{after:?}");
+    assert_eq!(after.lifecycle, "suspending");
+    assert_eq!(after.op_kind, None);
+    assert_eq!(after.last_outcome.as_deref(), Some("quarantined"));
+    assert_eq!(
+        after.hold_reason.as_deref(),
+        Some(lease::supersede::SUPERSEDED_RESTORE_FAILED_HOLD)
+    );
+    Ok(())
+}
+
+/// The supersede opens only over a suspend that recorded its capture at
+/// its current epoch: an uncaptured one, or one with nothing open, opens
+/// nothing and changes nothing.
+#[tokio::test]
+async fn only_a_captured_suspend_is_superseded() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let (id, _) = suspending(&db, pool, false).await?;
+    let before = row(pool, id).await?;
+    let opened =
+        lease::supersede::supersede_captured_suspend(&db, id, "waker", None, MINUTE, None).await?;
+    assert_eq!(opened, None);
+    assert_eq!(row(pool, id).await?, before);
+
+    let idle = insert_sandbox(pool, "suspending").await?;
+    let before = row(pool, idle).await?;
+    let opened =
+        lease::supersede::supersede_captured_suspend(&db, idle, "waker", None, MINUTE, None)
+            .await?;
+    assert_eq!(opened, None);
+    assert_eq!(row(pool, idle).await?, before);
+    Ok(())
+}
+
+/// A wake refused before its first write (a drain, an admission limit)
+/// opens nothing: the suspend stays open at its epoch with its capture, and
+/// the wake answers with its own error.
+#[tokio::test]
+async fn a_wake_refused_before_it_opens_leaves_the_suspend() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let (id, _) = suspending(&db, pool, true).await?;
+    let before = row(pool, id).await?;
+    let error = waking(&db, id, async {
+        Err(ControllerError::rate_limited("admission refused"))
+    })
+    .await
+    .expect_err("the wake was refused");
+    assert_eq!(error.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(row(pool, id).await?, before);
+    assert_eq!(before.op_kind.as_deref(), Some("suspend"));
+    Ok(())
+}
+
+/// A wake of a suspend that hasn't recorded its capture is refused by its
+/// first write's open: the typed busy answer, and the suspend as it was.
+/// So is a start or an explicit restore of a captured one, which doesn't
+/// supersede.
+#[tokio::test]
+async fn a_wake_before_the_capture_is_busy() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let (id, _) = suspending(&db, pool, false).await?;
+    let before = row(pool, id).await?;
+    let error = waking(&db, id, first_write(&db, id))
+        .await
+        .expect_err("the wake was refused");
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+    assert!(error.retry_after_header().is_some(), "{error}");
+    assert_eq!(row(pool, id).await?, before);
+
+    let (captured, _) = suspending(&db, pool, true).await?;
+    let before = row(pool, captured).await?;
+    let error = super::Gate::new(super::Config::default())
+        .guard_joining_seen(
+            &db,
+            captured,
+            None,
+            Some(OperationKind::Restore),
+            "restore",
+            |_| first_write(&db, captured),
+            MINUTE,
+            || (),
+        )
+        .await
+        .expect_err("the restore was refused");
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+    assert!(error.retry_after_header().is_some(), "{error}");
+    assert_eq!(row(pool, captured).await?, before);
+    Ok(())
+}
+
+/// A supersede the substrate didn't admit opens nothing: the wake is busy,
+/// as before the capture, and the captured suspend stays open.
+#[tokio::test]
+async fn an_unadmitted_supersede_is_busy() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let (id, _) = suspending(&db, pool, true).await?;
+    let before = row(pool, id).await?;
+    let opener = db.clone();
+    let error = waking(&db, id, async move {
+        lease::open_pending_now(&opener, id)
+            .await
+            .map_err(|error| ControllerError::internal(error.to_string()))
+    })
+    .await
+    .expect_err("the wake was refused");
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
+    assert!(error.retry_after_header().is_some(), "{error}");
+    assert_eq!(row(pool, id).await?, before);
+    Ok(())
+}
+
+/// A suspend that fails once a wake superseded it fails for good: a `409`
+/// without a `Retry-After`, so a public suspend doesn't retry it over the
+/// woken sandbox.
+#[tokio::test]
+async fn a_superseded_suspend_fails_for_good() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "started").await?;
+    run_execution(pool, id).await?;
+    let probe = db.clone();
+    let error = super::Gate::new(super::Config::default())
+        .guard(&db, id, Some(OperationKind::Suspend), async {
+            let internal = |error: String| ControllerError::internal(error);
+            first_write(&db, id).await?;
+            let epoch = Epoch::new(lease::fence_epoch(id).unwrap_or_default());
+            lease::write_lifecycle_fenced(&db, id, epoch, L::Started, L::Suspending)
+                .await
+                .map_err(|error| internal(error.to_string()))?;
+            lease::record_captured(&db, id, None)
+                .await
+                .map_err(|error| internal(error.to_string()))?;
+            lease::supersede::supersede_captured_suspend(&probe, id, "waker", None, MINUTE, None)
+                .await
+                .map_err(|error| internal(error.to_string()))?
+                .ok_or_else(|| internal("the supersede didn't open".into()))?;
+            Err::<(), _>(ControllerError::service_unavailable("the upload stopped"))
+        })
+        .await
+        .expect_err("the suspend failed");
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{error}");
+    assert!(error.retry_after_header().is_none(), "{error}");
+    let after = row(pool, id).await?;
+    assert_eq!(after.op_kind.as_deref(), Some("restore"));
+    assert_eq!(after.hold_reason, None);
+    Ok(())
+}

@@ -183,6 +183,16 @@ class PendingBackupAssertions:
             self._store_back = None
             release.release()
 
+    def artifact_backed(self, artifact_id: str) -> bool:
+        """A `ready` snapshot of `artifact_id` has a live storage location."""
+
+        return self._control.artifact_backed(self._fixture.sandbox.sandbox_id, artifact_id)
+
+    def suspend_operation_state(self) -> str:
+        """The state of the operation `suspend_async` started; empty before it."""
+
+        return self._operation_state()
+
     def expect_backed_and_dequeued(self, *, timeout: float = 600) -> None:
         """Once uploads resume the snapshot is backed and the queue row is gone."""
 

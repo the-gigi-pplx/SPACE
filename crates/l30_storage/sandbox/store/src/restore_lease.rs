@@ -171,13 +171,25 @@ pub async fn check_implicit_wake_policy_in(
     sandbox_id: SandboxId,
     policy_check: ImplicitWakePolicyCheck,
 ) -> Result<(), RestoreClaimError> {
-    check_implicit_wake_policy_sqlx(executor.into_sqlx(), sandbox_id, policy_check).await
+    check_implicit_wake_policy_sqlx(executor.into_sqlx(), sandbox_id, policy_check, false).await
+}
+
+/// [`check_implicit_wake_policy_in`] for a wake that supersedes a captured
+/// suspend ([`crate::lifecycle_lease::supersede`]): that wake restores the
+/// capture, so its stored policy judges a `suspending` row too.
+pub async fn check_superseding_wake_policy_in(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    policy_check: ImplicitWakePolicyCheck,
+) -> Result<(), RestoreClaimError> {
+    check_implicit_wake_policy_sqlx(executor.into_sqlx(), sandbox_id, policy_check, true).await
 }
 
 async fn check_implicit_wake_policy_sqlx(
     executor: impl sqlx::PgExecutor<'_>,
     sandbox_id: SandboxId,
     policy_check: ImplicitWakePolicyCheck,
+    supersedes: bool,
 ) -> Result<(), RestoreClaimError> {
     let row: Option<(
         String,
@@ -194,7 +206,9 @@ async fn check_implicit_wake_policy_sqlx(
     .map_err(DbError::from)?;
     if let Some((lifecycle, policy)) = row {
         let lc = lifecycle.trim();
-        if (lc.eq_ignore_ascii_case("suspended") || lc.eq_ignore_ascii_case("restoring"))
+        if (lc.eq_ignore_ascii_case("suspended")
+            || lc.eq_ignore_ascii_case("restoring")
+            || (supersedes && lc.eq_ignore_ascii_case("suspending")))
             && !policy_check.allows(&policy.0)
         {
             return Err(RestoreClaimError::ImplicitWakePolicyDenied { sandbox_id });
@@ -444,7 +458,7 @@ pub async fn claim_user_restore_checked_with_policy(
     let mut tx = executor.begin_claim().await?;
     if let Some(policy_check) = policy_check
         && let Err(err) =
-            check_implicit_wake_policy_sqlx(tx.as_sqlx(), sandbox_id, policy_check).await
+            check_implicit_wake_policy_sqlx(tx.as_sqlx(), sandbox_id, policy_check, false).await
     {
         tx.end(false).await?;
         return Err(err);
@@ -719,7 +733,7 @@ pub async fn claim_markerless_restoring_lease_with_policy(
     let mut tx = executor.begin_claim().await?;
     if let Some(policy_check) = policy_check
         && let Err(err) =
-            check_implicit_wake_policy_sqlx(tx.as_sqlx(), sandbox_id, policy_check).await
+            check_implicit_wake_policy_sqlx(tx.as_sqlx(), sandbox_id, policy_check, false).await
     {
         tx.end(false).await?;
         return Err(err);
@@ -800,6 +814,12 @@ pub enum RevertPlacement {
 /// past this claim's. Writes an **operation step** (the claim's
 /// compensation).
 ///
+/// A restore that superseded a captured suspend
+/// ([`lifecycle_lease::supersede`]) is never reverted to `suspended`: the
+/// suspend it superseded never became durable, so the row keeps its
+/// lifecycle as `keep_restoring` does, and the gate quarantines the failed
+/// restore with the capture pinned.
+///
 /// No lifecycle or lease predicate of its own beyond the fence: it relies on
 /// the caller's row lock, taken on `restoring`, and, for
 /// [`RevertPlacement::RetireExecution`] and [`RevertPlacement::ClearClock`],
@@ -820,15 +840,15 @@ where
     // the fence now holds.
     let q = match placement {
         RevertPlacement::RetireExecution => crate::lease_sql!(
-            "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
+            "UPDATE sandboxes SET lifecycle = CASE WHEN ($2 OR (op_kind = 'restore' AND op_captured_epoch IS NOT DISTINCT FROM lifecycle_epoch)) THEN lifecycle ELSE 'suspended' END, placement = 'unplaced', active_node_id = NULL, placement_changed_at = CASE WHEN ($2 OR (op_kind = 'restore' AND op_captured_epoch IS NOT DISTINCT FROM lifecycle_epoch)) AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
             crate::fence_row!("sandboxes", "$3")
         ),
         RevertPlacement::ClearClock => crate::lease_sql!(
-            "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN $2 AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
+            "UPDATE sandboxes SET lifecycle = CASE WHEN ($2 OR (op_kind = 'restore' AND op_captured_epoch IS NOT DISTINCT FROM lifecycle_epoch)) THEN lifecycle ELSE 'suspended' END, placement_changed_at = CASE WHEN ($2 OR (op_kind = 'restore' AND op_captured_epoch IS NOT DISTINCT FROM lifecycle_epoch)) AND lifecycle_changed_at IS NOT NULL AND placement_changed_at < lifecycle_changed_at THEN placement_changed_at ELSE NULL END WHERE id = $1 AND ",
             crate::fence_row!("sandboxes", "$3")
         ),
         RevertPlacement::Keep => crate::lease_sql!(
-            "UPDATE sandboxes SET lifecycle = CASE WHEN $2 THEN lifecycle ELSE 'suspended' END WHERE id = $1 AND ",
+            "UPDATE sandboxes SET lifecycle = CASE WHEN ($2 OR (op_kind = 'restore' AND op_captured_epoch IS NOT DISTINCT FROM lifecycle_epoch)) THEN lifecycle ELSE 'suspended' END WHERE id = $1 AND ",
             crate::fence_row!("sandboxes", "$3")
         ),
     };

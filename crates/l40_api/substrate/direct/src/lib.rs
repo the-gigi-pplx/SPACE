@@ -4889,8 +4889,10 @@ impl SubstrateAdapter for DirectSubstrate {
                 ),
             });
         }
-        // The pin records the capture's step too: from here a wake may
-        // supersede this suspend, while its upload and register run.
+        // The pin records the capture's step too: from here a failure of
+        // this suspend quarantines it with the capture pinned. A Direct row
+        // stays in its live lifecycle while it suspends, so a wake during
+        // the upload and register is refused as busy, not superseding it.
         pplx_space_substrate::persist_optional_current_local_artifact(
             &self.pool,
             sandbox_id,

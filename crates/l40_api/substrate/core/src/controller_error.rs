@@ -78,13 +78,6 @@ enum ControllerErrorKind {
     /// the concurrency limiter's, rather than as the cluster saturation a
     /// bare 429 with a `Retry-After` would read as.
     LiveCapRefusal,
-    /// The golden lifecycle refused a wake because a suspend is open on the
-    /// sandbox. The answer stays the `503` with the restore-in-flight
-    /// `Retry-After` that a wake finding the suspend finalizing has always
-    /// had, so synchronous surfaces are unchanged; the async dispatcher reads
-    /// the kind to wait for the suspend as busy, without spending its
-    /// retry budget.
-    RefusedByOpenSuspend,
     /// A suspend failed after its capture without recording it
     /// ([`crate::SubstrateError::SuspendCaptureUnrecorded`]).
     SuspendCaptureUnrecorded,
@@ -525,19 +518,6 @@ impl ControllerError {
     /// Whether the client's live-sandbox cap refused this request.
     pub const fn is_live_cap_refusal(&self) -> bool {
         matches!(self.kind, ControllerErrorKind::LiveCapRefusal)
-    }
-
-    /// Marks this error as a wake the golden lifecycle refused for an open
-    /// suspend; its status and `Retry-After` are unchanged.
-    #[must_use]
-    pub fn refused_by_open_suspend(mut self) -> Self {
-        self.kind = ControllerErrorKind::RefusedByOpenSuspend;
-        self
-    }
-
-    /// Whether the golden lifecycle refused this wake for an open suspend.
-    pub const fn is_refused_by_open_suspend(&self) -> bool {
-        matches!(self.kind, ControllerErrorKind::RefusedByOpenSuspend)
     }
 
     /// Marks this error as a suspend that failed after its capture without

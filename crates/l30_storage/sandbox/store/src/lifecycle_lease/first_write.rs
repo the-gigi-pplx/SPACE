@@ -155,8 +155,9 @@ pub fn take(sandbox_id: SandboxId) -> Option<FirstOpen> {
                 return None;
             }
             // An open under the retry bound opens on its own
-            // ([`super::open_pending`]), the statement that binds the bound.
-            DeferredState::Pending(open) if open.retry_bound.is_some() => {
+            // ([`super::open_pending`]), the statement that binds the bound,
+            // and so does a supersede, whose statement is its own.
+            DeferredState::Pending(open) if open.retry_bound.is_some() || open.supersede => {
                 *state = DeferredState::Pending(open);
                 return None;
             }

@@ -63,6 +63,17 @@ fn every_lifecycle_action_maps_to_one_operation() {
         operation_for(A::Resume, Some(L::Paused)),
         Some(OperationKind::Resume)
     );
+    for action in [
+        A::Wake,
+        A::Start,
+        A::ImplicitWake(pplx_space_substrate::ExecutionActivityKind::Access),
+    ] {
+        assert_eq!(
+            operation_for(action, Some(L::Suspending)),
+            Some(OperationKind::Restore),
+            "a wake of a suspending row resumes its capture as a restore: {action:?}"
+        );
+    }
     for action in [A::Wake, A::Start] {
         assert_eq!(
             operation_for(action, Some(L::Paused)),
@@ -108,11 +119,6 @@ fn a_wake_opens_an_operation_from_every_lifecycle() {
             );
         }
         assert_eq!(operation_for(action, None), Some(OperationKind::Start));
-        assert_eq!(
-            operation_for(action, Some(L::Suspending)),
-            Some(OperationKind::Start),
-            "{action:?}"
-        );
     }
 }
 
@@ -295,13 +301,11 @@ async fn a_pause_or_a_resume_result_is_refused_while_an_operation_is_open_or_hel
                 })
                 .await
                 .expect_err("refused");
-            // A wake refused by an open suspend answers retry-shortly.
-            let expected = if (id, kind) == (open, OperationKind::Resume) {
-                StatusCode::SERVICE_UNAVAILABLE
-            } else {
-                StatusCode::CONFLICT
-            };
-            assert_eq!(refused.status(), expected, "{kind:?}");
+            // A wake refused by an open suspend gets the typed busy answer.
+            assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
+            if (id, kind) == (open, OperationKind::Resume) {
+                assert!(refused.retry_after_header().is_some(), "{kind:?}");
+            }
         }
         assert_eq!(lifecycle_of(pool, id).await?, "started", "nothing landed");
         assert_eq!(lease_row(pool, id).await?, before, "nothing committed");
@@ -608,6 +612,7 @@ async fn an_open_past_the_callers_deadline_is_refused() -> TestResult {
         join: None,
         open_by: Some(std::time::Instant::now()),
         retry_bound: None,
+        supersede: false,
     };
     let db_op = db.clone();
     let (opened, end) = lease::deferred(id, open, async move {

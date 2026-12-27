@@ -46,7 +46,7 @@ impl KubernetesSubstrate {
     /// The sandbox's record, for a charge that didn't resolve its client at
     /// entry; every lease-claiming caller resolved it, so this reads nothing
     /// for them.
-    async fn unresolved_record(
+    pub(crate) async fn unresolved_record(
         &self,
         charge: &RecoveryCharge,
         sandbox_id: SandboxId,

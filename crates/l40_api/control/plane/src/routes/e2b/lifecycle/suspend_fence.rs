@@ -26,13 +26,19 @@ fn suspend_pending() -> E2bApiError {
 
 /// Bound lookup, priority hints and scoped refresh together. Both the initial
 /// wake and recovery after a missed keepalive pass through here.
+///
+/// Also whether the connect wakes into a suspend that's still open on a
+/// `suspending` row: one whose capture landed, which the wake supersedes
+/// instead of waiting on its upload, or one still capturing, which answers
+/// the wake busy. A `suspending` row with no suspend open waits on its
+/// upload as before.
 pub(super) async fn fenced_connect(
     state: &AppState,
     scope: &SandboxAccessScope,
     sandbox: Sandbox,
     native: SandboxResponse,
     (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
-) -> Result<ConnectRows, E2bApiError> {
+) -> Result<(ConnectRows, bool), E2bApiError> {
     if matches!(
         sandbox.lifecycle.parse(),
         Ok(SandboxLifecycle::Suspended | SandboxLifecycle::Restoring)
@@ -41,15 +47,30 @@ pub(super) async fn fenced_connect(
             .sandbox_controller
             .promote_committed_suspend(&state.pool, sandbox.id)
             .await;
-        return Ok((sandbox, native, None));
+        return Ok(((sandbox, native, None), false));
+    }
+    // An open suspend doesn't hold a connect behind its upload: the
+    // connect's wake supersedes it once its capture landed, and is busy
+    // before that. An unreadable answer waits as before.
+    if matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+        && matches!(
+            pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(
+                &state.pool,
+                sandbox.id,
+            )
+            .await,
+            Ok(Some(_))
+        )
+    {
+        return Ok(((sandbox, native, None), true));
     }
     let wait = wait_for_suspend(state, scope, &sandbox);
     match tokio::time::timeout(SUSPEND_FENCE_BUDGET, wait)
         .await
         .unwrap_or_else(|_| Err(suspend_pending()))
     {
-        Ok(Some(fresh)) => Ok(fresh),
-        Ok(None) => Ok((sandbox, native, None)),
+        Ok(Some(fresh)) => Ok((fresh, false)),
+        Ok(None) => Ok(((sandbox, native, None), false)),
         Err(error) => {
             use crate::metrics::sandbox::api::{
                 ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase,

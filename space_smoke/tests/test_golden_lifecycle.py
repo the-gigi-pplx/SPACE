@@ -124,6 +124,49 @@ class HarnessTest(unittest.TestCase):
                     "00000000-0000-4000-8000-000000000001", op_kind="stop", origin="started", seconds=3600
                 )
 
+    def test_a_suspend_hold_may_write_suspending_and_nothing_else(self) -> None:
+        harness = self._harness()
+        with (
+            mock.patch.object(KindHarness, "_require_isolated_kind"),
+            mock.patch.object(KindHarness, "_psql", return_value="row:3\nUPDATE 1") as psql,
+        ):
+            epoch = harness.hold_lifecycle_lease(
+                "00000000-0000-4000-8000-000000000001",
+                op_kind="suspend",
+                origin="started",
+                seconds=60,
+                lifecycle="suspending",
+            )
+            self.assertEqual(epoch, 3)
+            self.assertIn("lifecycle = 'suspending'", psql.call_args.args[0])
+            harness.hold_lifecycle_lease(
+                "00000000-0000-4000-8000-000000000001", op_kind="stop", origin="started", seconds=60
+            )
+            self.assertIn("lifecycle = l.lifecycle", psql.call_args.args[0])
+            for op_kind, lifecycle in (("stop", "suspending"), ("suspend", "suspended")):
+                with self.assertRaises(ValueError):
+                    harness.hold_lifecycle_lease(
+                        "00000000-0000-4000-8000-000000000001",
+                        op_kind=op_kind,
+                        origin="started",
+                        seconds=60,
+                        lifecycle=lifecycle,
+                    )
+
+    def test_resting_a_hold_reports_whether_its_epoch_matched(self) -> None:
+        harness = self._harness()
+        with (
+            mock.patch.object(KindHarness, "_require_isolated_kind"),
+            mock.patch.object(KindHarness, "_psql", return_value="row:3\nUPDATE 1") as psql,
+        ):
+            self.assertTrue(harness.rest_held_lifecycle("00000000-0000-4000-8000-000000000001", epoch=3))
+            self.assertIn("lifecycle_epoch = 3", psql.call_args.args[0])
+        with (
+            mock.patch.object(KindHarness, "_require_isolated_kind"),
+            mock.patch.object(KindHarness, "_psql", return_value="UPDATE 0"),
+        ):
+            self.assertFalse(harness.rest_held_lifecycle("00000000-0000-4000-8000-000000000001", epoch=3))
+
     def test_a_hold_never_claims_the_created_origin(self) -> None:
         harness = self._harness()
         with mock.patch.object(KindHarness, "_require_isolated_kind"), self.assertRaises(ValueError):

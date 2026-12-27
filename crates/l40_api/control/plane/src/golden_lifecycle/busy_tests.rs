@@ -21,9 +21,9 @@ use sqlx::PgPool;
 
 use crate::controllers::{ControllerError, ControllerRetryAfterCause};
 
-const MINUTE: Duration = Duration::from_secs(60);
+pub(super) const MINUTE: Duration = Duration::from_secs(60);
 
-async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
+pub(super) async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId> {
     let id = SandboxId::new();
     sqlx::query(sql!(
         "INSERT INTO sandboxes (
@@ -41,7 +41,7 @@ async fn insert_sandbox(pool: &PgPool, lifecycle: &str) -> TestResult<SandboxId>
 }
 
 /// Gives `id` a running execution at generation 1 with pod UID `uid-1`.
-async fn run_execution(pool: &PgPool, id: SandboxId) -> TestResult<()> {
+pub(super) async fn run_execution(pool: &PgPool, id: SandboxId) -> TestResult<()> {
     sqlx::query(sql!(
         "UPDATE sandbox_execution sx_w SET execution_generation = 1, execution_active = TRUE,
                 execution_pod_name = 'pod-1', execution_pod_namespace = 'ns',
@@ -56,7 +56,10 @@ async fn run_execution(pool: &PgPool, id: SandboxId) -> TestResult<()> {
 }
 
 /// The sandbox row and its execution row, each as Postgres renders it.
-async fn snapshot(pool: &PgPool, id: SandboxId) -> TestResult<(Option<String>, Option<String>)> {
+pub(super) async fn snapshot(
+    pool: &PgPool,
+    id: SandboxId,
+) -> TestResult<(Option<String>, Option<String>)> {
     Ok(sqlx::query_as(sql!(
         "SELECT (SELECT s::text FROM sandboxes s WHERE s.id = $1),
                 (SELECT x::text FROM sandbox_execution x WHERE x.execution_sandbox_id = $1)"
@@ -75,6 +78,7 @@ fn pending(kind: OperationKind) -> lease::PendingOpen {
         join: None,
         open_by: None,
         retry_bound: None,
+        supersede: false,
     }
 }
 
@@ -299,12 +303,12 @@ async fn a_suspend_claim_behind_another_operation_is_busy() -> TestResult {
     Ok(())
 }
 
-/// A wake the gate refuses for an open suspend keeps the `503` a wake that
-/// found the suspend finalizing has always answered, marked as the lease's
-/// refusal so a queued wake waits for it as busy. It doesn't run, and the
-/// row is untouched.
+/// A wake that finds a suspend open before the suspend recorded its capture
+/// is refused with the typed busy `409` and its `Retry-After`, like any
+/// operation that finds another one open. It doesn't run, and the row is
+/// untouched.
 #[tokio::test]
-async fn a_wake_behind_an_open_suspend_is_the_lease_refusal() -> TestResult {
+async fn a_wake_behind_an_uncaptured_suspend_is_busy() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -328,17 +332,17 @@ async fn a_wake_behind_an_open_suspend_is_the_lease_refusal() -> TestResult {
             .await
             .expect_err("refused");
         assert!(!ran.load(Ordering::SeqCst), "{kind:?} ran");
-        assert_eq!(
-            error.status(),
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            "{kind:?}"
-        );
+        assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{kind:?}");
         assert_eq!(
             error.retry_after_cause(),
-            Some(ControllerRetryAfterCause::RestoreInFlight),
+            Some(ControllerRetryAfterCause::LifecycleOperationOpen),
             "{kind:?}"
         );
-        assert!(error.is_refused_by_open_suspend(), "{kind:?}");
+        assert_eq!(
+            error.retry_after_header(),
+            Some(super::BUSY_RETRY_AFTER),
+            "{kind:?}"
+        );
         assert_eq!(snapshot(pool, id).await?, before, "{kind:?}");
     }
     Ok(())

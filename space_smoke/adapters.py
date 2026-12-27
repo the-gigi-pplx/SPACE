@@ -1526,6 +1526,7 @@ SELECT 'row:' || id || '|' || lifecycle_epoch || '|' || coalesce(op_owner, '')
 HOLD_LIFECYCLE_LEASE_SQL = """
 UPDATE sandboxes AS l
    SET lifecycle_epoch = l.lifecycle_epoch + 1,
+       lifecycle = {lifecycle},
        op_kind = '{op_kind}',
        op_owner = '{owner}',
        op_origin = '{origin}',
@@ -1534,6 +1535,19 @@ UPDATE sandboxes AS l
        op_key = NULL
  WHERE l.id = '{sandbox_id}'::uuid
    AND l.op_kind IS NULL AND l.hold_reason IS NULL
+RETURNING 'row:' || l.lifecycle_epoch;
+"""
+# A hold's row written back to the hold's origin at the hold's epoch, as an
+# owner's compensation leaves a suspend that wrote its transitional
+# lifecycle: the reconciler then rolls the expired hold back. Another
+# epoch's operation, or another owner's, matches nothing.
+REST_HELD_LIFECYCLE_SQL = """
+UPDATE sandboxes AS l
+   SET lifecycle = l.op_origin
+ WHERE l.id = '{sandbox_id}'::uuid
+   AND l.lifecycle_epoch = {epoch}
+   AND l.op_owner = '{owner}'
+   AND l.op_origin IS NOT NULL
 RETURNING 'row:' || l.lifecycle_epoch;
 """
 # A settled scenario-owned sandbox left `created` and unplaced, as an earlier
@@ -5418,8 +5432,14 @@ class KindHarness:
         rows, open_, expired, held = (int(part) for part in value.removeprefix("row:").split("|"))
         return LeaseCensus(rows=rows, open=open_, expired=expired, held=held)
 
-    def hold_lifecycle_lease(self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int) -> int:
-        """Open an `op_kind` operation from `origin` on the sandbox's lease for `seconds`; its epoch."""
+    def hold_lifecycle_lease(
+        self, sandbox_id: str, *, op_kind: str, origin: str, seconds: int, lifecycle: str | None = None
+    ) -> int:
+        """Open an `op_kind` operation from `origin` on the sandbox's lease for `seconds`; its epoch.
+
+        With `lifecycle`, the hold also writes it, as a suspend writes
+        `suspending` once it opens; only a suspend's `suspending` is allowed.
+        """
 
         self._require_isolated_kind("a lifecycle lease hold")
         # Pause and resume don't open the lease, so a hold never claims to be one.
@@ -5429,9 +5449,12 @@ class KindHarness:
             raise ValueError(f"refusing lifecycle origin {origin!r}")
         if not 1 <= seconds <= 600:
             raise ValueError(f"refusing a {seconds}s hold")
+        if lifecycle is not None and (op_kind, lifecycle) != ("suspend", "suspending"):
+            raise ValueError(f"refusing a {op_kind} hold that writes {lifecycle!r}")
         value = self._psql(
             HOLD_LIFECYCLE_LEASE_SQL.format(
                 sandbox_id=_sql_uuid(sandbox_id),
+                lifecycle="l.lifecycle" if lifecycle is None else f"'{lifecycle}'",
                 op_kind=op_kind,
                 origin=origin,
                 owner=GOLDEN_LIFECYCLE_HOLD_OWNER,
@@ -5444,6 +5467,21 @@ class KindHarness:
         if not value.startswith("row:"):
             raise SmokeConfigurationError(f"the lease of {sandbox_id} already has an open operation or a hold")
         return int(value.removeprefix("row:"))
+
+    def rest_held_lifecycle(self, sandbox_id: str, *, epoch: int) -> bool:
+        """Write a hold's row back to its origin at `epoch`; whether it landed."""
+
+        self._require_isolated_kind("a lifecycle lease hold")
+        value = self._psql(
+            REST_HELD_LIFECYCLE_SQL.format(
+                sandbox_id=_sql_uuid(sandbox_id),
+                epoch=int(epoch),
+                owner=GOLDEN_LIFECYCLE_HOLD_OWNER,
+            ),
+            action="write the held sandbox back to its origin",
+        ).strip()
+        value = value.splitlines()[0].strip() if value else ""
+        return value.startswith("row:")
 
     def leave_legacy_created(self, sandbox_id: str) -> int:
         """Leave the settled `started` sandbox `created` and unplaced; its new epoch."""

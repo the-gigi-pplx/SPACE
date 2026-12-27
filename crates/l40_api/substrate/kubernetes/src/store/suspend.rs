@@ -96,6 +96,140 @@ impl K8sStore {
         Ok(())
     }
 
+    /// Opens the caller's pending supersede of a captured suspend, if it has
+    /// one ([`pplx_space_sandbox_store::lifecycle_lease::supersede_is_pending`]),
+    /// in a commit of its own. An implicit wake's stored policy is judged
+    /// first in the same transaction, under the row lock, so a wake the
+    /// stored policy denies leaves the suspend untouched. A refusal (the
+    /// suspend hasn't recorded its capture, or it closed) is the lease's busy
+    /// answer, which the gate answers for.
+    pub(crate) async fn open_superseding_restore(
+        &self,
+        sandbox_id: SandboxId,
+        wake_activity: Option<pplx_space_substrate::ExecutionActivityKind>,
+    ) -> Result<(), SubstrateError> {
+        if !pplx_space_sandbox_store::lifecycle_lease::supersede_is_pending(sandbox_id) {
+            return Ok(());
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to begin the superseding open")?;
+        if let Some(check) = wake_activity.map(super::restore_lease::implicit_wake_policy_check) {
+            pplx_space_sandbox_store::restore_lease::check_superseding_wake_policy_in(
+                &mut tx, sandbox_id, check,
+            )
+            .await
+            .map_err(|error| restore_claim_error("failed to check the wake policy", error))?;
+        }
+        // A refusal is the lease's (the gate answers for it), and a database
+        // failure keeps its own mapping, as an execution claim's open does.
+        match pplx_space_sandbox_store::lifecycle_lease::open_pending(&mut tx, sandbox_id).await {
+            Ok(_) => {}
+            Err(error) if pplx_space_sandbox_store::lifecycle_lease::is_fence_refusal(&error) => {
+                return Err(SubstrateError::Conflict {
+                    message: format!(
+                        "sandbox {sandbox_id}: the wake can't supersede its suspend: {error}"
+                    ),
+                });
+            }
+            Err(error) => {
+                return Err(error).db_context("failed to open the superseding restore");
+            }
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit the superseding open")?;
+        Ok(())
+    }
+
+    /// An implicit wake's stored policy, judged before its superseding
+    /// restore is admitted, so a wake the policy denies pays nothing. A read:
+    /// [`Self::open_superseding_restore`] judges it again under the row lock.
+    pub(crate) async fn check_superseding_wake_policy(
+        &self,
+        sandbox_id: SandboxId,
+        wake_activity: Option<pplx_space_substrate::ExecutionActivityKind>,
+    ) -> Result<(), SubstrateError> {
+        let Some(check) = wake_activity.map(super::restore_lease::implicit_wake_policy_check)
+        else {
+            return Ok(());
+        };
+        pplx_space_sandbox_store::restore_lease::check_superseding_wake_policy_in(
+            &self.pool, sandbox_id, check,
+        )
+        .await
+        .map_err(|error| restore_claim_error("failed to check the wake policy", error))
+    }
+
+    /// Whether the `suspending` row's open suspend recorded its capture, so
+    /// a wake may supersede it
+    /// ([`pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend`]).
+    /// A read: the superseding open decides again.
+    pub(crate) async fn suspend_recorded_capture(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<bool, SubstrateError> {
+        pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(&self.pool, sandbox_id)
+            .await
+            .map(|open| open == Some(true))
+            .map_err(|error| SubstrateError::Unavailable {
+                message: format!("sandbox {sandbox_id}: open suspend read failed: {error}"),
+            })
+    }
+
+    /// Whether the caller's fenced operation is a restore that superseded a
+    /// captured suspend
+    /// ([`pplx_space_sandbox_store::lifecycle_lease::supersede::fenced_by_superseding_restore`]).
+    pub(crate) async fn fenced_by_superseding_restore(
+        &self,
+        sandbox_id: SandboxId,
+    ) -> Result<bool, SubstrateError> {
+        pplx_space_sandbox_store::lifecycle_lease::supersede::fenced_by_superseding_restore(
+            &self.pool, sandbox_id,
+        )
+        .await
+        .map_err(|error| SubstrateError::Unavailable {
+            message: format!("sandbox {sandbox_id}: superseding restore read failed: {error}"),
+        })
+    }
+
+    /// Hands the `suspending` row of a superseded suspend to the restore
+    /// that superseded it, once the suspended execution's pod is gone
+    /// ([`pplx_space_sandbox_store::suspend::hand_off_superseded_suspend`]),
+    /// dropping the claimed pool slot with the retired execution as the
+    /// suspend's finalize does. Returns whether it landed.
+    pub(crate) async fn hand_off_superseded_suspend(
+        &self,
+        sandbox_id: SandboxId,
+        generation: ExecutionGeneration,
+        pod_uid: &PodUid,
+    ) -> Result<bool, SubstrateError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .db_context("failed to start superseded suspend handoff transaction")?;
+        let handed = pplx_space_sandbox_store::suspend::hand_off_superseded_suspend(
+            &mut tx,
+            sandbox_id,
+            generation.get(),
+            pod_uid.as_str(),
+        )
+        .await
+        .db_context("failed to hand a superseded suspend to its restore")?;
+        if handed {
+            WarmPoolStore::delete_claimed_slot_for_retired_execution(&mut tx, sandbox_id)
+                .await
+                .db_context("failed to delete claimed pool slot")?;
+        }
+        tx.commit()
+            .await
+            .db_context("failed to commit superseded suspend handoff transaction")?;
+        Ok(handed)
+    }
+
     pub(crate) async fn persist_or_accept_suspend_commit(
         &self,
         sandbox_id: SandboxId,
