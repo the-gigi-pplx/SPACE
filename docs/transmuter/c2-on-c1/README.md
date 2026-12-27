@@ -1827,6 +1827,273 @@ stop as open, node call, settle.
   fence refusals over each race are recorded as evidence, not asserted on: 0
   over every race, and 0 over the full KinD pass of 9 scenarios.
 
+## Durable suspend (G12)
+
+Suspended means durable in object storage and registered. Upload and
+register are hard steps of a suspend on both substrates, and a row reads
+`suspended` only once a `ready` suspend snapshot of its exact capture is
+registered. The Degrade policy and the local-only suspended variant are
+gone. A suspend may take longer than it did; that's accepted.
+
+### The captured step
+
+A suspend records when its local capture landed: `op_captured_epoch`, set to
+the suspend's own epoch and written fenced by it. Direct records it with the
+pin write; Kubernetes records it from the node's `Pending` observation that
+names the capture. The node names it only once the capture's backup is
+handed off (its upload job holds the transfer ids), because until then the
+first registration still runs under the suspend's execution, which a newer
+one would refuse; a wake before that is busy, as before the capture. From
+the capture on, though, its `Pending` answers carry `capture_staged`, so a
+suspend that fails between the capture and the handoff (a registration that
+stalls, say) is held with the copy pinned rather than closed for a retry
+over it. A reconciler takeover carries it to the takeover's epoch,
+so a reconciler that takes the suspend over again after a crash still reads
+it as captured.
+
+From the captured step on, the sandbox's only consistent copy may be the
+local capture, so nothing rolls the row back to where it came from:
+
+| Who | Before the capture | After the capture |
+|---|---|---|
+| The suspend itself, failing | Closes failed | Retries the upload until its deadline, then quarantines with the local copy pinned (`suspend_not_durable`) |
+| The reconciler, on an expired suspend | Rolls back | Quarantines (`expired suspend`) |
+| The sweeper's reclaiming writes | May reclaim it | Never take it |
+| A restore claim's revert | Writes `suspended` | Keeps the row's lifecycle |
+
+A capture whose record never lands, or one the node reported staged and
+never named, fails the suspend as `SuspendCaptureUnrecorded`, and the gate
+holds the row outright. If the reconciler took that suspend over before the
+hold landed, the gate answers it final as well and leaves the `suspending`
+row to the reconciler, which quarantines it. A suspend
+whose capture became durable and then failed closes failed. A held suspend,
+whether the gate or the reconciler held it, fails for good with a `409` and
+no `Retry-After`: the gate reads the hold at the suspend's epoch or a
+reconciler takeover's later one (`held_at`), so a retry never runs over the
+pinned copy. A hold it can't read is answered the same way and left to the
+deadline, never closed over.
+
+### Disk pressure
+
+The pinned capture stays pinned until its register lands or the row is
+quarantined. The node's cold-sandbox eviction only takes a suspended sandbox
+whose pinned capture is proven backed by a `ready` backup of that exact
+artifact and that has no upload in flight, and the snapshot reaper only
+deletes unpinned residue, so neither deletes an unbacked pinned capture.
+The capture lives on the node's cache filesystem, which the eviction gate
+measures with `statvfs`, so it counts toward the node's disk.
+
+A wake mid-upload resumes from the same pinned capture through the node's
+ordinary local resume, after the node takes the row over from the
+suspend's teardown (below). G12 adds no node-side deletion path, so the
+superseded capture's files are subject only to the reaper and eviction rules
+above.
+
+### Captures and uploads
+
+Captures stay serialized through the wake lock and the capture lock. Upload
+and register run outside the capture lock: Kubernetes teardown backs the
+capture up after it releases the lock. Two uploads of one sandbox can run at
+once; each suspend attempt has its own UUIDv7 snapshot id with immutable
+object keys, and a restore reads a pinned snapshot id.
+
+Direct asks the worker to require an upload (`SUSPEND_REQUIRES_UPLOAD`). A
+worker with no upload destination refuses before it touches the runtime, and
+a current worker acknowledges in `SuspendResponse.upload_required`. A
+retried suspend that already committed joins or enqueues its capture's
+upload before it acknowledges.
+
+### A wake during a suspend
+
+A wake that finds a suspend open is answered by where the suspend is:
+
+| Suspend | Wake |
+|---|---|
+| Hasn't recorded its capture | The typed busy answer from G10: `409` with a `Retry-After`; nothing opens |
+| Recorded its capture | Supersedes the suspend: opens a restore at a new epoch and resumes from the local capture on the same node |
+
+Only a wake (an explicit wake or an implicit one, such as a connect)
+supersedes. A connect into an open suspend is a wake: it doesn't wait on
+a captured suspend's upload, and behind an uncaptured one it gets the busy
+answer. A start or an explicit restore behind an open suspend gets the
+busy answer whatever the suspend's step, because only the wake's path hands a
+superseded suspend's sandbox to its restore.
+
+The supersede is the wake's deferred first write, like every open's: it
+runs only after the request passed admission, drain and its own deadline, so
+a wake refused before it opens leaves the suspend as it was. A superseding
+wake is admitted as a fresh restore from `suspended` is: on Kubernetes it
+judges an implicit wake's stored wake policy, reserves the client's live
+slot and pays its restore charge before the supersede opens, judges the
+policy again in the open's own transaction, and carries
+the reservation to the new pod's create, so a wake the cap, the limiter or
+the policy refuses leaves the suspend running. It does that only for a
+suspend that recorded its capture, so a wake answered busy spends nothing,
+and the supersede opens only once that admission passed: without it the
+wake is busy. The admission lives in the Kubernetes adapter, not in the
+shared lifecycle code the substrate contract asks for it in, a deviation;
+only Kubernetes supersedes.
+
+Once the supersede lands, the request no longer owns the rest. The pod's
+retirement, the handoff and the restore run on a tracked task that
+outlives a disconnected caller, as the restore leader already does, inside
+the wake's one timeout. The wake's cancellation shield waits through a
+handoff that's still `suspending` under the wake's restore and completes
+the restore as it does one from `suspended`. It's one fenced
+write (`supersede_captured_suspend`): it opens a
+`restore` over the open suspend only while the row is `suspending` and the
+suspend recorded its capture at the current epoch, bumps the epoch past the
+execution's generation as every open does, and carries the captured step to
+the restore's epoch, which is what marks the restore as superseding. Every
+later write of the suspend is at a stale epoch and matches nothing, its
+result write and its quarantine included. The superseded suspend's
+operation fails for good with a `409` and no `Retry-After`, so it isn't
+retried over the woken sandbox.
+
+The suspend's upload isn't cancelled. Its objects end up unreferenced, and
+the existing snapshot retention cleans them up; there's no new GC path. Its
+register can't move the row to `suspended` or replace the restore source:
+the supersede also stamps `lifecycle_changed_at`, and a suspended projection
+lands only for a capture that first registered no earlier than the row's
+last lifecycle change. The superseded capture's backup registered before the
+node answered the suspend, so none of its backups, the in-flight upload's
+included, passes that check.
+
+On Kubernetes, the superseding wake retires the suspended execution's pod,
+confirms the pod is gone, hands the row to `restoring` unplaced, and
+restores to a new pod from the source node's local copy.
+
+On the node, that restore's `Start` finds the row still `suspending` under
+the old execution while its teardown waits on the upload. The start takes
+the row over (`take_over_uploading_teardown`) once it passed the fences any
+restore applies (the node and activation claim, the execution's currency,
+the lifecycle policy and the node's restore seal), and only for a restore
+of the local capture: a suspend checkpoint, on its source node, with the
+local copy whole, no replacement pending and the backup handed off. It
+takes the wake lock only, never the capture lock the upload runs outside
+of, and the cleanup fence, and it's admitted as a state writer before it
+changes anything, so a draining manager refuses it and a restart drain
+waits for its finalization. It fails the old teardown as `Superseded`, stops
+that teardown's driver (which only waits on the upload by then, and would
+otherwise hold its admission and keep the restored execution's next suspend
+from starting), and
+finalizes the old runtime the way the teardown would after its backup, so
+the row is `suspended` with the capture still pinned and its backup intent
+pending, and the restore proceeds as from any suspended row. The upload
+isn't cancelled. The old execution's teardown polls read `Pending` until
+that cleanup lands and `Superseded` after it, which releases the old task;
+a quarantine or a delete is answered as for any teardown. The finalization
+runs on its own task, so a cancelled start doesn't strand it, and a
+takeover that closed the teardown but didn't finalize is finished by a
+retried start, by the node's teardown resumer, or by startup recovery.
+
+Direct doesn't supersede, a deviation from the spec. A Direct suspend is
+synchronous: its row stays in its live lifecycle (`started` or `paused`)
+while the call captures, uploads and waits for the register, and never
+reads `suspending`, which the supersede requires. A wake during a Direct
+suspend's upload gets the typed busy answer instead, and the woken
+sandbox's resume waits for the suspend to end. Superseding there needs the
+Direct suspend to hand its row to `suspending` once captured, which is
+left for a follow-up.
+
+A superseding restore that fails is held, never rolled back:
+`superseded_restore_failed` quarantines it with the local copy pinned, and an
+expired one is quarantined by the reconciler. Neither moves the row back to
+`suspending` or `suspended`, because the suspend it replaced never became
+durable under the row.
+
+### Mixed versions
+
+The spec makes this the suspend contract, so G12 has no default-off switch,
+which AGENTS.md otherwise asks of customer-affecting automation. During a
+rolling upgrade, an older reconciler or sweeper doesn't know the captured
+step and can roll back a captured suspend or a superseding restore the way
+it rolls back any expired operation, and an older API answers a wake behind
+an open suspend with its old `503`. A Direct worker that predates
+`SUSPEND_REQUIRES_UPLOAD` keeps the local-only contract until it's upgraded.
+A switch could gate the supersede and the captured-step fences if the
+rollout needs one. The node's `captured_artifact` and `capture_staged`
+answers both arrive with G12, so a control plane from before it reads
+neither and keeps its old contract. An sbx-mgr rolled back past the takeover reads a teardown
+it closed as an ordinary failure and refuses its polls without release
+proof; the row and its pinned capture are kept. A takeover whose
+finalization keeps failing past the node's failed-job retention loses its
+marker, and the next startup recovery finishes the row.
+
+A public suspend operation whose executor dies after a wake superseded it
+can be redelivered and suspend the woken sandbox, since the redelivery
+judges only the sandbox's current lifecycle; an older executor that
+requeues a stale suspend does the same. The hazard isn't new: a suspend that
+completed but whose operation wasn't acknowledged, followed by a wake, is
+redelivered the same way today. The supersede widens the window, and
+closing it needs the supersede recorded against the public operation.
+A suspend whose close was refused at a stale epoch and whose supersede
+check can't be read fails for good, the same as a superseded one, so it
+isn't retried over a sandbox a wake may have woken.
+
+Concurrent wakes of the same captured suspend can each pay a restore
+charge before one opens the supersede; the others join or get the busy
+answer, and only their live-slot reservation is released, since the
+limiter has no refund. Closing that needs the admission serialized with the
+open.
+
+### Tests
+
+The store tests pin the supersede's preconditions, that it fences the
+superseded capture's backups out of the suspended projection, a late
+re-registration included, that a restore claim's revert and a reclaiming
+sweep never roll back past a capture, and that a takeover keeps a restore
+superseding. The gate's tests pin that a wake behind an uncaptured suspend
+is busy, that a start behind a captured one is busy too, that a wake after
+the capture supersedes it, that a wake refused before it opens leaves the
+suspend open, that the superseded suspend fails for good, and that a failed
+superseding restore is quarantined. A store test pins that an implicit
+wake's stored-policy check judges a supersedable suspend, a gate test that
+a supersede the substrate didn't admit is busy and changes nothing, and a
+redrive test that the cancellation shield waits out a handoff in flight
+without hydrating. The golden-lifecycle classifier's test
+pins that an expired superseding restore is converged or quarantined, never
+rolled back. A gate test pins that a held suspend fails for good, whether
+the gate or a reconciler takeover held it, and a store test that `held_at`
+reads a hold at a takeover's epoch. The node's takeover tests pin that a
+newer execution's start takes over an uploading teardown and leaves the row
+`suspended` with its capture pinned and backup pending, that the
+teardown's own or an older execution, a held wake lock or cleanup fence, or
+a backup not yet handed off takes nothing over, that a retried start or the
+resumer finishes a takeover that stopped before its finalization, that the
+old execution's polls read `Pending` then `Superseded`, that a poll
+reports the capture staged at once and names it only once its backup is
+handed off, that a draining manager refuses a takeover before it closes the
+teardown, and that a takeover stops the closed teardown's driver and no
+other. The Kubernetes adapter's tests pin that a staged capture the node
+never named fails the suspend as unrecorded, and a gate test that such a
+suspend, taken over by the reconciler first, fails for good.
+
+New KinD scenarios:
+
+| Scenario | What it shows |
+|---|---|
+| `golden_lifecycle_suspend_completes_durable` | With uploads blocked the capture lands and the row stays `suspending`, pinned and not backed; it's `suspended` only once storage returns and the copy is backed |
+| `golden_lifecycle_failed_upload_quarantines_pinned` | With storage down past the deadline the upload is retried and the row is held with its local copy pinned, unbacked and reported pending by its node, and the suspend operation fails for good; once storage returns, the held copy's upload lands |
+| `golden_lifecycle_wake_before_capture_is_busy` | A connect behind an open `suspending` row that recorded no capture is a `409` with a `Retry-After` that leaves the suspend open; the scenario then rests the held row back at `started`, and the reconciler rolls it back |
+| `golden_lifecycle_wake_mid_upload_resumes` | A wake after the capture, with uploads blocked, resumes the sandbox with its data under a restore at a newer epoch; once the exact capture registers backed, the suspend operation has failed and the row stays `started` with nothing open at the epoch it had before the register |
+
+The mid-upload scenario takes the row it compares against only after the
+node's activation receipt for the restore has been ingested. That ingest
+lands after the restore closed, as a background lifecycle write, and every
+such write bumps the epoch, so comparing against the restore's own epoch
+failed whenever the receipt landed during the watch, with the register
+uninvolved.
+
+The failed-upload scenario waits for the held suspend's operation to fail
+before it restores the standing env. That restore rolls the control plane;
+a suspend operation still running then is requeued, and once the
+scenario's cleanup clears the hold, its redelivery takes the `suspending`
+row over again and the sandbox's delete queues behind it.
+It then restores storage and waits for the held copy's upload to land,
+since a delete is refused while a suspend-snapshot upload is in flight; the
+row it leaves then is recorded, not judged.
+
 ## Teardown and label GC
 
 Pod names are recorded on the row and derived from the generation, so a
@@ -1837,6 +2104,91 @@ generations, which the row no longer names, are found by the
 `execution_generation`.
 
 ## Results
+
+### G12
+
+The raw output for every number here is in an evidence tree kept outside
+the fork; each figure names its file, relative to that tree.
+
+Gates on the build devbox at the G12c tree, 39 workspace packages with the
+`kubernetes` and `test-support` features (`gates-g12/g12c-full3.cmd`, output
+`gates-g12/g12c-full3.log` and the `gates-g12/g12cf3-*.log` it names):
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --check` | Clean (`g12c-full3.log`) |
+| `cargo clippy --all-targets -D warnings` | 0 warnings; cargo's manifest check reports 4 unused dependencies in the control plane's `Cargo.toml`, which G12 doesn't touch (`g12cf3-clippy.log`) |
+| `cargo arch` | 0 required findings (`g12cf3-arch.log`) |
+| `cargo nextest run` | 11,595 run: 11,591 passed, 4 failed, 40 skipped (`g12cf3-nextest.log`) |
+| The 3 failures that aren't the `mkfs.ext4` one, rerun alone 3 times | 3 of 3 passed each time (`g12cf3-flaky-1.log` to `g12cf3-flaky-3.log`) |
+| Bazel build of the touched crates and the sandbox manager server | Clean (`g12cf3-bazel.log`, `g12cpy-bazel-sbxmgr.log`) |
+| Bazel test `//space_smoke:all` | 1 of 1 passed, `inventory_test` (`g12cpy4-bazel-py.log`) |
+| Migration version check | Clean (`g12c-migcheck2.log`) |
+| Python (`space_smoke` unit tests the KinD runner selects) | 116 passed (`g12cpy4-pytest.log`) |
+
+The 4 nextest failures: `ext4_rootfs_grows_without_a_block_device` needs
+`mkfs.ext4`, which the build box doesn't have (`NotFound`), and fails the same
+way at G12a and G12b (`g12af2-nextest.log`, `g12bf2-nextest.log`). The other
+three, `wake_completion_record_is_visible_to_next_wake_lock_holder`,
+`terminal_delete_confirmation_retires_row_on_both_sides_of_early_get_floor` and
+`settled_ip_resolution_refuses_pod_when_fenced_metadata_race_loses`, failed only
+under the full parallel run.
+
+KinD, same setup as below. The full pass ran on the G12c code
+(`kind-g12/runner-kind-g12c2.log`); the later runs changed only the
+`space_smoke` scenarios, not the images' code:
+
+| Scenario | Full pass (`runner-kind-g12c2.log`) | Later runs |
+|---|---|---|
+| `golden_lifecycle_suspend_completes_durable` (new) | PASS | PASS in `final-g12c3`, `final-g12c4` and `final-g12c5` |
+| `golden_lifecycle_failed_upload_quarantines_pinned` (new) | PASS | Cleanup failed in `final-g12c3` and twice in `final-g12c4` (scenario fixes below); PASS 2 of 2 in `final-g12c5` |
+| `golden_lifecycle_wake_before_capture_is_busy` (new) | PASS | PASS in `final-g12c3` |
+| `golden_lifecycle_wake_mid_upload_resumes` (new) | FAIL, scenario baseline | PASS 3 of 3 in `final-g12c3`, PASS in `final-g12c4` and `final-g12c5` |
+| `pending_backup_census_reports_blocked_upload` | PASS | PASS in `final-g12c3` |
+| `golden_lifecycle_racing_operations_take_turns` | PASS | PASS in `final-g12c3` |
+| `golden_lifecycle_interrupted_restore_retries_are_bounded` | PASS | |
+| `golden_lifecycle_generation_is_epoch` | PASS | |
+| `golden_lifecycle_held_operation_is_repaired` | PASS | |
+| `golden_lifecycle_reconnect_after_suspend_rollback` | PASS | |
+| `golden_lifecycle_concurrent_restore_converges` | PASS | |
+| `golden_lifecycle_interrupted_cross_node_restore` | PASS | |
+| `concurrent_restore_converges_to_one_execution` | PASS | |
+| `golden_lifecycle_killed_create_is_discarded` | PASS | |
+| `golden_lifecycle_warm_claim_is_a_create` | PASS | |
+
+The later runs' directories are under `kind-g12/`, each with a `NOTES.md`.
+The mid-upload failure in the full pass was the scenario's: it compared the
+row against the restore's own epoch, and the node's activation receipt,
+ingested after the restore closed, bumps the epoch (`kind-g12/dbg-wmu/NOTES.md`
+has the timestamps). The failed-upload scenario's two cleanup failures
+(`final-g12c3/NOTES.md`, `final-g12c4/NOTES.md`) were the scenario's too: once a held
+suspend's operation was requeued by the scenario's own control-plane rollout
+and its redelivery took the unheld row over again, and then a delete the
+control plane refuses while a suspend upload is in flight. Both are
+described above under Tests. In `final-g12c5` the held row read after its
+copy's upload landed was still held and `suspending`, its copy backed
+(`final-g12c5/NOTES.md`).
+
+Create and wake performance against `main`, on a dedicated perf devbox, 50k
+sandboxes, 25 s cells, ABAB-interleaved, medians of the runs (create at 64
+workers ran 6 times, the rest 3), at the G12b tree
+(`perf-g12/create-wake-abab/table.txt`, from the JSON under `main/` and
+`c2j/` by `table.py`):
+
+| Cell | main ok/s | G12 ok/s | delta | main p99 ms | G12 p99 ms | main statements/op | G12 statements/op |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| create, 16 workers | 1,227 | 1,227 | +0.0% | 15.41 | 15.51 | 11.00 | 11.00 |
+| create, 64 workers | 3,102 | 3,167 | +2.1% | 26.56 | 24.89 | 11.00 | 11.00 |
+| disjoint, 16 workers (every verb) | 1,645 | 1,641 | -0.2% | | | 12.96 | 11.72 |
+
+Transactions per create are 7.01 on both. Wake in the disjoint cell, p50
+then p99: start 10.03 and 11.39 ms on `main` against 10.01 and 11.53;
+restore 15.26 and 17.38 against 15.01 and 16.86; resume 2.94 and 3.33
+against 2.96 and 3.29. The harness's suspend completes in the store with no
+node, so it doesn't include the upload and register G12 adds to a real
+suspend, and G12c's changes are on the suspend failure path and on the node,
+which the harness doesn't drive, so the run wasn't repeated for them
+(`perf-g12/README.md`).
 
 ### G11
 
