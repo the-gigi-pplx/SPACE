@@ -374,9 +374,11 @@ async fn wake_binds_the_node_reported_address_of_its_recorded_pod(
         scripted_kube_client(|_| kube_status(StatusCode::BAD_REQUEST, "BadRequest"));
     let (substrate, writer, events_tx) =
         build_reflector_substrate(db.pool.clone(), client, Some(&worker));
+    let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let driver = tokio::spawn({
         let writer = Arc::clone(&writer);
         let events_tx = events_tx.clone();
+        let published = Arc::clone(&published);
         async move {
             tokio::task::yield_now().await;
             // Scheduled and started, but kubelet's status sync has not run.
@@ -388,6 +390,7 @@ async fn wake_binds_the_node_reported_address_of_its_recorded_pod(
             );
             if kubelet_publishes {
                 tokio::time::sleep(Duration::from_millis(300)).await;
+                published.store(true, Ordering::SeqCst);
                 apply_pod(
                     &writer,
                     &events_tx,
@@ -405,15 +408,14 @@ async fn wake_binds_the_node_reported_address_of_its_recorded_pod(
         }
     });
 
-    let started = Instant::now();
     let woke = substrate
         .ensure_active_execution_pod_proxy_reachable(
             SandboxApiMetricIdentity::ecw("resume"),
             sandbox_id,
-            started + Duration::from_millis(1500),
+            Instant::now() + Duration::from_millis(1500),
         )
         .await;
-    let elapsed = started.elapsed();
+    let bound_after_publish = published.load(Ordering::SeqCst);
     driver.await?;
     drop(events_tx);
 
@@ -422,17 +424,13 @@ async fn wake_binds_the_node_reported_address_of_its_recorded_pod(
         (false, Err(SubstrateError::Timeout { .. })) => return Ok(()),
         (_, other) => panic!("{report:?} (published: {kubelet_publishes}): {other:?}"),
     }
-    if report == WakeNodeReport::RecordedPod {
-        assert!(
-            elapsed < Duration::from_millis(300),
-            "a node-reported wake waited for kubelet: {elapsed:?}"
-        );
-    } else {
-        assert!(
-            elapsed >= Duration::from_millis(300),
-            "{report:?} bound before kubelet published: {elapsed:?}"
-        );
-    }
+    // The recorded pod's case never publishes, so its wake bound the
+    // node-reported address; every other wake waited for kubelet.
+    assert_eq!(
+        bound_after_publish,
+        report != WakeNodeReport::RecordedPod,
+        "{report:?} (published: {kubelet_publishes})"
+    );
     let recorded = pplx_space_sandbox_store::debug_reads::executions(&db.pool, sandbox_id)
         .await?
         .into_iter()

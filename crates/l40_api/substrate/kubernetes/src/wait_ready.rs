@@ -1471,23 +1471,23 @@ impl KubernetesSubstrate {
                 });
             }
         };
-        // An address the node reported for the row's pod UID binds that pod:
-        // from here the wait confirms and records it under the UID, as a
-        // create that knows its pod does.
-        let target = match (source, target.pod_uid) {
-            (PodIpSource::NodeReported, None) => PodProxyWaitTarget {
-                pod_uid: node_report_pod_uid,
-                ..target
-            },
-            _ => target,
-        };
         let mut state = PostIpProxyState::new(self, &target, (pod_ip, source), &handoff);
 
         loop {
             connect_attempts += 1;
             let connect_started_at = Instant::now();
+            // A node-reported address is confirmed and recorded under the row's
+            // pod UID, as a create that knows its pod does. Re-resolution keeps
+            // the unpinned `target`, so a replacement pod still binds.
+            let confirm = match (source, target.pod_uid) {
+                (PodIpSource::NodeReported, None) => PodProxyWaitTarget {
+                    pod_uid: node_report_pod_uid,
+                    ..target
+                },
+                _ => target,
+            };
             let serves = self
-                .probe_pod_proxy(sandbox_id, pod_ip, source, &target, deadline)
+                .probe_pod_proxy(sandbox_id, pod_ip, source, &confirm, deadline)
                 .instrument(tracing::info_span!(
                     "substrate.k8s.connect_pod_proxy",
                     sandbox_id = %sandbox_id,
@@ -1498,7 +1498,7 @@ impl KubernetesSubstrate {
                 .await
                 && timeout_at(
                     deadline,
-                    self.record_confirmed(sandbox_id, pod_ip, source, &target),
+                    self.record_confirmed(sandbox_id, pod_ip, source, &confirm),
                 )
                 .await
                 .unwrap_or(Ok(false))?;
