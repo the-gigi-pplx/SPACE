@@ -6,7 +6,7 @@
 //! for byte what it was.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
@@ -19,7 +19,7 @@ use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
-use crate::controllers::ControllerRetryAfterCause;
+use crate::controllers::{ControllerError, ControllerRetryAfterCause};
 
 const MINUTE: Duration = Duration::from_secs(60);
 
@@ -341,5 +341,105 @@ async fn a_wake_behind_an_open_suspend_is_the_lease_refusal() -> TestResult {
         assert!(error.is_refused_by_open_suspend(), "{kind:?}");
         assert_eq!(snapshot(pool, id).await?, before, "{kind:?}");
     }
+    Ok(())
+}
+
+/// A wake that ran, met a matching wake at its first write and joined it,
+/// then found that wake failed, can't run again in the same request: it
+/// answers the typed busy `409`, since its write landed nothing, and its
+/// caller retries.
+#[tokio::test]
+async fn a_wake_that_joined_a_failed_wake_after_running_is_busy() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "stopped").await?;
+    let epoch_of = || async {
+        sqlx::query_as::<_, (i64, Option<String>, String)>(sql!(
+            "SELECT lifecycle_epoch, op_kind, lifecycle FROM sandboxes WHERE id = $1"
+        ))
+        .bind(id)
+        .fetch_one(pool)
+        .await
+    };
+    let ran = Arc::new(AtomicBool::new(false));
+    let winner_epoch = Arc::new(AtomicI64::new(0));
+    let (flag, opened, op_db) = (ran.clone(), winner_epoch.clone(), db.clone());
+    let operation = move |_| async move {
+        flag.store(true, Ordering::SeqCst);
+        // A matching start opens first, in a task of its own so this
+        // operation's pending open stays out of it, and fails shortly after.
+        let winner_db = op_db.clone();
+        let winner = tokio::spawn(async move {
+            let acquired = lease::acquire_joinable(
+                &winner_db,
+                id,
+                OperationKind::Start,
+                "winner",
+                None,
+                MINUTE,
+                Some("wake"),
+            )
+            .await
+            .expect("winner opens");
+            let Acquired::Opened { epoch, .. } = acquired else {
+                panic!("the winner didn't open: {acquired:?}");
+            };
+            let closer = winner_db.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                lease::close(
+                    &closer,
+                    id,
+                    epoch,
+                    pplx_space_golden_lifecycle::lease::Outcome::Failed,
+                )
+                .await
+                .expect("winner closes")
+            });
+            epoch.get()
+        });
+        opened.store(winner.await.expect("winner task"), Ordering::SeqCst);
+        // This start's first write meets it and is refused.
+        lease::open_pending_now(&op_db, id)
+            .await
+            .map_err(|error| ControllerError::conflict(error.to_string()))
+    };
+    let started = Instant::now();
+    let error = super::Gate::new(super::Config::default())
+        .guard_joining(
+            &db,
+            id,
+            Some(OperationKind::Start),
+            "wake",
+            operation,
+            Duration::from_secs(30),
+            || (),
+        )
+        .await
+        .expect_err("busy");
+    assert!(ran.load(Ordering::SeqCst), "the wake ran once");
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "it waited for the winner"
+    );
+    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{error}");
+    assert_eq!(
+        error.retry_after_header(),
+        Some(super::BUSY_RETRY_AFTER),
+        "{error}"
+    );
+    assert_eq!(
+        error.retry_after_cause(),
+        Some(ControllerRetryAfterCause::LifecycleOperationOpen),
+        "{error}"
+    );
+    // Only the winner opened, and it closed failed: the refused wake
+    // opened no epoch of its own.
+    let (epoch, open, lifecycle) = epoch_of().await?;
+    assert_eq!(epoch, winner_epoch.load(Ordering::SeqCst));
+    assert_eq!((open, lifecycle.as_str()), (None, "stopped"));
     Ok(())
 }

@@ -1502,12 +1502,26 @@ running with no op open. After G10 the stop's op is open before the node
 call, so every write the stop makes runs under it. The harness now models
 stop as open, node call, settle.
 
-- After G10, stop-settle losses in the contention cell: pending the rerun on
-  the updated stop model. The target is 0 half-landed ops.
+- After G10, stop-settle losses in the contention cell, on the updated stop
+  model (50k ops, 16 workers, 3 interleaved runs against H3): 0 half-landed
+  stops in every run, and 0 refusals with landed writes. Busy refusals rose
+  from 320 to 365 per run to 386 to 409, with a refusal p99 of 5.6 ms. One
+  G10 run also showed 2 resumes that lost their settle with writes to the
+  same sandboxes in the window (H3 showed none). The harness attributes by
+  sandbox and time window, not by statement, so whose writes those are
+  isn't verified yet.
 - Cost: 1 more statement and 1 more transaction per stop (the open commits
-  on its own before the node call). Stop, pause, suspend and delete perf is
-  secondary, since the sandbox is going inactive. Create and wake don't run
-  this path.
+  on its own before the node call), 3 to 6 statements counting its `BEGIN`
+  and `COMMIT`. Disjoint stops at 16 workers went from a p50 of 3.01 ms to
+  5.04 ms and a p99 of 3.28 ms to 5.66 ms; statement execution accounts for
+  0.22 ms of that. Stop throughput dropped 1.7% (1,801 to 1,771 ok/s). Stop,
+  pause, suspend and delete perf is secondary, since the sandbox is going
+  inactive. Create and wake don't run this path: in the same A/B against
+  main, create held 1,186 ok/s against 1,184 at 16 workers and 3,124
+  against 3,111 at 64 workers, at 11 statements per create on both. The
+  64-worker p99 was 24.15 ms against 24.57 ms. The 16-worker p99 was
+  15.15 ms against 14.83 ms, higher in all 3 runs (H2 measured 14.95
+  against 14.86), so that 0.3 ms is a measured gap, not yet explained.
 - A stop or kill that opens over a row another op already moved to
   `suspended` now stops it, since it owns the row when it writes. Before,
   its one-write settle kept `suspended` while the node stop had already run.
@@ -1521,7 +1535,9 @@ stop as open, node call, settle.
   late open, a gone gate through the fencing token, a delete intent, a
   suspend claim). Each checks the busy result, a usable transaction
   afterwards and the row byte-identical. The pool's client-raised error has
-  its own tests.
+  its own tests. `a_wake_that_joined_a_failed_wake_after_running_is_busy`
+  covers a wake that ran, joined a matching wake at its first write, and
+  found it failed: the busy `409`, with no epoch of its own.
 - API: `a_busy_sandbox_is_a_retryable_conflict_with_a_retry_after`,
   `a_lease_refusal_answers_the_retryable_sandbox_busy_conflict` and
   `every_public_translator_answers_a_busy_sandbox_alike`.
