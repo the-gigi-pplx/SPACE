@@ -49,8 +49,8 @@ fn command_admission_follows_lifecycle_and_wake_policy() {
         // (with a command or access wake source, without one)
         let (waking, without_wake) = match lifecycle {
             Started | Creating | Starting | Resuming | Restoring | Checkpointing => (Admit, Admit),
-            Created | Paused | Suspended | Pausing | Suspending => (AdmitAndWake, Refuse),
-            Stopped | Stopping | Deleting | Failed | Quarantined => (Refuse, Refuse),
+            Paused | Suspended | Pausing | Suspending => (AdmitAndWake, Refuse),
+            Created | Stopped | Stopping | Deleting | Failed | Quarantined => (Refuse, Refuse),
         };
         for on in [&["command"][..], &["access"], &["access", "command"]] {
             assert_eq!(
@@ -539,13 +539,28 @@ mod not_running {
             ("stopped", &[], "stopped", Some("start")),
             ("stopped", &["command"], "stopped", Some("start")),
             ("failed", &["access"], "failed", None),
-            // Reports `creating`, but its creation has not started: at rest.
-            ("created", &[], "creating", Some("wake")),
         ] {
             let sandbox_id = sandbox(&fixture, lifecycle, wake_on).await?;
             for route in PROCESS_ROUTES {
                 let answer = command(&fixture, sandbox_id, route).await?;
                 assert_not_running(sandbox_id, state, action, &answer);
+            }
+        }
+        // A legacy `created` row is a create that never finished: no action
+        // returns it to running, so the 409 names none, whatever the policy.
+        for wake_on in [&[][..], &["command"]] {
+            let created = sandbox(&fixture, "created", wake_on).await?;
+            for route in PROCESS_ROUTES {
+                let (status, retry_after, body) = command(&fixture, created, route).await?;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(body["code"], "conflict", "{body}");
+                assert_eq!(body["retryable"], false, "{body}");
+                assert_eq!(retry_after, None, "{body}");
+                assert_eq!(
+                    body["message"],
+                    crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE,
+                    "{body}"
+                );
             }
         }
         // A sandbox whose delete was accepted is not found.
@@ -576,7 +591,6 @@ mod not_running {
             ("suspended unplaced", &["access"]),
             ("paused", &["command"]),
             ("suspending", &["access"]),
-            ("created", &["command"]),
             // Heading to running: the attach waits, whatever the policy.
             ("creating", &[]),
             ("restoring", &[]),

@@ -14,10 +14,13 @@ from unittest import mock
 
 from space_smoke.adapters import (
     HOLD_LIFECYCLE_LEASE_SQL,
+    LEAVE_LEGACY_CREATED_SQL,
     KindHarness,
 )
+from space_smoke.runtime import SmokeConfigurationError
 from space_smoke.golden_lifecycle import (
     DEADLINE_ENV,
+    DISCARD_LEGACY_CREATED_ENV,
     RETRY_HOLD_ENV,
     GoldenLifecycle,
     LifecycleLease,
@@ -94,6 +97,35 @@ class HarnessTest(unittest.TestCase):
                     "00000000-0000-4000-8000-000000000001", op_kind="stop", origin="started", seconds=3600
                 )
 
+    def test_a_hold_never_claims_the_created_origin(self) -> None:
+        harness = self._harness()
+        with mock.patch.object(KindHarness, "_require_isolated_kind"), self.assertRaises(ValueError):
+            harness.hold_lifecycle_lease(
+                "00000000-0000-4000-8000-000000000001", op_kind="start", origin="created", seconds=60
+            )
+
+    def test_a_legacy_created_row_reads_its_epoch_and_refuses_an_unsettled_row(self) -> None:
+        harness = self._harness()
+        with (
+            mock.patch.object(KindHarness, "_require_isolated_kind"),
+            mock.patch.object(KindHarness, "_psql", return_value="row:7\nUPDATE 1"),
+        ):
+            self.assertEqual(harness.leave_legacy_created("00000000-0000-4000-8000-000000000001"), 7)
+        with (
+            mock.patch.object(KindHarness, "_require_isolated_kind"),
+            mock.patch.object(KindHarness, "_psql", return_value="UPDATE 0"),
+            self.assertRaises(SmokeConfigurationError),
+        ):
+            harness.leave_legacy_created("00000000-0000-4000-8000-000000000001")
+        self.assertIn("AND l.op_kind IS NULL AND l.hold_reason IS NULL", LEAVE_LEGACY_CREATED_SQL)
+        self.assertIn("AND l.lifecycle = 'started'", LEAVE_LEGACY_CREATED_SQL)
+
+    def test_the_cleanup_switch_writes_one_on_both_deployments(self) -> None:
+        values = settings_values(deadline_seconds=60, reconcile_seconds=5, discard_legacy_created=True)
+        self.assertEqual(values[f"api:{DISCARD_LEGACY_CREATED_ENV}"], "1")
+        self.assertEqual(values[f"controller:{DISCARD_LEGACY_CREATED_ENV}"], "1")
+        self.assertNotIn(f"api:{DISCARD_LEGACY_CREATED_ENV}", settings_values(deadline_seconds=60, reconcile_seconds=5))
+
     def test_the_hold_never_opens_over_an_open_operation_or_a_hold(self) -> None:
         self.assertIn("AND l.op_kind IS NULL AND l.hold_reason IS NULL", HOLD_LIFECYCLE_LEASE_SQL)
         self.assertNotIn("INSERT", HOLD_LIFECYCLE_LEASE_SQL)
@@ -129,6 +161,8 @@ class _Control:
 
     def set_golden_lifecycle_env(self, values: dict[str, str | None]) -> None:
         self.events.append(f"write:{values.get(f'api:{DEADLINE_ENV}')}")
+        if values.get(f"api:{DISCARD_LEGACY_CREATED_ENV}") is not None:
+            self.events.append("cleanup:on")
 
 
 class ConfiguredTest(unittest.TestCase):
@@ -138,6 +172,18 @@ class ConfiguredTest(unittest.TestCase):
         with gate.configured(deadline_seconds=30):
             pass
         self.assertEqual(events, ["acquire", "read", "write:30", "write:None", "release"])
+
+    def test_the_cleanup_switch_turns_on_inside_the_block_and_off_after(self) -> None:
+        events: list[str] = []
+        gate = GoldenLifecycle(_Fixture(), _Control(events))  # type: ignore[arg-type]
+        with gate.configured(deadline_seconds=30):
+            gate.discard_legacy_created()
+        self.assertEqual(
+            events, ["acquire", "read", "write:30", "write:30", "cleanup:on", "write:None", "release"]
+        )
+        with gate.configured(deadline_seconds=30):
+            pass
+        self.assertNotIn("cleanup:on", events[7:])
 
     def test_the_lease_is_released_when_the_block_fails(self) -> None:
         events: list[str] = []

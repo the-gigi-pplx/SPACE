@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 
 use crate::classify::{
     Agreement, Bounds, Cell, Converging, Facts, ObservedFact, ProblemKind, Repair, StoredFact,
-    classify, decide_expired, node_agrees,
+    classify, decide_expired, decide_expired_retaining_claims, node_agrees,
 };
 use crate::graph::{
     Dependency, FailurePolicy, GoldenState, GraphError, Machine, OperationKind, OperationSpec, Step,
@@ -50,9 +50,21 @@ fn golden_states_round_trip_through_lifecycles() {
     for state in GoldenState::ALL {
         match state.lifecycle() {
             Some(lifecycle) => assert_eq!(GoldenState::from_lifecycle(lifecycle), Some(*state)),
-            None => assert_eq!(*state, GoldenState::Absent),
+            None => assert!(
+                matches!(state, GoldenState::Absent | GoldenState::Warm),
+                "{state:?}"
+            ),
         }
     }
+    // `created` names no golden state: no operation ends there.
+    assert_eq!(GoldenState::from_lifecycle(SandboxLifecycle::Created), None);
+    for kind in OperationKind::ALL {
+        assert!(
+            !kind.spec().opens_from(SandboxLifecycle::Created),
+            "{kind} opens from created"
+        );
+    }
+    assert_eq!(OperationKind::for_wake(SandboxLifecycle::Created), None);
     for lifecycle in SandboxLifecycle::all() {
         if let Some(state) = GoldenState::from_lifecycle(*lifecycle) {
             assert!(
@@ -359,15 +371,22 @@ fn every_expired_operation_has_exactly_one_epoch_carrying_repair() {
             }
             Repair::RollBack { epoch: e, to } => {
                 assert_eq!(e, epoch);
+                assert_ne!(
+                    kind,
+                    OperationKind::Create,
+                    "a create never rolls back to a row"
+                );
                 assert_eq!(Some(to), GoldenState::from_lifecycle(open.origin));
             }
             Repair::DiscardCreate { epoch: e } => {
                 assert_eq!(e, epoch);
                 assert_eq!(kind, OperationKind::Create, "only a create discards");
-                assert_eq!(
-                    facts.stored,
-                    StoredFact::Live(SandboxLifecycle::Creating),
-                    "only a still-creating row discards: {facts:?}"
+                let born = [SandboxLifecycle::Paused, SandboxLifecycle::Created];
+                assert!(
+                    facts.stored == StoredFact::Live(SandboxLifecycle::Creating)
+                        || (born.contains(&open.origin)
+                            && facts.stored == StoredFact::Live(open.origin)),
+                    "only a row still holding what its create wrote discards: {facts:?}"
                 );
             }
             Repair::RetryDelete { epoch: e } => {
@@ -379,8 +398,20 @@ fn every_expired_operation_has_exactly_one_epoch_carrying_repair() {
                     "only a marked delete retries: {facts:?}"
                 );
             }
+            Repair::ReleaseLegacyCreated { epoch: e } => {
+                assert_eq!(e, epoch);
+                assert_ne!(kind, OperationKind::Create, "an adopted create discards");
+                assert_eq!(open.origin, SandboxLifecycle::Created);
+                assert_eq!(
+                    facts.stored,
+                    StoredFact::Live(SandboxLifecycle::Created),
+                    "only a row still resting at created is released there: {facts:?}"
+                );
+            }
             Repair::Quarantine { epoch: e } => assert_eq!(e, epoch),
-            Repair::OperatorHold => panic!("expired operations are owned: {facts:?}"),
+            Repair::OperatorHold | Repair::DiscardLegacyCreated => {
+                panic!("expired operations are owned by their repair: {facts:?}")
+            }
         }
     });
 }
@@ -392,7 +423,7 @@ fn target_and_origin_evidence_never_both_hold() {
     for kind in OperationKind::ALL {
         let spec = kind.spec();
         for origin in spec.origins {
-            // Absent, create's origin, has no row.
+            // Absent and Warm, create's origins, have no row.
             let rows = [
                 Some(spec.transitional),
                 origin.lifecycle(),
@@ -426,12 +457,11 @@ fn unknown_facts_never_produce_a_convergent_action() {
             return;
         }
         if let Cell::Problem(problem) = cell {
-            // A marked delete's retry, and a create's discard, read only the
-            // row, which is known.
+            // A marked delete's retry, and a create's discard (a legacy
+            // `created` row's too), read only the row, which is known.
             let retried_delete = (matches!(problem.repair, Repair::RetryDelete { .. })
                 && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting))
-                || (matches!(problem.repair, Repair::DiscardCreate { .. })
-                    && facts.stored == StoredFact::Live(SandboxLifecycle::Creating));
+                || discards_an_unfinished_create(problem.repair, facts);
             assert!(
                 retried_delete
                     || matches!(
@@ -455,12 +485,11 @@ fn a_stale_report_never_repairs_an_expired_operation() {
             return;
         }
         if let Cell::Problem(problem) = cell {
-            // A marked delete's retry, and a create's discard, read no
-            // report: they tear down whatever runs and delete the row.
+            // A marked delete's retry, and a create's discard (a legacy
+            // `created` row's too), read no report: they tear down whatever runs and delete the row.
             let retried_delete = (matches!(problem.repair, Repair::RetryDelete { .. })
                 && facts.stored == StoredFact::Live(SandboxLifecycle::Deleting))
-                || (matches!(problem.repair, Repair::DiscardCreate { .. })
-                    && facts.stored == StoredFact::Live(SandboxLifecycle::Creating));
+                || discards_an_unfinished_create(problem.repair, facts);
             assert!(
                 retried_delete
                     || matches!(
@@ -474,16 +503,61 @@ fn a_stale_report_never_repairs_an_expired_operation() {
     });
 }
 
+/// A create's discard, on a row that still holds what the create wrote: its
+/// cold `creating`, or a claim's `paused` while the claim's own create is
+/// open. It reads only the row.
+fn discards_an_unfinished_create(repair: Repair, facts: &Facts) -> bool {
+    // A warm claim's row is born `paused`; an adopted legacy row keeps
+    // `created`.
+    let born = [SandboxLifecycle::Paused, SandboxLifecycle::Created];
+    let legacy = repair == Repair::DiscardLegacyCreated
+        && facts.stored == StoredFact::Live(SandboxLifecycle::Created);
+    legacy
+        || matches!(repair, Repair::DiscardCreate { .. })
+            && (facts.stored == StoredFact::Live(SandboxLifecycle::Creating)
+                || open_of(facts).is_some_and(|open| {
+                    born.contains(&open.origin) && facts.stored == StoredFact::Live(open.origin)
+                }))
+}
+
 #[test]
-fn problems_without_an_open_operation_are_operator_holds() {
+fn problems_without_an_open_operation_are_operator_holds_or_a_legacy_discard() {
     sweep(|facts, _, cell| {
         if open_of(facts).is_some() {
             return;
         }
         if let Cell::Problem(problem) = cell {
-            assert_eq!(problem.repair, Repair::OperatorHold, "{facts:?}");
+            if facts.stored == StoredFact::Live(SandboxLifecycle::Created)
+                && facts
+                    .lease
+                    .as_ref()
+                    .is_none_or(|lease| lease.hold.is_none())
+            {
+                assert_eq!(problem.kind, ProblemKind::LegacyCreated, "{facts:?}");
+                assert_eq!(problem.repair, Repair::DiscardLegacyCreated, "{facts:?}");
+            } else {
+                assert_eq!(problem.repair, Repair::OperatorHold, "{facts:?}");
+            }
         }
     });
+}
+
+#[test]
+fn a_legacy_created_row_is_never_golden_or_a_live_sandbox() {
+    for observed in observed_facts() {
+        let facts = Facts {
+            stored: StoredFact::Live(SandboxLifecycle::Created),
+            lifecycle_changed_at: t0(),
+            observed: observed.clone(),
+            lease: None,
+        };
+        let cell = classify(&facts, t0() + secs(10), Bounds::default());
+        let Cell::Problem(problem) = cell else {
+            panic!("{observed:?}: {cell:?}");
+        };
+        assert_eq!(problem.kind, ProblemKind::LegacyCreated);
+        assert_eq!(problem.repair, Repair::DiscardLegacyCreated);
+    }
 }
 
 #[test]
@@ -624,19 +698,20 @@ fn expired_operations_finalize_only_from_rest_and_quarantine_transitional_rows()
 }
 
 #[test]
-fn only_create_opens_from_absent_and_its_rollback_is_a_delete() {
+fn only_create_opens_where_no_row_exists_and_its_rollback_is_a_delete() {
     for kind in OperationKind::ALL {
         let spec = kind.spec();
-        let from_absent = spec.origins.contains(&GoldenState::Absent);
-        assert_eq!(from_absent, *kind == OperationKind::Create, "{kind}");
-        assert_eq!(spec.rolls_back_through_delete(), from_absent, "{kind}");
+        let rowless = spec.origins.iter().any(|origin| !origin.has_row());
+        assert_eq!(rowless, *kind == OperationKind::Create, "{kind}");
+        assert_eq!(spec.rolls_back_through_delete(), rowless, "{kind}");
     }
     let create = OperationKind::Create.spec();
-    assert_eq!(create.origins, &[GoldenState::Absent]);
+    assert_eq!(create.origins, &[GoldenState::Absent, GoldenState::Warm]);
     assert_eq!(create.transitional, SandboxLifecycle::Creating);
     assert_eq!(create.target, GoldenState::Started);
-    // No stored lifecycle is absent, so no acquire opens a create: only the
-    // insert that writes the row does.
+    // No stored lifecycle is absent or warm, so no acquire opens a create on
+    // a row that was already there: only the transaction that inserts the
+    // row opens one (a cold create's insert, or a claim's).
     for lifecycle in SandboxLifecycle::all() {
         assert!(!create.opens_from(*lifecycle), "{lifecycle}");
     }
@@ -678,6 +753,112 @@ fn validate_keeps_absent_to_create() {
     assert_eq!(
         create_without_absent.validate(),
         Err(GraphError::AbsentOrigin(OperationKind::Create))
+    );
+    let start_from_warm = OperationSpec {
+        origins: &[GoldenState::Warm],
+        ..start_from_absent
+    };
+    assert_eq!(
+        start_from_warm.validate(),
+        Err(GraphError::AbsentOrigin(OperationKind::Start))
+    );
+    let claim_or_a_row = OperationSpec {
+        origins: &[GoldenState::Warm, GoldenState::Paused],
+        ..create_from_a_row
+    };
+    assert_eq!(
+        claim_or_a_row.validate(),
+        Err(GraphError::AbsentOrigin(OperationKind::Create))
+    );
+    let claim_only = OperationSpec {
+        origins: &[GoldenState::Warm],
+        ..create_from_a_row
+    };
+    assert_eq!(claim_only.validate(), Ok(()));
+}
+
+#[test]
+fn an_expired_warm_claim_discards_and_never_rolls_back_to_paused() {
+    use ObservedFact::{Absent, Reported};
+    use SandboxLifecycle as L;
+    let e = Epoch::new(3);
+    // A claim's row is born holding the adopted runtime's `paused`, which
+    // the create records as its origin.
+    let claim = |stored, observed| expired(OperationKind::Create, L::Paused, stored, observed);
+    // The wake settled but the create never closed.
+    assert_eq!(
+        claim(L::Started, Reported(L::Started)),
+        Repair::Converge {
+            epoch: e,
+            to: GoldenState::Started
+        }
+    );
+    // Still paused, whatever the node shows, even resting at paused: the
+    // rollback deletes the row and tears down the pod, never leaving a
+    // paused sandbox nobody asked for.
+    for observed in [
+        Absent,
+        Reported(L::Paused),
+        Reported(L::Started),
+        ObservedFact::Stale,
+    ] {
+        assert_eq!(
+            claim(L::Paused, observed.clone()),
+            Repair::DiscardCreate { epoch: e },
+            "{observed:?}"
+        );
+    }
+    assert_eq!(claim(L::Deleting, Absent), Repair::Quarantine { epoch: e });
+    assert_eq!(claim(L::Suspended, Absent), Repair::Quarantine { epoch: e });
+}
+
+#[test]
+fn every_pool_operation_moves_a_slot_between_absent_and_warm() {
+    use crate::graph::{PoolGraphError, PoolOperation, PoolOperationSpec};
+    for kind in PoolOperation::ALL {
+        let spec = kind.spec();
+        assert_eq!(spec.kind, *kind);
+        assert_eq!(spec.validate(), Ok(()), "{kind}");
+        assert!(
+            spec.steps
+                .iter()
+                .all(|step| step.machine != Machine::Sandbox),
+            "{kind} touches no sandbox row"
+        );
+    }
+    assert_eq!(
+        (
+            PoolOperation::Refill.spec().origin,
+            PoolOperation::Refill.spec().target
+        ),
+        (GoldenState::Absent, GoldenState::Warm)
+    );
+    assert_eq!(
+        (
+            PoolOperation::Evict.spec().origin,
+            PoolOperation::Evict.spec().target
+        ),
+        (GoldenState::Warm, GoldenState::Absent)
+    );
+    let to_a_row = PoolOperationSpec {
+        target: GoldenState::Started,
+        ..*PoolOperation::Refill.spec()
+    };
+    assert_eq!(
+        to_a_row.validate(),
+        Err(PoolGraphError::BadOriginTarget(PoolOperation::Refill))
+    );
+    static SANDBOX_FIRST: [Step; 1] = [Step {
+        machine: Machine::Sandbox,
+        ..s("open", &[], Dependency::Hard, FailurePolicy::Compensate)
+    }];
+    let opens_a_row = PoolOperationSpec {
+        steps: &SANDBOX_FIRST,
+        ..*PoolOperation::Refill.spec()
+    };
+    assert_eq!(
+        opens_a_row.validate(),
+        Err(PoolGraphError::FirstStepNotOpen(PoolOperation::Refill))
     );
 }
 
@@ -871,4 +1052,117 @@ fn a_takeover_fences_the_late_actor() {
         lease.acquire(OperationKind::Restore, t0() + secs(90)),
         Ok(Epoch::new(3))
     );
+}
+
+/// A reconciler that still retains expired warm claims rolls one back to
+/// `paused` when the row and node rest there and quarantines it otherwise,
+/// as releases before Warm did; the discard is only [`decide_expired`]'s.
+#[test]
+fn a_reconciler_retaining_claims_rolls_an_expired_claim_back() {
+    use ObservedFact::{Absent, Reported};
+    use SandboxLifecycle as L;
+    let e = Epoch::new(3);
+    let open = |origin: L| OpenOperation {
+        kind: OperationKind::Create,
+        epoch: e,
+        owner: "api".into(),
+        origin,
+        opened_at: t0(),
+        deadline: t0() + secs(1),
+    };
+    let facts = |stored: L, observed: ObservedFact| Facts {
+        stored: StoredFact::Live(stored),
+        lifecycle_changed_at: t0(),
+        observed,
+        lease: None,
+    };
+    let resting = facts(L::Paused, Reported(L::Paused));
+    assert_eq!(
+        decide_expired(&open(L::Paused), &resting),
+        Repair::DiscardCreate { epoch: e }
+    );
+    assert_eq!(
+        decide_expired_retaining_claims(&open(L::Paused), &resting),
+        Repair::RollBack {
+            epoch: e,
+            to: GoldenState::Paused
+        }
+    );
+    // The node no longer reports the claimed runtime paused.
+    assert_eq!(
+        decide_expired_retaining_claims(&open(L::Paused), &facts(L::Paused, Absent)),
+        Repair::Quarantine { epoch: e }
+    );
+    // The claim's wake landed: it converges either way.
+    let started = facts(L::Started, Reported(L::Started));
+    assert_eq!(
+        decide_expired_retaining_claims(&open(L::Paused), &started),
+        decide_expired(&open(L::Paused), &started)
+    );
+    // A cold create is still discarded.
+    let cold = facts(L::Creating, Absent);
+    assert_eq!(
+        decide_expired_retaining_claims(&open(L::Creating), &cold),
+        Repair::DiscardCreate { epoch: e }
+    );
+}
+
+/// An operation an earlier release opened from a legacy `created` row is
+/// released where that release rolled it back to: the row stays `created`
+/// for the cleanup or a delete, and `created` never becomes a golden origin.
+#[test]
+fn an_expired_operation_from_legacy_created_is_released_where_it_rests() {
+    use ObservedFact::{Absent, Reported};
+    use SandboxLifecycle as L;
+    let e = Epoch::new(3);
+    for kind in [OperationKind::Start, OperationKind::Delete] {
+        assert_eq!(
+            expired(kind, L::Created, L::Created, Absent),
+            Repair::ReleaseLegacyCreated { epoch: e },
+            "{kind:?}"
+        );
+        assert_eq!(
+            expired(kind, L::Created, L::Created, Reported(L::Created)),
+            Repair::ReleaseLegacyCreated { epoch: e },
+            "{kind:?}"
+        );
+        // The node runs something the row doesn't say.
+        assert_eq!(
+            expired(kind, L::Created, L::Created, Reported(L::Started)),
+            Repair::Quarantine { epoch: e },
+            "{kind:?}"
+        );
+    }
+    // The start landed: it converges as any start does.
+    assert_eq!(
+        expired(
+            OperationKind::Start,
+            L::Created,
+            L::Started,
+            Reported(L::Started)
+        ),
+        Repair::Converge {
+            epoch: e,
+            to: GoldenState::Started
+        }
+    );
+    // A transitional row is never enough.
+    assert_eq!(
+        expired(OperationKind::Start, L::Created, L::Starting, Absent),
+        Repair::Quarantine { epoch: e }
+    );
+    // A create from `created` is the legacy cleanup's adoption, which leaves
+    // the row `created`: it's discarded, whatever the node reports.
+    for observed in [Absent, Reported(L::Created), Reported(L::Started)] {
+        assert_eq!(
+            expired(
+                OperationKind::Create,
+                L::Created,
+                L::Created,
+                observed.clone()
+            ),
+            Repair::DiscardCreate { epoch: e },
+            "{observed:?}"
+        );
+    }
 }

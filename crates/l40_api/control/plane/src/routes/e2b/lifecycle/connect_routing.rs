@@ -106,6 +106,12 @@ pub(in crate::routes::e2b) fn teardown_lifecycle_connect_error(
             Some(E2bApiError::not_found("Sandbox"))
         }
         Ok(SandboxLifecycle::Stopping) => Some(E2bApiError::sandbox_not_ready()),
+        // A legacy `created` row is a create that never finished: connect
+        // neither wakes it nor touches whatever pod it may still have.
+        Ok(SandboxLifecycle::Created) => Some(E2bApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE,
+        )),
         Ok(_) => None,
         Err(_) if pplx_space_sandbox_model::is_tombstone(&lifecycle) => {
             Some(E2bApiError::not_found("Sandbox"))

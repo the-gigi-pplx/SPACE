@@ -105,6 +105,11 @@ Postgres rows:
   lease an actor leaves when it dies mid-operation, for the
   golden-lifecycle prototype's scenarios. No API leaves an operation open.
   The gate's reconciler repairs it once the deadline passes.
+- A settled scenario-owned sandbox's `sandboxes` row left `created` and
+  unplaced (`leave_legacy_created`): the row an earlier release's
+  activation rollback left, for the golden-lifecycle prototype's
+  legacy-created cleanup. No API writes `created` now; the cleanup switch
+  discards the row.
 - Clearing the hold on a scenario-owned sandbox's `sandboxes` row
   (`clear_retry_hold`), in the cleanup of the scenario that drove it into
   the retry bound's hold (or, when it failed, another one), so the sandbox

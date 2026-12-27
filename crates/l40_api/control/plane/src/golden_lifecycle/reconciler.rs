@@ -24,11 +24,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
-use pplx_space_golden_lifecycle::classify::{Cell, Repair, StoredFact, classify, decide_expired};
+use pplx_space_golden_lifecycle::classify::{
+    Cell, Repair, StoredFact, classify, decide_expired, decide_expired_retaining_claims,
+};
 use pplx_space_golden_lifecycle::graph::OperationKind;
 use pplx_space_golden_lifecycle::lease::{Epoch, OpenOperation, Outcome};
 use pplx_space_postgres_pool::Db;
-use pplx_space_sandbox_model::SandboxId;
+use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::lifecycle_lease::{self as lease, LeaseError};
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
@@ -60,6 +62,9 @@ pub struct DeleteRetry {
     /// tears down the pod (Absent). `Ok` once the row is gone. Without one,
     /// an expired create is quarantined.
     discard: Option<DeleteRun>,
+    /// Whether the substrate's teardown runs for a row naming no node; the
+    /// legacy cleanup adopts unplaced `created` rows only then.
+    unplaced_teardown: bool,
 }
 
 impl DeleteRetry {
@@ -68,7 +73,15 @@ impl DeleteRetry {
             managed_by,
             run,
             discard: None,
+            unplaced_teardown: false,
         }
+    }
+
+    /// With `unplaced` for whether the substrate tears down a row naming no
+    /// node (`SubstrateCapabilities::tears_down_unplaced_execution`).
+    pub fn with_unplaced_teardown(mut self, unplaced: bool) -> Self {
+        self.unplaced_teardown = unplaced;
+        self
     }
 
     /// With `discard` for an expired create.
@@ -84,6 +97,8 @@ pub(crate) struct Repairs<'a> {
     pub(crate) deadline: Duration,
     pub(crate) delete_retry_window: Duration,
     pub(crate) retry_delete: &'a DeleteRetry,
+    /// [`Config::discard_expired_claims`].
+    pub(crate) discard_expired_claims: bool,
 }
 
 impl<'a> Repairs<'a> {
@@ -92,6 +107,7 @@ impl<'a> Repairs<'a> {
             deadline: config.op_deadline,
             delete_retry_window: config.delete_retry_window,
             retry_delete,
+            discard_expired_claims: config.discard_expired_claims,
         }
     }
 }
@@ -205,6 +221,14 @@ pub async fn tick(
             repair_expired(db, repairs, owner, now, sandbox_id, open).await?,
         );
     }
+    // Customers' expired deletes and creates take the teardown slots before
+    // the legacy cleanup's discards; the sort is stable, so each group keeps
+    // the scan's deadline order.
+    deletes.sort_by_key(|(_, open)| is_legacy_created(open));
+    let customer = deletes
+        .iter()
+        .filter(|(_, open)| !is_legacy_created(open))
+        .count();
     // At most one round of retries per pass, so a pass waits for at most
     // one retry's timeout; the rest, still expired, come first next pass.
     let deferred = deletes.len().saturating_sub(DELETE_RETRY_CONCURRENCY);
@@ -223,7 +247,48 @@ pub async fn tick(
     for applied in retried {
         tally(&mut report, applied?);
     }
+    // A legacy `created` row becomes an expired create, which the next pass
+    // discards with delete's teardown. The store adopts only until the
+    // outstanding adoptions (not yet discarded, any awaiting a report or
+    // taken over included, across replicas) fill what the customers leave
+    // of the teardown slots, so the cleanup never queues ahead of them. It
+    // runs after this pass's retries, so they never wait on it, and its
+    // failure fails only the cleanup.
+    let free = DELETE_RETRY_CONCURRENCY.saturating_sub(customer);
+    if config.discard_legacy_created && free > 0 {
+        let limit = i64::try_from(free).unwrap_or(i64::MAX);
+        match lease::adopt_legacy_created(
+            db,
+            limit,
+            retry_delete.managed_by,
+            retry_delete.unplaced_teardown,
+        )
+        .await
+        {
+            Ok(0) => {}
+            Ok(adopted) => {
+                tracing::info!(
+                    adopted,
+                    "golden lifecycle: adopted legacy created rows to discard"
+                );
+                *report.repairs.entry("discard_legacy_created").or_default() += adopted;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "golden lifecycle: legacy created adoption failed");
+                *report
+                    .repairs
+                    .entry("discard_legacy_created_failed")
+                    .or_default() += 1;
+            }
+        }
+    }
     Ok(report)
+}
+
+/// Whether `open` is a legacy `created` row's adopted create
+/// ([`lease::adopt_legacy_created`]).
+fn is_legacy_created(open: &OpenOperation) -> bool {
+    open.kind == OperationKind::Create && open.origin == SandboxLifecycle::Created
 }
 
 fn tally(report: &mut TickReport, applied: Option<&'static str>) {
@@ -267,7 +332,12 @@ pub(crate) async fn repair_expired(
         return Ok(None);
     };
     let opened_at = open.opened_at;
-    let repair = decide_expired(&OpenOperation { epoch, ..open }, &facts);
+    let taken = OpenOperation { epoch, ..open };
+    let repair = if repairs.discard_expired_claims {
+        decide_expired(&taken, &facts)
+    } else {
+        decide_expired_retaining_claims(&taken, &facts)
+    };
     let applied = match repair {
         Repair::Converge { to, .. } | Repair::RollBack { to, .. } => {
             let outcome = if matches!(repair, Repair::Converge { .. }) {
@@ -374,7 +444,30 @@ pub(crate) async fn repair_expired(
                 }
             }
         }
-        Repair::Quarantine { .. } | Repair::OperatorHold => {
+        Repair::ReleaseLegacyCreated { .. } => {
+            let created = SandboxLifecycle::Created;
+            if lease::close_at_witnessed(
+                db,
+                sandbox_id,
+                epoch,
+                Outcome::RolledBack,
+                created,
+                &witness,
+            )
+            .await?
+            {
+                tracing::info!(
+                    %sandbox_id, op, epoch = epoch.get(), repair = repair.label(),
+                    "golden lifecycle: released an operation on a legacy created row"
+                );
+                repair.label()
+            } else {
+                quarantine(db, sandbox_id, epoch, op, "facts moved during repair").await?
+            }
+        }
+        // decide_expired never names the legacy discard: it's for a row
+        // with no operation open, which this pass doesn't read.
+        Repair::Quarantine { .. } | Repair::OperatorHold | Repair::DiscardLegacyCreated => {
             quarantine(
                 db,
                 sandbox_id,

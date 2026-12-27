@@ -1338,6 +1338,12 @@ pub struct SubstrateCapabilities {
     /// recovery claim; Direct's wake requires an assigned worker for a
     /// `started` row and returns `Unavailable` without one).
     pub recovers_unplaced_started_execution: bool,
+    /// The substrate's teardown runs for a sandbox whose row names no node
+    /// (no `active_node_id` or `target_node_id`). Kubernetes deletes the pod
+    /// by name; Direct deletes through the worker holding the sandbox's
+    /// local state and returns `Unavailable` without one. The legacy
+    /// `created` cleanup adopts such a row only where it's set.
+    pub tears_down_unplaced_execution: bool,
 }
 
 impl SubstrateCapabilities {
@@ -1351,6 +1357,7 @@ impl SubstrateCapabilities {
         suspend_commits_lifecycle: false,
         boots_required_environment: false,
         recovers_unplaced_started_execution: false,
+        tears_down_unplaced_execution: false,
     };
 
     pub const KUBERNETES: Self = Self {
@@ -1363,6 +1370,7 @@ impl SubstrateCapabilities {
         suspend_commits_lifecycle: true,
         boots_required_environment: true,
         recovers_unplaced_started_execution: true,
+        tears_down_unplaced_execution: true,
     };
 }
 

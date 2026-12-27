@@ -791,3 +791,82 @@ async fn a_disconnected_wake_keeps_the_reservation_its_request_took(
     .expect("the detached wake must finish");
     Ok(())
 }
+
+/// An implicit wake of a legacy `created` row (spaced access with or
+/// without an activity, and a control verb) is refused with the unfinished
+/// create's `409` before any substrate call: `created` no longer charges a
+/// wake, so nothing may bring the row up, and the limiter, which would
+/// reject with a `429`, is never reached.
+#[tokio::test(flavor = "current_thread")]
+async fn implicit_wakes_refuse_a_legacy_created_row_before_the_substrate() -> Result<(), BoxError> {
+    let db = pplx_space_db_test_fixtures::pg_test_db().await?;
+    let pool = db.pool.clone();
+    let sandbox_id = SandboxId::new();
+    insert_unplaced_k8s_sandbox(&pool, sandbox_id, "created").await?;
+    let captured_pod_creates = Arc::new(Mutex::new(Vec::new()));
+    let substrate = || {
+        Substrate::from_kubernetes(substrate_with_store_and_client(
+            pool.clone(),
+            mock_kubernetes_client(Arc::clone(&captured_pod_creates)),
+        ))
+    };
+    let admission = || {
+        crate::cluster_admission::ClusterSandboxAdmission::with_config(
+            Substrate::from_direct(crate::controllers::substrate::direct::DirectSubstrate::new(
+                pool.clone(),
+            )),
+            crate::test_support::enabled_config(),
+            pplx_space_feature_flags::FeatureFlagClient::disabled(),
+        )
+    };
+    let mut sandbox = test_sandbox_with_lifecycle("created");
+    sandbox.id = sandbox_id;
+    sandbox.managed_by = "k8s".to_string();
+    let database = pplx_space_postgres_pool::Db::from(pool.clone());
+    let refused = |result: Result<_, crate::controllers::ControllerError>, case: &str| {
+        let error = result.err();
+        assert_eq!(
+            error.as_ref().map(|error| error.status()),
+            Some(StatusCode::CONFLICT),
+            "{case}"
+        );
+        assert_eq!(
+            error.as_ref().map(ToString::to_string).as_deref(),
+            Some(crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE),
+            "{case}"
+        );
+        assert_eq!(error.and_then(|error| error.retry_after()), None, "{case}");
+    };
+
+    let spaced_admission = std::sync::Arc::new(admission());
+    for activity in [None, Some(ExecutionActivityKind::Access)] {
+        let result = crate::controllers::sandbox::spaced::connect_spaced_runtime_client(
+            &substrate(),
+            Some(&spaced_admission),
+            true,
+            &database,
+            &sandbox,
+            SandboxApiMetricIdentity::ecw("spaced"),
+            activity,
+        )
+        .await;
+        refused(result.map(|_| ()), &format!("spaced {activity:?}"));
+    }
+    let controller = SandboxController::with_cluster_admission(substrate(), admission());
+    let result = controller
+        .control_runtime_client(&database, &sandbox, SandboxAction::Update)
+        .await;
+    refused(result.map(|_| ()), "control");
+    assert!(
+        captured_pod_creates
+            .lock()
+            .expect("capture mutex poisoned")
+            .is_empty(),
+        "nothing may recreate a legacy created row"
+    );
+    let stored = fetch_sandbox(&pool, sandbox_id)
+        .await?
+        .map(|row| row.lifecycle);
+    assert_eq!(stored.as_deref(), Some("created"));
+    Ok(())
+}

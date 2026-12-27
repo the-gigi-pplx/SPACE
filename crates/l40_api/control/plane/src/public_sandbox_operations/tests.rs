@@ -628,10 +628,11 @@ async fn existing_rows_are_classified_exhaustively_through_executor() -> TestRes
         CreateSandboxOperationExecutor::new(db.pool.clone(), direct_sandbox_controller(&db.pool));
 
     let cases = [
+        // A legacy `created` row is a create that never finished.
         (
             SandboxLifecycle::Created,
             SeedSandboxPlacement::Unplaced,
-            OperationState::Succeeded,
+            OperationState::Queued,
         ),
         (
             SandboxLifecycle::Creating,
@@ -2980,4 +2981,30 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
         .execute(&db.pool)
         .await?;
     Ok(())
+}
+
+/// A retried create confirms an existing row only in a lifecycle a finished
+/// create reaches: a legacy `created` row never finished, so it's retried,
+/// not reported as the sandbox the create made.
+#[test]
+fn a_retried_create_does_not_confirm_a_legacy_created_row() {
+    let node = Some(NodeId::new());
+    assert!(matches!(
+        ensure_existing_row_confirms_create(node, SandboxLifecycle::Created),
+        Err(CreateSandboxExecutionError::ExistingRowNotCreateSuccess(
+            SandboxLifecycle::Created
+        ))
+    ));
+    assert!(matches!(
+        ensure_existing_row_confirms_create(node, SandboxLifecycle::Started),
+        Ok(())
+    ));
+    assert!(matches!(
+        ensure_existing_row_confirms_create(node, SandboxLifecycle::Creating),
+        Ok(())
+    ));
+    assert!(matches!(
+        ensure_existing_row_confirms_create(None, SandboxLifecycle::Creating),
+        Err(CreateSandboxExecutionError::ExistingRowNotCreateSuccess(_))
+    ));
 }

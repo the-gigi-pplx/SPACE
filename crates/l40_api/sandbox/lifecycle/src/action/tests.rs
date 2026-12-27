@@ -7,7 +7,7 @@ use crate::metrics::requested_size::RequestedKind;
 #[test]
 fn requested_size_kind_classifies_by_action_and_entry_lifecycle() {
     use SandboxAction::*;
-    use SandboxLifecycle::{Created, Paused, Stopped, Suspended};
+    use SandboxLifecycle::{Paused, Stopped, Suspended};
 
     // Each row lists the dormant states that require activation and the
     // resident states that only resume. Every other lifecycle must be excluded,
@@ -15,19 +15,14 @@ fn requested_size_kind_classifies_by_action_and_entry_lifecycle() {
     for (action, activations, resumes, without_lifecycle) in [
         (
             Start,
-            &[Created, Stopped, Suspended][..],
+            &[Stopped, Suspended][..],
             &[][..],
             Some(RequestedKind::Activate),
         ),
-        (
-            Wake,
-            &[Created, Stopped, Suspended][..],
-            &[Paused][..],
-            None,
-        ),
+        (Wake, &[Stopped, Suspended][..], &[Paused][..], None),
         (
             ImplicitWake(ExecutionActivityKind::Access),
-            &[Created, Stopped, Suspended][..],
+            &[Stopped, Suspended][..],
             &[Paused][..],
             None,
         ),
@@ -116,9 +111,11 @@ fn lifecycle_action_activation_class_marks_only_resource_adding_actions() {
         SandboxAction::Start.activation_class(None),
         Some(ClusterActivationClass::Cold),
     );
+    // A legacy `created` row is an unfinished create the API refuses to
+    // wake, so it never charges a token.
     assert_eq!(
         SandboxAction::Start.activation_class(Some(SandboxLifecycle::Created)),
-        Some(ClusterActivationClass::Cold),
+        None,
     );
     assert_eq!(
         SandboxAction::Start.activation_class(Some(SandboxLifecycle::Stopped)),
@@ -163,7 +160,7 @@ fn lifecycle_action_activation_class_marks_only_resource_adding_actions() {
     );
     assert_eq!(
         SandboxAction::Wake.activation_class(Some(SandboxLifecycle::Created)),
-        Some(ClusterActivationClass::Cold),
+        None,
     );
     assert_eq!(
         SandboxAction::Wake.activation_class(Some(SandboxLifecycle::Stopped)),

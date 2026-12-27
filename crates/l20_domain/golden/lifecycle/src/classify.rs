@@ -153,6 +153,11 @@ pub enum ProblemKind {
     },
     StuckTransition(SandboxLifecycle),
     TerminalLifecycle(SandboxLifecycle),
+    /// A row still `created` with no operation open: an earlier release's,
+    /// or one a node's activation rollback left when the sandbox's first
+    /// activation failed. No user ever ran it, and nothing moves it on, so
+    /// it's an unfinished create.
+    LegacyCreated,
     Held(String),
     UnknownFact(String),
 }
@@ -178,6 +183,20 @@ pub enum Repair {
     /// ([`crate::graph::OperationSpec::rolls_back_through_delete`]). A
     /// teardown that fails or outlasts its deadline quarantines the row.
     DiscardCreate { epoch: Epoch },
+    /// Adopt a legacy `created` row as an unfinished create: one guarded
+    /// write moves it to `creating` with an already-expired `create` open,
+    /// which [`Repair::DiscardCreate`] then discards (row deleted, pod torn
+    /// down). It never treats the row as a live sandbox, and runs only when
+    /// an operator turned the adoption on.
+    DiscardLegacyCreated,
+    /// Take over from `epoch` an expired operation an earlier release opened
+    /// on a legacy `created` row (its recorded origin `created`) while the
+    /// row still holds `created` and the node reports nothing or `created`,
+    /// then close it as never applied, leaving the row `created`: what that
+    /// release's roll back to Created did. The row is then a legacy
+    /// `created` row like any other, refused a wake and left to the cleanup
+    /// switch or a delete. `created` stays out of the golden states.
+    ReleaseLegacyCreated { epoch: Epoch },
     /// Take the expired operation over from `epoch`, then close it and set a
     /// hold for an operator.
     Quarantine { epoch: Epoch },
@@ -193,6 +212,8 @@ impl Repair {
             Self::RollBack { .. } => "roll_back",
             Self::RetryDelete { .. } => "retry_delete",
             Self::DiscardCreate { .. } => "discard_create",
+            Self::DiscardLegacyCreated => "discard_legacy_created",
+            Self::ReleaseLegacyCreated { .. } => "release_legacy_created",
             Self::Quarantine { .. } => "quarantine",
             Self::OperatorHold => "operator_hold",
         }
@@ -208,8 +229,10 @@ pub enum Agreement {
 }
 
 /// Whether `observed` agrees with `state`. A state that releases the
-/// execution (suspended, stopped, created, absent) agrees with no report as
-/// well as with its own; a running state needs its own report.
+/// execution (suspended, stopped) agrees with no report as well as with its
+/// own; a running state needs its own report. A row-less state (absent,
+/// warm) agrees only with no report: a warm slot's runtime reports under its
+/// pool, never under a user's sandbox.
 pub fn node_agrees(state: GoldenState, observed: &ObservedFact) -> Agreement {
     let reported = match observed {
         ObservedFact::Unknown(_) => return Agreement::Unknown,
@@ -219,8 +242,8 @@ pub fn node_agrees(state: GoldenState, observed: &ObservedFact) -> Agreement {
     };
     let agrees = match (state, reported) {
         (GoldenState::Started | GoldenState::Paused, None) => false,
-        (GoldenState::Absent, None) => true,
-        (GoldenState::Absent, Some(_)) => false,
+        (GoldenState::Absent | GoldenState::Warm, None) => true,
+        (GoldenState::Absent | GoldenState::Warm, Some(_)) => false,
         (_, None) => true,
         (state, Some(lifecycle)) => state.lifecycle() == Some(lifecycle),
     };
@@ -250,6 +273,22 @@ fn rests_at(state: GoldenState, facts: &Facts) -> bool {
         && node_agrees(state, &facts.observed) == Agreement::Agrees
 }
 
+/// Whether the row still holds the legacy `created` and the node reports
+/// nothing or `created`: where an earlier release rolled an expired
+/// operation from `created` back to.
+fn rests_at_legacy_created(facts: &Facts) -> bool {
+    facts.stored == StoredFact::Live(SandboxLifecycle::Created)
+        && matches!(
+            facts.observed,
+            ObservedFact::Absent | ObservedFact::Reported(SandboxLifecycle::Created)
+        )
+}
+
+/// The lifecycle a warm claim's row is born with: the adopted runtime's own,
+/// which the create records as its origin. A cold create's row is born
+/// holding create's transitional `creating`.
+pub const CLAIMED_LIFECYCLE: SandboxLifecycle = SandboxLifecycle::Paused;
+
 /// The repair for an operation past its deadline, decided by its graph.
 ///
 /// A converge or a roll back doesn't write the sandbox row; both only
@@ -259,14 +298,21 @@ fn rests_at(state: GoldenState, facts: &Facts) -> bool {
 ///   closed): converge. A delete's target has no row, and only the delete's
 ///   owner finalizes one, so a delete never converges here.
 /// - They still rest at the origin (nothing happened, or the owner's own
-///   compensation already ran) and the graph's opening step compensates: roll
-///   back.
-/// - A create whose row is still `creating`: its graph rolls back through
-///   delete, so discard it. Its teardown reads no report, as a marked
-///   delete's doesn't: it removes whatever runs.
+///   compensation already ran) and the graph's opening step compensates:
+///   roll back. A create never rolls back to a row: a warm claim's row is
+///   born holding the adopted runtime's `paused`, and resting there isn't a
+///   sandbox anyone asked for.
+/// - A create whose row still holds what it was born with (`creating`, a
+///   claim's `paused`, or an adopted legacy row's `created`): its graph
+///   rolls back through delete, so discard it.
+///   Its teardown reads no report, as a marked delete's doesn't: it removes
+///   whatever runs.
 /// - A delete whose row is `deleting`: its mark is durable and its teardown
 ///   steps retry, so retry the teardown and finalization (the reconciler
 ///   quarantines one still failing past its retry window).
+/// - An operation other than a create that an earlier release opened from a
+///   legacy `created` row that still rests there: release it, leaving the
+///   row `created` ([`Repair::ReleaseLegacyCreated`]).
 /// - Otherwise, including every other transitional row: quarantine.
 pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
     let spec = open.kind.spec();
@@ -277,13 +323,26 @@ pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
             to: spec.target,
         };
     }
+    if open.kind != OperationKind::Create
+        && open.origin == SandboxLifecycle::Created
+        && rests_at_legacy_created(facts)
+    {
+        return Repair::ReleaseLegacyCreated { epoch };
+    }
     if let Some(origin) = GoldenState::from_lifecycle(open.origin)
         && spec.rolls_back()
+        && !spec.rolls_back_through_delete()
         && rests_at(origin, facts)
     {
         return Repair::RollBack { epoch, to: origin };
     }
-    if spec.rolls_back_through_delete() && facts.stored == StoredFact::Live(spec.transitional) {
+    // A row still holding what its create wrote: `creating`, a claim's
+    // `paused`, or an adopted legacy row's `created`, which the adoption
+    // leaves in place.
+    let unfinished = facts.stored == StoredFact::Live(spec.transitional)
+        || (matches!(open.origin, CLAIMED_LIFECYCLE | SandboxLifecycle::Created)
+            && facts.stored == StoredFact::Live(open.origin));
+    if spec.rolls_back_through_delete() && unfinished {
         return Repair::DiscardCreate { epoch };
     }
     if open.kind == OperationKind::Delete
@@ -292,6 +351,27 @@ pub fn decide_expired(open: &OpenOperation, facts: &Facts) -> Repair {
         return Repair::RetryDelete { epoch };
     }
     Repair::Quarantine { epoch }
+}
+
+/// [`decide_expired`] for a reconciler that still retains expired warm
+/// claims, as releases before Warm did: an expired claim (a `create` from
+/// the claimed `paused`) rolls back to `paused` when the row and the node
+/// still rest there and is quarantined otherwise, never discarded. Every
+/// other operation decides as [`decide_expired`] does. A rollout keeps this
+/// until no reconciler that would roll a claim back is left, so whichever
+/// replica takes an expired claim over decides it the same way.
+pub fn decide_expired_retaining_claims(open: &OpenOperation, facts: &Facts) -> Repair {
+    if open.kind != OperationKind::Create || open.origin != CLAIMED_LIFECYCLE {
+        return decide_expired(open, facts);
+    }
+    match decide_expired(open, facts) {
+        converge @ Repair::Converge { .. } => converge,
+        _ if rests_at(GoldenState::Paused, facts) => Repair::RollBack {
+            epoch: open.epoch,
+            to: GoldenState::Paused,
+        },
+        _ => Repair::Quarantine { epoch: open.epoch },
+    }
 }
 
 fn hold(kind: ProblemKind) -> Cell {
@@ -374,6 +454,12 @@ fn classify_unguarded(
         } else {
             hold(ProblemKind::StuckTransition(lifecycle))
         };
+    }
+    if lifecycle == SandboxLifecycle::Created {
+        return Cell::Problem(Problem {
+            kind: ProblemKind::LegacyCreated,
+            repair: Repair::DiscardLegacyCreated,
+        });
     }
     hold(ProblemKind::TerminalLifecycle(lifecycle))
 }

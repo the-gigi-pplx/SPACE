@@ -154,7 +154,7 @@ from space_smoke.drain_v2 import (
 from space_smoke.golden_lifecycle import (
     ENV_KEYS as GOLDEN_LIFECYCLE_ENV_KEYS,
     HOLD_OWNER as GOLDEN_LIFECYCLE_HOLD_OWNER,
-    RETRY_HOLD_ENV as GOLDEN_LIFECYCLE_RETRY_HOLD_ENV,
+    SWITCH_ENV_KEYS as GOLDEN_LIFECYCLE_SWITCH_ENV_KEYS,
     LeaseCensus,
     LifecycleLease,
     OpenCreate,
@@ -1515,6 +1515,26 @@ UPDATE sandboxes AS l
  WHERE l.id = '{sandbox_id}'::uuid
    AND l.op_kind IS NULL AND l.hold_reason IS NULL
 RETURNING 'row:' || l.lifecycle_epoch;
+"""
+# A settled scenario-owned sandbox left `created` and unplaced, as an earlier
+# release's activation rollback left it: the next epoch, no operation. A row
+# with an operation open or a hold, or one not live, matches nothing.
+LEAVE_LEGACY_CREATED_SQL = """
+UPDATE sandboxes AS l
+   SET lifecycle_epoch = l.lifecycle_epoch + 1,
+       lifecycle = 'created',
+       lifecycle_changed_at = now(),
+       placement = 'unplaced',
+       target_node_id = COALESCE(l.target_node_id, l.active_node_id),
+       active_node_id = NULL,
+       command_ready_pending = FALSE
+ WHERE l.id = '{sandbox_id}'::uuid
+   AND l.op_kind IS NULL AND l.hold_reason IS NULL
+   AND l.lifecycle = 'started'
+RETURNING 'row:' || l.lifecycle_epoch;
+"""
+LEGACY_CREATED_ROWS_SQL = """
+SELECT 'row:' || count(*) FROM sandboxes WHERE lifecycle = 'created';
 """
 # Clears the hold on a scenario-owned sandbox so its cleanup can delete it.
 CLEAR_RETRY_HOLD_SQL = """
@@ -5325,9 +5345,9 @@ class KindHarness:
         for key, value in values.items():
             if value is None:
                 continue
-            # Seconds, and the retry bound's switch in any spelling the API
-            # reads, so a standing literal goes back verbatim.
-            if key.endswith(f":{GOLDEN_LIFECYCLE_RETRY_HOLD_ENV}"):
+            # Seconds, and each switch in any spelling the API reads, so a
+            # standing literal goes back verbatim.
+            if key.split(":", 1)[-1] in GOLDEN_LIFECYCLE_SWITCH_ENV_KEYS:
                 if value.strip().lower() not in {"", "0", "1", "true", "false"}:
                     raise ValueError(f"refusing golden-lifecycle setting {key}={value!r}")
             elif not value.isdigit():
@@ -5367,7 +5387,7 @@ class KindHarness:
         # Pause and resume don't open the lease, so a hold never claims to be one.
         if op_kind not in {"start", "suspend", "restore", "stop"}:
             raise ValueError(f"refusing lifecycle operation {op_kind!r}")
-        if origin not in {"created", "started", "paused", "suspended", "stopped"}:
+        if origin not in {"started", "paused", "suspended", "stopped"}:
             raise ValueError(f"refusing lifecycle origin {origin!r}")
         if not 1 <= seconds <= 600:
             raise ValueError(f"refusing a {seconds}s hold")
@@ -5385,6 +5405,26 @@ class KindHarness:
         value = value.splitlines()[0].strip() if value else ""
         if not value.startswith("row:"):
             raise SmokeConfigurationError(f"the lease of {sandbox_id} already has an open operation or a hold")
+        return int(value.removeprefix("row:"))
+
+    def leave_legacy_created(self, sandbox_id: str) -> int:
+        """Leave the settled `started` sandbox `created` and unplaced; its new epoch."""
+
+        self._require_isolated_kind("a legacy created row")
+        value = self._psql(
+            LEAVE_LEGACY_CREATED_SQL.format(sandbox_id=_sql_uuid(sandbox_id)),
+            action="leave the sandbox created",
+        ).strip()
+        # RETURNING prints its row before the command tag.
+        value = value.splitlines()[0].strip() if value else ""
+        if not value.startswith("row:"):
+            raise SmokeConfigurationError(f"{sandbox_id} isn't a settled started sandbox")
+        return int(value.removeprefix("row:"))
+
+    def legacy_created_rows(self) -> int:
+        """Rows on the stack that rest `created`."""
+
+        value = self._psql(LEGACY_CREATED_ROWS_SQL, action="count the created rows").strip()
         return int(value.removeprefix("row:"))
 
     def open_creates(self) -> list[OpenCreate]:

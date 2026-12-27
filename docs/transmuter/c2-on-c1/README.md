@@ -735,6 +735,11 @@ gate's first check answers from that row, at no extra statement). In C1 it
 reads nothing first, so the node call runs and only its result write is
 refused, which can leave the VM paused while the row says `started`.
 
+From G11 a start, wake, resume, restore or connect of a row still `created`
+answers `409` `conflict` with no `Retry-After` ("sandbox never finished being
+created; delete it and create a new one"), where main starts it. See
+"Golden states without Created (G11)" below.
+
 ## Delete contract vs main
 
 Each change against main's delete:
@@ -1415,6 +1420,263 @@ thing that repairs it.
   discarded; retry", with no retry marker, since the row may still be
   `deleting`.
 
+## Golden states without Created (G11)
+
+The golden states are now Absent, Warm, Started, Paused, Suspended and
+Stopped. `Created` is gone from `GoldenState`: no operation ends there, and no
+create path ever finalized to it (every substrate's create passes
+`initial_lifecycle = "started"`, on main too). A stored `created` row is a
+create that never finished.
+
+| Golden state | Row | Evidence |
+|---|---|---|
+| Absent | None | Nothing exists |
+| Warm | None | The pool record: a `ready` `kubernetes_pool_slots` row and its warm pod on Kubernetes, a node's paused pool sandbox on Direct |
+| Started, Paused, Suspended, Stopped | Yes | The stored lifecycle, as before |
+
+`GoldenState::has_row()` tells the two row-less states apart from the rest.
+`validate` keeps its rule with the row-less states in place of Absent: only
+create opens where no row exists, and create opens nowhere else.
+
+### The pooled claim is a create from Warm
+
+Create's origins are Absent (a cold create) and Warm (a claim). The claim's
+transaction now opens `op_kind = 'create'`, where it opened `resume` before,
+in the same statement, so a claim costs no extra statement or transaction.
+The row is still born holding the adopted runtime's `paused` lifecycle, with
+the operation's recorded origin `paused`, and the wake's settle to `started`
+closes the create.
+
+An expired claim is a create discard, like an expired cold create: the
+reconciler deletes the row and tears down the pod, and the delete retires
+the claimed slot row with it. The slot never goes back to Warm. Before G11
+the classifier saw an expired `resume` from `paused` and rolled it back to a
+user-owned Paused that was never handed to anyone. `decide_expired` now
+treats a stored `paused` row whose open create recorded origin `paused` as
+the claim's transitional and repairs it with `DiscardCreate`.
+
+The discard runs only behind a second default-off switch,
+`SPACE_GOLDEN_LIFECYCLE_DISCARD_EXPIRED_CLAIMS`. Off, the reconciler decides
+an expired claim with `decide_expired_retaining_claims`: it rolls back to
+`paused` when the row and node rest there and is quarantined otherwise,
+which is what a release before G11 does with the same persisted `create`
+from `paused`. So during a rollout or a rollback, whichever replica takes an
+expired claim over decides it the same way. A rollout turns the switch on
+once no older reconciler is left. The claim opens `create` either way, so
+the switch costs the claim nothing.
+
+A create that doesn't wait for the wake (`wait_until_ready=false`) answers
+success only once its close lands. Before, a failed close was logged and the
+claim returned anyway; with the expired claim now a discard, that would have
+handed out a sandbox the reconciler later deletes. A close that errors or
+finds the epoch moved now fails the request, and the reconciler discards the
+open claim at its deadline.
+
+### Pool operations
+
+`Refill` (Absent to Warm) and `Evict` (Warm to Absent) are `PoolOperationSpec`s
+in `graph.rs` on a new `Machine::PoolSlot`. They never touch a `sandboxes` row
+and hold no sandbox lease. The pool manager (Direct) and the warm-pool
+controller (Kubernetes) run as before: the specs name what they already do so
+the model covers Warm, and the pool manager isn't rewritten. Both share the
+step rules with `OperationSpec::validate` through one `validate_steps`.
+
+### Start, wake and delete origins
+
+- Start opens from Stopped only, and `for_wake` maps Stopped to Start,
+  Suspended to Restore and Paused to Resume. Created maps to nothing.
+- Delete's origins drop Created. A delete of a legacy `created` row still
+  works: it's the plain delete path, which doesn't need a golden origin.
+- The sandbox-lifecycle activation charge no longer counts a start from
+  Created.
+
+### Activation rollback to Created
+
+A node's activation-rollback receipt that targets `created` (the node gave up
+the sandbox's first activation) still moves the row to `created`, unplaced,
+through `converge_activation_rollback`, as on main. It doesn't delete
+anything by itself: the row is then a `created` row like an earlier
+release's, which the API refuses (below) and the default-off cleanup switch
+discards. Codex's review of a first cut, which wrote an expired create there,
+flagged that as customer-affecting automation outside a switch (AGENTS.md):
+the receipt alone would have deleted the row on its next reconcile pass, for
+any lifecycle the receipt's attempt fence lets through, and also for
+receipts from older nodes mid-rollout. Gated, the discard happens one
+reconcile pass after the rollback, and only with the switch on. An
+activation-completion receipt whose target is `created` still releases its
+attempt on a `created` row, as on main: an older node can still send one for
+an activation it rolled back across a crash, and without the release the
+attempt would pin the row until the cleanup.
+
+### API answers on a legacy created row
+
+These change against main:
+
+| Call on a `created` row | Main | C2-on-C1 at G11 |
+|---|---|---|
+| Start, wake, resume, restore, connect | Starts the sandbox (a connect on a still-running pod just touches it) | `409` `conflict`, "sandbox never finished being created; delete it and create a new one", no `Retry-After`, no operation opened; connect refuses before its grant renewal and keepalive touch |
+| Retried public create of the same sandbox | Confirms the existing row as created | Doesn't confirm it: the operation retries, so it never reports the unfinished create as the sandbox it made |
+| Command or process session | `409` with the not-running hint (a wake would start it) | `409` `conflict` with the same message, no not-running hint |
+| Implicit wake: spaced access (status and wait_ready included), a port exposure, a control verb's fallback wake | Wakes it, charged as an activation | The same `409`, before any substrate call |
+| Pause, suspend, checkpoint, stop, kill, rollback | Runs on the node and settles the row | The same `409`, before the node call: settle no longer matches a `created` row, so the node's result couldn't be recorded |
+| A request that read the row before a node's activation rollback moved it to `created` | Brings it up | On Kubernetes, start and wake recovery reread the row and no longer accept `created` (`is_recoverable_live_lifecycle`, `is_wake_recovery_lifecycle`), so no pod is made for it |
+| Delete | Deletes | Deletes |
+| Read | `Creating` | `Creating`, unchanged |
+
+A Kubernetes start of a `created` row is now refused before the substrate,
+so 2 tests that drove that path are deleted:
+`lost_lock_race_tests::a_native_start_requeues_an_exhausted_route_publication_race_and_converges`
+and `kubernetes::native_start_overwrites_a_stopped_written_mid_flight_without_a_retry`.
+The same paths from a `stopped` row keep their coverage. The tests that
+seeded a `created` row to drive a start now seed `stopped`, and the ones
+that need a legacy row write it raw, as an earlier release left it.
+
+### Legacy created rows and the migration
+
+Main still produces `created` rows, so a database moving to this branch can
+hold some. The classifier names one `ProblemKind::LegacyCreated` with the
+repair `DiscardLegacyCreated`, the same discard as an unfinished create. It
+doesn't treat one as a live sandbox: the API refuses it as above, and nothing
+starts it.
+
+The repair runs only behind a default-off switch,
+`SPACE_GOLDEN_LIFECYCLE_DISCARD_LEGACY_CREATED`. With it on, each reconcile
+pass runs `adopt_legacy_created`, which turns `created` rows with no
+operation open and no hold into expired creates from origin `created`,
+and the next pass discards them: the row is deleted and the pod torn down.
+The adoption leaves the row `created`, so every refusal above still holds
+until the discard marks it `deleting`, and the classifier discards a create
+whose row still holds its origin `created` as it does one still `creating`. A
+pass adopts only as many as the customers' expired deletes and creates and
+the adopted rows not yet discarded (those still awaiting a report or taken
+over included) leave of the 4 teardown slots, and a pass's batch puts the
+customers first. The store counts the outstanding adoptions and adopts
+under one advisory lock, so the bound holds across reconciler replicas. It
+counts them by origin, which a takeover keeps (it replaces the owner), and
+nothing else opens a create from `created`. Adoption runs after the pass's
+delete retries, so they never wait on it, and a failed adoption fails only
+the cleanup. The cleanup never queues ahead of a customer's delete and
+pushes it past its retry window. On Direct, whose teardown goes through the
+worker holding the sandbox, a row naming no node (no active or target node)
+isn't adopted, since its discard couldn't tear anything down and would
+quarantine it; those rows stay `created` and refused, for an operator to
+delete. Kubernetes deletes the pod by name, so it adopts them. Each adapter
+declares which it is (`SubstrateCapabilities::tears_down_unplaced_execution`). Its scan is unindexed (`lifecycle = 'created'` has no
+index), which is fine for a one-off but not for a standing switch: turn it
+on, run it until it adopts 0 rows, then turn it off.
+
+Mixed versions, the other way: an older replica can leave an expired
+operation it opened from a `created` row (a start, say, with origin
+`created`). It rolled that back to Created; this release can't, since
+Created isn't a golden state, so it would have quarantined it, needing an
+operator. Instead `decide_expired` releases it
+(`Repair::ReleaseLegacyCreated`): while the row still holds `created` and
+the node reports nothing or `created`, the operation closes as rolled back
+and the row stays `created`, which is where the older release left it. From
+there it's a legacy row like any other.
+
+One older-replica case isn't recovered: a queued public start that an older
+replica already ran on the node but requeued (its route publication lost a
+race) still finds the row `created`, and its retry on this release gets the
+unfinished-create `409` (no `Retry-After`) instead of publishing. The runtime it started
+stays up until the row is deleted or the cleanup discards it. Treating that
+row as a live sandbox to publish is what this change refuses, so a rollout
+drains the older replicas' queued starts first (or accepts that those
+creates fail and get recreated).
+
+Mixed versions: an older reconciler that takes over an expired claim (a
+`create` from `paused`, which the new API writes) rolls it back to `paused`,
+or quarantines it when the node disagrees. With the claim switch off, the new
+reconciler does the same (above), so the replicas agree; the discard waits
+for the switch. The fork doesn't run mixed versions.
+
+That's the fork's story, not a rollout plan. A real rollout would need a
+one-time cleanup or a reclassification step for the rows main left
+`created`, decided per row (a row with a user artifact may deserve a start
+rather than a discard), before or alongside turning the switch on.
+
+### What G11 kept, and why
+
+- `release_created_residents_on_gone_node`: it still releases legacy
+  `created` residents whose node is gone, so they don't pin a dead node.
+- The Kubernetes dormant and recoverable sets, and `SandboxLifecycle::Created`:
+  legacy rows still parse and still read.
+- The public mapping of `created` to `Creating`.
+- The node-local SQLite `Created`: it's the node's own state machine, not the
+  cluster's lifecycle, and the drain readiness checks read it.
+- The activation rollback's `created` target and the `quarantine_rollback`
+  candidate filter that admits it: the rollback still lands, and the switch
+  discards what it leaves (see above).
+
+- The `created` branches of `release_completed_activations`: older nodes
+  still send that receipt (above).
+
+The terminal-guard allowlists in `lifecycle_lease.rs` drop `created`.
+
+### Tests
+
+- Golden crate: no Created state, Warm has no row, create opens from Absent
+  and Warm only, `Refill` and `Evict` validate, a claim's expired create is
+  a discard, and a stored `created` is `LegacyCreated` with its repair.
+- Store: `unfinished_create_tests` covers the adoption (it skips a row with
+  an operation open or a hold, and another substrate's rows, and what it
+  adopts classifies as `DiscardCreate`), a rollback to created that deletes
+  nothing until it's adopted, and an expired pooled claim classifying as a
+  discard.
+- Golden crate: an expired operation an earlier release opened from
+  `created` is released (`ReleaseLegacyCreated`) while the row and node
+  still rest there, converges if it landed, and is quarantined otherwise.
+- Golden crate: `decide_expired_retaining_claims` rolls an expired claim
+  back to `paused` when it rests there, quarantines it otherwise, and
+  leaves every other operation to `decide_expired`.
+- Reconciler: with the switch on, a pass whose expired deletes fill the 4
+  teardown slots adopts nothing, the next adopts the legacy rows, and the
+  one after discards them. Adopted rows not yet discarded hold their slots,
+  so a pass with 4 outstanding adopts none, and a customer's expired delete
+  takes a slot ahead of them.
+- API: spaced access with and without an activity and a control verb's
+  runtime client refuse a Kubernetes `created` row with the unfinished
+  create's `409` before the limiter, and create no pod.
+- API: connect's lifecycle check refuses `created` with a `409`, and a
+  retried create doesn't confirm a `created` row.
+- API: the wake matrices on both substrates and the command admission
+  matrix answer the unfinished-create `409` on `created`.
+- KinD: `local.golden_lifecycle_warm_claim_is_a_create` (manual). A
+  warm-pool claim settles `started` under a completed `create`, with no row
+  left `created`. The scenario then leaves the claimed row `created`, as an
+  earlier release did: a connect gets the `409` with no `Retry-After` and
+  opens nothing. With the switch on, the reconciler deletes the row and tears
+  down its pod, and no lease is left expired or held.
+
+### Follow-ups from the golden-state catalog
+
+G11 closes the catalog's gaps 1 (Created out, Warm in), 2 (rollback to
+Created ends in a discard, behind the switch) and 8 (the claim is a create
+from Warm). Gap 3 (a
+`created` row read as `Creating` forever) goes with gap 1. Still open:
+
+- Gap 4: the classifier reads only the row, the lease and one node report.
+  It should also read the artifact pin, S3 durability and registration,
+  other-node copies, the network slot, port exposures and facets, joined
+  per machine.
+- Gap 5: async steps (suspend's upload and register, facets) have no cell
+  after the op closes; they need an op-tail deadline or hard steps.
+- Gap 6: Warm isn't classified. The specs exist, but the pool slot states
+  (warming, claimed, cleanup_pending) still have only their own sweepers.
+- Gap 7: Migrate (cross-node restore, evacuation) and Fork aren't operations.
+- Gap 9: a local-only stopped disk looks like a durable one to the
+  classifier.
+- Gap 10: Absent includes the `deleted` tombstone.
+- Gap 11: unfenced writers remain (implicit wakes, Kubernetes pod
+  recreation, the runtime-upgrade dispatch).
+- Gap 12: the Direct pool manager only fills a deficit; it has no trim or
+  drain eviction, which `Evict` names but nothing runs.
+- Gap 13: `node_local_backup_pending` is written but nothing reads it.
+- Gap 14: golden-but-diverged rows get operator holds, not named repairs.
+
+One correction to the catalog's Stopped row: a Stopped row stays `on_node`,
+with `active_node_id` set to the node holding the disk.
+
 ## Concurrent ops on one sandbox: main vs C2-on-C1
 
 What happens when 2 lifecycle operations hit one sandbox at once. The
@@ -1512,16 +1774,23 @@ stop as open, node call, settle.
   isn't verified yet.
 - Cost: 1 more statement and 1 more transaction per stop (the open commits
   on its own before the node call), 3 to 6 statements counting its `BEGIN`
-  and `COMMIT`. Disjoint stops at 16 workers went from a p50 of 3.01 ms to
-  5.04 ms and a p99 of 3.28 ms to 5.66 ms; statement execution accounts for
-  0.22 ms of that. Stop throughput dropped 1.7% (1,801 to 1,771 ok/s). Stop,
-  pause, suspend and delete perf is secondary, since the sandbox is going
-  inactive. Create and wake don't run this path: in the same A/B against
-  main, create held 1,186 ok/s against 1,184 at 16 workers and 3,124
-  against 3,111 at 64 workers, at 11 statements per create on both. The
-  64-worker p99 was 24.15 ms against 24.57 ms. The 16-worker p99 was
-  15.15 ms against 14.83 ms, higher in all 3 runs (H2 measured 14.95
-  against 14.86), so that 0.3 ms is a measured gap, not yet explained.
+  and `COMMIT`. In an H3-vs-G10 A/B (disjoint cell, 16 workers, 50k
+  sandboxes, 3 interleaved runs), stop's p50 went from 3.01 ms to 5.04 ms
+  and its p99 from 3.28 ms to 5.66 ms (medians of the runs). The whole disjoint cell's
+  throughput, every verb in it, went from about 1,801 to 1,771 ok/s
+  (-1.7%). Stop, pause, suspend and delete perf is secondary, since the
+  sandbox is going inactive.
+- Create and wake don't run this path. In a separate 3-run ABAB against
+  `main`, create held 1,186 ok/s against 1,184 at 16 workers and 3,124
+  against 3,111 at 64 workers (medians), at 11 statements per create on
+  both. The 64-worker p99 was 24.15 ms against 24.57 ms. The 16-worker p99
+  was 15.15 ms against 14.83 ms, higher in all 3 runs. An 8-run ABAB of the
+  same cell (create, 16 workers) didn't reproduce that gap: p99 13.48 ms
+  against 13.59 ms (mean of the runs; difference -0.115 ms, 95% CI -0.224
+  to -0.006), p50 12.22 against 12.39 ms, and throughput 1.3% higher. So
+  the 3-run gap was run-to-run spread, not a cost of G10. Absolute numbers
+  differ between the two A/Bs because they ran on different boxes. The raw
+  per-run reports for all three A/Bs are kept outside the fork.
 - A stop or kill that opens over a row another op already moved to
   `suspended` now stops it, since it owns the row when it writes. Before,
   its one-write settle kept `suspended` while the node stop had already run.
@@ -1617,27 +1886,11 @@ listed no sandbox, since the discard left nothing to delete. After the run,
 the row census showed no row with an execution generation above its epoch,
 no open operation and no hold, and teardown was clean.
 
-Create performance at H2 (H3 doesn't touch the create path), on the same harness and PostgreSQL as the
-earlier passes (50,000 sandboxes, 25 s cells, medians of 3 runs each,
-`main` and this branch interleaved):
-
-| Cell | Metric | `main` | H2 |
-|---|---|---|---|
-| create w16 | Throughput (ok/s) | 1,189 | 1,191 |
-| create w16 | p99 (ms) | 14.86 | 14.95 |
-| create w64 | Throughput (ok/s) | 3,123 | 3,147 |
-| create w64 | p99 (ms) | 24.34 | 24.04 |
-| create, both | Round trips per create | 11.00 | 11.00 |
-| create, both | Statements per create (trigger included) | 12.00 | 12.00 |
-| create, both | Transactions per create | 7.01 | 7.01 |
-| disjoint w16 | Throughput (ok/s) | 1,615 | 1,610 |
-| disjoint w16 | p99 (ms) | 17.35 | 16.90 |
-
-The incarnation epoch rides on the INSERT, and the finalize's close rides
-on the write it already made, so a create costs what it did on `main`. The
-w16 p99 is 0.09 ms above `main`'s median and inside the spread of the runs
-(`main` 14.76 to 14.89 ms, H2 14.86 to 15.34 ms). These numbers were taken
-before the review round below, whose fixes add no statement to a create.
+Create performance at H2: the incarnation epoch rides on the INSERT, and
+the finalize's close rides on the write it already made, so a create runs
+the same 11 statements as on `main`. H2's own A/B table is dropped here:
+its raw per-run output wasn't kept. The G10 section has sourced create
+numbers against `main` (H3 and G10 don't change the create path).
 
 Review: `codex review` of the uncommitted H2 work, three rounds. Round 1
 and 2 findings are fixed in this commit. Round 3 raised four:

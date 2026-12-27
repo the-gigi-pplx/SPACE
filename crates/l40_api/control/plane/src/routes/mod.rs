@@ -371,6 +371,11 @@ impl AppState {
                 });
             crate::golden_lifecycle::reconciler::DeleteRetry::new(Some(managed_by), run)
                 .with_discard(discard)
+                .with_unplaced_teardown(
+                    sandbox_controller
+                        .substrate_capabilities()
+                        .tears_down_unplaced_execution,
+                )
         };
         task_tracker.spawn(crate::golden_lifecycle::reconciler::run(
             pool.clone(),

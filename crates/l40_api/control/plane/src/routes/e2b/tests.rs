@@ -4025,13 +4025,15 @@ fn connect_touch_recovery_does_not_wake_teardown_state() {
 
 /// Connect re-reads the row before a retried touch: a delete tombstone, or
 /// a row whose delete was accepted, is gone there too, while a stop still in
-/// flight is not ready yet.
+/// flight is not ready yet. A legacy `created` row, a create that never
+/// finished, is refused before any wake or keepalive touch.
 #[test]
 fn connect_teardown_check_answers_tombstones_not_found() {
     for (lifecycle, expected) in [
         ("deleted", StatusCode::NOT_FOUND),
         ("stopping", StatusCode::CONFLICT),
         ("deleting", StatusCode::NOT_FOUND),
+        ("created", StatusCode::CONFLICT),
     ] {
         let mut sandbox = test_sandbox();
         sandbox.lifecycle = lifecycle.to_string();
@@ -7375,16 +7377,16 @@ fn grant_offer_outcome(stored: StoredSandboxLifecycle, route: &str) -> GrantOffe
         SandboxLifecycle::Stopped => GrantOfferOutcome::Refused(StatusCode::NOT_FOUND),
         // An accepted delete is not found to connect and refresh alike.
         SandboxLifecycle::Deleting => GrantOfferOutcome::Refused(StatusCode::NOT_FOUND),
-        // Connect's teardown check refuses these; refresh has none.
-        SandboxLifecycle::Stopping => {
+        // Connect's teardown check refuses these; refresh has none. A legacy
+        // `created` row is a create that never finished.
+        SandboxLifecycle::Stopping | SandboxLifecycle::Created => {
             if refresh {
                 renewed
             } else {
                 GrantOfferOutcome::Refused(StatusCode::CONFLICT)
             }
         }
-        SandboxLifecycle::Created
-        | SandboxLifecycle::Creating
+        SandboxLifecycle::Creating
         | SandboxLifecycle::Starting
         | SandboxLifecycle::Started
         | SandboxLifecycle::Restoring

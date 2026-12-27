@@ -1745,6 +1745,7 @@ async fn a_repair_decides_from_facts_read_after_its_takeover() -> TestResult {
             deadline: Duration::from_secs(60),
             delete_retry_window: Config::default().delete_retry_window,
             retry_delete: &no_delete_retry(),
+            discard_expired_claims: false,
         },
         "reconciler",
         time::OffsetDateTime::now_utc(),

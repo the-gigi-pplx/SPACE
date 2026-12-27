@@ -2245,7 +2245,7 @@ macro_rules! settle_filter {
     () => {
         "id = $1
             AND LOWER(TRIM(lifecycle)) IN (
-                'created', 'creating', 'starting', 'started', 'restoring',
+                'creating', 'starting', 'started', 'restoring',
                 'pausing', 'paused', 'resuming', 'suspending', 'suspended',
                 'stopping', 'stopped', 'checkpointing'
             )
@@ -2386,7 +2386,7 @@ macro_rules! pooled_wake_filter {
     () => {
         "id = $1
             AND LOWER(TRIM(lifecycle)) IN (
-                'created', 'creating', 'starting', 'started', 'restoring',
+                'creating', 'starting', 'started', 'restoring',
                 'pausing', 'paused', 'resuming', 'suspending', 'suspended',
                 'stopping', 'stopped', 'checkpointing'
             )
@@ -2420,8 +2420,8 @@ static POOLED_WAKE_IDLE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::
 });
 
 /// **Operation step.** Write a pooled create's completed wake, `started`
-/// and `on_node` on `active_node_id`: [`settle`] for the `resume` operation
-/// the pooled claim opens in its commit. Inside that operation ([`fenced`])
+/// and `on_node` on `active_node_id`: [`settle`] for the `create` the
+/// warm claim opens in its commit. Inside that operation ([`fenced`])
 /// it's the closing write; outside one it's an idle write. Returns whether
 /// the row was written; `false` means the row is gone, another writer took
 /// the lease, or the row is terminal, and the caller surfaces that rather
@@ -2461,17 +2461,22 @@ pub async fn settle_pooled_wake(
     Ok(written)
 }
 
-/// The deadline of the `resume` operation a pooled create opens
-/// ([`open_pooled_create`]): its prepare's in-place retries and the wake.
-/// Past it the reconciler takes the operation over and repairs the row.
+/// The deadline of the `create` a warm claim opens ([`open_pooled_create`]):
+/// its prepare's in-place retries and the wake. Past it the reconciler takes
+/// the create over and discards it (the row deleted, the pod torn down)
+/// unless the wake already settled `started`.
 pub const POOLED_CREATE_DEADLINE: Duration = Duration::from_secs(300);
 
-/// Opens a pooled create's `resume` operation on the `paused` row its claim
-/// just inserted, in the claim's own transaction, after the claim's
-/// executions are written (so the epoch clears their generations). The
-/// create runs its prepare, rollback and wake under the returned epoch
-/// ([`fenced`]), and [`settle_pooled_wake`] closes it. `owner` names the
-/// claim. Anything but [`Acquired::Opened`] means another writer reached a
+/// Opens a warm claim's `create` (from Warm, see
+/// [`pplx_space_golden_lifecycle::graph::GoldenState::Warm`]) on the
+/// `paused` row its claim just inserted, in the claim's own transaction,
+/// after the claim's executions are written (so the epoch clears their
+/// generations). The row holds the adopted runtime's `paused`, which the
+/// create records as its origin; the claim's open is the same statement
+/// [`acquire`] runs for any operation, so the claim's statements don't
+/// change. The create runs its prepare, rollback and wake under the
+/// returned epoch ([`fenced`]), and [`settle_pooled_wake`] closes it.
+/// `owner` names the claim. Anything but [`Acquired::Opened`] means another writer reached a
 /// row this transaction inserted, which is a bug; it comes back as
 /// [`LeaseError::Unreadable`] naming what the lease held.
 pub async fn open_pooled_create(
@@ -2482,7 +2487,7 @@ pub async fn open_pooled_create(
     match acquire(
         executor,
         id,
-        OperationKind::Resume,
+        OperationKind::Create,
         owner,
         None,
         POOLED_CREATE_DEADLINE,
@@ -2851,7 +2856,9 @@ mod epoch_floor;
 pub mod first_write;
 mod refusal;
 pub mod retries;
+pub mod unfinished_create;
 pub use refusal::{RefusalFacts, refusal_facts};
+pub use unfinished_create::adopt_legacy_created;
 
 #[cfg(test)]
 mod row_fence_tests;

@@ -13,8 +13,10 @@ the rollout wait doesn't spend the cleanup budget. `lease()` and `census()` read
 the sandbox rows' lifecycle columns through named fixture operations. The
 direct writes (listed in `space_smoke/AGENTS.md`) are `hold()`, an open
 operation for a scenario-owned sandbox, standing in for an actor that died
-with its lease open, which no API can leave behind on purpose, and
-`clear_retry_hold_in_cleanup()`, whose cleanup clears the hold the retry
+with its lease open, which no API can leave behind on purpose,
+`leave_legacy_created()`, a scenario-owned sandbox left `created` as an
+earlier release's activation rollback left it, which no API writes now,
+and `clear_retry_hold_in_cleanup()`, whose cleanup clears the hold the retry
 bound leaves, so the sandbox can be deleted.
 """
 
@@ -37,7 +39,13 @@ RECONCILE_ENV = "SPACE_GOLDEN_LIFECYCLE_RECONCILE_INTERVAL_SECS"
 RETRY_HOLD_ENV = "SPACE_GOLDEN_LIFECYCLE_RETRY_HOLD"
 # The hold the retry bound sets (`lifecycle_lease::retries`).
 RETRIES_EXHAUSTED = "retries_exhausted"
-ENV_KEYS = (DEADLINE_ENV, RECONCILE_ENV, RETRY_HOLD_ENV)
+# The legacy-created cleanup switch (off unless set): the reconciler adopts
+# each row an earlier release left `created` as an expired create, which it
+# discards.
+DISCARD_LEGACY_CREATED_ENV = "SPACE_GOLDEN_LIFECYCLE_DISCARD_LEGACY_CREATED"
+ENV_KEYS = (DEADLINE_ENV, RECONCILE_ENV, RETRY_HOLD_ENV, DISCARD_LEGACY_CREATED_ENV)
+# The switches the settings write as `1` when they're on.
+SWITCH_ENV_KEYS = (RETRY_HOLD_ENV, DISCARD_LEGACY_CREATED_ENV)
 # Outcomes the gate and the reconciler write (`pplx-space-golden-lifecycle`'s
 # `lease::Outcome`).
 SETTLED_OUTCOMES = frozenset({"completed", "failed", "converged", "rolled_back"})
@@ -117,14 +125,22 @@ class GoldenLifecycleControl(Protocol):
 
     def sandbox_pod_uids(self, sandbox_id: str) -> list[str]: ...
 
+    def leave_legacy_created(self, sandbox_id: str) -> int: ...
+
+    def legacy_created_rows(self) -> int: ...
+
     def postgres_log_matches(self, text: str) -> int: ...
 
 
 def settings_values(
-    *, deadline_seconds: int, reconcile_seconds: int, retry_hold: bool = False
+    *,
+    deadline_seconds: int,
+    reconcile_seconds: int,
+    retry_hold: bool = False,
+    discard_legacy_created: bool = False,
 ) -> dict[str, str | None]:
     """The `api:` and `controller:` literals for one deadline and interval,
-    and the retry bound's switch when it's on."""
+    and each switch that's on."""
 
     literals = {
         DEADLINE_ENV: str(deadline_seconds),
@@ -132,6 +148,8 @@ def settings_values(
     }
     if retry_hold:
         literals[RETRY_HOLD_ENV] = "1"
+    if discard_legacy_created:
+        literals[DISCARD_LEGACY_CREATED_ENV] = "1"
     return {f"{target}:{key}": value for target in ("api", "controller") for key, value in literals.items()}
 
 
@@ -147,6 +165,7 @@ class GoldenLifecycle:
         self.deadline_seconds = 60
         self.reconcile_seconds = 5
         self.retry_hold = False
+        self.legacy_created_cleanup = False
 
     @contextlib.contextmanager
     def configured(
@@ -168,6 +187,7 @@ class GoldenLifecycle:
             self.deadline_seconds = deadline_seconds
             self.reconcile_seconds = reconcile_seconds
             self.retry_hold = retry_hold
+            self.legacy_created_cleanup = False
             try:
                 with self._fixture.phase("golden lifecycle: short deadline and reconcile interval"):
                     self.apply()
@@ -187,6 +207,7 @@ class GoldenLifecycle:
                 deadline_seconds=self.deadline_seconds,
                 reconcile_seconds=self.reconcile_seconds,
                 retry_hold=self.retry_hold,
+                discard_legacy_created=self.legacy_created_cleanup,
             )
         )
         self._fixture.record("golden_lifecycle_apply_seconds", round(time.monotonic() - started, 1))
@@ -219,6 +240,26 @@ class GoldenLifecycle:
 
     def open_creates(self) -> list[OpenCreate]:
         return self._control.open_creates()
+
+    def leave_legacy_created(self, sandbox_id: str) -> int:
+        """Leave the settled sandbox `created` and unplaced, as an earlier release's
+        activation rollback did; its new epoch."""
+
+        epoch = self._control.leave_legacy_created(sandbox_id)
+        self._fixture.record("golden_lifecycle_legacy_created", {"sandbox_id": sandbox_id, "epoch": epoch})
+        return epoch
+
+    def legacy_created_rows(self) -> int:
+        """Rows on the stack that rest `created`."""
+
+        return self._control.legacy_created_rows()
+
+    def discard_legacy_created(self) -> None:
+        """Turn the legacy-created cleanup switch on for the rest of the block."""
+
+        self.legacy_created_cleanup = True
+        with self._fixture.phase("golden lifecycle: the legacy-created cleanup switch on"):
+            self.apply()
 
     def kill_api(self, create: OpenCreate, *, timeout: float = 300) -> list[str]:
         """Kill every public API pod with no grace period, so `create`'s request dies

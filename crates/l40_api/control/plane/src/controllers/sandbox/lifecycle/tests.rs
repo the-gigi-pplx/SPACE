@@ -76,10 +76,9 @@ async fn insert_pooled_sandbox(
 }
 
 /// Insert `sandbox_id` as a Direct create does, `creating` and unplaced
-/// with the default network policy override, and finish the create as
-/// `created`, the lifecycle a substrate reports for a sandbox it made but
-/// did not start.
-async fn insert_created_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
+/// with the default network policy override, and finish it `stopped` and
+/// unplaced, a sandbox a start boots cold.
+async fn insert_stopped_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestResult {
     let network_policy = serde_json::to_value(NetworkPolicyV1::default())?;
     sandbox_store::insert_unplaced(
         pool,
@@ -107,7 +106,7 @@ async fn insert_created_sandbox(pool: &PgPool, sandbox_id: SandboxId) -> TestRes
         0,
     )
     .await?;
-    if !sandbox_store::create::finalize_created(pool, sandbox_id, "created", "unplaced", None, true)
+    if !sandbox_store::create::finalize_created(pool, sandbox_id, "stopped", "unplaced", None, true)
         .await?
     {
         return Err("the creating row takes the create's finalize".into());
@@ -407,7 +406,7 @@ async fn rejected_activation_emits_no_orphaned_requested_event() -> TestResult {
     // before any runtime work.
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    insert_created_sandbox(&db.pool, sandbox_id).await?;
+    insert_stopped_sandbox(&db.pool, sandbox_id).await?;
 
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
         .await?
@@ -927,7 +926,7 @@ async fn invalid_activation_options_reject_before_admission_and_requested_event(
 
     let db = pg_test_db_with_max_connections(3).await?;
     let sandbox_id = SandboxId::new();
-    insert_created_sandbox(&db.pool, sandbox_id).await?;
+    insert_stopped_sandbox(&db.pool, sandbox_id).await?;
 
     let sandbox = crate::controllers::sandbox::fetch_sandbox(&db.pool, sandbox_id)
         .await?

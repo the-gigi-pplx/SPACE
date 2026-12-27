@@ -16,6 +16,7 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::Pod;
 
 use super::*;
+use crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE;
 use crate::controllers::substrate::kubernetes::KubernetesSubstrate;
 use crate::controllers::substrate::kubernetes::test_fixtures::KubeLog;
 use crate::controllers::substrate::kubernetes::test_fixtures::{
@@ -231,6 +232,8 @@ async fn suspend_finalizations(pool: &PgPool, sandbox_id: SandboxId) -> TestResu
 enum WakeRefusal {
     /// The shared entry guard: a 409 naming the lifecycle.
     EntryGuard,
+    /// A legacy `created` row's refusal: a 409 with no `Retry-After`.
+    UnfinishedCreate,
     /// Cluster admission's 429, at entry or in the restore-lease claim.
     Admission,
     /// The substrate's refusal of a `suspending` lifecycle.
@@ -242,7 +245,8 @@ enum WakeRefusal {
 /// The entry guard is shared, so the same lifecycles are refused with the
 /// same 409 before admission and write nothing, as on direct. The direct test
 /// asserts only that every other lifecycle is refused with something else;
-/// here each is pinned. Entry admission refuses `created` with a 429.
+/// here each is pinned. A legacy `created` row is refused first, with a 409
+/// saying the create never finished.
 /// `restoring` and `suspended` defer their charge to the restore-lease
 /// claim, which refuses with the same 429 and releases the claim, leaving
 /// the row as it was. `suspending` reaches the substrate, which refuses a
@@ -274,10 +278,11 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
                 | SandboxLifecycle::Failed,
             )
             | StoredSandboxLifecycle::Deleted => WakeRefusal::EntryGuard,
+            StoredSandboxLifecycle::Live(SandboxLifecycle::Created) => {
+                WakeRefusal::UnfinishedCreate
+            }
             StoredSandboxLifecycle::Live(
-                SandboxLifecycle::Created
-                | SandboxLifecycle::Restoring
-                | SandboxLifecycle::Suspended,
+                SandboxLifecycle::Restoring | SandboxLifecycle::Suspended,
             ) => WakeRefusal::Admission,
             StoredSandboxLifecycle::Live(SandboxLifecycle::Suspending) => {
                 WakeRefusal::SuspendInFlight
@@ -318,6 +323,16 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
                 assert_eq!(
                     row(pool, sandbox_id).await?,
                     Some(Row::new(lifecycle, "unplaced"))
+                );
+            }
+            WakeRefusal::UnfinishedCreate => {
+                assert_eq!(error.status(), StatusCode::CONFLICT, "{case}");
+                assert_eq!(message, UNFINISHED_CREATE_MESSAGE, "{case}");
+                assert_eq!(error.retry_after(), None, "{case}");
+                assert_eq!(
+                    row(pool, sandbox_id).await?,
+                    Some(Row::new(lifecycle, "unplaced")),
+                    "{case}"
                 );
             }
             WakeRefusal::Admission => {
@@ -865,97 +880,6 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
     Ok(())
 }
 
-/// Same outcome as on direct, with the `stopped` written by the
-/// route-publication hook, the Kubernetes counterpart of the direct test's
-/// route-receipt trigger: the native start operation writes `started` over
-/// it and succeeds without a retry. A Kubernetes start of a `created` row
-/// publishes the route once the node acknowledged its Wake, then the shared
-/// `settle_best_effort` with `Settle::StartedOnNode` runs with only its in-flight guard,
-/// which admits `stopped`, so the activation-receipt path the direct test's
-/// doc mentions is not what writes `started` here.
-#[tokio::test(flavor = "current_thread")]
-async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() -> TestResult {
-    use crate::public_operations::{ApiProduct, ClaimedPublicOperation};
-    use crate::public_sandbox_operations::{
-        SandboxLifecycleOperationExecutor, SandboxLifecycleOperationPayload,
-    };
-    use pplx_space_public_api::{
-        OperationId, OperationKind, OperationState, PublicOperationResult, PublicSandboxId,
-        SandboxLifecycleAction, SandboxLifecycleState,
-    };
-
-    if !crate::test_support::enter_sim_worker_process_with_owned_token_files() {
-        return Ok(());
-    }
-    let db = pg_test_db_with_max_connections(4).await?;
-    let pool = &db.pool;
-    let (worker, node_id) = start_kubernetes_sim_worker(pool).await?;
-    let sandbox_id = SandboxId::new();
-    seed_sandbox(
-        pool,
-        sandbox_id,
-        "k8s",
-        "created",
-        Placed::Recorded(node_id),
-    )
-    .await?;
-    let LiveExecution {
-        pod,
-        route_activation_id,
-    } = insert_live_execution(pool, sandbox_id, RouteIdentity::Legacy).await?;
-    insert_kubernetes_resident(worker.state(), sandbox_id, "creating", route_activation_id).await?;
-    install_lifecycle_write_on_route_publication(pool).await?;
-    write_lifecycle_on_route_publication(pool, sandbox_id, "stopped").await?;
-    let (controller, _) = controller_over_pods(pool, &worker, vec![pod])?;
-
-    let operation = ClaimedPublicOperation {
-        id: OperationId::new(),
-        org_id: "00000000-0000-0000-0000-000000000001".parse()?,
-        actor_user_id: Some("00000000-0000-0000-0000-000000000010".parse()?),
-        api_product: ApiProduct::Native,
-        kind: OperationKind::StartSandbox,
-        target_type: None,
-        target_id: Some(PublicSandboxId::from(sandbox_id).to_string()),
-        payload: SandboxLifecycleOperationPayload {
-            sandbox_id: PublicSandboxId::from(sandbox_id),
-            action: SandboxLifecycleAction::Start,
-            rollback: None,
-            wake_activity: None,
-            delete_if_idle: None,
-        }
-        .into_json(),
-        attempts: 1,
-        claim_generation: 1,
-        traceparent: None,
-        age_at_first_claim_secs: None,
-    };
-    let executor = SandboxLifecycleOperationExecutor::new(pool.clone(), controller);
-
-    // Boxed for stack margin, as in the untracked-actions twin: at opt-level
-    // 0, as CI builds it, this test needs 1.5-1.625 MiB of libtest's 2 MiB.
-    let result = bounded("start", Box::pin(executor.execute(&operation))).await?;
-
-    assert!(
-        route_publications(pool, sandbox_id).await? >= 1,
-        "the mid-flight stopped was never written"
-    );
-    assert_eq!(result.state, OperationState::Succeeded, "{result:?}");
-    assert!(result.retry_after.is_none(), "{result:?}");
-    let reported = result
-        .result_json
-        .clone()
-        .ok_or("a succeeded operation reports a result")?;
-    let PublicOperationResult::Sandbox(reported) = serde_json::from_value(reported)? else {
-        return Err(format!("not a sandbox operation result: {result:?}").into());
-    };
-    assert_eq!(reported.state, SandboxLifecycleState::Running);
-    assert_eq!(
-        row(pool, sandbox_id).await?,
-        Some(Row::new("started", "on_node"))
-    );
-    Ok(())
-}
-
 /// Whether the substrate holds the sandbox's pod.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SandboxPod {
@@ -1407,6 +1331,8 @@ async fn untracked_runtime_actions_without_a_row_are_not_found() -> TestResult {
 /// handoff then writes the row `suspended` and `unplaced`. So on a `created`
 /// row it is refused with a 503 before reaching the worker, while on a
 /// `started` or `paused` row it suspends the resident and writes the row.
+/// Start rereads the row and no longer brings up a `created` one (an
+/// unfinished create), so it's refused with a 409 before the worker.
 #[tokio::test(flavor = "current_thread")]
 async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims_it() -> TestResult
 {
@@ -1424,15 +1350,18 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
             SandboxAction::Start,
             "created",
             "stopped",
-            Some("started"),
-            "running",
+            Err((
+                StatusCode::CONFLICT,
+                "sandbox cannot be started while lifecycle is created",
+            )),
+            "stopped",
             &untouched,
         ),
         (
             SandboxAction::Wake,
             "created",
             "paused",
-            Some("started"),
+            Ok("started"),
             "running",
             &untouched,
         ),
@@ -1440,7 +1369,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
             SandboxAction::Stop,
             "created",
             "running",
-            Some("stopped"),
+            Ok("stopped"),
             "stopped",
             &untouched,
         ),
@@ -1448,7 +1377,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
             SandboxAction::Kill,
             "created",
             "running",
-            Some("stopped"),
+            Ok("stopped"),
             "stopped",
             &untouched,
         ),
@@ -1456,7 +1385,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
             SandboxAction::Pause,
             "created",
             "running",
-            Some("paused"),
+            Ok("paused"),
             "paused",
             &untouched,
         ),
@@ -1464,7 +1393,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
             SandboxAction::Resume,
             "created",
             "paused",
-            Some("started"),
+            Ok("started"),
             "running",
             &untouched,
         ),
@@ -1472,7 +1401,10 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
             SandboxAction::Suspend,
             "created",
             "running",
-            None,
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sandbox execution changed before suspend ownership was claimed",
+            )),
             "running",
             &untouched,
         ),
@@ -1480,7 +1412,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
             SandboxAction::Suspend,
             "started",
             "running",
-            Some("suspended"),
+            Ok("suspended"),
             "suspended",
             &suspended,
         ),
@@ -1488,7 +1420,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
             SandboxAction::Suspend,
             "paused",
             "paused",
-            Some("suspended"),
+            Ok("suspended"),
             "suspended",
             &suspended,
         ),
@@ -1519,7 +1451,7 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
         let result = bounded(&case, run).await?;
 
         match status {
-            Some(status) => assert_eq!(
+            Ok(status) => assert_eq!(
                 result?,
                 serde_json::json!({
                     "ok": true,
@@ -1529,13 +1461,10 @@ async fn untracked_actions_report_status_and_leave_the_row_unless_suspend_claims
                 }),
                 "{case}"
             ),
-            None => {
-                let error = result.expect_err("suspend cannot claim a created row");
-                assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error}");
-                assert_eq!(
-                    error.to_string(),
-                    "sandbox execution changed before suspend ownership was claimed"
-                );
+            Err((code, message)) => {
+                let error = result.expect_err(&case);
+                assert_eq!(error.status(), code, "{case}: {error}");
+                assert_eq!(error.to_string(), message, "{case}");
             }
         }
         assert_eq!(

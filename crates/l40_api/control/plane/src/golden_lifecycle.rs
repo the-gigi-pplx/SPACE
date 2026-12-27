@@ -53,6 +53,12 @@ pub const LAG_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_LAG_SECS";
 pub const DELETE_RETRY_WINDOW_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_DELETE_RETRY_WINDOW_SECS";
 /// Turns on the retry bound ([`Config::retry_hold`]); off by default.
 pub const RETRY_HOLD_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_RETRY_HOLD";
+/// Turns on the legacy `created` discard ([`Config::discard_legacy_created`]);
+/// off by default.
+pub const DISCARD_LEGACY_CREATED_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_DISCARD_LEGACY_CREATED";
+/// Turns on the expired warm-claim discard ([`Config::discard_expired_claims`]);
+/// off by default.
+pub const DISCARD_EXPIRED_CLAIMS_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_DISCARD_EXPIRED_CLAIMS";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -85,6 +91,24 @@ pub struct Config {
     /// per the mixed-version rule: it's turned on once every API and
     /// reconciler writer keeps `failing_run`.
     pub retry_hold: bool,
+    /// Whether the reconciler discards legacy `created` rows: each pass
+    /// adopts as many of its own substrate's `created` rows that have no
+    /// operation open and no hold as it leaves teardown slots free, as
+    /// expired creates ([`lease::adopt_legacy_created`]), which the next
+    /// pass's create discard deletes, tearing down any pod. Off by default: rows a
+    /// release before this one wrote may still back a pod someone relies on,
+    /// so a rollout turns it on deliberately, after a census.
+    pub discard_legacy_created: bool,
+    /// Whether the reconciler discards an expired warm claim (a `create`
+    /// from the claimed `paused`) as an unfinished create, deleting the row
+    /// and tearing down its runtime. Off by default: releases before Warm
+    /// opened the claim as a `resume` and roll an expired one back to
+    /// `paused`, and do the same to a `create` from `paused`, so until none
+    /// of them is left a replica that discards would disagree with one that
+    /// rolls back. Off, the claim rolls back to `paused` when the row and
+    /// node rest there and is quarantined otherwise
+    /// ([`pplx_space_golden_lifecycle::classify::decide_expired_retaining_claims`]).
+    pub discard_expired_claims: bool,
 }
 
 impl Default for Config {
@@ -96,6 +120,8 @@ impl Default for Config {
             scan_limit: 1000,
             delete_retry_window: Duration::from_secs(1200),
             retry_hold: false,
+            discard_legacy_created: false,
+            discard_expired_claims: false,
         }
     }
 }
@@ -163,6 +189,8 @@ impl Config {
                 default.delete_retry_window,
             )?,
             retry_hold: switch(&lookup, RETRY_HOLD_ENV)?,
+            discard_legacy_created: switch(&lookup, DISCARD_LEGACY_CREATED_ENV)?,
+            discard_expired_claims: switch(&lookup, DISCARD_EXPIRED_CLAIMS_ENV)?,
         })
     }
 

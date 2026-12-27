@@ -141,6 +141,7 @@ py_library(
         "scenarios/local_golden_lifecycle_killed_create_is_discarded.py",
         "scenarios/local_golden_lifecycle_racing_operations_take_turns.py",
         "scenarios/local_golden_lifecycle_reconnect_after_suspend_rollback.py",
+        "scenarios/local_golden_lifecycle_warm_claim_is_a_create.py",
         "scenarios/local_idle_orphan_is_given_up_as_lost.py",
         "scenarios/local_interrupted_streamed_restore_retries_with_new_scope.py",
         "scenarios/local_interrupted_suspend_keeps_only_copy_until_discard.py",

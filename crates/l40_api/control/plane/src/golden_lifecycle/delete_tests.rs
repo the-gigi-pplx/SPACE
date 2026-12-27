@@ -19,7 +19,7 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
-use super::reconciler::{DeleteRetry, tick};
+use super::reconciler::{DeleteRetry, DeleteRun, tick};
 use super::tests::{gate, held_open, insert_sandbox, lease_row, lifecycle_of, opens};
 use super::{Config, DELETE_RETRY_WINDOW_ENV, delete_retry_after};
 use crate::controllers::ControllerError;
@@ -328,24 +328,27 @@ fn counting_retry_for(
     pool: PgPool,
     succeed: bool,
 ) -> DeleteRetry {
-    DeleteRetry::new(
-        managed_by,
-        Arc::new(move |id| {
-            let (calls, pool) = (calls.clone(), pool.clone());
-            Box::pin(async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                if !succeed {
-                    return Err("the teardown failed again".to_owned());
-                }
-                sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
-                    .bind(id)
-                    .execute(&pool)
-                    .await
-                    .map(drop)
-                    .map_err(|error| error.to_string())
-            })
-        }),
-    )
+    DeleteRetry::new(managed_by, counting_teardown(calls, pool, succeed))
+        .with_unplaced_teardown(true)
+}
+
+/// A teardown that counts its calls and, when it succeeds, deletes the row.
+fn counting_teardown(calls: Arc<AtomicUsize>, pool: PgPool, succeed: bool) -> DeleteRun {
+    Arc::new(move |id| {
+        let (calls, pool) = (calls.clone(), pool.clone());
+        Box::pin(async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            if !succeed {
+                return Err("the teardown failed again".to_owned());
+            }
+            sqlx::query(sql!("DELETE FROM sandboxes WHERE id = $1"))
+                .bind(id)
+                .execute(&pool)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+    })
 }
 
 async fn row_exists(pool: &PgPool, id: SandboxId) -> TestResult<bool> {
@@ -480,5 +483,148 @@ async fn the_reconciler_leaves_another_substrates_delete_alone() -> TestResult {
         !row_exists(pool, id).await?,
         "its own reconciler removed it"
     );
+    Ok(())
+}
+
+/// With the legacy-created switch on, a pass adopts `created` rows only into
+/// the teardown slots its expired deletes leave free, and the next pass
+/// discards what it adopted. A pass whose deletes fill every slot adopts
+/// nothing, so the cleanup never queues ahead of a customer's delete.
+#[tokio::test]
+async fn the_legacy_created_cleanup_takes_only_free_teardown_slots() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let config = Config {
+        discard_legacy_created: true,
+        ..Config::default()
+    };
+    let mut deletes = Vec::new();
+    for _ in 0..4 {
+        deletes.push(expired_delete(pool, &db).await?);
+    }
+    let legacy = [
+        insert_sandbox(pool, "created").await?,
+        insert_sandbox(pool, "created").await?,
+    ];
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let discards = Arc::new(AtomicUsize::new(0));
+    let retry = counting_retry(calls.clone(), pool.clone(), true).with_discard(counting_teardown(
+        discards.clone(),
+        pool.clone(),
+        true,
+    ));
+
+    let report = tick(&db, &config, "reconciler", &retry).await?;
+    assert_eq!(report.repairs.get("retry_delete"), Some(&4), "{report:?}");
+    assert_eq!(
+        report.repairs.get("discard_legacy_created"),
+        None,
+        "{report:?}"
+    );
+    for id in &deletes {
+        assert!(!row_exists(pool, *id).await?, "the delete ran first");
+    }
+    for id in legacy {
+        assert_eq!(lifecycle_of(pool, id).await?, "created", "not adopted yet");
+    }
+
+    let report = tick(&db, &config, "reconciler", &retry).await?;
+    assert_eq!(
+        report.repairs.get("discard_legacy_created"),
+        Some(&2),
+        "{report:?}"
+    );
+    for id in legacy {
+        assert_eq!(
+            lifecycle_of(pool, id).await?,
+            "created",
+            "adopted, still refused"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tick(&db, &config, "reconciler", &retry).await?;
+    for id in legacy {
+        assert!(!row_exists(pool, id).await?, "the next pass discarded it");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(discards.load(Ordering::SeqCst), 2);
+    Ok(())
+}
+
+/// Adopted legacy rows not yet discarded hold the cleanup's teardown slots,
+/// so it never adopts past them, and a customer's expired delete takes a
+/// slot ahead of them when the pass is full.
+#[tokio::test]
+async fn outstanding_legacy_discards_hold_their_slots_behind_the_customers() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let config = Config {
+        discard_legacy_created: true,
+        ..Config::default()
+    };
+    let mut legacy = Vec::new();
+    for _ in 0..5 {
+        legacy.push(insert_sandbox(pool, "created").await?);
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let discards = Arc::new(AtomicUsize::new(0));
+    let retry = counting_retry(calls.clone(), pool.clone(), true).with_discard(counting_teardown(
+        discards.clone(),
+        pool.clone(),
+        true,
+    ));
+
+    let report = tick(&db, &config, "reconciler", &retry).await?;
+    assert_eq!(
+        report.repairs.get("discard_legacy_created"),
+        Some(&4),
+        "{report:?}"
+    );
+
+    let customer = expired_delete(pool, &db).await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let report = tick(&db, &config, "reconciler", &retry).await?;
+    assert!(
+        !row_exists(pool, customer).await?,
+        "the customer went first"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        discards.load(Ordering::SeqCst),
+        3,
+        "the customer's slot leaves three: {report:?}"
+    );
+    // Adoption runs after the retries, so the three just discarded no longer
+    // count: the fourth, still outstanding, and the fifth fit what the
+    // customer left.
+    assert_eq!(
+        report.repairs.get("discard_legacy_created"),
+        Some(&1),
+        "{report:?}"
+    );
+    for id in &legacy {
+        if row_exists(pool, *id).await? {
+            assert_eq!(lifecycle_of(pool, *id).await?, "created", "{id}");
+        }
+    }
+
+    let report = tick(&db, &config, "reconciler", &retry).await?;
+    assert_eq!(discards.load(Ordering::SeqCst), 5, "{report:?}");
+    assert_eq!(
+        report.repairs.get("discard_legacy_created"),
+        None,
+        "{report:?}"
+    );
+    for id in &legacy {
+        assert!(!row_exists(pool, *id).await?, "{id}");
+    }
     Ok(())
 }

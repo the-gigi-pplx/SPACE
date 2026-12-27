@@ -2,8 +2,8 @@
 source: crates/l40_api/api/src/routes/e2b/state_render_tests.rs
 expression: table
 ---
-stored=created          observed=null                 admin="created"/"created"                      ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=creating ready=false
-stored=created          observed=other "started"      admin="started"/"started"                      ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=creating ready=false
+stored=created          observed=null                 admin="created"/"created"                      ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Timeout unreachable=Retry spent=Timeout native=creating ready=false
+stored=created          observed=other "started"      admin="started"/"started"                      ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Timeout unreachable=Retry spent=Timeout native=creating ready=false
 stored=creating         observed="SUSPENDED"          admin="SUSPENDED"/"SUSPENDED"                  ecw list=running get=paused  gate=pass connect wake=true  pod=false not_started=Wake unreachable=Wake spent=Wake native=creating ready=false
 stored=starting         observed="cleanup_required"   admin="cleanup_required"/"cleanup_required"    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=starting ready=false
 stored=started          observed="checkpointing"      admin="checkpointing"/"checkpointing"          ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=running ready=true

@@ -101,9 +101,7 @@ impl SandboxAction {
             // an activation token. No lifecycle context (the internal execute
             // path) charges conservatively as cold.
             Self::Start => match lifecycle {
-                Some(SandboxLifecycle::Created) | Some(SandboxLifecycle::Stopped) | None => {
-                    Some(ClusterActivationClass::Cold)
-                }
+                Some(SandboxLifecycle::Stopped) | None => Some(ClusterActivationClass::Cold),
                 // `start` on a suspended sandbox loads a snapshot — the
                 // substrate routes it through the restore machinery — so it's a
                 // restore activation and must be charged as one.
@@ -120,9 +118,7 @@ impl SandboxAction {
                 Some(_) => None,
             },
             Self::Wake | Self::ImplicitWake(_) => match lifecycle? {
-                SandboxLifecycle::Created | SandboxLifecycle::Stopped => {
-                    Some(ClusterActivationClass::Cold)
-                }
+                SandboxLifecycle::Stopped => Some(ClusterActivationClass::Cold),
                 SandboxLifecycle::Suspended => Some(ClusterActivationClass::Restore),
                 _ => None,
             },

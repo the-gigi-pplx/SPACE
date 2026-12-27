@@ -1233,13 +1233,15 @@ fn ensure_existing_row_confirms_create(
         SandboxLifecycle::Creating if active_node_id.is_none() => Err(
             CreateSandboxExecutionError::ExistingRowNotCreateSuccess(lifecycle),
         ),
-        SandboxLifecycle::Deleting | SandboxLifecycle::Quarantined | SandboxLifecycle::Failed => {
-            Err(CreateSandboxExecutionError::ExistingRowNotCreateSuccess(
-                lifecycle,
-            ))
-        }
+        // A legacy `created` row is a create that never finished, which the
+        // reconciler discards: a retried create doesn't confirm it.
         SandboxLifecycle::Created
-        | SandboxLifecycle::Creating
+        | SandboxLifecycle::Deleting
+        | SandboxLifecycle::Quarantined
+        | SandboxLifecycle::Failed => Err(
+            CreateSandboxExecutionError::ExistingRowNotCreateSuccess(lifecycle),
+        ),
+        SandboxLifecycle::Creating
         | SandboxLifecycle::Starting
         | SandboxLifecycle::Started
         | SandboxLifecycle::Restoring

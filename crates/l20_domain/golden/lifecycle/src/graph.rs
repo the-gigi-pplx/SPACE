@@ -19,12 +19,25 @@ use std::str::FromStr;
 use pplx_space_sandbox_model::SandboxLifecycle;
 
 /// A steady, known-good sandbox state. Every operation starts in one and ends
-/// in one. [`GoldenState::Absent`] is the graph's name for no row, never a
-/// stored lifecycle: a create starts there, and a delete, or a create's
-/// rollback, ends there by deleting the row.
+/// in one.
+///
+/// Two states have no `sandboxes` row, so no stored lifecycle names them:
+///
+/// - [`GoldenState::Absent`]: nothing exists. A cold create starts there,
+///   and a delete, or a create's rollback, ends there by deleting the row.
+/// - [`GoldenState::Warm`]: a warm-pool slot holds a booted runtime that no
+///   user owns yet. Its evidence is the pool record, not a row: on Direct, a
+///   node's paused sandbox with a pool template; on Kubernetes, a `ready`
+///   `kubernetes_pool_slots` row and its warm pod. A claim is a create that
+///   starts there ([`OperationKind::Create`]); the pool's own operations
+///   ([`PoolOperation`]) move slots between Absent and Warm.
+///
+/// `created` isn't a golden state: no operation ends there, and a row that
+/// still holds it is a create that never finished, which the classifier
+/// discards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GoldenState {
-    Created,
+    Warm,
     Started,
     Paused,
     Suspended,
@@ -34,7 +47,7 @@ pub enum GoldenState {
 
 impl GoldenState {
     pub const ALL: &'static [Self] = &[
-        Self::Created,
+        Self::Warm,
         Self::Started,
         Self::Paused,
         Self::Suspended,
@@ -43,22 +56,25 @@ impl GoldenState {
     ];
 
     /// The stored lifecycle that names this state, or `None` for
-    /// [`GoldenState::Absent`], which has no row.
+    /// [`GoldenState::Absent`] and [`GoldenState::Warm`], which have no row.
     pub const fn lifecycle(self) -> Option<SandboxLifecycle> {
         match self {
-            Self::Created => Some(SandboxLifecycle::Created),
             Self::Started => Some(SandboxLifecycle::Started),
             Self::Paused => Some(SandboxLifecycle::Paused),
             Self::Suspended => Some(SandboxLifecycle::Suspended),
             Self::Stopped => Some(SandboxLifecycle::Stopped),
-            Self::Absent => None,
+            Self::Warm | Self::Absent => None,
         }
+    }
+
+    /// Whether the state has a `sandboxes` row.
+    pub const fn has_row(self) -> bool {
+        self.lifecycle().is_some()
     }
 
     /// The golden state a stored lifecycle names, if it names one.
     pub const fn from_lifecycle(lifecycle: SandboxLifecycle) -> Option<Self> {
         match lifecycle {
-            SandboxLifecycle::Created => Some(Self::Created),
             SandboxLifecycle::Started => Some(Self::Started),
             SandboxLifecycle::Paused => Some(Self::Paused),
             SandboxLifecycle::Suspended => Some(Self::Suspended),
@@ -69,7 +85,7 @@ impl GoldenState {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Created => "created",
+            Self::Warm => "warm",
             Self::Started => "started",
             Self::Paused => "paused",
             Self::Suspended => "suspended",
@@ -89,8 +105,10 @@ impl fmt::Display for GoldenState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OperationKind {
     /// Creates a sandbox where no row exists: the only operation whose
-    /// origin is [`GoldenState::Absent`]. The statement that inserts the row
-    /// opens it.
+    /// origins are the row-less states, [`GoldenState::Absent`] (a cold
+    /// create) and [`GoldenState::Warm`] (a warm-pool claim). The statement
+    /// that inserts the row opens a cold create; a claim opens in the
+    /// transaction that inserts the row and binds the slot.
     Create,
     Start,
     Suspend,
@@ -132,7 +150,7 @@ impl OperationKind {
     /// operation opens.
     pub const fn for_wake(lifecycle: SandboxLifecycle) -> Option<Self> {
         match lifecycle {
-            SandboxLifecycle::Created | SandboxLifecycle::Stopped => Some(Self::Start),
+            SandboxLifecycle::Stopped => Some(Self::Start),
             SandboxLifecycle::Suspended => Some(Self::Restore),
             SandboxLifecycle::Paused => Some(Self::Resume),
             _ => None,
@@ -189,6 +207,9 @@ pub enum Machine {
     PortExposure,
     /// Desired-state facets delivered to the node, such as auto-lifecycle.
     Facets,
+    /// A warm-pool slot: on Kubernetes a `kubernetes_pool_slots` row and its
+    /// pod, on Direct a node's pool sandbox and the inventory that counts it.
+    PoolSlot,
 }
 
 /// How a step's parent waits on it.
@@ -262,7 +283,9 @@ pub enum GraphError {
     TransitionalNotTransient(OperationKind, SandboxLifecycle),
     #[error("{0}: has no origin, or its target {1} is also an origin")]
     BadOriginTarget(OperationKind, GoldenState),
-    #[error("{0}: only create starts at absent (no row), and create starts nowhere else")]
+    #[error(
+        "{0}: only create starts where no row exists (absent or warm), and create starts nowhere else"
+    )]
     AbsentOrigin(OperationKind),
 }
 
@@ -280,45 +303,13 @@ impl OperationSpec {
     ///   user-visible state never waits on a background step;
     /// - the transitional lifecycle is transient, and the target is not an
     ///   origin;
-    /// - [`GoldenState::Absent`] (no row) is an origin of create alone, and
-    ///   create's only one: no other operation can open on a row that doesn't
-    ///   exist, and a create that could open on an existing row would
-    ///   overwrite it.
+    /// - the row-less states ([`GoldenState::Absent`],
+    ///   [`GoldenState::Warm`]) are origins of create alone, and create's
+    ///   only ones: no other operation can open on a row that doesn't exist,
+    ///   and a create that could open on an existing row would overwrite it.
     pub fn validate(&self) -> Result<(), GraphError> {
         let kind = self.kind;
-        let Some(first) = self.steps.first() else {
-            return Err(GraphError::Empty(kind));
-        };
-        if first.machine != Machine::Sandbox
-            || !first.after.is_empty()
-            || first.dependency != Dependency::Hard
-            || first.on_failure != FailurePolicy::Compensate
-        {
-            return Err(GraphError::FirstStepNotOpen(kind));
-        }
-        for (index, step) in self.steps.iter().enumerate() {
-            let earlier = self.steps.get(..index).unwrap_or_default();
-            if earlier.iter().any(|other| other.id == step.id) {
-                return Err(GraphError::DuplicateStep(kind, step.id));
-            }
-            if index > 0 && step.after.is_empty() {
-                return Err(GraphError::ExtraRoot(kind, step.id));
-            }
-            for dependency in step.after {
-                let Some(parent) = earlier.iter().find(|other| other.id == *dependency) else {
-                    return Err(GraphError::UnknownOrLaterDependency(
-                        kind, step.id, dependency,
-                    ));
-                };
-                if step.dependency != Dependency::AsyncWithDeadline
-                    && parent.dependency == Dependency::AsyncWithDeadline
-                {
-                    return Err(GraphError::UserVisibleWaitsOnAsync(
-                        kind, step.id, parent.id,
-                    ));
-                }
-            }
-        }
+        validate_steps(self.steps, Machine::Sandbox).map_err(|error| error.of(kind))?;
         if !self.transitional.is_transient() {
             return Err(GraphError::TransitionalNotTransient(
                 kind,
@@ -328,9 +319,13 @@ impl OperationSpec {
         if self.origins.is_empty() || self.origins.contains(&self.target) {
             return Err(GraphError::BadOriginTarget(kind, self.target));
         }
-        let from_absent = self.origins.contains(&GoldenState::Absent);
-        let only_absent = self.origins == [GoldenState::Absent];
-        if from_absent != (kind == OperationKind::Create) || (from_absent && !only_absent) {
+        let rowless = self
+            .origins
+            .iter()
+            .filter(|origin| !origin.has_row())
+            .count();
+        let creates = kind == OperationKind::Create;
+        if (rowless > 0) != creates || (creates && rowless != self.origins.len()) {
             return Err(GraphError::AbsentOrigin(kind));
         }
         Ok(())
@@ -352,13 +347,15 @@ impl OperationSpec {
     }
 
     /// Whether rolling the operation back means deleting the sandbox: one
-    /// that opened where no row existed has no state to return to, so its
-    /// compensation deletes the row and tears down the pod, through delete's
-    /// teardown and finalization. It runs once: a teardown that fails or
-    /// outlasts its deadline holds the row for an operator, never moving it
-    /// back to creating and never deleting a row a pod may still back.
+    /// that opened where no row existed (a cold create, or a claim from
+    /// Warm, whose slot is spent once claimed) has no state to return to, so
+    /// its compensation deletes the row and tears down the pod, through
+    /// delete's teardown and finalization. It runs once: a teardown that
+    /// fails or outlasts its deadline holds the row for an operator, never
+    /// moving it back to creating and never deleting a row a pod may still
+    /// back.
     pub fn rolls_back_through_delete(&self) -> bool {
-        self.rolls_back() && self.origins.contains(&GoldenState::Absent)
+        self.rolls_back() && self.origins.iter().any(|origin| !origin.has_row())
     }
 
     /// Whether the steps after the opening one include asynchronous work, so
@@ -368,6 +365,80 @@ impl OperationSpec {
             .iter()
             .any(|step| step.dependency == Dependency::AsyncWithDeadline)
     }
+}
+
+/// A structural rule a step list breaks, before it's tied to its operation.
+enum StepError {
+    Empty,
+    FirstStepNotOpen,
+    DuplicateStep(&'static str),
+    UnknownOrLaterDependency(&'static str, &'static str),
+    ExtraRoot(&'static str),
+    UserVisibleWaitsOnAsync(&'static str, &'static str),
+}
+
+impl StepError {
+    fn of(self, kind: OperationKind) -> GraphError {
+        match self {
+            Self::Empty => GraphError::Empty(kind),
+            Self::FirstStepNotOpen => GraphError::FirstStepNotOpen(kind),
+            Self::DuplicateStep(id) => GraphError::DuplicateStep(kind, id),
+            Self::UnknownOrLaterDependency(id, on) => {
+                GraphError::UnknownOrLaterDependency(kind, id, on)
+            }
+            Self::ExtraRoot(id) => GraphError::ExtraRoot(kind, id),
+            Self::UserVisibleWaitsOnAsync(id, on) => {
+                GraphError::UserVisibleWaitsOnAsync(kind, id, on)
+            }
+        }
+    }
+
+    fn of_pool(self, kind: PoolOperation) -> PoolGraphError {
+        match self {
+            Self::Empty | Self::FirstStepNotOpen => PoolGraphError::FirstStepNotOpen(kind),
+            Self::DuplicateStep(id)
+            | Self::UnknownOrLaterDependency(id, _)
+            | Self::ExtraRoot(id)
+            | Self::UserVisibleWaitsOnAsync(id, _) => PoolGraphError::BadStep(kind, id),
+        }
+    }
+}
+
+/// The step rules every graph keeps (see [`OperationSpec::validate`]): the
+/// first step opens `opens` on a hard edge that compensates, ids are unique,
+/// dependencies name earlier steps, only the first step is a root, and no
+/// hard or independent step waits on an asynchronous one.
+fn validate_steps(steps: &[Step], opens: Machine) -> Result<(), StepError> {
+    let Some(first) = steps.first() else {
+        return Err(StepError::Empty);
+    };
+    if first.machine != opens
+        || !first.after.is_empty()
+        || first.dependency != Dependency::Hard
+        || first.on_failure != FailurePolicy::Compensate
+    {
+        return Err(StepError::FirstStepNotOpen);
+    }
+    for (index, step) in steps.iter().enumerate() {
+        let earlier = steps.get(..index).unwrap_or_default();
+        if earlier.iter().any(|other| other.id == step.id) {
+            return Err(StepError::DuplicateStep(step.id));
+        }
+        if index > 0 && step.after.is_empty() {
+            return Err(StepError::ExtraRoot(step.id));
+        }
+        for dependency in step.after {
+            let Some(parent) = earlier.iter().find(|other| other.id == *dependency) else {
+                return Err(StepError::UnknownOrLaterDependency(step.id, dependency));
+            };
+            if step.dependency != Dependency::AsyncWithDeadline
+                && parent.dependency == Dependency::AsyncWithDeadline
+            {
+                return Err(StepError::UserVisibleWaitsOnAsync(step.id, parent.id));
+            }
+        }
+    }
+    Ok(())
 }
 
 const fn step(
@@ -524,18 +595,30 @@ static RESTORE: OperationSpec = OperationSpec {
     ],
 };
 
-/// A plain create. The insert opens it (the row is born `creating` with the
-/// operation open), claim and placement write under its epoch, and the
-/// finalize that moves the row to `started` closes it. On any failure, the
-/// API's own or the reconciler's takeover of an expired create, the rollback
-/// deletes the row and tears down the pod through delete's teardown
-/// ([`OperationSpec::rolls_back_through_delete`]); a teardown that fails
+/// A create, cold from Absent or a claim from Warm.
+///
+/// - Cold: the insert opens it (the row is born `creating` with the
+///   operation open), the placement claim and placement write under its
+///   epoch, and the finalize that moves the row to `started` closes it.
+/// - Claim: one transaction claims the ready slot, inserts the row on the
+///   slot's node, binds the slot and opens the create, whose `claim` step is
+///   that bind. The row is born holding the adopted runtime's own lifecycle
+///   (`paused`) rather than `creating`, which the operation's recorded origin
+///   carries; `boot` is the wake of the warm runtime, and the wake's settle
+///   to `started` closes the create.
+///
+/// On any failure, the API's own or the reconciler's takeover of an expired
+/// create, the rollback deletes the row and tears down the pod through
+/// delete's teardown ([`OperationSpec::rolls_back_through_delete`]); a
+/// claim's slot is spent: the delete retires its claimed slot row with the
+/// sandbox, and it never goes back to Warm. A teardown that fails
 /// quarantines the row instead.
-/// Pooled and restoring creates aren't this operation: they open `resume` and
+///
+/// A create that restores from a snapshot isn't this operation: it opens
 /// `restore`.
 static CREATE: OperationSpec = OperationSpec {
     kind: OperationKind::Create,
-    origins: &[GoldenState::Absent],
+    origins: &[GoldenState::Absent, GoldenState::Warm],
     transitional: SandboxLifecycle::Creating,
     target: GoldenState::Started,
     steps: &[
@@ -585,7 +668,7 @@ static CREATE: OperationSpec = OperationSpec {
 
 static START: OperationSpec = OperationSpec {
     kind: OperationKind::Start,
-    origins: &[GoldenState::Created, GoldenState::Stopped],
+    origins: &[GoldenState::Stopped],
     transitional: SandboxLifecycle::Starting,
     target: GoldenState::Started,
     steps: &[
@@ -758,7 +841,6 @@ static STOP: OperationSpec = OperationSpec {
 static DELETE: OperationSpec = OperationSpec {
     kind: OperationKind::Delete,
     origins: &[
-        GoldenState::Created,
         GoldenState::Started,
         GoldenState::Paused,
         GoldenState::Suspended,
@@ -807,6 +889,154 @@ static DELETE: OperationSpec = OperationSpec {
             &["artifacts", "slot", "exposure"],
             Hard,
             Hold,
+        ),
+    ],
+};
+
+/// An operation of the warm pool's own machine. It moves a slot between the
+/// row-less states, never touches a `sandboxes` row and holds no sandbox
+/// lease: the pool manager (Direct) and the warm-pool controller
+/// (Kubernetes) run it as they always have. The graph names what they do so
+/// the golden model covers Warm on both sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PoolOperation {
+    /// Absent to Warm: boot a runtime for a template's pool.
+    Refill,
+    /// Warm to Absent: tear down a slot over target, or on a draining or
+    /// unhealthy node.
+    Evict,
+}
+
+impl PoolOperation {
+    pub const ALL: &'static [Self] = &[Self::Refill, Self::Evict];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Refill => "refill",
+            Self::Evict => "evict",
+        }
+    }
+
+    pub fn spec(self) -> &'static PoolOperationSpec {
+        match self {
+            Self::Refill => &REFILL,
+            Self::Evict => &EVICT,
+        }
+    }
+}
+
+impl fmt::Display for PoolOperation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A [`PoolOperation`]'s states and graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolOperationSpec {
+    pub kind: PoolOperation,
+    pub origin: GoldenState,
+    pub target: GoldenState,
+    pub steps: &'static [Step],
+}
+
+/// A structural rule a pool graph breaks.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PoolGraphError {
+    #[error("{0}: the first step must open the pool slot with a compensating hard edge")]
+    FirstStepNotOpen(PoolOperation),
+    #[error("{0}: step {1} breaks the step rules")]
+    BadStep(PoolOperation, &'static str),
+    #[error("{0}: must move a slot between absent and warm")]
+    BadOriginTarget(PoolOperation),
+}
+
+impl PoolOperationSpec {
+    /// The step rules of [`OperationSpec::validate`], with the pool slot as
+    /// the machine the first step opens, and an origin and target that are
+    /// Absent and Warm, one each.
+    pub fn validate(&self) -> Result<(), PoolGraphError> {
+        let kind = self.kind;
+        validate_steps(self.steps, Machine::PoolSlot).map_err(|error| error.of_pool(kind))?;
+        let pool_states = [GoldenState::Absent, GoldenState::Warm];
+        if self.origin == self.target
+            || !pool_states.contains(&self.origin)
+            || !pool_states.contains(&self.target)
+        {
+            return Err(PoolGraphError::BadOriginTarget(kind));
+        }
+        Ok(())
+    }
+}
+
+/// Absent to Warm. Kubernetes inserts a `warming` slot and creates its pod,
+/// then marks it `ready` once the probe passes. Direct boots a sandbox (a
+/// clone of a paused donor or from the base snapshot), starts it, pauses it
+/// and tags it with the pool template; the node's inventory reports it. A
+/// failure tears down what it booted, so the slot ends Absent.
+static REFILL: PoolOperationSpec = PoolOperationSpec {
+    kind: PoolOperation::Refill,
+    origin: GoldenState::Absent,
+    target: GoldenState::Warm,
+    steps: &[
+        step(
+            "reserve",
+            Machine::PoolSlot,
+            "warming",
+            &[],
+            Hard,
+            Compensate,
+        ),
+        step(
+            "boot",
+            Machine::Execution,
+            "warm",
+            &["reserve"],
+            Hard,
+            Compensate,
+        ),
+        step(
+            "ready",
+            Machine::PoolSlot,
+            "ready",
+            &["boot"],
+            Hard,
+            Compensate,
+        ),
+    ],
+};
+
+/// Warm to Absent. Kubernetes moves the slot to `cleanup_pending`, deletes
+/// the pod and then the slot; the claim already skips a slot on a draining
+/// or unhealthy node. Direct deletes the pool sandbox.
+static EVICT: PoolOperationSpec = PoolOperationSpec {
+    kind: PoolOperation::Evict,
+    origin: GoldenState::Warm,
+    target: GoldenState::Absent,
+    steps: &[
+        step(
+            "release",
+            Machine::PoolSlot,
+            "cleanup_pending",
+            &[],
+            Hard,
+            Compensate,
+        ),
+        step(
+            "teardown",
+            Machine::Execution,
+            "absent",
+            &["release"],
+            Hard,
+            Retry,
+        ),
+        step(
+            "forget",
+            Machine::PoolSlot,
+            "absent",
+            &["teardown"],
+            Hard,
+            Retry,
         ),
     ],
 };

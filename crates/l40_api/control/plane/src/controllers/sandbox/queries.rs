@@ -2638,7 +2638,7 @@ impl SandboxController {
                         ),
                     )
                     .await;
-                    close_pooled_create(input.db, sandbox_uuid, epoch, Outcome::Failed).await;
+                    close_pooled_create_failed(input.db, sandbox_uuid, epoch).await;
                     match (
                         pooled_prepare_failure_action(input.boot_mode, &error, prepare_attempt),
                         rollback_result,
@@ -2763,8 +2763,28 @@ impl SandboxController {
                 settle_pooled_create(input.db, sandbox_uuid, epoch, claim.active_node_id).await?
             } else {
                 // The wake finishes after this request; its report settles
-                // the row once the operation is closed.
-                close_pooled_create(input.db, sandbox_uuid, epoch, Outcome::Completed).await;
+                // the row once the operation is closed. The claim is only
+                // the caller's once the close lands: a create left open is
+                // discarded at its deadline, so answering success over one
+                // would hand out a sandbox the reconciler then deletes.
+                let closed = sandbox_store::lifecycle_lease::close(
+                    input.db,
+                    sandbox_uuid,
+                    epoch,
+                    Outcome::Completed,
+                )
+                .await
+                .map_err(|err| {
+                    internal_error(
+                        "pooled sandbox claimed but its create didn't close; the reconciler discards it",
+                        err,
+                    )
+                })?;
+                if !closed {
+                    return Err(ControllerError::internal(
+                        "pooled sandbox claimed but its create was taken over before it closed",
+                    ));
+                }
                 fetch_sandbox(input.db, sandbox_uuid)
                     .await
                     .map_err(CreatedSandboxFetchError::from)
@@ -3066,7 +3086,7 @@ impl SandboxController {
                     Self::rollback_failed_pooled_create_with_substrate(substrate, input.db, &claim),
                 )
                 .await;
-                close_pooled_create(input.db, sandbox_uuid, epoch, Outcome::Failed).await;
+                close_pooled_create_failed(input.db, sandbox_uuid, epoch).await;
                 tracing::warn!(
                     sandbox_id = %claim.sandbox_id,
                     claim_id = %claim.claim_id,
@@ -3601,7 +3621,7 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
     .map_err(|err| {
         db_contention_error("failed to enqueue pooled network policy reconcile", &err)
     })?;
-    // The create's `resume` operation opens with the row, last, so its epoch
+    // The claim's `create` opens with the row, last, so its epoch
     // clears the generations the claim just wrote.
     let epoch = sandbox_store::lifecycle_lease::open_pooled_create(
         &mut tx,
@@ -3621,12 +3641,13 @@ async fn commit_pooled_sandbox_claim<A: SubstrateAdapter + ?Sized>(
     Ok((sandbox_uuid, epoch))
 }
 
-/// Closes a pooled create's operation ([`commit_pooled_sandbox_claim`]) on a
-/// path that ends without its settle: a failed prepare, a lost settle, or a
-/// create that doesn't wait for the wake. A close that fails leaves the
-/// operation to the reconciler at its deadline.
-async fn close_pooled_create(db: &Db, id: SandboxId, epoch: Epoch, outcome: Outcome) {
-    if let Err(error) = sandbox_store::lifecycle_lease::close(db, id, epoch, outcome).await {
+/// Closes a pooled create's operation ([`commit_pooled_sandbox_claim`]) failed
+/// on a path that ends without its settle: a failed prepare or a lost settle.
+/// A close that fails leaves the operation to the reconciler at its deadline,
+/// which discards it.
+async fn close_pooled_create_failed(db: &Db, id: SandboxId, epoch: Epoch) {
+    if let Err(error) = sandbox_store::lifecycle_lease::close(db, id, epoch, Outcome::Failed).await
+    {
         tracing::warn!(
             sandbox_id = %id,
             %error,
@@ -3650,7 +3671,7 @@ async fn settle_pooled_create(
     )
     .await;
     if settled.is_err() {
-        close_pooled_create(db, id, epoch, Outcome::Failed).await;
+        close_pooled_create_failed(db, id, epoch).await;
     }
     settled
 }

@@ -31,6 +31,7 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::*;
+use crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE;
 use crate::controllers::sandbox::wake_completion::wake_completion_redrive;
 use crate::public_sandbox_operations::ImplicitWakeActivity;
 use crate::test_support::direct_substrate;
@@ -470,8 +471,9 @@ async fn set_drain_phase(pool: &PgPool, node_id: NodeId, phase: &'static str) ->
 
 /// Wake (explicit or implicit) of a teardown or terminal lifecycle is a 409
 /// naming the lifecycle. It is refused before cluster admission, so it is
-/// never a 429 even with an exhausted limiter, and it writes nothing. Every
-/// other stored lifecycle passes the entry guard and is refused later (by the
+/// never a 429 even with an exhausted limiter, and it writes nothing. A
+/// legacy `created` row is refused the same way, with a 409 saying the create
+/// never finished. Every other stored lifecycle passes the entry guard and is refused later (by the
 /// empty cluster's admission, or by the substrate for a restore-shaped wake)
 /// with something other than a 409.
 ///
@@ -486,6 +488,7 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
     let controller = controller_with_empty_cluster_admission(pool);
 
     let stored = StoredSandboxLifecycle::all().iter().map(|stored| {
+        // The 409's message, for a lifecycle refused before admission.
         let refused = match stored {
             StoredSandboxLifecycle::Live(
                 SandboxLifecycle::Stopping
@@ -494,10 +497,15 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
                 | SandboxLifecycle::Quarantined
                 | SandboxLifecycle::Failed,
             )
-            | StoredSandboxLifecycle::Deleted => true,
+            | StoredSandboxLifecycle::Deleted => Some(format!(
+                "sandbox cannot be woken while lifecycle is {}",
+                stored.as_str()
+            )),
+            StoredSandboxLifecycle::Live(SandboxLifecycle::Created) => {
+                Some(UNFINISHED_CREATE_MESSAGE.to_owned())
+            }
             StoredSandboxLifecycle::Live(
-                SandboxLifecycle::Created
-                | SandboxLifecycle::Creating
+                SandboxLifecycle::Creating
                 | SandboxLifecycle::Starting
                 | SandboxLifecycle::Started
                 | SandboxLifecycle::Restoring
@@ -507,7 +515,7 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
                 | SandboxLifecycle::Checkpointing
                 | SandboxLifecycle::Suspending
                 | SandboxLifecycle::Suspended,
-            ) => false,
+            ) => None,
         };
         (stored.as_str(), refused)
     });
@@ -524,16 +532,13 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
                 .await
                 .expect_err("the empty cluster admits no wake");
 
-            if refused {
+            if let Some(refusal) = &refused {
                 assert_eq!(
                     error.status(),
                     StatusCode::CONFLICT,
                     "{action:?} on {lifecycle}"
                 );
-                assert_eq!(
-                    error.to_string(),
-                    format!("sandbox cannot be woken while lifecycle is {lifecycle}"),
-                );
+                assert_eq!(&error.to_string(), refusal);
                 assert_eq!(
                     row(pool, sandbox_id).await?,
                     Some(Row::new(lifecycle, "unplaced"))
@@ -546,6 +551,43 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
                 );
             }
         }
+    }
+    Ok(())
+}
+
+/// A verb that would move a legacy `created` row's runtime (pause, suspend,
+/// checkpoint, stop, kill) is refused with the unfinished-create 409 before
+/// the gate or the node: its settle no longer matches `created`, so the
+/// node's result couldn't be recorded. The row is left as it was.
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_verbs_refuse_a_legacy_created_row_before_the_node() -> TestResult {
+    let db = pg_test_db_with_max_connections(2).await?;
+    let pool = &db.pool;
+    // Direct is only a placeholder here: this test never reaches the substrate.
+    let controller = direct_controller(pool);
+
+    for action in [
+        SandboxAction::Pause,
+        SandboxAction::Suspend,
+        SandboxAction::Checkpoint,
+        SandboxAction::Stop,
+        SandboxAction::Kill,
+    ] {
+        let sandbox_id = SandboxId::new();
+        seed_sandbox(pool, sandbox_id, "space", "created", Placed::Nowhere).await?;
+        let sandbox = tracked(pool, sandbox_id).await?;
+
+        let error = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None)
+            .await
+            .expect_err("a legacy created row has no runtime to move");
+
+        assert_eq!(error.status(), StatusCode::CONFLICT, "{action:?}");
+        assert_eq!(error.to_string(), UNFINISHED_CREATE_MESSAGE, "{action:?}");
+        assert_eq!(
+            row(pool, sandbox_id).await?,
+            Some(Row::new("created", "unplaced")),
+            "{action:?}"
+        );
     }
     Ok(())
 }
@@ -568,9 +610,8 @@ async fn non_lifecycle_actions_are_bad_requests_and_write_nothing() -> TestResul
     ];
 
     for action in internal_labels {
-        // No lifecycle action writes `created` (an activation rollback does,
-        // `quarantine::converge_activation_rollback`), so any write by the
-        // action under test is visible.
+        // Nothing writes `created` now (it's only a legacy row's), so any
+        // write by the action under test is visible.
         let sandbox_id = SandboxId::new();
         seed_sandbox(pool, sandbox_id, "space", "created", Placed::Nowhere).await?;
         let sandbox = tracked(pool, sandbox_id).await?;
@@ -998,9 +1039,10 @@ async fn a_start_keeps_a_rewrite_that_landed_after_its_stamp() -> TestResult {
 /// operation is decided by the lease, not by the lifecycle it finds: it lands
 /// over any live lifecycle, since nothing else writes while the lease is idle
 /// that it must not overwrite, and never brings back a terminal row
-/// (`failed`, `quarantined`, `deleting`, `deleted`) or an unknown value. The pooled
+/// (`failed`, `quarantined`, `deleting`, `deleted`), a legacy `created` row
+/// (an unfinished create the reconciler discards) or an unknown value. The pooled
 /// post-wake update is the same kind of write (the closing write of the
-/// `resume` operation a pooled create opens), with the same guard. Columns:
+/// `create` a warm claim opens), with the same guard. Columns:
 /// `stamp` is a pause's result `paused`; `state_stamp` is a start's
 /// ([`Settle::StartedOnNode`]), `started`/`on_node`; `post_wake` is
 /// `update_and_fetch_post_wake_sandbox`. Whether a row is written is read
@@ -1011,7 +1053,7 @@ async fn a_start_keeps_a_rewrite_that_landed_after_its_stamp() -> TestResult {
 async fn results_outside_an_operation_write_over_any_live_lifecycle() -> TestResult {
     const EXPECTED: &[&str] = &[
         //              stamp  state_stamp  post_wake
-        "created           A        A           A",
+        "created           .        .           .",
         "creating          A        A           A",
         "starting          A        A           A",
         "started           A        A           A",
@@ -1160,11 +1202,11 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
         pool,
         sandbox_id,
         "space",
-        "created",
+        "stopped",
         Placed::Recorded(node_id),
     )
     .await?;
-    insert_resident(worker.state(), sandbox_id, "creating").await?;
+    insert_resident(worker.state(), sandbox_id, "stopped").await?;
     sqlx::query(sql!(
         "CREATE TABLE test_route_receipts (sandbox_id UUID PRIMARY KEY, receipts INT NOT NULL)"
     ))

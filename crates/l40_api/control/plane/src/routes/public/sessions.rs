@@ -250,8 +250,7 @@ fn activity_admission(
         | SandboxLifecycle::Resuming
         | SandboxLifecycle::Restoring
         | SandboxLifecycle::Checkpointing => CommandAdmission::Admit,
-        SandboxLifecycle::Created
-        | SandboxLifecycle::Paused
+        SandboxLifecycle::Paused
         | SandboxLifecycle::Suspended
         | SandboxLifecycle::Pausing
         | SandboxLifecycle::Suspending => {
@@ -261,7 +260,10 @@ fn activity_admission(
                 CommandAdmission::Refuse
             }
         }
-        SandboxLifecycle::Stopped
+        // A legacy `created` row is a create that never finished, which no
+        // wake brings up.
+        SandboxLifecycle::Created
+        | SandboxLifecycle::Stopped
         | SandboxLifecycle::Stopping
         | SandboxLifecycle::Deleting
         | SandboxLifecycle::Failed
@@ -283,6 +285,11 @@ fn admit(
         CommandAdmission::Refuse if lifecycle == SandboxLifecycle::Deleting => {
             Err(PublicApiError::not_found("sandbox not found"))
         }
+        // No action returns it to running, so the answer names none: the
+        // wake refuses it with the same message.
+        CommandAdmission::Refuse if lifecycle == SandboxLifecycle::Created => Err(
+            PublicApiError::conflict(crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE),
+        ),
         CommandAdmission::Refuse => Err(PublicApiError::sandbox_not_running(
             sandbox_id,
             &public_lifecycle_state(lifecycle),

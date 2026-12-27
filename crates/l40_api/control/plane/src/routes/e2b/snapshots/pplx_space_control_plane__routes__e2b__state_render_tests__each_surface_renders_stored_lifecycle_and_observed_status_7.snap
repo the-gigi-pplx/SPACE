@@ -2,7 +2,7 @@
 source: crates/l40_api/api/src/routes/e2b/state_render_tests.rs
 expression: table
 ---
-stored=created          observed="stopping"           admin="stopping"/"stopping"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=creating ready=false
+stored=created          observed="stopping"           admin="stopping"/"stopping"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Timeout unreachable=Retry spent=Timeout native=creating ready=false
 stored=creating         observed="creating"           admin="creating"/"creating"                    ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=creating ready=false
 stored=creating         observed=other "failed"       admin="failed"/"failed"                        ecw list=running get=running gate=pass connect wake=false pod=true  not_started=Wake unreachable=Retry spent=Wake native=creating ready=false
 stored=starting         observed="FAILED"             admin="FAILED"/"FAILED"                        ecw list=running get=failed  gate=500  connect wake=false pod=false not_started=Timeout unreachable=Timeout spent=Timeout native=starting ready=false

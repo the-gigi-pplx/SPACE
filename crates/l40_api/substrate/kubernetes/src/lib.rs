@@ -730,11 +730,14 @@ fn is_restoring_lifecycle(lifecycle: &str) -> bool {
     normalize_lifecycle(lifecycle) == "restoring"
 }
 
+/// A `created` row is excluded here and in [`is_wake_recovery_lifecycle`]:
+/// it's a create that never finished, which the control plane refuses to
+/// bring up and its legacy cleanup discards, so a stale caller that read
+/// another lifecycle can't materialize its pod either.
 fn is_recoverable_live_lifecycle(lifecycle: &str) -> bool {
     matches!(
         normalize_lifecycle(lifecycle).as_str(),
         "creating"
-            | "created"
             | "starting"
             | "started"
             | "pausing"
@@ -753,7 +756,6 @@ fn is_wake_recovery_lifecycle(lifecycle: &str) -> bool {
     matches!(
         normalize_lifecycle(lifecycle).as_str(),
         "creating"
-            | "created"
             | "starting"
             | "started"
             | "pausing"

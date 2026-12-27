@@ -198,7 +198,6 @@ mod kubernetes_tests {
     #[test]
     fn wake_recovery_lifecycle_excludes_stop_and_delete_states() {
         for lifecycle in [
-            "created",
             "creating",
             "starting",
             "started",
@@ -217,6 +216,7 @@ mod kubernetes_tests {
         }
 
         for lifecycle in [
+            "created",
             "stopping",
             "stopped",
             "deleting",
@@ -233,6 +233,10 @@ mod kubernetes_tests {
         assert!(
             is_recoverable_live_lifecycle("stopped"),
             "start still handles stopped sandboxes"
+        );
+        assert!(
+            !is_recoverable_live_lifecycle("created"),
+            "an unfinished create is never brought up"
         );
     }
 

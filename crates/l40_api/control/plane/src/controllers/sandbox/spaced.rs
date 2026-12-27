@@ -631,6 +631,9 @@ pub(crate) async fn connect_spaced_runtime_client(
     metric_identity: SandboxApiMetricIdentity,
     activity: Option<ExecutionActivityKind>,
 ) -> Result<RuntimeClient, ControllerError> {
+    // A legacy `created` row is refused before anything can recreate it,
+    // status and wait_ready included.
+    super::refuse_access_to_unfinished_create(sandbox)?;
     if let Some(activity) = activity {
         super::lifecycle::user_admission::admit_user_lifecycle(
             sandbox.id,
