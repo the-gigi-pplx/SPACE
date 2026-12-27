@@ -17,7 +17,9 @@ use crate::controllers::substrate::{
     ActivationAttribution, ActivationClient, CapPolicy, ExecutionActivityKind, NodeApiTarget,
     RecoveryCharge, RuntimeClient, SubstrateAdapter, SubstrateError,
 };
-use crate::controllers::{ControllerError, db_contention_error, internal_error};
+use crate::controllers::{
+    ControllerError, db_contention_error, db_lock_wait_error, internal_error,
+};
 use crate::metrics::sandbox::api::{
     ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase, SandboxApiMetricIdentity,
 };
@@ -1349,8 +1351,14 @@ impl super::lifecycle_controller::LifecycleController {
         let result: Result<serde_json::Value, ControllerError> = Box::pin(async {
             let typed_id = id;
             let reconnect_started_at = std::time::Instant::now();
+            // A connect's resume reads the drain within its budget: the read
+            // commits nothing, so cutting it off leaves nothing behind.
             if action.affects_lifecycle()
-                && let Err(err) = ensure_resolved_node_not_draining(db, id, action).await
+                && let Err(err) = within_connect_budget(
+                    connect_start.filter(|_| matches!(action, SandboxAction::Resume)),
+                    ensure_resolved_node_not_draining(db, id, action),
+                )
+                .await
             {
                 if matches!(action, SandboxAction::Wake | SandboxAction::ImplicitWake(_)) {
                     record_reconnect_attempt(
@@ -1365,26 +1373,18 @@ impl super::lifecycle_controller::LifecycleController {
                 return Err(err);
             }
 
+            // A pause or a checkpoint answers to its node's drain before its
+            // open and its `*_requested` event, as a stop does below.
+            if action.pause_or_checkpoint() {
+                ensure_resolved_node_not_draining(db, id, action).await?;
+            }
             // A stop or kill answers to the node's v2 drain here, before its
             // `*_requested` event, so a refused stop leaves none on each retry
             // of its operation. The drain state the same read returns picks the
             // Stop arm's runtime client below, so a stop reads the gate once,
             // as it did.
             let stop_drain_state = if matches!(action, SandboxAction::Stop | SandboxAction::Kill) {
-                let drain_state = ensure_stop_admitted_by_v2_drain(db, id, action).await?;
-                // The stop holds its operation before the node call, which it
-                // can't take back: an operation racing it is refused as busy
-                // instead of opening between the call and the result, which
-                // would leave the VM stopped under the other operation, and
-                // the result is the stop's closing write at its epoch. The
-                // open is a commit of its own, before the `*_requested` event,
-                // so a stop refused as busy leaves none.
-                lifecycle_lease::open_pending_now(db, id)
-                    .await
-                    .map_err(|error| {
-                        db_contention_error("failed to open the stop's lifecycle operation", &error)
-                    })?;
-                Some(drain_state)
+                Some(ensure_stop_admitted_by_v2_drain(db, id, action).await?)
             } else {
                 None
             };
@@ -1395,6 +1395,19 @@ impl super::lifecycle_controller::LifecycleController {
             // Only Start/Restore/Resume carry these; for other actions `activation`
             // is `None`, so this resolves to defaults and never errors.
             let activation_options = resolve_activation_options(activation.as_ref(), true)?;
+
+            // Stop, kill, pause and resume hold their operation before the
+            // node call, which they can't take back: an operation racing one
+            // is refused as busy instead of opening between the call and the
+            // result, which would leave the VM stopped, paused or running
+            // under the other operation, and the result is the closing write
+            // at the epoch it opened. The open is a commit of its own, after
+            // the request's own checks and before the `*_requested` event, so
+            // one refused as busy leaves none. Outside an operation's scope
+            // it opens nothing.
+            if opens_before_node_call(action) {
+                open_before_node_call(db, id, action, connect_start).await?;
+            }
 
             // Gate cluster activation admission BEFORE emitting the `*_requested`
             // event. A rejected or backpressured activation must not leave an
@@ -2020,9 +2033,6 @@ impl super::lifecycle_controller::LifecycleController {
                 // pod (restore machinery), which is a fresh activation, so it
                 // charges recovery admission.
                 SandboxAction::Pause | SandboxAction::Checkpoint | SandboxAction::Resume => {
-                    if action.pause_or_checkpoint() {
-                        ensure_resolved_node_not_draining(db, id, action).await?;
-                    }
                     match action {
                         SandboxAction::Pause => {
                             let mut client = self
@@ -2037,8 +2047,24 @@ impl super::lifecycle_controller::LifecycleController {
                                 .map_err(ControllerError::from)
                         }
                         SandboxAction::Resume if connect_start.is_some() => {
-                            Box::pin(self.resume_resident(db, sandbox, activation_options))
+                            // A connect's budget bounds its resume's node
+                            // calls here, not the gate around them: the
+                            // resume opened before them, and a gate dropped
+                            // after that open couldn't close it. Cut off
+                            // here, the resume fails and the gate closes it.
+                            let remaining = DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(
+                                connect_start
+                                    .map_or(std::time::Duration::ZERO, |start| start.elapsed()),
+                            );
+                            let resume =
+                                Box::pin(self.resume_resident(db, sandbox, activation_options));
+                            tokio::time::timeout(remaining, resume)
                                 .await
+                                .unwrap_or_else(|_| {
+                                    Err(ControllerError::service_unavailable(
+                                        "connect deadline elapsed",
+                                    ))
+                                })
                                 .map(|shape| {
                                     effective_shape = shape;
                                     (Some(SandboxLifecycleStatus::Started), body)
@@ -2132,13 +2158,34 @@ impl super::lifecycle_controller::LifecycleController {
                 self.forget_live_sandbox(suspend_teardown).await;
             }
             if let Some(status) = status {
+                // The result write is the closing one, so a connect's budget
+                // doesn't cut it off: that would leave the operation open
+                // until its deadline. It waits for the row's lock as any
+                // statement does, up to `statement_timeout`.
                 if let Some(result) = post_action_result(action, self.substrate.capabilities()) {
                     settle_best_effort(db, id, result).await?;
                 }
                 if status == SandboxLifecycleStatus::Started {
                     record_dormant_activation_if_needed(sandbox, metric_identity, action);
-                    self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
-                        .await;
+                    // Best effort and after the close, so a connect's resume
+                    // spends at most what's left of its budget on it, as it
+                    // did inside the connect's timeout before.
+                    let reconciled = async {
+                        self.reconcile_open_sandbox_port_exposures_best_effort(db, id)
+                            .await;
+                        Ok(())
+                    };
+                    let resume_connect =
+                        connect_start.filter(|_| matches!(action, SandboxAction::Resume));
+                    if within_connect_budget(resume_connect, reconciled)
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            sandbox_id = %id,
+                            "port exposure reconcile cut off at the connect's budget"
+                        );
+                    }
                 }
                 let mut details = SandboxEventDetails::default().with_to_state(status.as_str());
                 if let Some(shape) = effective_shape {
@@ -2422,6 +2469,110 @@ impl super::lifecycle_controller::LifecycleController {
 
         Ok(stats)
     }
+}
+
+/// Opens `action`'s operation before its node call
+/// ([`opens_before_node_call`]). A pause or a resume opens only from a
+/// lifecycle its result may be written over ([`Settle::opens_from`]): one
+/// whose row another operation stopped, suspended or started restoring
+/// after the request read it, or that's gone, opens nothing and is refused
+/// here as a retryable conflict, before its node call, and its retry
+/// answers from the row as it is. A stop or a kill opens over any
+/// lifecycle.
+///
+/// A connect's in-place resume spends at most what's left of its budget
+/// getting there: its wait for a connection is cut off here, before
+/// anything has begun, and its wait for the row's lock is bounded in the
+/// database ([`lifecycle_lease::open_pending_in`]), so an open past the
+/// budget fails there and rolls back, where a timeout here could drop it
+/// with its commit in flight. The open is a keyed row update with no work
+/// of its own, so a wait that reaches `statement_timeout` is the same lost
+/// race as one that reaches `lock_timeout`, and both are answered as
+/// retryable contention.
+async fn open_before_node_call(
+    db: &Db,
+    id: SandboxId,
+    action: SandboxAction,
+    connect_start: Option<std::time::Instant>,
+) -> Result<(), ControllerError> {
+    let failed = |error: &DbError| {
+        db_lock_wait_error(
+            &format!("failed to open the {action} lifecycle operation"),
+            error,
+        )
+    };
+    let from = match action {
+        SandboxAction::Pause => Settle::Paused.opens_from(),
+        SandboxAction::Resume => Settle::Started.opens_from(),
+        _ => {
+            return lifecycle_lease::open_pending_now(db, id)
+                .await
+                .map_err(|error| failed(&error));
+        }
+    };
+    if !lifecycle_lease::open_must_run(id) {
+        return Ok(());
+    }
+    match connect_start.filter(|_| matches!(action, SandboxAction::Resume)) {
+        None => lifecycle_lease::open_pending_now_from(db, id, &from)
+            .await
+            .map_err(|error| failed(&error))?,
+        Some(start) => {
+            let begun = async { db.begin().await.map_err(|error| failed(&error)) };
+            let tx = within_connect_budget(Some(start), begun).await?;
+            let lock_wait = connect_budget_left(start);
+            if lock_wait.is_zero() {
+                // Dropping `tx` rolls back a transaction that wrote nothing.
+                return Err(connect_deadline_elapsed());
+            }
+            lifecycle_lease::open_pending_in(tx, id, lock_wait, &from)
+                .await
+                .map_err(|error| failed(&error))?;
+        }
+    }
+    if lifecycle_lease::open_must_run(id) {
+        tracing::info!(
+            sandbox_id = %id,
+            %action,
+            "lifecycle operation not opened: the row left the lifecycles it opens from"
+        );
+        return Err(ControllerError::lock_contention());
+    }
+    Ok(())
+}
+
+/// What's left of the budget of a connect that started at `start`.
+fn connect_budget_left(start: std::time::Instant) -> std::time::Duration {
+    DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(start.elapsed())
+}
+
+fn connect_deadline_elapsed() -> ControllerError {
+    ControllerError::service_unavailable("connect deadline elapsed")
+}
+
+/// `work` cut off at what's left of the budget of a connect that started at
+/// `connect_start`, for work that commits nothing, so dropping it leaves
+/// nothing behind. Outside a connect, `work` as it is.
+async fn within_connect_budget<T>(
+    connect_start: Option<std::time::Instant>,
+    work: impl std::future::Future<Output = Result<T, ControllerError>>,
+) -> Result<T, ControllerError> {
+    let Some(start) = connect_start else {
+        return work.await;
+    };
+    tokio::time::timeout(connect_budget_left(start), work)
+        .await
+        .unwrap_or_else(|_| Err(connect_deadline_elapsed()))
+}
+
+/// Whether `action` opens its operation before its node call
+/// ([`open_before_node_call`]) rather than in its first write:
+/// the ones whose node call is one effect and whose result is one write.
+fn opens_before_node_call(action: SandboxAction) -> bool {
+    matches!(
+        action,
+        SandboxAction::Stop | SandboxAction::Kill | SandboxAction::Pause | SandboxAction::Resume
+    )
 }
 
 /// The result a successful run of `action` writes after its substrate call.

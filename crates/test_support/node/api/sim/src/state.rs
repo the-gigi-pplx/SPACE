@@ -157,7 +157,7 @@ pub struct SimState {
         Arc<Mutex<HashMap<String, pplx_space_sbx_mgr_client::proto::PromoteSuspendUpload>>>,
     refused_resource_updates: Arc<Mutex<HashMap<String, tonic::Code>>>,
     refused_create: Arc<Mutex<Option<tonic::Code>>>,
-    stalled_stops: Arc<Mutex<HashMap<String, StalledStop>>>,
+    stalled_calls: Arc<Mutex<HashMap<(StalledCall, String), Stalled>>>,
     snapshot_dir: PathBuf,
     node_id: String,
     fs: crate::fs::SandboxFs,
@@ -169,9 +169,17 @@ pub struct SimState {
     volumes: Arc<std::sync::Mutex<crate::volumes::SimVolumes>>,
 }
 
-/// A stop [`SimState::stall_next_stop`] holds: who to tell it's held, and
-/// what releases it.
-struct StalledStop {
+/// A node call [`SimState::stall_next`] can hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StalledCall {
+    Stop,
+    Pause,
+    Resume,
+}
+
+/// A call [`SimState::stall_next`] holds: who to tell it's held, and what
+/// releases it.
+struct Stalled {
     held: tokio::sync::oneshot::Sender<()>,
     released: tokio::sync::oneshot::Receiver<()>,
 }
@@ -220,7 +228,7 @@ impl SimState {
             promotions: Default::default(),
             refused_resource_updates: Default::default(),
             refused_create: Default::default(),
-            stalled_stops: Default::default(),
+            stalled_calls: Default::default(),
             snapshot_dir,
             node_id,
             fs: crate::fs::SandboxFs::new(sandbox_fs_dir),
@@ -393,11 +401,12 @@ impl SimState {
             .unwrap_or_default()
     }
 
-    /// Hold the next stop of `sandbox_id` before it changes anything, as a
-    /// node call still in flight. The returned receiver fires once the stop
-    /// is held; the stop goes on when the returned sender fires or drops.
-    pub async fn stall_next_stop(
+    /// Hold the next `call` of `sandbox_id` before it changes anything, as a
+    /// node call still in flight. The returned receiver fires once the call
+    /// is held; the call goes on when the returned sender fires or drops.
+    pub async fn stall_next(
         &self,
+        call: StalledCall,
         sandbox_id: String,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
@@ -405,17 +414,18 @@ impl SimState {
     ) {
         let (held, held_rx) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
-        self.stalled_stops
+        self.stalled_calls
             .lock()
             .await
-            .insert(sandbox_id, StalledStop { held, released });
+            .insert((call, sandbox_id), Stalled { held, released });
         (held_rx, release)
     }
 
-    /// Waits out a stall [`Self::stall_next_stop`] set for `sandbox_id`.
-    pub(crate) async fn wait_out_stalled_stop(&self, sandbox_id: &str) {
-        let stalled = self.stalled_stops.lock().await.remove(sandbox_id);
-        if let Some(StalledStop { held, released }) = stalled {
+    /// Waits out a stall [`Self::stall_next`] set for `call` of `sandbox_id`.
+    pub(crate) async fn wait_out_stall(&self, call: StalledCall, sandbox_id: &str) {
+        let key = (call, sandbox_id.to_owned());
+        let stalled = self.stalled_calls.lock().await.remove(&key);
+        if let Some(Stalled { held, released }) = stalled {
             let _ = held.send(());
             let _ = released.await;
         }

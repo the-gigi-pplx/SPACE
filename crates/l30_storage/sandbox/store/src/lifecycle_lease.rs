@@ -2253,6 +2253,49 @@ pub async fn open_pending_now(db: &Db, sandbox_id: SandboxId) -> Result<(), DbEr
     tx.commit().await
 }
 
+/// [`open_pending_now`] for an operation that may only open from
+/// `lifecycles` ([`open_pending_from`]): a row in another lifecycle, or a
+/// gone one, opens nothing and leaves the open pending
+/// ([`open_must_run`]), so the caller can refuse before its node call.
+pub async fn open_pending_now_from(
+    db: &Db,
+    sandbox_id: SandboxId,
+    lifecycles: &[&str],
+) -> Result<(), DbError> {
+    if !open_must_run(sandbox_id) {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    open_pending_from(&mut tx, sandbox_id, lifecycles).await?;
+    tx.commit().await
+}
+
+/// [`open_pending_now_from`] in `tx`, which the caller began and this
+/// commits, for a caller with a budget: the open waits at most `lock_wait`
+/// for the sandbox's row lock, or less where a shorter `lock_timeout` is
+/// already in force (two more statements, to read and lower it). One that
+/// waits longer fails with `55P03` and rolls back in the database, so a
+/// caller cut off there leaves no open whose commit is in doubt. The caller
+/// begins `tx` so it can bound its own wait for a connection, which commits
+/// nothing.
+pub async fn open_pending_in(
+    mut tx: pplx_space_postgres_pool::Tx<'_>,
+    sandbox_id: SandboxId,
+    lock_wait: Duration,
+    lifecycles: &[&str],
+) -> Result<(), DbError> {
+    if !open_must_run(sandbox_id) {
+        return Ok(());
+    }
+    // Under a millisecond isn't a bound Postgres takes. The bound lasts
+    // until the commit, so there's nothing to restore.
+    let _ = tx
+        .lower_local_lock_timeout(lock_wait.max(Duration::from_millis(1)))
+        .await?;
+    open_pending_from(&mut tx, sandbox_id, lifecycles).await?;
+    tx.commit().await
+}
+
 /// Whether a write to `sandbox_id` must run [`open_pending`] first: the
 /// [`deferred`] scope's open is still pending, or it was refused (a refused
 /// or cancelled operation), which that open raises again rather than let
@@ -2426,6 +2469,10 @@ impl Settle {
     /// finished during this one's node call leaves, by the same rule main's
     /// stamps keep (a pause, a resume or a suspend doesn't land on a
     /// `stopped`, `restoring` or `suspended` row, a stop not on `suspended`).
+    /// The control plane's stop, kill, pause and resume open before their
+    /// node call, so there only a Direct suspend's result is its only write;
+    /// a pause or a resume keeps the rule by opening only from
+    /// [`Self::opens_from`].
     pub const fn one_write_refuses(self) -> &'static [&'static str] {
         match self {
             Self::Started | Self::Paused => &["restoring", "suspended", "stopped"],
@@ -2433,6 +2480,20 @@ impl Settle {
             Self::Stopped => &["suspended"],
             Self::StartedOnNode => &[],
         }
+    }
+
+    /// The lifecycles an operation whose result is this may open from
+    /// before its node call ([`open_pending_now_from`]): every lifecycle
+    /// but the ones [`Self::one_write_refuses`] lists, so a row another
+    /// operation moved there after the request read it is refused before
+    /// the node call rather than written over after it.
+    pub fn opens_from(self) -> Vec<&'static str> {
+        let refused = self.one_write_refuses();
+        SandboxLifecycle::all()
+            .iter()
+            .map(|lifecycle| lifecycle.as_str())
+            .filter(|lifecycle| !refused.contains(lifecycle))
+            .collect()
     }
 
     /// The lifecycle this result writes.

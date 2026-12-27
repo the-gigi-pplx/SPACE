@@ -21,12 +21,16 @@
 //! operation commits no more than its writes, and the gate only closes an
 //! operation that failed or that ended without such a write.
 //!
-//! An operation whose only write is its result (a pause or a resume, or a
-//! stop or a Direct suspend that writes nothing before its node call) opens
-//! and closes in that one write, which lands only while no operation is
-//! open and no hold is set: between the gate's read and that write it's
-//! excluded as main excludes it, by its guarded write alone. A pause or a
-//! resume skips the read too, so it costs one statement.
+//! Stop, kill, pause and resume open on their own before their node call
+//! (`lifecycle_lease::open_pending_now`), so an operation racing one is
+//! refused as busy while its node call is in flight, and their result is
+//! the closing write at that epoch. A pause or a resume opens only from a
+//! lifecycle its result may be written over
+//! (`lifecycle_lease::open_pending_now_from`), and skips the gate's read,
+//! since that open refuses it the same way. An operation whose only
+//! write is its result (a Direct suspend that writes nothing before its node
+//! call) opens and closes in that one write, which lands only while no
+//! operation is open and no hold is set.
 //!
 //! An engine retry of a public operation whose attempt failed opens the
 //! lease at a new epoch, as every attempt does; the operation ID is the
@@ -608,11 +612,10 @@ impl Gate {
         // Whether the refusal is a hold's, which no wait clears.
         let mut held = false;
         let refusal = loop {
-            // A pause or a resume is one node call and one result write, as
-            // on main: the write opens and closes in one statement, so it
-            // reads nothing first. The row the caller read still refuses it
-            // before the node call when it shows a hold or an open
-            // operation.
+            // A pause or a resume opens on its own before its node call, and
+            // that open refuses it when another operation is open or a hold
+            // is set, so it reads nothing first. The row the caller read
+            // still refuses it without the open when it shows either.
             let peeked = if let Some(peeked) = seen.take() {
                 peeked
             } else if matches!(kind, OperationKind::Pause | OperationKind::Resume) {
@@ -906,7 +909,7 @@ impl Gate {
             %sandbox_id, op = kind.as_str(), refusal = %refusal,
             "golden lifecycle: lease refused"
         );
-        Err(refused(db, sandbox_id, kind, held, refusal).await)
+        Err(refused(db, sandbox_id, kind, held, refusal, caller_until).await)
     }
 
     /// The retry bound an open of `kind` runs under
@@ -1014,6 +1017,7 @@ impl Gate {
                 kind,
                 true,
                 format!("sandbox {sandbox_id} is held for an operator: {reason}"),
+                None,
             )
             .await),
             Ok(lease::Peeked::Refused(Acquired::NotFound)) => Ok(result),
@@ -1369,15 +1373,24 @@ pub(crate) const BUSY_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// dispatcher polls as workflow progress. A delete's `Retry-After` runs to
 /// the open operation's deadline (at least a second), any other's is
 /// [`BUSY_RETRY_AFTER`]. A hold's (`held`) is a plain `409`, since only an
-/// operator clears it. Reads the row only on this path.
+/// operator clears it. Reads the row only on this path, by `until` when the
+/// caller brings its own deadline, as the gate's other reads are.
 async fn refused(
     db: &Db,
     sandbox_id: SandboxId,
     kind: OperationKind,
     held: bool,
     refusal: String,
+    until: Option<tokio::time::Instant>,
 ) -> ControllerError {
-    let facts = match lease::refusal_facts(db, sandbox_id).await {
+    let facts = match until {
+        Some(until) => tokio::time::timeout_at(until, lease::refusal_facts(db, sandbox_id)).await,
+        None => Ok(lease::refusal_facts(db, sandbox_id).await),
+    };
+    let Ok(facts) = facts else {
+        return ControllerError::service_unavailable("the caller's lifecycle deadline elapsed");
+    };
+    let facts = match facts {
         Ok(Some(facts)) => facts,
         Ok(None) => return deleted(sandbox_id),
         Err(error) => {

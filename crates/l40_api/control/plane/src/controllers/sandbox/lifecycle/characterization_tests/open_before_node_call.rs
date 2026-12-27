@@ -1,0 +1,477 @@
+//! Stop, pause and resume hold their lifecycle operation across the node
+//! call: each opens before the call, an operation racing it is refused as
+//! busy while the call is in flight, and its result is the closing write at
+//! the epoch it opened. A connect's resume that its budget cuts off still
+//! closes what it opened, and one whose result write waits for the row's
+//! lock past its budget still closes it. One whose open waits past its
+//! budget, or past a shorter database bound, opens nothing, and one that
+//! can't get a connection answers at its budget.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use pplx_space_golden_lifecycle::graph::OperationKind;
+use pplx_space_node_api_sim::StalledCall;
+
+use super::*;
+use crate::controllers::ControllerRetryAfterCause;
+use crate::golden_lifecycle::{BUSY_RETRY_AFTER, Config, Gate};
+
+/// Epoch, open kind and lifecycle.
+async fn lease_row(
+    pool: &PgPool,
+    sandbox_id: SandboxId,
+) -> TestResult<(i64, Option<String>, String)> {
+    Ok(sqlx::query_as(sql!(
+        "SELECT lifecycle_epoch, op_kind, lifecycle FROM sandboxes WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Runs `kind` through a gate of its own, as another request would, with
+/// an operation that only records that it ran.
+async fn race(
+    db: &Db,
+    sandbox_id: SandboxId,
+    kind: OperationKind,
+) -> (Result<(), ControllerError>, bool) {
+    let ran = Arc::new(AtomicBool::new(false));
+    let flag = ran.clone();
+    let result = Gate::new(Config::default())
+        .guard(db, sandbox_id, Some(kind), async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        })
+        .await;
+    (result, ran.load(Ordering::SeqCst))
+}
+
+/// `action` from `prior` (the simulated VM `resident`), with its node call
+/// (`call`) held: it opens as `op_kind` before the call and ends at
+/// `completed` (the VM `ran_to`).
+#[rstest::rstest]
+#[case::stop(
+    SandboxAction::Stop,
+    StalledCall::Stop,
+    "started",
+    "running",
+    "stop",
+    "stopped",
+    "stopped"
+)]
+#[case::pause(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    "paused",
+    "paused"
+)]
+#[case::resume(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    "started",
+    "running"
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn an_operation_holds_its_open_across_the_node_call(
+    #[case] action: SandboxAction,
+    #[case] call: StalledCall,
+    #[case] prior: &str,
+    #[case] resident: &str,
+    #[case] op_kind: &str,
+    #[case] completed: &str,
+    #[case] ran_to: &str,
+) -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    seed_sandbox(pool, sandbox_id, "space", prior, Placed::OnNode(node_id)).await?;
+    insert_resident(worker.state(), sandbox_id, resident).await?;
+    let sandbox = tracked(pool, sandbox_id).await?;
+    let (before, ..) = lease_row(pool, sandbox_id).await?;
+
+    let (held, release) = worker
+        .state()
+        .stall_next(call, sandbox_id.to_string())
+        .await;
+    let run = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None);
+    let during = async {
+        // Bounded, so an action that returns before the node call ends the
+        // wait and the test reports the action's own result.
+        tokio::time::timeout(Duration::from_secs(30), held)
+            .await
+            .map_err(|_| format!("the {action:?} never reached the node"))??;
+        // The node call is in flight, and the operation is already open.
+        let open = lease_row(pool, sandbox_id).await?;
+        assert!(open.0 > before, "{action:?}: {open:?} past {before}");
+        assert_eq!(
+            (open.1.as_deref(), open.2.as_str()),
+            (Some(op_kind), prior),
+            "{action:?}"
+        );
+        // A racing operation is refused as busy and doesn't run.
+        let (raced, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+        let error = raced.expect_err("busy");
+        assert!(!ran, "{action:?}: the refused operation never ran");
+        assert_eq!(error.status(), StatusCode::CONFLICT, "{action:?}");
+        assert_eq!(error.retry_after_header(), Some(BUSY_RETRY_AFTER));
+        assert_eq!(
+            error.retry_after_cause(),
+            Some(ControllerRetryAfterCause::LifecycleOperationOpen)
+        );
+        assert_eq!(lease_row(pool, sandbox_id).await?, open, "{action:?}");
+        let _ = release.send(());
+        TestResult::Ok(open.0)
+    };
+    // The timeout only bounds the failure: an action that never finishes
+    // after its node call fails the test instead of hanging it.
+    let (finished, epoch) =
+        tokio::time::timeout(Duration::from_secs(60), async { tokio::join!(run, during) })
+            .await
+            .map_err(|_| format!("the {action:?} didn't finish within 60s"))?;
+    finished?;
+    let epoch = epoch?;
+
+    // The result closed the operation at the epoch it opened: nothing else
+    // opened in between, and nothing is left open.
+    assert_eq!(
+        lease_row(pool, sandbox_id).await?,
+        (epoch, None, completed.to_owned()),
+        "{action:?}"
+    );
+    assert_eq!(
+        worker.state().get(&sandbox_id.to_string()).await?.status,
+        ran_to,
+        "{action:?}"
+    );
+    // The refused operation's retry runs once the action has closed.
+    let (retried, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+    retried?;
+    assert!(ran, "{action:?}: the retry ran");
+    Ok(())
+}
+
+/// A paused sandbox and its simulated VM at the execution the row tracks,
+/// which a connect resumes in place.
+async fn seed_paused_resident(
+    pool: &PgPool,
+    state: &SimState,
+    node_id: NodeId,
+    sandbox_id: SandboxId,
+) -> TestResult<Sandbox> {
+    seed_sandbox(pool, sandbox_id, "space", "paused", Placed::OnNode(node_id)).await?;
+    let sandbox = tracked(pool, sandbox_id).await?;
+    let mut record = SandboxRecord::new_creating(
+        sandbox_id.to_string(),
+        "seed".to_owned(),
+        "fc".to_owned(),
+        "root".to_owned(),
+        Some("hash-seed".to_owned()),
+        false,
+    )
+    .with_route_identity_provenance(1, 1, Some(NodeManagedBy::Space));
+    record.status = "paused".to_owned();
+    record.execution_generation = sandbox.active_execution_generation;
+    state.insert_new(record).await?;
+    Ok(sandbox)
+}
+
+/// A connect of the paused `sandbox` that started early enough to have
+/// `left` of its budget.
+async fn connect_with_left(
+    controller: &SandboxController,
+    db: &Db,
+    sandbox: &Sandbox,
+    left: Duration,
+) -> Result<(), ControllerError> {
+    let spent = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(left);
+    let Some(started) = std::time::Instant::now().checked_sub(spent) else {
+        return Err(ControllerError::internal(
+            "the clock can't go back the connect's budget",
+        ));
+    };
+    controller
+        .connect_wake(
+            db,
+            sandbox,
+            SandboxApiMetricIdentity::native("connect"),
+            Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
+            crate::controllers::substrate::ActivationClient::Native,
+            started,
+        )
+        .await
+}
+
+/// A connect's resume that its budget cuts off while the node call is in
+/// flight fails, and its gate closes the operation it opened before the
+/// call: nothing is left open until the deadline, so the next operation
+/// runs.
+#[tokio::test(flavor = "current_thread")]
+async fn a_connect_resume_past_its_budget_closes_its_operation() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    let sandbox = seed_paused_resident(pool, worker.state(), node_id, sandbox_id).await?;
+    let before = lease_row(pool, sandbox_id).await?.0;
+
+    // Never released: only the connect's budget ends the node call.
+    let (held, _release) = worker
+        .state()
+        .stall_next(StalledCall::Resume, sandbox_id.to_string())
+        .await;
+    let connect = connect_with_left(&controller, &db, &sandbox, Duration::from_secs(2));
+    let mut connect = std::pin::pin!(connect);
+    // The timeouts only bound the failure.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            reached = held => reached.map_err(|_| "the stall went away".to_owned()),
+            connected = &mut connect => Err(format!("ended before its node call: {connected:?}")),
+        }
+    })
+    .await
+    .map_err(|_| "the resume never reached the node")??;
+    let connected = tokio::time::timeout(Duration::from_secs(60), connect)
+        .await
+        .map_err(|_| "the connect didn't end within 60s")?;
+    let error = connected.expect_err("the budget cut the resume off");
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // The failed resume closed the operation it opened, and the row stays
+    // where it was.
+    let (epoch, op_kind, lifecycle) = lease_row(pool, sandbox_id).await?;
+    assert!(epoch > before, "{epoch} past {before}");
+    assert_eq!((op_kind, lifecycle.as_str()), (None, "paused"));
+    let (next, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+    next?;
+    assert!(ran, "the next operation ran");
+    Ok(())
+}
+
+/// A connect's resume whose result write meets the row locked after its
+/// node call waits for the lock past its budget instead of being cut off:
+/// the result is the closing write, so cutting it off would leave the
+/// operation open until its deadline. Once the lock goes, it closes the
+/// operation with the row started, and the connect succeeds.
+#[tokio::test(flavor = "current_thread")]
+async fn a_connect_resume_whose_result_write_waits_closes_its_operation() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    let sandbox = seed_paused_resident(pool, worker.state(), node_id, sandbox_id).await?;
+    let before = lease_row(pool, sandbox_id).await?.0;
+
+    let (held, release) = worker
+        .state()
+        .stall_next(StalledCall::Resume, sandbox_id.to_string())
+        .await;
+    let connect = connect_with_left(&controller, &db, &sandbox, Duration::from_secs(2));
+    let mut connect = std::pin::pin!(connect);
+    // The timeouts only bound the failure.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::select! {
+            reached = held => reached.map_err(|_| "the stall went away".to_owned()),
+            connected = &mut connect => Err(format!("ended before its node call: {connected:?}")),
+        }
+    })
+    .await
+    .map_err(|_| "the resume never reached the node")??;
+    // The row's lock is taken while the node call is in flight and held
+    // past the connect's budget.
+    let mut locked = pool.begin().await?;
+    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(sandbox_id)
+        .execute(&mut *locked)
+        .await?;
+    drop(release);
+    let waited = tokio::time::timeout(Duration::from_secs(4), &mut connect).await;
+    assert!(
+        waited.is_err(),
+        "answered while the row was locked: {waited:?}"
+    );
+    locked.rollback().await?;
+    let connected = tokio::time::timeout(Duration::from_secs(60), connect)
+        .await
+        .map_err(|_| "the connect didn't end within 60s")?;
+    connected?;
+
+    let (epoch, op_kind, lifecycle) = lease_row(pool, sandbox_id).await?;
+    assert!(epoch > before, "{epoch} past {before}");
+    assert_eq!((op_kind, lifecycle.as_str()), (None, "started"));
+    let (next, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+    next?;
+    assert!(ran, "the next operation ran");
+    Ok(())
+}
+
+/// What ends a connect's open that waits on the sandbox row's lock.
+#[derive(Clone, Copy, Debug)]
+enum OpenWaitBound {
+    /// What's left of the connect's budget, two seconds.
+    Budget,
+    /// A session `lock_timeout` shorter than the twenty seconds left of the
+    /// budget, which the budget mustn't raise.
+    LockTimeout,
+    /// A session `statement_timeout` shorter than the twenty seconds left of
+    /// the budget, which ends the wait before any `lock_timeout` does.
+    StatementTimeout,
+}
+
+/// The connect's pool: `pool`'s database, with `bound`'s session setting
+/// on each connection.
+async fn connect_pool(pool: &PgPool, bound: OpenWaitBound) -> TestResult<Db> {
+    let setting = match bound {
+        OpenWaitBound::Budget => return Ok(Db::from(pool.clone())),
+        OpenWaitBound::LockTimeout => "lock_timeout",
+        OpenWaitBound::StatementTimeout => "statement_timeout",
+    };
+    let configured = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(move |conn, _| {
+            Box::pin(async move {
+                sqlx::query(sql!("SELECT set_config($1, '300ms', false)"))
+                    .bind(setting)
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    Ok(Db::from(configured))
+}
+
+/// A connect's resume whose open waits on the row's lock fails in the
+/// database at the first bound to end the wait, as retryable contention: it
+/// answers while the lock is still held, well before a longer budget ends,
+/// and its open never lands.
+#[rstest::rstest]
+#[case::budget(OpenWaitBound::Budget, Duration::from_secs(2))]
+#[case::lock_timeout(OpenWaitBound::LockTimeout, Duration::from_secs(20))]
+#[case::statement_timeout(OpenWaitBound::StatementTimeout, Duration::from_secs(20))]
+#[tokio::test(flavor = "current_thread")]
+async fn a_connect_resume_whose_open_waits_past_a_bound_opens_nothing(
+    #[case] bound: OpenWaitBound,
+    #[case] left: Duration,
+) -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    let sandbox = seed_paused_resident(pool, worker.state(), node_id, sandbox_id).await?;
+    let before = lease_row(pool, sandbox_id).await?;
+    let connect_db = connect_pool(pool, bound).await?;
+
+    // Another transaction holds the row's lock until the connect answers.
+    let mut locked = pool.begin().await?;
+    sqlx::query(sql!("SELECT id FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(sandbox_id)
+        .execute(&mut *locked)
+        .await?;
+    let started = std::time::Instant::now();
+    // The timeout only bounds the failure.
+    let connected = tokio::time::timeout(
+        Duration::from_secs(60),
+        connect_with_left(&controller, &connect_db, &sandbox, left),
+    )
+    .await
+    .map_err(|_| "the connect didn't end within 60s")?;
+    let waited = started.elapsed();
+    let error = connected.expect_err("a bound cut the open off");
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error:?}");
+    assert!(error.is_lock_contention(), "{bound:?}: {error:?}");
+    assert!(
+        waited < Duration::from_secs(10),
+        "{bound:?}: waited {waited:?} for {error:?}"
+    );
+    locked.rollback().await?;
+
+    // Nothing opened, the VM is still paused, and the next operation runs.
+    assert_eq!(lease_row(pool, sandbox_id).await?, before);
+    assert_eq!(
+        worker.state().get(&sandbox_id.to_string()).await?.status,
+        "paused"
+    );
+    let (next, ran) = race(&db, sandbox_id, OperationKind::Suspend).await;
+    next?;
+    assert!(ran, "the next operation ran");
+    Ok(())
+}
+
+/// A connect's resume that can't get a database connection answers at its
+/// budget, not at the pool's longer acquire timeout, and opens nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_connect_resume_without_a_connection_answers_at_its_budget() -> TestResult {
+    if !crate::test_support::enter_sim_worker_process() {
+        return Ok(());
+    }
+    let test_db = pg_test_db_with_max_connections(4).await?;
+    let pool = &test_db.pool;
+    let controller = direct_controller(pool);
+    let (worker, node_id) = start_sim_worker(pool).await?;
+    let sandbox_id = SandboxId::new();
+    let sandbox = seed_paused_resident(pool, worker.state(), node_id, sandbox_id).await?;
+    let before = lease_row(pool, sandbox_id).await?;
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(50))
+        .connect_with((*pool.connect_options()).clone())
+        .await?;
+    // Held until the connect answers.
+    let held = one.acquire().await?;
+    let started = std::time::Instant::now();
+    // The timeout only bounds the failure.
+    let connected = tokio::time::timeout(
+        Duration::from_secs(60),
+        connect_with_left(
+            &controller,
+            &Db::from(one.clone()),
+            &sandbox,
+            Duration::from_secs(2),
+        ),
+    )
+    .await
+    .map_err(|_| "the connect didn't end within 60s")?;
+    let waited = started.elapsed();
+    let error = connected.expect_err("the budget cut the wait off");
+    assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{error:?}");
+    assert!(waited < Duration::from_secs(10), "waited {waited:?}");
+    drop(held);
+
+    assert_eq!(lease_row(pool, sandbox_id).await?, before);
+    assert_eq!(
+        worker.state().get(&sandbox_id.to_string()).await?.status,
+        "paused"
+    );
+    Ok(())
+}

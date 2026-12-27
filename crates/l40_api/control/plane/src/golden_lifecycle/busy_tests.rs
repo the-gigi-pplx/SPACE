@@ -319,8 +319,9 @@ async fn a_wake_behind_an_uncaptured_suspend_is_busy() -> TestResult {
     let acquired = lease::acquire(&db, id, OperationKind::Suspend, "other", None, MINUTE).await?;
     assert!(matches!(acquired, Acquired::Opened { .. }), "{acquired:?}");
     let before = snapshot(pool, id).await?;
-    // A resume reads nothing before its one result write, so the refusal
-    // reaches it there; a start and a restore read the row first.
+    // A resume reads nothing first, so the refusal reaches it at its own
+    // open before the node call (tests.rs pins that); a start and a
+    // restore read the row first.
     for kind in [OperationKind::Start, OperationKind::Restore] {
         let ran = Arc::new(AtomicBool::new(false));
         let flag = ran.clone();

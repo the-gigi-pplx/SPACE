@@ -318,15 +318,14 @@ impl SandboxController {
                         "resident keepalive failed",
                     )),
                 }),
+            // The resume opens its operation before its node calls, so the
+            // connect's budget isn't a timeout around the gate, which would
+            // drop the gate after the open and leave the operation open
+            // until its deadline. It bounds the gate's reads (`within`
+            // above), the open's wait for the row's lock and the node calls
+            // (the resume's own arm), and the gate closes what opened.
             Some(SandboxLifecycleState::Paused) => {
-                let budget = super::DEFAULT_BLOCKING_WAIT_TIMEOUT;
-                let remaining = budget.saturating_sub(started.elapsed());
-                let resume = Box::pin(run(SandboxAction::Resume));
-                let elapsed = ControllerError::service_unavailable("connect deadline elapsed");
-                tokio::time::timeout(remaining, resume)
-                    .await
-                    .unwrap_or(Err(elapsed))
-                    .map(drop)
+                Box::pin(run(SandboxAction::Resume)).await.map(drop)
             }
             _ => return Box::pin(run(SandboxAction::Wake)).await.map(drop),
         };

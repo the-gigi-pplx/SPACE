@@ -32,7 +32,7 @@ pub use sequenced_wake::{
     SequencedWakeWorker, SequencedWakeWorkerHandle, start_sequenced_wake_worker,
     start_sequenced_wake_worker_with_capability, test_worker_node_id,
 };
-pub use state::{SandboxRecord, SimState, SimStateError, Snapshot};
+pub use state::{SandboxRecord, SimState, SimStateError, Snapshot, StalledCall};
 pub use test_process::{
     enter_sim_worker_process, enter_sim_worker_process_with,
     enter_sim_worker_process_with_owned_token_files,

@@ -655,12 +655,11 @@ enum Landing {
 /// `deleting` and writes `started` over the live ones: these tests run the
 /// action outside an operation, where nothing owns the row, and inside one
 /// no other writer can land. Resume and pause also land a completed stop's
-/// `stopped` before they run: their runtime client reads the row and still
-/// dials the live pod, the action reports success, and settle writes its own
-/// result over it. Pause also lands a `restoring` before it runs: its
-/// non-recovering runtime client refuses a `restoring` row without dialing
-/// or joining the restore, so the pause fails with a 503 and the row stays
-/// `restoring`.
+/// `stopped` before they run, and pause a `restoring`: each contradicts the
+/// action's result (`Settle::opens_from`), so its open before the node call
+/// opens nothing and the action is refused there as a retryable conflict
+/// (a 503), without dialing the pod, and the row keeps what landed. So is a
+/// retired stored value.
 ///
 /// A kept row keeps its placement too, except after start's Wake: the
 /// substrate itself records the pod's node placement
@@ -822,6 +821,15 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             };
             assert_eq!(landed_writes, 1, "{case}: the hook's write never landed");
         }
+        // A pause or a resume opens only from a lifecycle its result may be
+        // written over.
+        let opens_nothing = landing == Landing::BeforeAction
+            && matches!(action, SandboxAction::Pause | SandboxAction::Resume)
+            && landed.is_some_and(|lifecycle| {
+                matches!(lifecycle, "stopped" | "suspended" | "restoring")
+                    || StoredSandboxLifecycle::tombstones_as_str()
+                        .any(|retired| retired == lifecycle)
+            });
         match (landed, action, landing) {
             (Some(lifecycle), SandboxAction::Start, Landing::BeforeAction) => {
                 let error = result.expect_err("start refuses a terminal lifecycle");
@@ -831,13 +839,12 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
                     format!("sandbox cannot be started while lifecycle is {lifecycle}"),
                 );
             }
-            (Some("restoring"), SandboxAction::Pause, Landing::BeforeAction) => {
-                let error = result.expect_err("pause never dials a restoring pod");
+            (Some(_), SandboxAction::Pause | SandboxAction::Resume, Landing::BeforeAction)
+                if opens_nothing =>
+            {
+                let error = result.expect_err("refused before the node call");
                 assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
-                assert_eq!(
-                    error.to_string(),
-                    "sandbox runtime is not currently reachable"
-                );
+                assert!(error.is_lock_contention(), "{case}: {error:?}");
             }
             (Some(_), SandboxAction::Suspend, Landing::BeforeAction) => {
                 let error = result.expect_err("suspend cannot claim a terminal lifecycle");
@@ -854,24 +861,12 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             landed,
             Some("stopping" | "stopped" | "suspending" | "suspended" | "restoring")
         );
-        let refused_up_front = landing == Landing::BeforeAction
-            && (matches!(action, SandboxAction::Start | SandboxAction::Suspend)
-                || (action, landed) == (SandboxAction::Pause, Some("restoring")));
-        // Except a resting lifecycle it contradicts, which is another
-        // operation's finished result (`Settle::one_write_refuses`).
-        let kept = landing == Landing::BeforeAction
-            && matches!(
-                (action, landed),
-                (
-                    SandboxAction::Resume | SandboxAction::Pause,
-                    Some("stopped" | "suspended" | "restoring")
-                )
-            );
+        let refused_up_front = opens_nothing
+            || landing == Landing::BeforeAction
+                && matches!(action, SandboxAction::Start | SandboxAction::Suspend);
         let expected = match (landed, landing) {
             (None, _) => Row::new(completed, completed_placement),
-            (Some(_), _) if live && !refused_up_front && !kept => {
-                Row::new(completed, completed_placement)
-            }
+            (Some(_), _) if live && !refused_up_front => Row::new(completed, completed_placement),
             (Some(lifecycle), Landing::AfterWakeAck) => Row::new(lifecycle, "on_node"),
             (Some(lifecycle), _) => Row::new(lifecycle, "unplaced"),
         };

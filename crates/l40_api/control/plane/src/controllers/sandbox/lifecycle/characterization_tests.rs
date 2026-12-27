@@ -38,7 +38,7 @@ use crate::test_support::direct_substrate;
 
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
-mod stop_open;
+mod open_before_node_call;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
@@ -848,17 +848,22 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 
 /// Every runtime action that reports a resulting lifecycle (start, resume,
 /// pause, stop, kill, suspend) settles it with `lifecycle_lease::settle`.
-/// Here another write moved the row before the action ran; start, resume,
-/// pause and suspend run outside an operation, while stop and kill open
-/// their own over the row as they find it. Settle never brings back a
-/// terminal row (failed, quarantined, deleting or a retired stored value),
-/// which keeps its lifecycle and placement while the action still reports
-/// success. Any live lifecycle (`stopping`, `stopped`, `suspended`,
-/// `restoring`) is written over: inside an operation no other writer can
-/// land, and outside one nothing owns the row. Direct start reserves a route generation before calling the node and
-/// refuses a landed `deleting` row with a 409. Only start also writes the
-/// placement (`on_node`), so the row is seeded `unplaced` with its active
-/// node still assigned.
+/// Here another write moved the row before the action ran; start and suspend
+/// open their operation at their first write, while stop, kill, pause and
+/// resume open their own before the node call, over the row as they find
+/// it. Settle never brings back a terminal row (failed, quarantined,
+/// deleting or a retired stored value), which keeps its lifecycle and
+/// placement while the action still reports success. Any live lifecycle
+/// (`stopping`, `stopped`, `suspended`, `restoring`) is written over:
+/// inside an operation no other writer can land, and outside one nothing
+/// owns the row. Except that a pause or a resume doesn't open over another
+/// operation's finished result it contradicts (`stopped`, `suspended`,
+/// `restoring`, `Settle::opens_from`), nor over a retired stored value: it's
+/// refused before its node call as a retryable conflict, the VM is
+/// untouched and the row keeps what landed. Direct start reserves a route
+/// generation before calling the node and refuses a landed `deleting` row
+/// with a 409. Only start also writes the placement (`on_node`), so the row
+/// is seeded `unplaced` with its active node still assigned.
 #[rstest::rstest]
 #[case::start(SandboxAction::Start, "stopped", "stopped", "started")]
 #[case::resume(SandboxAction::Resume, "paused", "paused", "started")]
@@ -905,7 +910,26 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
         }
 
         let result = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None).await;
-        if (action, landed) == (SandboxAction::Start, Some("deleting")) {
+        // A pause or a resume opens only from a lifecycle its result may be
+        // written over, and none of these is one.
+        let tombstone = landed.is_some_and(|lifecycle| {
+            StoredSandboxLifecycle::tombstones_as_str().any(|retired| retired == lifecycle)
+        });
+        let refused = matches!(action, SandboxAction::Resume | SandboxAction::Pause)
+            && (tombstone || matches!(landed, Some("stopped" | "suspended" | "restoring")));
+        if refused {
+            let error = result.expect_err("refused before the node call");
+            assert_eq!(
+                (error.status(), error.is_lock_contention()),
+                (StatusCode::SERVICE_UNAVAILABLE, true),
+                "{action:?} with {landed:?}: {error:?}"
+            );
+            let rt_status = worker.state().get(&sandbox_id.to_string()).await?.status;
+            assert_eq!(
+                rt_status, resident,
+                "{action:?} with {landed:?}: the VM is untouched"
+            );
+        } else if (action, landed) == (SandboxAction::Start, Some("deleting")) {
             let status = result.expect_err("start refuses deleting").status();
             let rt_status = worker.state().get(&sandbox_id.to_string()).await?.status;
             assert_eq!(
@@ -916,20 +940,12 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             let ok = serde_json::json!({ "ok": true, "action": action.as_str(), "sandbox_id": sandbox_id.to_string() });
             assert_eq!(result?, ok);
         }
-        // A one-write result lands over a live lifecycle, except a resting
-        // one it contradicts: that's another operation's finished result
-        // (`Settle::one_write_refuses`), which it keeps. A stop or kill
-        // opened its operation after the landing, so its closing write
-        // stops the suspended sandbox it found.
-        let kept = matches!(
-            (action, landed),
-            (
-                SandboxAction::Resume | SandboxAction::Pause,
-                Some("stopped" | "suspended" | "restoring")
-            )
-        );
+        // Every other result lands over a live lifecycle. A stop, kill,
+        // pause or resume opened its operation after the landing, so its
+        // closing write records what its node call did to the sandbox it
+        // found.
         let expected = match landed {
-            Some(lifecycle) if kept => Row::new(lifecycle, "unplaced"),
+            Some(lifecycle) if refused => Row::new(lifecycle, "unplaced"),
             None | Some("stopping" | "stopped" | "suspended" | "restoring") => {
                 Row::new(completed, completed_placement)
             }

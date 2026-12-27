@@ -396,7 +396,7 @@ space_rust_test(
         "src/controllers/sandbox/lifecycle/characterization_tests.rs",
         "src/controllers/sandbox/lifecycle/characterization_tests/kubernetes.rs",
         "src/controllers/sandbox/lifecycle/characterization_tests/kubernetes/lost_lock_race_tests.rs",
-        "src/controllers/sandbox/lifecycle/characterization_tests/stop_open.rs",
+        "src/controllers/sandbox/lifecycle/characterization_tests/open_before_node_call.rs",
         "src/controllers/sandbox/lifecycle/control_runtime.rs",
         "src/controllers/sandbox/lifecycle/control_runtime/tests.rs",
         "src/controllers/sandbox/lifecycle/drain_guard_postgres_tests.rs",

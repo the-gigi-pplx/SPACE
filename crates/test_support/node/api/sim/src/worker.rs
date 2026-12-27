@@ -32,7 +32,7 @@ use tokio::sync::Mutex;
 use tokio_stream::Stream;
 use tonic::{Request, Response, Status};
 
-use crate::state::{SandboxRecord, SimState, SimStateError, status};
+use crate::state::{SandboxRecord, SimState, SimStateError, StalledCall, status};
 use crate::templates::default_template_builds;
 
 type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'static>>;
@@ -615,7 +615,7 @@ impl WorkerApi for SimWorkerApiService {
             .ids_matching_exact(&req.sandbox_id, req.template_filter.as_deref())
             .await;
         for id in &ids {
-            self.state.wait_out_stalled_stop(id).await;
+            self.state.wait_out_stall(StalledCall::Stop, id).await;
             self.state
                 .set_status(id, status::STOPPED)
                 .await
@@ -722,6 +722,9 @@ impl WorkerApi for SimWorkerApiService {
     ) -> Result<Response<sbx::PauseResponse>, Status> {
         let req = request.into_inner();
         self.state
+            .wait_out_stall(StalledCall::Pause, &req.sandbox_id)
+            .await;
+        self.state
             .transition(&req.sandbox_id, &[status::RUNNING], status::PAUSED)
             .await
             .map_err(map_state_error)?;
@@ -733,6 +736,9 @@ impl WorkerApi for SimWorkerApiService {
         request: Request<sbx::ResumeRequest>,
     ) -> Result<Response<sbx::ResumeResponse>, Status> {
         let req = request.into_inner();
+        self.state
+            .wait_out_stall(StalledCall::Resume, &req.sandbox_id)
+            .await;
         if req.activation_auto_lifecycle.is_some() {
             let row = self
                 .state

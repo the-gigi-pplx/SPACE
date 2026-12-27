@@ -76,8 +76,10 @@ bump and close.
   suspend artifact write, the restore dispatch confirm) keeps
   `sandbox_lifecycle_fence_assert`, which now locks the `sandboxes` row
   `FOR NO KEY UPDATE`.
-- Pause, resume and a Kubernetes stop open and close in their result
-  write, one statement (`SETTLE_ONE_WRITE_SQL`), as in C1.
+- A Direct suspend opens and closes in its result write, one statement
+  (`SETTLE_ONE_WRITE_SQL`), as in C1. Stop and kill (from G10) and pause
+  and resume (from G13) open in a commit of their own before the node call
+  instead, and their result is the closing write.
 
 Where each operation opens is C1's table ("Opening at the first write").
 The only difference is the claims: an open from a claim's lifecycles reads
@@ -729,11 +731,14 @@ busy result: details reason `sandbox_busy`, a `Retry-After` and
 `retryable: true` (see "Concurrent ops on one sandbox" below). A hold's
 `409` stays plain.
 
-One difference from C1: a pause or a resume whose handler read a row that
-shows another operation open or a hold is refused before its node call (the
-gate's first check answers from that row, at no extra statement). In C1 it
-reads nothing first, so the node call runs and only its result write is
-refused, which can leave the VM paused while the row says `started`.
+One difference from C1: a pause or a resume is refused before its node call
+when another operation is open, a hold is set, or the row is in a lifecycle
+its result mustn't overwrite. Before G13 the gate's first check answered
+from the row the handler read, at no extra statement; from G13 the pause or
+resume opens its own operation before the node call ("Pause and resume open
+first (G13)"). In C1 it reads nothing first, so the node call runs and only
+its result write is refused, which can leave the VM paused while the row
+says `started`.
 
 From G11 a start, wake, resume, restore or connect of a row still `created`
 answers `409` `conflict` with no `Retry-After` ("sandbox never finished being
@@ -1794,8 +1799,9 @@ stop as open, node call, settle.
 - A stop or kill that opens over a row another op already moved to
   `suspended` now stops it, since it owns the row when it writes. Before,
   its one-write settle kept `suspended` while the node stop had already run.
-- Pause, resume and checkpoint keep the earlier shape (their node call runs
-  before their open), unchanged here.
+- Pause, resume and checkpoint kept the earlier shape (their node call ran
+  before their open) in G10. G13 moves pause and resume to this shape
+  ("Pause and resume open first (G13)"); checkpoint keeps it.
 
 ### Tests that pin it
 
@@ -1816,8 +1822,8 @@ stop as open, node call, settle.
   `a_busy_kind_without_a_native_deadline_is_deferred_instead` and
   `a_start_refused_for_an_open_suspend_waits_as_busy`, with the gate side in
   `a_wake_behind_an_open_suspend_is_the_lease_refusal`.
-- Stop: `a_stop_holds_its_operation_across_the_node_call` stalls the
-  simulated node's stop and checks the row holds the stop's operation, a
+- Stop: `an_operation_holds_its_open_across_the_node_call` (from G13 an
+  `rstest` over stop, pause and resume) stalls the simulated node's stop and checks the row holds the stop's operation, a
   racing suspend gets the busy `409` and doesn't run, the stop settles at its
   epoch, and the refused suspend's retry runs.
 - KinD: `local.golden_lifecycle_racing_operations_take_turns` races suspend

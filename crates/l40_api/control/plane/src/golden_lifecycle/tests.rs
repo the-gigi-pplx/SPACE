@@ -216,11 +216,12 @@ fn internal(error: impl std::fmt::Display) -> ControllerError {
     ControllerError::internal(error.to_string())
 }
 
-/// A pause or a resume opens and closes the lease in its one result write,
-/// with nothing committed before it: each one advances the epoch and
-/// records itself completed.
+/// A pause or a resume opens the lease on its own before its node call, as
+/// the controller runs it (`lifecycle_lease::open_pending_now_from`), and its
+/// result write closes it at that epoch: each one advances the epoch once
+/// and records itself completed.
 #[tokio::test]
-async fn a_pause_or_a_resume_opens_and_closes_the_lease_in_its_result_write() -> TestResult {
+async fn a_pause_or_a_resume_opens_before_its_node_call_and_closes_in_its_result() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -234,8 +235,18 @@ async fn a_pause_or_a_resume_opens_and_closes_the_lease_in_its_result_write() ->
     ] {
         let (db_op, pool_op) = (db.clone(), pool.clone());
         gate.guard(&db, id, Some(kind), async move {
+            lease::open_pending_now_from(&db_op, id, &result.opens_from())
+                .await
+                .map_err(internal)?;
+            // The node call would run here, with the operation open.
             let (epoch, _, _) = lease_row(&pool_op, id).await.map_err(internal)?;
-            assert_eq!(epoch, before, "nothing committed before the result write");
+            assert_eq!(epoch, before + 1, "the open committed before the node call");
+            let open = lease::read(&db_op, id).await.map_err(internal)?;
+            assert_eq!(
+                open.and_then(|lease| lease.open).map(|open| open.kind),
+                Some(kind),
+                "{kind:?} is open"
+            );
             assert!(settle(&db_op, id, result).await.map_err(internal)?);
             Ok(())
         })
@@ -254,12 +265,11 @@ async fn a_pause_or_a_resume_opens_and_closes_the_lease_in_its_result_write() ->
     Ok(())
 }
 
-/// A pause or a resume reads nothing first, as on main: it makes its node
-/// call, and its result write is refused while another operation is open
-/// or a hold is set, which answers as a refused open does and lands
-/// nothing.
+/// A pause or a resume reads nothing first: its open before the node call
+/// is refused while another operation is open or a hold is set, which
+/// answers as a refused open does, and the node call never runs.
 #[tokio::test]
-async fn a_pause_or_a_resume_result_is_refused_while_an_operation_is_open_or_held() -> TestResult {
+async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
         return Ok(());
     };
@@ -292,15 +302,19 @@ async fn a_pause_or_a_resume_result_is_refused_while_an_operation_is_open_or_hel
             (OperationKind::Pause, Settle::Paused),
             (OperationKind::Resume, Settle::Started),
         ] {
-            let db_op = db.clone();
+            let ran = Arc::new(AtomicBool::new(false));
+            let (db_op, flag) = (db.clone(), ran.clone());
             let refused = gate
                 .guard(&db, id, Some(kind), async move {
-                    let written = settle(&db_op, id, result).await.map_err(internal)?;
-                    assert!(!written, "{kind:?}: refused");
+                    lease::open_pending_now_from(&db_op, id, &result.opens_from())
+                        .await
+                        .map_err(internal)?;
+                    flag.store(true, Ordering::SeqCst);
                     Ok(())
                 })
                 .await
                 .expect_err("refused");
+            assert!(!ran.load(Ordering::SeqCst), "{kind:?}: the node call ran");
             // A wake refused by an open suspend gets the typed busy answer.
             assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
             if (id, kind) == (open, OperationKind::Resume) {
