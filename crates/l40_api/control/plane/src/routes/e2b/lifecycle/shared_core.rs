@@ -726,13 +726,16 @@ fn lifecycle_failure(
 }
 
 /// Wait, until `deadline`, for the sandbox's queued or running suspend to
-/// move its row, so a connect lands after a pause recorded before it, even
+/// end or open, so a connect lands after a pause recorded before it, even
 /// one whose waiter already answered: until the suspend opens, the row
-/// still reads as it did before the pause. `reread` reads the row again;
-/// the wait ends with the row once no suspend is pending or the row's
-/// lifecycle moved on (a suspend the row shows is settled as any other,
-/// and the supersede applies to it). A suspend that outlasts the budget
-/// answers in progress, and a retry waits again.
+/// reads as it did before the pause (or as an earlier restore leaves it),
+/// and a keepalive or a joined restore would be undone by it. `reread`
+/// reads the row again; the wait ends with the row once no suspend is
+/// pending or the row reads `suspending`, which the connect settles as any
+/// other suspend, the supersede included. Only the suspend opening ends it
+/// early: another operation's move of the row doesn't. A wait that
+/// outlasts the budget, its reads included, answers in progress, and a
+/// retry waits again.
 pub(in crate::routes::e2b) async fn await_pending_suspend<F, Fut>(
     db: &pplx_space_postgres_pool::Db,
     sandbox: Sandbox,
@@ -744,35 +747,40 @@ where
     Fut: std::future::Future<Output = Result<Sandbox, E2bApiError>>,
 {
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
-    let (org_id, sandbox_id, lifecycle) = (sandbox.org_id, sandbox.id, sandbox.lifecycle.clone());
-    let mut current = sandbox;
-    let mut poll = OPERATION_POLL;
-    loop {
-        if current.lifecycle != lifecycle {
-            return Ok(current);
+    let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
+    let wait = async {
+        let mut current = sandbox;
+        let mut poll = OPERATION_POLL;
+        loop {
+            if current.lifecycle == "suspending" {
+                return Ok(current);
+            }
+            let pending =
+                pplx_space_public_operation_store::operations::earliest_active_on_sandbox(
+                    db,
+                    org_id,
+                    pplx_space_public_api::OperationKind::SuspendSandbox,
+                    &target_id,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
+                    in_progress()
+                })?;
+            if pending.is_none() {
+                return Ok(current);
+            }
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(OPERATION_POLL_MAX);
+            current = reread().await?;
         }
-        let pending = pplx_space_public_operation_store::operations::earliest_active_on_sandbox(
-            db,
-            org_id,
-            pplx_space_public_api::OperationKind::SuspendSandbox,
-            &target_id,
-        )
+    };
+    tokio::time::timeout_at(deadline, wait)
         .await
-        .map_err(|error| {
-            tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
-            in_progress()
-        })?;
-        if pending.is_none() {
-            return Ok(current);
-        }
-        if tokio::time::Instant::now() + poll >= deadline {
+        .unwrap_or_else(|_| {
             tracing::warn!(%sandbox_id, "connect outlasted a pending suspend operation");
-            return Err(in_progress());
-        }
-        tokio::time::sleep(poll).await;
-        poll = (poll * 2).min(OPERATION_POLL_MAX);
-        current = reread().await?;
-    }
+            Err(in_progress())
+        })
 }
 
 pub(in crate::routes::e2b) fn in_progress() -> E2bApiError {

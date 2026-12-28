@@ -668,9 +668,9 @@ async fn a_persisted_refusal_is_ended_only_by_its_owner_and_only_when_unambiguou
 }
 
 /// A connect waits out a suspend recorded before it: while the suspend is
-/// queued and the row unmoved it waits, to the budget's in-progress answer;
-/// it goes on from the row once the suspend moved it, and at once with no
-/// suspend pending.
+/// queued it waits, to the budget's in-progress answer, even once an
+/// earlier restore moved the row; it goes on from the row once the suspend
+/// opened, and at once with no suspend pending.
 #[tokio::test]
 async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env::TestResult {
     use crate::public_operations::CreatePublicOperation;
@@ -735,6 +735,22 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
             .map_err(|error| error.status),
         Err(StatusCode::SERVICE_UNAVAILABLE),
         "a queued suspend on an unmoved row is waited out to the budget"
+    );
+
+    let mut restored = sandbox.clone();
+    restored.lifecycle = "restoring".to_owned();
+    let waited = await_pending_suspend(&db, restored.clone(), soon(), || {
+        let mut row = restored.clone();
+        row.lifecycle = "started".to_owned();
+        async move { Ok(row) }
+    })
+    .await;
+    assert_eq!(
+        waited
+            .map(|row| row.lifecycle)
+            .map_err(|error| error.status),
+        Err(StatusCode::SERVICE_UNAVAILABLE),
+        "a restore that lands meanwhile doesn't end the wait"
     );
 
     let mut suspending = sandbox.clone();

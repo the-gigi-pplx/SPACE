@@ -454,11 +454,15 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     let mut sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
     // A pause recorded before this connect lands first, whether or not its
     // waiter is still there: until its suspend opens, the row reads as it
-    // did before, and a keepalive now would be undone by it. The connect
-    // goes on from the row the suspend moved.
+    // did before (or as an earlier restore leaves it), and a keepalive or a
+    // joined restore now would be undone by it. The connect goes on from
+    // the row the suspend leaves.
     if matches!(
         sandbox.lifecycle.parse(),
-        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
+        Ok(SandboxLifecycle::Started
+            | SandboxLifecycle::Paused
+            | SandboxLifecycle::Restoring
+            | SandboxLifecycle::Suspended)
     ) {
         sandbox = shared_core::await_pending_suspend(
             &state.pool,
