@@ -458,7 +458,7 @@ async fn insert_started_sandbox(
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn resume_reports_applied_receipt() -> TestResult {
+async fn connect_resume_reports_applied_receipt() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -484,16 +484,14 @@ async fn resume_reports_applied_receipt() -> TestResult {
         db.pool.clone(),
     )));
     let (_guard, events) = capture_applied_receipt(&worker.state, "resume_completed");
-    // A worker rolled back to paused under a started row: its resume.
     controller
-        .action(
+        .connect_wake(
             &Db::from(db.pool.clone()),
-            id,
-            Some(&sandbox),
-            SandboxApiMetricIdentity::native("resume"),
-            crate::controllers::sandbox::lifecycle::SandboxAction::Resume,
-            None,
+            &sandbox,
+            SandboxApiMetricIdentity::native("connect"),
+            Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
             ActivationClient::Native,
+            std::time::Instant::now(),
         )
         .await?;
     assert_applied_receipt(events);

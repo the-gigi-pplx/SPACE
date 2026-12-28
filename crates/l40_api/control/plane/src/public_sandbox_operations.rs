@@ -946,8 +946,25 @@ impl SandboxLifecycleOperationExecutor {
         if sandbox.lifecycle.trim() == SandboxLifecycle::Deleting.as_str() {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         }
+        // A `started` row whose suspend is still uploading isn't running:
+        // a wake or resume of it, from any product, waits for the row to
+        // move on, or resumes a VM it left paused in place on its pod,
+        // instead of answering it already running.
+        let settled = if matches!(
+            payload.action,
+            SandboxLifecycleAction::Wake | SandboxLifecycleAction::Resume
+        ) {
+            self.controller
+                .settle_started_suspend(&self.pool, sandbox)
+                .await?
+        } else {
+            None
+        };
+        let paused_in_place = settled.as_ref().is_some_and(|(_, paused)| *paused);
+        let sandbox = settled.as_ref().map_or(sandbox, |(fresh, _)| fresh);
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
         if let Some(state) = completed_lifecycle_target_state(payload.action, current_state.clone())
+            .filter(|_| !paused_in_place)
         {
             record_external_lifecycle_timestamp(
                 &self.pool,
@@ -1028,7 +1045,9 @@ impl SandboxLifecycleOperationExecutor {
             ));
         }
         let caller = OperationCaller::of(operation, &payload);
-        let controller_action = if caller == OperationCaller::System {
+        let controller_action = if paused_in_place {
+            SandboxAction::Resume
+        } else if caller == OperationCaller::System {
             let activity = implicit_wake_activity(payload.wake_activity);
             if !activity.allows_implicit_wake(&sandbox.auto_lifecycle) {
                 return Err(SandboxLifecycleExecutionError::ImplicitWakeNotAllowed);

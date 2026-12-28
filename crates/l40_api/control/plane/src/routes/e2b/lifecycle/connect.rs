@@ -390,7 +390,8 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 
 /// The connect's wake: a `WakeSandbox` operation on the shared executor,
 /// which stamps the activation, when the connect switch is on, and otherwise
-/// the in-request wake this route ran before.
+/// the in-request wake this route ran before. Either one resumes a VM paused
+/// in place on a `started` row, as a native wake would.
 async fn connect_wake(
     state: &AppState,
     sandbox: &Sandbox,
@@ -417,6 +418,7 @@ async fn connect_wake(
             &state.pool,
             sandbox,
             identity,
+            None,
             request_activation_client(client_id),
             started,
         )
