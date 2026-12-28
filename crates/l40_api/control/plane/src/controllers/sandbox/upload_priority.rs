@@ -222,11 +222,13 @@ impl SandboxController {
                     .await
                     .map_err(|_| unavailable())?;
                 if status.as_deref() == Some("ready")
+                    && current.active_pod_uid.is_none()
                     && (upload.source_node_id.is_none() || upload.local_artifact_id.is_none())
                 {
-                    // A committed backup no node can speak for (a direct
+                    // A committed backup no node can speak for (a podless
                     // execution's retained one) proves nothing and holds
-                    // nothing: the row goes on as it is.
+                    // nothing: the row goes on as it is. A pod-backed
+                    // carrier stays fenced until its pod is resolved.
                     return Ok(Some((current, None)));
                 }
                 if status.as_deref() == Some("ready") {

@@ -567,6 +567,10 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                     // A recovery wake settles a pending suspend upload too;
                     // a row the settlement found already running again is
                     // touched again, within the same retries.
+                    let before = (
+                        sandbox.lifecycle.clone(),
+                        sandbox.active_execution_generation,
+                    );
                     let (sandbox, native, in_place, settled) = settle_for_wake(
                         &state,
                         (&scope, &sandbox_id),
@@ -582,7 +586,13 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                     }
                     // One the settlement found newly suspending goes through
                     // the wake gate, which supersedes or answers busy.
+                    // Only a row the settlement found moved on (another
+                    // execution, or a lifecycle that changed) skips the
+                    // repair wake; an unchanged one still gets it.
+                    let moved_on = sandbox.lifecycle != before.0
+                        || sandbox.active_execution_generation != before.1;
                     if settled
+                        && moved_on
                         && in_place.is_none()
                         && !matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
                         && !should_wake_on_connect(&sandbox, &native)
