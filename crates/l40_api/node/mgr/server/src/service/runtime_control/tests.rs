@@ -107,3 +107,33 @@ fn gateway_network_intent_does_not_require_a_retained_environment_catalog_entry(
     std::fs::write(dir.join("metadata.json"), b"{").unwrap();
     recorded_guest_network_in(&cache, &id.to_string()).unwrap_err();
 }
+
+#[test]
+fn a_runtime_vm_change_that_lost_its_answer_is_of_unknown_outcome() {
+    use pplx_space_common_grpc::MutationOutcome;
+    use pplx_space_node_runtime_core::control::ControlError;
+    for (error, outcome) in [
+        (ControlError::MissingPeer, MutationOutcome::Known),
+        (
+            ControlError::UnsupportedRuntime(RuntimeKind::Gvisor),
+            MutationOutcome::Known,
+        ),
+        (
+            ControlError::Firecracker(pplx_space_node_runtime_core::fc_api::FcApiError::Io(
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+            )),
+            MutationOutcome::Unknown,
+        ),
+    ] {
+        let described = format!("{error:?}");
+        let status = crate::service::snapshots::with_vm_change_outcome(vm_change_error(
+            "set runtime pause state",
+            error,
+        ));
+        assert_eq!(
+            MutationOutcome::from_status(&status),
+            Some(outcome),
+            "{described}"
+        );
+    }
+}

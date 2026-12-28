@@ -433,7 +433,7 @@ impl NodeManagerService {
                 .await
                 .map_err(|_| Status::deadline_exceeded("runtime pause state change timed out"))?
                 .map_err(|error| {
-                    super::runtime_control::operation_error("set runtime pause state", error)
+                    super::runtime_control::vm_change_error("set runtime pause state", error)
                 })
         })
         .await
@@ -1771,7 +1771,8 @@ async fn prepare_balloon_for_snapshot(
 /// without the runtime's answer (a lost connection to Firecracker's API, an
 /// unreadable response): the request may have landed, or still land. It's
 /// known otherwise, a refusal before the change or Firecracker's own error
-/// answer included.
+/// answer included. Another runtime's failure arrives already marked
+/// ([`vm_change_error`](super::runtime_control::vm_change_error)).
 pub(super) fn with_vm_change_outcome(status: Status) -> Status {
     use pplx_space_common_grpc::MutationOutcome;
     let answered = std::error::Error::source(&status).is_none_or(|source| {

@@ -242,3 +242,18 @@ pub(super) fn operation_error(
         Status::internal(message)
     }
 }
+
+/// A runtime pause's or resume's failure, marked with what node-manager
+/// knows of the VM change: `unknown` unless the runtime answered or the call
+/// never went out ([`ControlError::is_answered`](pplx_space_node_runtime_core::control::ControlError::is_answered)).
+pub(super) fn vm_change_error(
+    operation: &str,
+    error: pplx_space_node_runtime_core::control::ControlError,
+) -> Status {
+    let outcome = if error.is_answered() {
+        pplx_space_common_grpc::MutationOutcome::Known
+    } else {
+        pplx_space_common_grpc::MutationOutcome::Unknown
+    };
+    outcome.mark(operation_error(operation, error))
+}

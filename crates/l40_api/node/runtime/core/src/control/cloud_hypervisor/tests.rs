@@ -350,3 +350,39 @@ async fn state_operations_use_fixed_workspaces_and_do_not_replay_refusals() {
         }
     }
 }
+
+#[test]
+fn only_a_runtime_answer_or_a_call_that_never_went_out_is_answered() {
+    let invalid_header = hyper::http::Request::builder()
+        .header("bad header", "x")
+        .body(())
+        .unwrap_err();
+    for (error, answered) in [
+        (
+            ApiError::Status {
+                code: StatusCode::INTERNAL_SERVER_ERROR,
+                detail: "pause failed".to_owned(),
+            },
+            true,
+        ),
+        (ApiError::PeerMismatch, true),
+        (ApiError::Request(invalid_header), true),
+        (
+            ApiError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            false,
+        ),
+        (ApiError::Body("truncated".into()), false),
+        (ApiError::Timeout, false),
+    ] {
+        let error = ControlError::CloudHypervisor(error);
+        assert_eq!(error.is_answered(), answered, "{error:?}");
+    }
+    assert!(ControlError::MissingPeer.is_answered());
+    assert!(ControlError::UnsupportedRuntime(RuntimeKind::Gvisor).is_answered());
+    assert!(
+        !ControlError::Firecracker(crate::fc_api::FcApiError::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )))
+        .is_answered()
+    );
+}

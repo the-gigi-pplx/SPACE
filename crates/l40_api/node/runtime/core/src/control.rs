@@ -36,6 +36,28 @@ impl ControlError {
             _ => false,
         }
     }
+
+    /// Whether this failure leaves the mutation's outcome known: the call
+    /// was refused before it went out, or the runtime answered it with an
+    /// error. Any other failure (a lost connection, an unreadable answer, a
+    /// deadline) may come after the runtime took the request.
+    pub fn is_answered(&self) -> bool {
+        match self {
+            Self::UnsupportedRuntime(_) | Self::UnsupportedOperation { .. } | Self::MissingPeer => {
+                true
+            }
+            Self::Firecracker(error) => {
+                matches!(error, crate::fc_api::FcApiError::Status { .. })
+            }
+            #[cfg(feature = "host-runtime")]
+            Self::CloudHypervisor(error) => matches!(
+                error,
+                cloud_hypervisor::ApiError::Status { .. }
+                    | cloud_hypervisor::ApiError::PeerMismatch
+                    | cloud_hypervisor::ApiError::Request(_)
+            ),
+        }
+    }
 }
 
 /// Bound memory copies using a conservative 64 MiB/s budget plus setup time.

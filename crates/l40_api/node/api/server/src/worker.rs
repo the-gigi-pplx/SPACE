@@ -795,6 +795,22 @@ fn allow_port_request_params(req: &pplx_space_node_mgr_client::proto::AllowPortR
     ])
 }
 
+/// A pause's or a resume's failure as node-api relays it. Sandbox-manager's
+/// mark reaches the caller as sent. A failure node-api's own transport made
+/// on the way (an HTTP/2 reset, a lost connection) is marked `unknown`:
+/// serializing the status drops the source that tells the caller so, and
+/// sandbox-manager may already have changed the VM.
+fn relayed_vm_change(status: Status) -> Status {
+    use pplx_space_common_grpc::MutationOutcome;
+    if MutationOutcome::from_status(&status).is_none()
+        && pplx_space_common_grpc::is_transport_made(&status)
+    {
+        MutationOutcome::Unknown.mark(status)
+    } else {
+        status
+    }
+}
+
 /// True when `status` is what a restarting node-manager produces: the client
 /// failed to dial it or lost the connection mid-call, or the draining
 /// predecessor refused the call.
@@ -1051,7 +1067,7 @@ impl WorkerApi for WorkerApiService {
         r: Request<pplx_space_sbx_mgr_client::proto::PauseRequest>,
     ) -> Result<Response<pplx_space_sbx_mgr_client::proto::PauseResponse>, Status> {
         record_sandbox_id(&tracing::Span::current(), &r.get_ref().sandbox_id);
-        fwd_sbx!(self, "PauseSandbox", pause, r)
+        fwd_sbx!(self, "PauseSandbox", pause, r).map_err(relayed_vm_change)
     }
 
     async fn resume_sandbox(
@@ -1062,7 +1078,7 @@ impl WorkerApi for WorkerApiService {
         if r.get_ref().activation_auto_lifecycle.is_some() {
             require_policy_mutation_authority(&r)?;
         }
-        fwd_sbx!(self, "ResumeSandbox", resume, r)
+        fwd_sbx!(self, "ResumeSandbox", resume, r).map_err(relayed_vm_change)
     }
 
     async fn create_sandbox_snapshot(
