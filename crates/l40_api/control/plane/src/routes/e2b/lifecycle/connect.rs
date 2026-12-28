@@ -473,11 +473,19 @@ async fn wake_for_connect(
         return Ok((true, None));
     }
     let (sandbox, native) = reread_woken(state, scope, sandbox_id).await?;
-    // Only a `started` row is the rolled-back suspend's: one a later
-    // suspend paused, or a peer's wake is restoring, is left as it is.
-    let repair = sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Started.as_str();
-    let dispatched = repair
-        && should_wake_on_connect(&sandbox, &native)
+    let wake = should_wake_on_connect(&sandbox, &native);
+    // Only a `started` row is the rolled-back suspend's, and a `restoring`
+    // one is a peer's wake to join. A row a later suspend took is not
+    // woken again behind that suspend, nor answered as connected: the
+    // connect is retried.
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    let joinable = [SandboxLifecycle::Started, SandboxLifecycle::Restoring]
+        .iter()
+        .any(|lifecycle| sandbox.lifecycle == lifecycle.as_str());
+    if wake && !joinable {
+        return Err(shared_core::in_progress());
+    }
+    let dispatched = wake
         && reached_runtime(
             connect_wake(state, &sandbox, identity, client_id, started).await?,
             identity,

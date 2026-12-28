@@ -7,7 +7,8 @@ use sqlx::PgPool;
 use time::Duration;
 
 use super::{
-    record_external_activated, record_external_activated_joining, record_external_stopped,
+    JoiningStamp, record_external_activated, record_external_activated_joining,
+    record_external_stopped,
 };
 use crate::get;
 use crate::lifecycle_lease::{Settle, settle};
@@ -157,7 +158,29 @@ async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResu
     .execute(pool)
     .await?;
 
-    assert!(record_external_activated_joining(pool, id, operation).await?);
+    // A sandbox row another writer holds is skipped, not waited on.
+    let mut holder = pool.begin().await?;
+    sqlx::query(sql!("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE"))
+        .bind(id)
+        .execute(&mut *holder)
+        .await?;
+    assert_eq!(
+        record_external_activated_joining(pool, id, operation).await?,
+        JoiningStamp::RowBusy
+    );
+    holder.rollback().await?;
+    assert_eq!(
+        get(pool, id)
+            .await?
+            .expect("sandbox exists")
+            .last_external_activated_at,
+        None
+    );
+
+    assert_eq!(
+        record_external_activated_joining(pool, id, operation).await?,
+        JoiningStamp::Stamped
+    );
     let joined = get(pool, id).await?.expect("sandbox exists");
     let stamped = joined
         .last_external_activated_at
@@ -174,7 +197,10 @@ async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResu
     .await?;
     assert!(record_external_stopped(pool, id).await?);
     let stopped = get(pool, id).await?.expect("sandbox exists");
-    assert!(!record_external_activated_joining(pool, id, operation).await?);
+    assert_eq!(
+        record_external_activated_joining(pool, id, operation).await?,
+        JoiningStamp::WakeEnded
+    );
     let after = get(pool, id).await?.expect("sandbox exists");
     assert_eq!(after.last_external_activated_at, Some(stamped));
     assert_eq!(

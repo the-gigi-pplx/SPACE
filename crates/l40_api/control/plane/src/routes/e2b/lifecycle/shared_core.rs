@@ -567,7 +567,7 @@ fn lifecycle_failure(
     failure
 }
 
-fn in_progress() -> E2bApiError {
+pub(in crate::routes::e2b) fn in_progress() -> E2bApiError {
     E2bApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "Sandbox operation is still in progress; retry the request",
@@ -612,15 +612,26 @@ async fn joined_activation(
     sandbox_id: SandboxId,
     operation_id: OperationId,
 ) {
-    use pplx_space_sandbox_store::external_lifecycle_timestamps as stamps;
-    let stamped =
-        stamps::record_external_activated_joining(db, sandbox_id, operation_id.as_uuid()).await;
-    if let Err(error) = stamped {
-        tracing::warn!(
-            sandbox_id = %sandbox_id,
-            %error,
-            "failed to record external sandbox activation timestamp while joining a wake"
-        );
+    use pplx_space_sandbox_store::external_lifecycle_timestamps::{
+        JoiningStamp, record_external_activated_joining,
+    };
+    // The sandbox row is skipped while another writer holds it, so the
+    // stamp never waits on it holding the wake's lock: it retries briefly,
+    // within the caller's deadline.
+    const RETRY: Duration = Duration::from_millis(25);
+    loop {
+        match record_external_activated_joining(db, sandbox_id, operation_id.as_uuid()).await {
+            Ok(JoiningStamp::Stamped | JoiningStamp::WakeEnded) => return,
+            Ok(JoiningStamp::RowBusy) => tokio::time::sleep(RETRY).await,
+            Err(error) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    %error,
+                    "failed to record external sandbox activation timestamp while joining a wake"
+                );
+                return;
+            }
+        }
     }
 }
 
