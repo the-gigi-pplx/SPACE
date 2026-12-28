@@ -334,6 +334,10 @@ impl SandboxController {
         // The reconnect reports of the attempt last retried past: the
         // connect reports only its last attempt, which a return reports.
         let mut retried: Option<super::reconnect_hold::Held> = None;
+        // The upload of the suspend a try met in flight, for its execution:
+        // a rollback moves the lifecycle stamp past its registration, so
+        // only the copy read here still names it afterwards.
+        let mut pinned: Option<super::upload_priority::PinnedUpload> = None;
         loop {
             let (result, held) = super::reconnect_hold::held(self.connect_wake_once(
                 db,
@@ -353,6 +357,17 @@ impl SandboxController {
                         && tokio::time::Instant::now() + delay < deadline =>
                 {
                     retried = Some(held);
+                    let generation = current.active_execution_generation;
+                    if let Ok(Ok(Some(upload))) = tokio::time::timeout_at(
+                        deadline,
+                        pplx_space_snapshot_store::upload::reconnect_upload(
+                            db, current.id, generation,
+                        ),
+                    )
+                    .await
+                    {
+                        pinned = Some((upload, generation));
+                    }
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(std::time::Duration::from_secs(1));
                     // The retry's lookups are held to what is left of the
@@ -402,7 +417,7 @@ impl SandboxController {
                         .map_err(|_| super::lifecycle::suspend_finalizing())??
                         && let Some((settled, proof)) = tokio::time::timeout_at(
                             deadline,
-                            self.settle_started_suspend(db, &fresh),
+                            self.settle_pending_suspend_pinned(db, &fresh, false, pinned),
                         )
                         .await
                         .map_err(|_| super::lifecycle::suspend_finalizing())??

@@ -99,23 +99,6 @@ fn promotion_request(
 mod tests;
 
 impl SandboxController {
-    /// Waits out a `started` row's suspend upload, as the connect fence
-    /// once did, for up to [`IN_PLACE_PROOF_WAIT`]: the row either moves on
-    /// (to `suspended`, say) or its suspend rolls back to a live VM paused in
-    /// place on its pod, which only a resume on that node brings back.
-    /// Answers `None` when there was nothing to wait for, and otherwise the
-    /// fresh row with the resident state the node proved (`Paused` or
-    /// `Started`), or no proof when the row moved on. A wake of any product
-    /// asks this before treating a `started` row as already running.
-    pub(crate) async fn settle_started_suspend(
-        &self,
-        db: &Db,
-        sandbox: &Sandbox,
-    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
-    {
-        self.settle_pending_suspend(db, sandbox, false).await
-    }
-
     /// A connect that wakes a `suspended` or `restoring` row raises its
     /// committed suspend's upload priority without waiting on it, as the
     /// connect fence did, so the restore isn't left behind background
@@ -146,9 +129,17 @@ impl SandboxController {
         self.lifecycle.settle_finalizing_suspend(db, id).await;
     }
 
-    /// [`Self::settle_started_suspend`], and for a connect also a `paused`
-    /// row's pending suspend upload, as the connect fence waited one out:
-    /// a v2 drain can tear down a paused VM before its snapshot is durable,
+    /// Waits out a `started` row's suspend upload, as the connect fence
+    /// once did, for up to [`IN_PLACE_PROOF_WAIT`]: the row either moves on
+    /// (to `suspended`, say) or its suspend rolls back to a live VM paused in
+    /// place on its pod, which only a resume on that node brings back.
+    /// Answers `None` when there was nothing to wait for, and otherwise the
+    /// fresh row with the resident state the node proved (`Paused` or
+    /// `Started`), or no proof when the row moved on. A wake of any product
+    /// asks this before treating a `started` row as already running.
+    ///
+    /// For a connect (`paused_too`), also a `paused` row's pending suspend
+    /// upload, as the connect fence waited one out: a v2 drain can tear down a paused VM before its snapshot is durable,
     /// so the row moves on once the upload commits, and the connect wakes
     /// what it left. A paused row is never proven a resident.
     pub(crate) async fn settle_pending_suspend(
@@ -245,10 +236,12 @@ impl SandboxController {
                 .parse::<SandboxLifecycle>()
                 .map_err(|_| unavailable())?
             {
-                // A successor execution is its own evidence: its own
-                // pending suspend is settled the same way, within the same
+                // A successor execution, started or paused, is its own
+                // evidence: its own pending suspend is settled the same way, within the same
                 // budget, and only a successor with none goes on as it is.
-                SandboxLifecycle::Started if current.active_execution_generation > generation => {
+                SandboxLifecycle::Started | SandboxLifecycle::Paused
+                    if current.active_execution_generation > generation =>
+                {
                     let successor =
                         Box::pin(self.in_place_proof(db, &current, paused_too, None)).await?;
                     return Ok(successor.or(Some((current, None))));
