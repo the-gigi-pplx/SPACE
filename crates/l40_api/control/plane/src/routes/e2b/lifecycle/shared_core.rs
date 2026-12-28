@@ -10,7 +10,11 @@
 //! Each verb moves behind its own deploy-time switch ([`EcwSharedCore`]),
 //! off by default; off, the verb runs in the request as before. A switch
 //! goes on only once every API and dispatcher process runs a release that
-//! reads [`ApiProduct::Ecw`] and the payload's `client_id`.
+//! reads [`ApiProduct::Ecw`] and the payload's `client_id`. That release,
+//! with its switches off, is also the rollback floor: a release older than
+//! it reads no `ecw` row, so rolling back past it takes every switch off,
+//! a drain of queued and running `ecw` operations to zero, and the removal
+//! of the retained `ecw` rows first.
 
 use std::time::{Duration, Instant};
 
@@ -195,6 +199,12 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     // A request that created the operation owns it; one that joined
     // answers from it, but leaves it to its owner.
     let owned = matches!(recorded, CreatePublicOperationResult::Created(_));
+    // A wake this request joined stamps its own activation intent now,
+    // before it waits: a stop queued behind the wake can't have finished
+    // yet, so the stamp never lands after one.
+    if !owned && matches!(action, PublicSandboxLifecycleAction::Wake) {
+        joined_activation(&state.pool, sandbox_id).await;
+    }
     let operation_id = match recorded {
         CreatePublicOperationResult::Created(operation_id)
         | CreatePublicOperationResult::Existing(operation_id) => operation_id,
@@ -589,6 +599,24 @@ fn not_accepted(
     )
     .with_classification(ResponseOrigin::Api, ResponseKind::Internal)
     .with_retry_after(IN_PROGRESS_RETRY_AFTER)
+}
+
+/// A connect that joined another's wake still stamps its own activation
+/// intent, as joining an in-flight restore did in the request: the
+/// runtime-upgrade fence reads the latest one. Warn-only, like that join.
+async fn joined_activation(db: &pplx_space_postgres_pool::Db, sandbox_id: SandboxId) {
+    let stamped =
+        pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
+            db, sandbox_id,
+        )
+        .await;
+    if let Err(error) = stamped {
+        tracing::warn!(
+            sandbox_id = %sandbox_id,
+            %error,
+            "failed to record external sandbox activation timestamp while joining a wake"
+        );
+    }
 }
 
 #[cfg(test)]

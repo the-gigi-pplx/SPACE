@@ -555,7 +555,7 @@ async fn connect_wake_once(
     let in_request = sandbox.lifecycle == SandboxLifecycle::Started.as_str()
         || sandbox.lifecycle == SandboxLifecycle::Suspending.as_str();
     if state.ecw_shared_core.enabled(EcwVerb::Connect) && !in_request {
-        let ran = shared_core::run_lifecycle(
+        return shared_core::run_lifecycle(
             state,
             sandbox.org_id,
             sandbox.id,
@@ -564,11 +564,7 @@ async fn connect_wake_once(
             identity,
             shared_core::wait_deadline(started),
         )
-        .await?;
-        if ran == shared_core::Ran::Joined {
-            joined_activation(&state.pool, sandbox.id).await;
-        }
-        return Ok(ran);
+        .await;
     }
     record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle).await?;
     state
@@ -584,25 +580,4 @@ async fn connect_wake_once(
         .await
         .map(|()| shared_core::Ran::Dispatched)
         .map_err(controller_error)
-}
-
-/// A connect that joined another's wake still stamps its own activation
-/// intent, as joining an in-flight restore did in the request: the
-/// runtime-upgrade fence reads the latest one. Warn-only, like that join.
-async fn joined_activation(
-    db: &pplx_space_postgres_pool::Db,
-    sandbox_id: pplx_space_sandbox_model::SandboxId,
-) {
-    let stamped =
-        pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
-            db, sandbox_id,
-        )
-        .await;
-    if let Err(error) = stamped {
-        tracing::warn!(
-            sandbox_id = %sandbox_id,
-            %error,
-            "failed to record external sandbox activation timestamp while joining a wake"
-        );
-    }
 }
