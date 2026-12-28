@@ -306,6 +306,16 @@ fn lifecycle_failure(
     terminal_error: Option<&serde_json::Value>,
     progress_message: &str,
 ) -> E2bApiError {
+    let timed_out = terminal_error
+        .and_then(|json| json.get("cause"))
+        .and_then(serde_json::Value::as_str)
+        == Some(crate::public_sandbox_operations::NODE_RPC_TIMEOUT_CAUSE);
+    if timed_out {
+        // Whoever ran it, a node RPC or convergence timeout answers the SDK's
+        // retryable timeout, as the in-request path did.
+        return E2bApiError::sandbox_timeout()
+            .with_classification(ResponseOrigin::Cluster, ResponseKind::Timeout);
+    }
     let mut failure = e2b_operation_failure(code, terminal_error, progress_message);
     if failure.status == StatusCode::INTERNAL_SERVER_ERROR {
         // The stored message is the controller's, which may carry internal
@@ -494,6 +504,26 @@ mod tests {
         .await;
         if let Some(answered) = inline_answer(&answer) {
             assert!(!answered.message.contains(secret), "{}", answered.message);
+        }
+        for status in [StatusCode::REQUEST_TIMEOUT, StatusCode::GATEWAY_TIMEOUT] {
+            // A dispatcher's or joiner's answer, read from the stored result.
+            let stored = crate::public_sandbox_operations::ecw_wake_answer_for_test(
+                ControllerError::new(status, "deadline exceeded"),
+            )
+            .await
+            .result;
+            let failed = lifecycle_failure(
+                stored
+                    .terminal_error_code
+                    .or(Some(PublicErrorCode::Internal)),
+                stored.terminal_error_json.as_ref(),
+                &stored.progress_message,
+            );
+            assert_eq!(
+                failed.status,
+                E2bApiError::sandbox_timeout().status,
+                "{status}"
+            );
         }
         let terminal = serde_json::json!({ "message": secret });
         let failed = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), secret);

@@ -3080,13 +3080,20 @@ fn operation_caller_follows_the_recording_product() {
             "ci-runner"
         )))
     );
+    // The tags the connect route stamps: the class the deployment maps the
+    // client to (none here), and the bounded ID its allowlist gives it.
+    let tagged = |op| {
+        SandboxApiMetricIdentity::ecw(op)
+            .with_client_class(pplx_space_substrate::metrics::sandbox::api::ClientClass::Other)
+            .with_client_id(persisted_client_id_tag(Some("ci-runner")))
+    };
     assert_eq!(
         ecw.metric_identity(SandboxLifecycleAction::Wake),
-        SandboxApiMetricIdentity::ecw("connect")
+        tagged("connect")
     );
     assert_eq!(
         ecw.metric_identity(SandboxLifecycleAction::Suspend),
-        SandboxApiMetricIdentity::ecw("pause")
+        tagged("pause")
     );
     // An ECW wake is never the system's, actorless as it is.
     let native = caller(

@@ -1527,16 +1527,36 @@ impl OperationCaller {
 
     /// ECW names its verbs as the E2B wire does: a suspend is its `pause`
     /// and a wake its `connect`.
+    ///
+    /// An ECW caller's identity carries the client tags its route stamps on
+    /// the same series: the class `SPACE_API_CLIENT_CLASSES` maps its
+    /// `X-Client-ID` to in this process, and the allowlisted, bounded ID.
     fn metric_identity(&self, action: SandboxLifecycleAction) -> SandboxApiMetricIdentity {
         match self {
-            Self::Ecw { .. } => SandboxApiMetricIdentity::ecw(match action {
+            Self::Ecw { client_id } => SandboxApiMetricIdentity::ecw(match action {
                 SandboxLifecycleAction::Suspend => "pause",
                 SandboxLifecycleAction::Wake => "connect",
                 action => action.as_str(),
-            }),
+            })
+            .with_client_class(client_classes().classify(client_id.as_deref()))
+            .with_client_id(persisted_client_id_tag(client_id.as_deref())),
             Self::Native | Self::System => SandboxApiMetricIdentity::native(action.as_str()),
         }
     }
+}
+
+/// The deployment's client classes, read once per process; a map that
+/// fails to parse here already failed the API's startup, so it classifies
+/// nothing rather than fail the operation.
+fn client_classes() -> &'static crate::client_classification::ClientClassification {
+    static CLASSES: std::sync::OnceLock<crate::client_classification::ClientClassification> =
+        std::sync::OnceLock::new();
+    CLASSES.get_or_init(|| {
+        crate::client_classification::ClientClassification::from_env().unwrap_or_else(|error| {
+            tracing::warn!(%error, "client classes unreadable; classifying none");
+            Default::default()
+        })
+    })
 }
 
 fn sandbox_action(
@@ -1876,7 +1896,41 @@ pub(crate) const TEMPLATE_HAS_NO_RELEASE_REASON: &str = "template_has_no_release
 /// and runtime. `terminal_error.message` names what matched nothing.
 pub(crate) const TEMPLATE_RELEASE_NOT_FOUND_REASON: &str = "template_release_not_found";
 
+/// The cause a result records when the controller's error was a node RPC
+/// timeout, bare (408, 504) or budget-exhausted, or a convergence wait: a
+/// reader that speaks another wire (ECW answers these as the SDK's retryable
+/// timeout) translates it from the stored result, whoever ran the operation.
+pub(crate) const NODE_RPC_TIMEOUT_CAUSE: &str = "node_rpc_timeout";
+
 fn controller_error_result(
+    operation: &ClaimedPublicOperation,
+    error: ControllerError,
+) -> PublicOperationExecutionResult {
+    let timed_out = !error.is_lock_contention()
+        && (error.retry_after().is_some()
+            || matches!(
+                error.status(),
+                StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+            ));
+    let mut result = controller_error_outcome(operation, error);
+    if timed_out {
+        let terminal_error = result.terminal_error_json.get_or_insert_with(|| {
+            serde_json::json!({
+                "operation_id": operation.id.to_string(),
+                "kind": operation.kind.as_str(),
+                "message": result.progress_message.clone(),
+            })
+        });
+        if let Some(fields) = terminal_error.as_object_mut() {
+            fields
+                .entry("cause")
+                .or_insert_with(|| NODE_RPC_TIMEOUT_CAUSE.into());
+        }
+    }
+    result
+}
+
+fn controller_error_outcome(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
 ) -> PublicOperationExecutionResult {

@@ -306,6 +306,25 @@ impl SandboxController {
                         return Err(err);
                     }
                     was_uploading = settling;
+                    let mut fresh = fresh;
+                    // A suspend that rolled back meanwhile leaves a `started`
+                    // row, on the same execution and pod, whose VM may be
+                    // paused in place: only the node's proof, asked again of
+                    // the fresh row within what is left of the budget,
+                    // resumes it rather than a generic wake. A successor
+                    // execution is another wake's, which this one joins.
+                    if in_place.is_none()
+                        && rolled_back_in_place(sandbox, &fresh)
+                        && let Ok(settled) = tokio::time::timeout_at(
+                            deadline,
+                            self.settle_started_suspend(db, &fresh),
+                        )
+                        .await
+                        && let Some((settled, proof)) = settled?
+                    {
+                        in_place = proof;
+                        fresh = settled;
+                    }
                     refuse_unless_connect_may_wake(&fresh)?;
                     current = std::borrow::Cow::Owned(fresh);
                 }
@@ -766,4 +785,14 @@ impl IfResidentGone {
             _ => Self::Fail,
         }
     }
+}
+
+/// Whether `fresh` is `original`'s execution back on `started` with the same
+/// pod, as a suspend that rolled back leaves it.
+fn rolled_back_in_place(original: &Sandbox, fresh: &Sandbox) -> bool {
+    fresh.lifecycle == "started"
+        && original.lifecycle != "started"
+        && fresh.active_execution_generation == original.active_execution_generation
+        && fresh.active_pod_uid.is_some()
+        && fresh.active_pod_uid == original.active_pod_uid
 }
