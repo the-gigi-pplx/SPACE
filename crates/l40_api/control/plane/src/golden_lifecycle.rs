@@ -179,6 +179,17 @@ fn switch(
     }
 }
 
+/// A switch that's on only when it's explicitly set to true. Anything but
+/// `true` or `1` leaves it off, and a value that's neither on nor off logs
+/// instead of failing the configuration, so a typo leaves the switch off
+/// without resetting the other settings to their defaults.
+fn opt_in(lookup: &impl Fn(&str) -> Option<String>, name: &'static str) -> bool {
+    switch(lookup, name).unwrap_or_else(|error| {
+        tracing::warn!(%error, "golden lifecycle: bad switch; leaving it off");
+        false
+    })
+}
+
 impl Config {
     /// How long an operation of `kind` may stay open. A suspend gets twice
     /// [`Self::op_deadline`]: its durability wait alone may take the whole
@@ -216,7 +227,7 @@ impl Config {
             retry_hold: switch(&lookup, RETRY_HOLD_ENV)?,
             discard_legacy_created: switch(&lookup, DISCARD_LEGACY_CREATED_ENV)?,
             discard_expired_claims: switch(&lookup, DISCARD_EXPIRED_CLAIMS_ENV)?,
-            supersede_captured_suspends: switch(&lookup, SUPERSEDE_CAPTURED_SUSPENDS_ENV)?,
+            supersede_captured_suspends: opt_in(&lookup, SUPERSEDE_CAPTURED_SUSPENDS_ENV),
         })
     }
 

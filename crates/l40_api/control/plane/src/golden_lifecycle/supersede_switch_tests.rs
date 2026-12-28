@@ -32,17 +32,33 @@ fn switch_from(raw: Option<&str>) -> Result<bool, super::ConfigError> {
 }
 
 /// The switch is off unless it's set to true, and a value that's neither
-/// is a configuration error.
+/// on nor off leaves it off without resetting the other settings.
 #[test]
 fn the_switch_is_off_unless_set_true() -> TestResult {
     assert!(!super::Config::default().supersede_captured_suspends);
-    for raw in [None, Some(""), Some("false"), Some("0"), Some(" FALSE ")] {
+    for raw in [
+        None,
+        Some(""),
+        Some("false"),
+        Some("0"),
+        Some(" FALSE "),
+        Some("yes"),
+        Some("on"),
+    ] {
         assert!(!switch_from(raw)?, "{raw:?}");
     }
     for raw in [Some("true"), Some("TRUE"), Some(" true "), Some("1")] {
         assert!(switch_from(raw)?, "{raw:?}");
     }
-    switch_from(Some("yes")).unwrap_err();
+    let config = super::Config::from_lookup(|name| match name {
+        super::SUPERSEDE_CAPTURED_SUSPENDS_ENV => Some("yes".to_owned()),
+        super::OP_DEADLINE_ENV => Some("42".to_owned()),
+        super::RETRY_HOLD_ENV => Some("true".to_owned()),
+        _ => None,
+    })?;
+    assert!(!config.supersede_captured_suspends);
+    assert_eq!(config.op_deadline, std::time::Duration::from_secs(42));
+    assert!(config.retry_hold);
     Ok(())
 }
 
