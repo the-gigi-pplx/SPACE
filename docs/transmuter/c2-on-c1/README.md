@@ -1833,6 +1833,308 @@ stop as open, node call, settle.
   fence refusals over each race are recorded as evidence, not asserted on: 0
   over every race, and 0 over the full KinD pass of 9 scenarios.
 
+### Pause and resume open first (G13)
+
+From G13 pause and resume open their operation before the node call, as stop
+and kill have since G10, and their result is the closing write at that
+epoch. An operation racing a pause or a resume is refused as busy instead of
+opening between the node call and the result, and the node call never runs
+for a pause or a resume whose open was refused.
+
+A pause or a resume opens only from a lifecycle its result may be written
+over (`Settle::opens_from`: the lifecycles the settle write lands on,
+`SETTLES_FROM`, but `restoring`, `suspended` and `stopped`, so never
+`failed`, `quarantined` or `deleting`). A test pins `SETTLES_FROM` to the
+settle write's own list. One whose open misses is refused before its node call, and the
+VM is untouched. What it answers depends on what the lease shows then:
+
+| What the lease shows | Answer |
+|---|---|
+| Another operation open | The typed busy `409` with a `Retry-After`, as the gate's refused open answers |
+| An operator's hold | The plain `409` a hold answers |
+| An accepted delete, a retired row or a row that's gone | Not found, as every operation after a delete answers |
+| Nothing holds the row, and the request read it `stopped`, `suspended`, `failed` or `quarantined` | `412`, for good: no retry makes the row one the action runs on, so a durable operation fails with `failed_precondition` instead of being requeued until its budget runs out |
+| Nothing holds the row, and the request read it in a lifecycle it opens from | Retryable contention (`503`): the row moved after the read, and the retry answers from the row as it is |
+| A lease it can't read | Retryable contention (`503`) |
+
+A connect's in-place resume spends at most what's left of its budget on the
+way to the node call. Its wait for a connection and its whole open are cut
+off at the deadline before anything commits, and each row-lock wait inside
+the open is also bounded in the database by a lowered `lock_timeout`. The
+commit runs outside the cutoff, so no open is dropped with its commit in
+flight. The port reconcile and the refusal's lease read are bounded by the
+same deadline.
+
+A connect's resume that its budget cuts off while its resume call is out
+leaves its operation open for the reconciler instead of closing it as
+failed: the node's work outlives a caller that goes, so the VM may still be
+resuming, and closing would let another operation open over it. Until the
+operation's deadline, when the reconciler takes it over and repairs it from
+what the node reports, other operations on the sandbox get the typed busy
+`409`. One cut off before that call (in the runtime client, the capability
+check, the state read or the policy reload that come first), or after the
+node answered it, closes its operation as failed.
+
+A pause or a resume, a connect's or not, whose node call fails with its
+answer lost also leaves its operation for the reconciler, for the same
+reason. Sandbox-manager's mark (below) decides first: `unknown` is lost and
+`known` isn't, whatever the code, so a resume whose template-policy fetch
+timed out before it touched the VM closes as failed. Without a mark, lost
+means a deadline or a cancel, a failure the caller's own transport made
+(its error in the status's source chain, an HTTP/2 reset tonic reports as
+`ResourceExhausted` included) or a relay's lost connection, unless the call never left (its connection never opened) or the
+node marked it refused before it started or before its handoff to a
+successor. A message that reads like a transport failure proves nothing:
+sandbox-manager answers with one when its own dial to the node-manager
+fails, before anything runs.
+
+Sandbox-manager marks every pause and resume failure it answers with what
+it knows of the VM mutation (`MutationOutcome`, in the status metadata,
+which the node API's relay passes through). The relay marks `unknown` a
+pause or resume failure its own transport made on the way to
+sandbox-manager (a lost connection, an HTTP/2 reset): serializing the
+status drops the source that would tell the control plane so. It's `unknown` when a pause or a resume
+call to node-manager lost its answer, or when
+it couldn't see what the VM did: a pause that ended `quarantined`, a
+resume whose follow-up state read failed, or a guest-setup failure whose
+rollback didn't see the VM paused. A state probe after a lost answer
+doesn't count: node-manager runs the pause or the resume as work it owns,
+which goes on after the call that started it is gone, and the probe takes
+neither that work's claim nor its VM lock, so it can see the VM as it was
+before. Every other failure sandbox-manager answers is `known`, a deadline
+or a cancel of its own included. Node-manager marks its own pause and resume
+failures the same way: `unknown` after a deadline, a cancel or a
+Firecracker API call that lost its answer (a lost connection, an
+unreadable response), since the request may have landed, and `known`
+otherwise, a refusal before any change or Firecracker's own error answer
+included. A Cloud Hypervisor call is `known` only when Cloud Hypervisor
+answered it with an error or it never went out
+(`ControlError::is_answered`). That lets sandbox-manager tell node-manager's answer from one
+tonic makes on the way: a response cut short (headers, then neither a
+message nor a status) or an HTTP error status arrives as an `Internal`, an
+`Unknown` or an `Unavailable` with no source and no mark. Sandbox-manager
+counts a node-manager call's answer as lost when it's marked `unknown`, a
+deadline or a cancel, carries a local source (the transport's own error),
+or is an unmarked `Unknown`, `Internal` or `Unavailable`, unless the dial never
+connected or node-manager refused it before it started. A failure with no mark at all wasn't
+sandbox-manager's answer: the node API's connection to it was lost after
+the call went out (gRPC drops the transport error's source chain, so it
+arrives as a bare `Unknown`), or an HTTP/2 stream was reset mid-call. A
+sandbox-manager from before G13 doesn't mark its answers either. So an
+unmarked `Unknown`, `Internal` or `Unavailable` counts as lost too, which
+during a rollout or a rollback is the conservative reading. So does an
+unmarked `Aborted`: a sandbox-manager from before G13 answers one when the
+rollback or the quarantine write after a lost node-manager answer is
+superseded. So does an unmarked `ResourceExhausted`: a node API from before
+G13 relays an HTTP/2 `ENHANCE_YOUR_CALM` reset from sandbox-manager as one,
+with nothing left to tell it from an answer.
+Any other failure is an answer from the node, whose handler has returned,
+so nothing is still changing the VM, and it closes the operation as failed.
+That includes an `Unavailable` the node answered, such as a resume's failed
+network-policy refresh before it thaws anything, which would otherwise
+leave the sandbox busy until the operation's deadline. An answer doesn't
+say whether the VM changed before it: sandbox-manager can fail a state
+write after it paused or thawed the VM. Closing then leaves the row where
+it was, which is what a failed pause or resume left before G13, when it
+wrote nothing until its result.
+
+Residuals:
+
+- The closing write and the gate's close aren't cut off at the connect's
+  deadline. They wait up to `statement_timeout` for each statement, with a
+  settle retry, as stop's do, so a connect whose row is locked after its
+  node call can answer after its budget. Answering at the deadline without
+  giving up the lease would need the rest of the resume in a task of its
+  own, which would lose the request's task-local context (request id,
+  native access, wake trace, client id), so G13 leaves it.
+- A request dropped after its open leaves the operation open until its
+  deadline, as with G10's stop.
+- Only pause and resume leave their operation open on a lost answer. Stop
+  and kill keep G10's handling, which closes it as failed.
+- When the node API's handoff to a restarted sandbox-manager runs out of
+  budget after attempts that provably never went out, the caller gets a
+  bare `Unavailable`, which counts as lost and leaves the operation open
+  until its deadline. Marking it refused in the shared handoff would change
+  every verb's answer, and before G13 nothing was held across the
+  node call at all, so G13 leaves the conservative reading.
+- Behind a node-manager from before G13, sandbox-manager counts the
+  node-manager's own `Unknown`, `Internal` or `Unavailable` answer to a
+  pause or a resume as lost, so the operation stays open until its
+  deadline and the reconciler. That lasts only while an older
+  node-manager is on the node.
+- Behind a node API from before G13, a pause or resume failure its relay's
+  own transport made (a lost connection, an HTTP/2 reset) reaches the
+  control plane unmarked. Every code tonic makes from a lost connection or
+  a reset counts as lost, so the operation stays open rather than closing
+  over a VM change that may still be running. The one exception is
+  `PermissionDenied`, which tonic makes from an `INADEQUATE_SECURITY`
+  reset, a reason HTTP/2 defines for TLS; the link between them is a
+  plaintext Unix socket.
+- Behind a sandbox-manager from before G13, an answered `Unknown`,
+  `Internal`, `Unavailable`, `Aborted` or `ResourceExhausted` (such as a resume's failed network-policy
+  refresh) also leaves its operation open, so the sandbox stays busy until
+  the operation's deadline and the reconciler. That lasts only while an
+  older sandbox-manager is on the node.
+- An open statement a connect drops at its deadline may keep waiting on the
+  server until its `lock_timeout`, then rolls back. It commits nothing.
+
+### What G13 costs
+
+The open is a transaction of its own before the node call, the same shape as
+G10's stop. On a dedicated perf devbox (disjoint cell, 16 workers, 50k
+sandboxes, 25 s cells, 5 interleaved runs of `main`, G12 and G13, medians of
+the runs), resume's p50 went from 2.96 ms on G12 to 5.02 ms on G13 (+2.06)
+and its p99 from 3.32 ms to 6.08 ms (+2.76). Pause's p50 went from 2.96 ms to
+5.02 ms and its p99 from 3.32 ms to 6.13 ms. Stop stayed at 4.97 ms p50. The
+whole disjoint cell's throughput, every verb in it, went from 1,638 to 1,594
+ok/s (-2.7%). Raw output: `perf-g13/table.txt`, from the JSON under
+`perf-g13/raw/` by `perf-g13/table.py`.
+
+Create doesn't run this path. At 16 workers it held 1,243 ok/s against
+1,239 on G12 and 1,223 on `main` (+1.6% against `main`), p99 15.12 ms against
+15.16 and 15.34. At 64 workers it held 3,178 ok/s against 3,172 and 3,099
+(+2.5%), p99 27.33 ms against 24.03 and 27.60. Statements per create are
+11.00 on all three, transactions per create 6.96 at 16 workers and 7.01 at 64
+on G13, 7.01 on the others (`perf-g13/table.txt`, 3 runs per create cell).
+The 64-worker p99 is above G12 in all 3 runs (26.78 to 27.65 ms against
+23.85 to 24.20) and within `main`'s spread (25.20 to 41.08), and G13 changes
+nothing create runs, so it isn't read as a cost of G13; it wasn't rerun.
+
+The perf run measured the first G13 commit. The later G13 commits change the
+connect path (the open's cutoff and lock bound) and the answer when an open
+misses, neither of which the harness's resume and pause run, so it wasn't
+repeated.
+
+Resume's p50 rose by more than 2 ms, so here's a cheaper fence, proposed and
+not built or measured. There's no existing statement before the node call to
+fold the open into: the `*_requested` event isn't a database write, and the
+only database read before the open is the node's drain check. Two options:
+
+- Send the open outside a connect as one autocommit statement instead of
+  `BEGIN`, the open and `COMMIT`, which takes out two of its three round
+  trips. A connect's open keeps its transaction, since its lowered
+  `lock_timeout` is `SET LOCAL`.
+- Fold the drain check into the open, so the open refuses a draining node in
+  the same statement and the separate read goes.
+
+### Tests that pin G13
+
+In `controllers/sandbox/lifecycle/characterization_tests/open_before_node_call.rs`:
+
+- `an_operation_holds_its_open_across_the_node_call`, an `rstest` over stop,
+  pause and resume: the row holds the operation while the simulated node's
+  call is stalled, a racing suspend gets the busy `409` and doesn't run, and
+  the action settles at its epoch.
+- `an_open_the_row_moved_away_from_answers_with_what_moved_it` (an open
+  restore or a hold on a stopped row, for pause and resume) and
+  `an_action_on_a_row_it_read_outside_its_origins_fails_for_good` (the
+  `412`, for pause and resume of a stopped, a suspended, a failed and a
+  quarantined row). The VM and
+  the row are untouched in each.
+- The connect budget: `a_connect_resume_past_its_budget_leaves_its_operation_for_the_reconciler`,
+  `a_connect_resume_cut_off_before_its_resume_call_closes_its_operation`,
+  `a_connect_resume_whose_result_write_waits_closes_its_operation`,
+  `a_connect_resume_whose_open_waits_past_a_bound_opens_nothing` (over the
+  budget, `lock_timeout` and `statement_timeout`),
+  `a_connect_resume_whose_lock_waits_add_up_past_its_budget_opens_nothing`
+  and `a_connect_resume_without_a_connection_answers_at_its_budget`.
+- A lost answer: `a_lost_node_answer_leaves_its_operation_and_a_refusal_closes_it`,
+  an `rstest` over pause and resume with the simulated node failing the call
+  unmarked, as a transport or a sandbox-manager from before G13 would, with
+  `DeadlineExceeded`, `Cancelled`, `Unknown`, `Internal` or `Unavailable`
+  (left open, the next operation is busy) or `InvalidArgument` (closed, the
+  next operation runs), marked `known` with `DeadlineExceeded` (a resume's
+  template-policy timeout), `Unavailable`, `Internal` (one with a transport
+  error's text included), `Aborted`, `ResourceExhausted` or
+  `InvalidArgument` (closed), unmarked `Aborted` or `ResourceExhausted`
+  (left open), and marked `unknown` (left open), and
+  `a_connect_resume_whose_answer_is_lost_leaves_its_operation`, and its
+  converse, `a_connect_resume_cut_off_after_its_refusal_closes_its_operation`
+  (the node refuses the resume and the budget runs out in the state read
+  that follows).
+- The mark: in sandbox-manager, `mutation_outcome`'s tests (a lost
+  connection, a deadline and a cancel, node-manager's own deadline
+  included, and an unmarked `Unknown`, `Internal` or `Unavailable` make a
+  later failure `unknown`; node-manager's marked `Unavailable`, `Internal`
+  and `Unknown`, an unmarked refusal and a refusal before start leave it
+  `known`; a handler's own `unknown` is kept), and
+  `a_node_mutation_answer_cut_short_is_lost` (a fake node-manager that
+  answers with headers and then ends the stream: tonic's `Internal` with no
+  source and no mark counts as lost), the pause supersession tests now call pause
+  through its gRPC service and check that a rolled-back or rejected pause
+  is marked `known` and a quarantined one `unknown`, and
+  `resident_resume_rpc_failure_uses_observed_firecracker_state` and
+  `resident_resume_env_failure_quarantines_without_confirmed_pause_rollback`
+  check `unknown` only where the VM wasn't seen.
+  `a_pause_whose_node_answer_was_lost_fails_as_of_unknown_outcome` covers
+  the pause path's note of a lost answer, a deadline and an unmarked
+  `Unavailable` from a node-manager from before G13; the resume path's two notes (the
+  resume call and the guest-setup rollback's pause) have no test of their
+  own. In the node API,
+  `a_pause_or_resume_cut_after_it_went_out_reaches_the_caller_as_unknown` (a
+  sandbox-manager that cuts each connection once the call's headers are in),
+  `a_pause_or_resume_reset_on_the_way_reaches_the_caller_as_unknown` (one
+  that resets each call with `ENHANCE_YOUR_CALM`, a `ResourceExhausted`)
+  and `sandbox_managers_mark_on_a_pause_or_resume_answer_survives_the_relay`.
+  In node-manager,
+  `node_managers_pause_and_resume_refusals_are_marked_known` (through its
+  gRPC service) and
+  `a_vm_change_whose_runtime_answer_was_lost_is_of_unknown_outcome` (a lost
+  or unreadable Firecracker answer, a deadline and a cancel are `unknown`;
+  Firecracker's error answer and a refusal are `known`) and
+  `a_runtime_vm_change_that_lost_its_answer_is_of_unknown_outcome`; in the
+  runtime core,
+  `only_a_runtime_answer_or_a_call_that_never_went_out_is_answered`. In the shared gRPC
+  crate, the client transport failure table now also checks
+  `is_transport_made` on each row: every real HTTP/2 reset, GOAWAY,
+  timeout and failed dial is made by the transport, and a peer's answer
+  isn't. In the control plane,
+  `a_failure_made_by_the_transport_here_is_a_lost_answer_whatever_its_code`. The fake
+  node-manager sandbox-manager's tests use marks its scripted failures
+  `known` as node-manager does, unless a test asks for an older one.
+  `a_mutation_outcome_mark_survives_the_wire_and_known_keeps_unknown` in the
+  shared gRPC crate.
+- `settles_from_is_the_settle_filters_list` pins `SETTLES_FROM` to the settle
+  write's list, and `a_completed_action_never_brings_back_a_terminal_lifecycle`
+  (direct and Kubernetes) checks that a pause or a resume over a row moved to
+  `failed`, `quarantined` or `deleting` after the read is refused with the VM
+  untouched.
+
+Negative controls, each the new tests run on the box tree with a fix taken
+back out:
+
+| Fix taken out | Result |
+|---|---|
+| The connect's lowered `lock_timeout`, its lock-wait error and the cutoff on its connection wait | 2 of 8 fail (`gates-g13/g13-control2.log`) |
+| The cutoffs on the connection wait and the drain read | 1 of 1 fails (`gates-g13/g13-control3.log`) |
+| The cutoff on the whole open and the refusal by what the lease shows | 5 of 5 fail (`gates-g13/g13-control4.log`) |
+| The `412` for a row read `stopped` or `suspended` | 4 of 4 fail, each with the old `503` (`gates-g13/g13-control5.log`) |
+| The leave-open on a connect cut off mid-call, and the not-found answer for a row gone | 5 of 16 fail (`gates-g13/g13-control6.log`) |
+| The check for whether the resume call was out, inverted | 2 of 2 fail (`gates-g13/g13-control7.log`) |
+| The leave-open on a lost node answer | 3 of 8 fail, the 3 lost-answer cases (`gates-g13/g13-control89.log`) |
+| The in-flight flag's reset once the node answers | 1 of 8 fails, the refusal then cutoff case (`gates-g13/g13-control89.log`) |
+| An answered `Unavailable` counted as lost again | 2 of 12 fail, the 2 answered `Unavailable` cases (`gates-g13/g13-control10.log`) |
+| A transport error's text counted as lost again | 1 of 13 fails, the answered transport-text case (`gates-g13/g13-control11.log`) |
+| An unmarked `Unknown`, `Internal` or `Unavailable` counted as lost | 3 of 17 fail, the 3 unmarked cases left open (`gates-g13/g13-control17.log`, part A) |
+| A failure marked `unknown` counted as lost | 2 of 17 fail, the 2 `unknown` cases (`gates-g13/g13-control17.log`, part B) |
+| A failure marked `known` taken as its answer | 5 of 17 fail, the `known` deadline, `Unavailable` and `Internal` cases (`gates-g13/g13-control17.log`, part C) |
+| The `412` for a row read `failed` or `quarantined` | 4 of 8 fail, the 4 `failed` and `quarantined` cases (`gates-g13/g13-control15.log`, part C) |
+| Sandbox-manager's `known` mark at its gRPC service | 7 of 9 fail, all 7 pause supersession tests, each on a rejected pause left unmarked (the other 2 the filter matched are unrelated) (`gates-g13/g13-control15.log`, part D) |
+| Sandbox-manager's `unknown` mark on a resume it couldn't see | 1 of 1 fails (`gates-g13/g13-control15.log`, part E) |
+| Sandbox-manager's lost-answer check (`answer_lost` always false) | 2 of 5 fail (`gates-g13/g13-control16.log`, part A) |
+| Sandbox-manager's note of a lost pause answer | 1 of 1 fails (`gates-g13/g13-control16.log`, part B) |
+| Sandbox-manager's reading of an unmarked `Unknown`, `Internal` or `Unavailable` as lost | 3 of 7 fail, the unit test, the cut-short answer and the unmarked `Unavailable` pause (`gates-g13/g13-control18.log`, part A) |
+| Node-manager's `known` mark on its pause and resume failures | 1 of 1 fails (`gates-g13/g13-control18.log`, part B) |
+| An unmarked `ResourceExhausted` counted as lost | 1 of 21 fails, the unmarked `ResourceExhausted` resume case (`gates-g13/g13ap-q.log`, control 21) |
+| An unmarked `Aborted` counted as lost | 1 of 18 fails, the unmarked `Aborted` case (`gates-g13/g13-control18.log`, part C) |
+| Node-manager's `unknown` mark on a lost Firecracker answer | 1 of 2 fails, the lost-answer unit test (`gates-g13/g13-control19.log`, part A) |
+| Cloud Hypervisor's lost answer read as answered | 2 of 2 fail, the node-manager and runtime-core tests (`gates-g13/g13-control20.log`, part A) |
+| The node API relay leaving its own transport failures unmarked | 2 of 3 fail, the cut and the reset relay tests (`gates-g13/g13-control20.log`, part B) |
+| The control plane's check for a failure its own transport made, back to the retry classifier | 1 of 19 fails, the transport-made unit test (`gates-g13/g13-control19.log`, part B) |
+| `opens_from` over every lifecycle instead of `SETTLES_FROM` | 5 of 19 fail (`gates-g13/g13-control14.log`, part B) |
+
+KinD wasn't rerun for G13; no `space_smoke` scenario changed.
+
 ## Durable suspend (G12)
 
 Suspended means durable in object storage and registered. Upload and
@@ -2125,6 +2427,57 @@ generations, which the row no longer names, are found by the
 `execution_generation`.
 
 ## Results
+
+### G13
+
+The raw output for every number here is in the same evidence tree as G12's,
+each figure naming its file relative to that tree.
+
+Gates on the build devbox at the final G13 tree, with the `kubernetes` and
+`test-support` features (`gates-g13/g13am-full.cmd`, output
+`gates-g13/g13am-full.log` and the `gates-g13/g13am-*.log` it names):
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --check` | Clean (`g13am-full.log`) |
+| `cargo clippy --all-targets -D warnings` | 0 warnings (`g13am-clippy.log`) |
+| `cargo arch` | 0 required findings (`g13am-arch.log`) |
+| `cargo nextest run` | 11,933 run: 11,931 passed, 2 failed, 40 skipped (`g13am-nextest.log`) |
+| `deadline_clamps_retries`, rerun alone 5 times | 4 of 5 passed (`g13am-flaky-1.log` to `g13am-flaky-5.log`) |
+| Bazel build of the touched crates and servers | Clean (`g13am-bazel.log`) |
+| Bazel test `//space_smoke:all` | 1 of 1 passed (`g13am-bazel-py.log`) |
+| Migration version check | Clean (`g13am-migcheck.log`) |
+
+The 2 nextest failures: `ext4_rootfs_grows_without_a_block_device` needs
+`mkfs.ext4`, which the build box doesn't have, as at G12.
+`deadline_clamps_retries` is a shared gRPC crate test G13 doesn't change
+(G13 only adds `is_transport_made` beside the code it tests); its 1 ms
+deadline sometimes runs out before the first attempt, and it failed once
+in 5 runs alone too. Two other tests failed once each under an earlier full
+run and pass alone: `connect_route_recovers_interrupted_source_pin_after_flag_rollback`
+(20 of 20 alone, `g13-control20.log`, with the full run in
+`g13ak-full.log`) and `idle_suspend_waits_out_a_slow_source_inspection`
+(failed in `g13ai-full.log`, passed in the two full runs after it,
+`g13al-nextest.log` and `g13am-nextest.log`).
+
+Codex reviewed G13 round after round, against the G12 head from
+`gates-g13/codex-g13g.log` on, through `gates-g13/codex-g13x.log`, the
+last. Every finding was fixed but these, declined because none can close an
+operation over a VM change that may still be running, and before G13
+nothing fenced the node call at all:
+
+- A connect whose budget runs out before its resume went out leaves the
+  operation open (`codex-g13j.log`). Telling that apart needs the node call
+  moved to a detached task, which loses the task-locals the lease uses.
+- A failure the node answered after the VM changed closes the operation
+  and leaves the row where it was, as a failed pause or resume did before
+  G13 (`codex-g13l.log`).
+- The node API's restart handoff exhausting its budget after attempts that
+  provably never went out returns a bare `Unavailable` or a
+  `DeadlineExceeded`, which leaves the operation open (`codex-g13s.log`,
+  `codex-g13w.log`, `codex-g13x.log`).
+- A bearer token the control plane couldn't attach before sending returns
+  a bare `Unavailable`, which leaves the operation open (`codex-g13x.log`).
 
 ### G12
 
