@@ -255,6 +255,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         // `updated_at`.
         let mut requeue_seen = None;
         let mut events_after = None;
+        let mut attempts = Attempts::default();
         // Polls back off, and the last lands just before the deadline, so a
         // result recorded late in the budget still answers.
         let mut poll = OPERATION_POLL;
@@ -306,12 +307,19 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                         sandbox_org,
                         operation_id,
                         events_after,
+                        &mut attempts,
                     )
                     .await
                     {
                         Ok((cursor, Some(requeue))) => {
-                            match settle_refusal(&store, sandbox_org, operation_id, owned, &requeue)
-                                .await
+                            match settle_refusal(
+                                &store,
+                                sandbox_org,
+                                operation_id,
+                                owned && !attempts.may_have_dispatched,
+                                &requeue,
+                            )
+                            .await
                             {
                                 Ok(true) => return Err(requeue.answer),
                                 // A claim or a later attempt got there
@@ -411,6 +419,7 @@ async fn requeued_answer(
     org_id: OrgId,
     operation_id: OperationId,
     mut events_after: Option<i64>,
+    attempts: &mut Attempts,
 ) -> Result<(Option<i64>, Option<Requeue>), ()> {
     use pplx_space_public_api::PublicOperationEventType;
     // Every page since the last look, so only a requeue that is still the
@@ -433,6 +442,9 @@ async fn requeued_answer(
             break;
         };
         events_after = Some(last.sequence);
+        for event in &events {
+            attempts.record(event.event_type, &event.event);
+        }
         latest = (last.event_type == PublicOperationEventType::Requeued)
             .then(|| (last.event.clone(), last.sequence));
         if events.len() < REQUEUE_EVENTS_PAGE_LEN {
@@ -451,6 +463,46 @@ async fn requeued_answer(
     Ok((events_after, requeue))
 }
 
+/// What an operation's history, read so far, says about its attempts:
+/// whether any of them may have reached the node. A refusal (a rate limit,
+/// the gate's busy answer) proves only that its own attempt didn't, so a
+/// refused operation is ended only when every claim before it was refused
+/// too. A requeue with any other cause (a timeout after dispatch), or a
+/// claim taken while an earlier one never recorded its disposition (a
+/// lease that lapsed mid-call), leaves a mutation that may still land, and
+/// the operation is observed to its own end instead.
+#[derive(Default)]
+struct Attempts {
+    claim_open: bool,
+    may_have_dispatched: bool,
+}
+
+impl Attempts {
+    fn record(
+        &mut self,
+        event_type: pplx_space_public_api::PublicOperationEventType,
+        event: &serde_json::Value,
+    ) {
+        use crate::public_sandbox_operations::{LIFECYCLE_BUSY_CAUSE, RATE_LIMITED_CAUSE};
+        use pplx_space_public_api::PublicOperationEventType;
+        match event_type {
+            PublicOperationEventType::Claimed => {
+                self.may_have_dispatched |= self.claim_open;
+                self.claim_open = true;
+            }
+            PublicOperationEventType::Requeued => {
+                let refused = matches!(
+                    event.get("cause").and_then(serde_json::Value::as_str),
+                    Some(RATE_LIMITED_CAUSE | LIFECYCLE_BUSY_CAUSE)
+                );
+                self.may_have_dispatched |= !refused;
+                self.claim_open = false;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// A requeue that answers: its answer, its event and the event's sequence.
 struct Requeue {
     answer: E2bApiError,
@@ -464,7 +516,8 @@ struct Requeue {
 /// and the dispatcher never wakes or pauses the sandbox after its caller
 /// was told 429 or 409. Its terminal error is the requeue's, which answers
 /// any joiner the same way. A claim that got there first leaves it running
-/// (`false`); a timeout's requeue stays queued for the dispatcher, whose
+/// (`false`), as does an earlier attempt that may have reached the node
+/// (`owned` is then false: nothing ends it); a timeout's requeue stays queued for the dispatcher, whose
 /// retry or the reconciler settles what the node did.
 async fn settle_refusal(
     store: &PublicOperationStore,

@@ -207,8 +207,12 @@ impl SandboxController {
                 .parse::<SandboxLifecycle>()
                 .map_err(|_| unavailable())?
             {
+                // A successor execution is its own evidence: its own
+                // pending suspend is settled the same way, within the same
+                // budget, and only a successor with none goes on as it is.
                 SandboxLifecycle::Started if current.active_execution_generation > generation => {
-                    return Ok(Some((current, None)));
+                    let successor = Box::pin(self.in_place_proof(db, &current, false)).await?;
+                    return Ok(successor.or(Some((current, None))));
                 }
                 // A paused carrier that turned started on the same
                 // execution is a rolled-back suspend, still to be proven.

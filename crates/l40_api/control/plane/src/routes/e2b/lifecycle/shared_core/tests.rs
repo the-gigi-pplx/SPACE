@@ -478,3 +478,55 @@ fn an_expired_operation_answers_retryable() {
     assert_eq!(expired.status, in_progress().status);
     assert!(expired.retry_after().is_some());
 }
+
+/// A refusal proves only its own attempt never reached the node: a refused
+/// operation may be ended only while every claim before it was refused too.
+#[test]
+fn a_refusal_after_an_ambiguous_attempt_is_not_ended() {
+    use pplx_space_public_api::PublicOperationEventType::{Claimed, Created, Requeued};
+    let busy = serde_json::json!({ "cause": "lifecycle_busy" });
+    let limited = serde_json::json!({ "cause": "rate_limited" });
+    let timeout = serde_json::json!({ "cause": "node_rpc_timeout" });
+    let none = serde_json::json!({});
+    let history = |events: &[(
+        pplx_space_public_api::PublicOperationEventType,
+        &serde_json::Value,
+    )]| {
+        let mut attempts = Attempts::default();
+        for (event_type, event) in events {
+            attempts.record(*event_type, event);
+        }
+        attempts.may_have_dispatched
+    };
+    assert!(!history(&[
+        (Created, &none),
+        (Claimed, &none),
+        (Requeued, &busy)
+    ]));
+    assert!(!history(&[
+        (Created, &none),
+        (Claimed, &none),
+        (Requeued, &limited),
+        (Claimed, &none),
+        (Requeued, &busy),
+    ]));
+    assert!(
+        history(&[
+            (Created, &none),
+            (Claimed, &none),
+            (Requeued, &timeout),
+            (Claimed, &none),
+            (Requeued, &busy),
+        ]),
+        "a timed-out attempt may still land"
+    );
+    assert!(
+        history(&[
+            (Created, &none),
+            (Claimed, &none),
+            (Claimed, &none),
+            (Requeued, &busy),
+        ]),
+        "a claim whose disposition was never recorded may still land"
+    );
+}
