@@ -272,6 +272,25 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     } else {
         (sandbox, native)
     };
+    // The operation reads a `started` row as woken even when its node still
+    // reports the VM paused (a suspend that rolled back leaves one): such a
+    // row gets the repair a connect that first found it so runs, once.
+    if found_woken && should_wake_on_connect(&sandbox, &native) {
+        let woken = connect_wake(
+            &state,
+            &sandbox,
+            reconnect_identity,
+            client_id.as_deref(),
+            reconnect_started_at,
+        );
+        match woken.await {
+            Ok(ran) => touched_by_wake = ran == shared_core::Ran::Dispatched,
+            Err(err) => {
+                wake_trace.failed();
+                return Err(err);
+            }
+        }
+    }
 
     let current_policy = native
         .auto_lifecycle

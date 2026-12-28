@@ -1198,29 +1198,6 @@ fn is_failed_terminal_restore_conflict(status: StatusCode, message: &str) -> boo
         && message.eq_ignore_ascii_case("sandbox cannot be restored while lifecycle is failed")
 }
 
-/// The answer the in-request path gave at once for a controller error that
-/// a lifecycle operation retries instead: a node RPC or convergence timeout
-/// is the SDK-recoverable sandbox timeout, and a rate limit or admission
-/// refusal its 429. Anything else (lock contention, a busy sandbox, a node
-/// drain) the operation waits out.
-pub(super) fn queued_controller_answer(err: &ControllerError) -> Option<E2bApiError> {
-    // A suspend still finalizing is waited out, as a connect in the request
-    // retries it, whatever disposition the substrate gave it.
-    if err.is_lock_contention()
-        || err.retry_after_cause()
-            == Some(crate::controllers::ControllerRetryAfterCause::SuspendFinalizing)
-    {
-        return None;
-    }
-    // A 429 first, whatever hint it carries, as the operation records it.
-    if let Some(limited) = rate_limited_e2b_error(err) {
-        return Some(limited);
-    }
-    let status = err.clone().into_response().status();
-    (sdk_recoverable_timeout(err).is_some() || is_node_rpc_timeout(status))
-        .then(|| controller_error(err.clone()))
-}
-
 /// A controller failure the SDK recovers from as a sandbox timeout, kept
 /// so whether the request or a lifecycle operation saw it.
 pub(super) fn is_sdk_recoverable_lifecycle_failure(status: StatusCode, message: &str) -> bool {

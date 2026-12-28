@@ -365,7 +365,14 @@ where
         executor,
         async move {
             let mut result = execution.await;
-            label_deferred_retry(&mut result, recorded.as_ref());
+            // A transient retry after a step handed its wait back is the
+            // deferral; other requeue reasons keep their own accounting.
+            if result.state == OperationState::Queued
+                && result.requeue_reason == PublicOperationRequeueReason::TransientFailure
+                && recorded.as_ref().is_some_and(RetryDeferral::deferred)
+            {
+                result.requeue_reason = PublicOperationRequeueReason::RetryDeferred;
+            }
             // With the switch off, a deferral the execution asked for itself
             // is a transient retry, which spends an attempt.
             if result.state == OperationState::Queued
@@ -378,22 +385,6 @@ where
         },
     ))
     .await
-}
-
-/// Label `result` a deferral when it is a transient retry after a step
-/// handed its wait back under `deferral`; other requeue reasons keep their
-/// own accounting. The inline answer a waiter reads gets the same label as
-/// the recorded result, so it waits the deferral out too.
-pub fn label_deferred_retry(
-    result: &mut OperationExecutionResult,
-    deferral: Option<&RetryDeferral>,
-) {
-    if result.state == OperationState::Queued
-        && result.requeue_reason == PublicOperationRequeueReason::TransientFailure
-        && deferral.is_some_and(RetryDeferral::deferred)
-    {
-        result.requeue_reason = PublicOperationRequeueReason::RetryDeferred;
-    }
 }
 
 /// Run `execution` under the claim `claim_token` holds on `operation`, then

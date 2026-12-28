@@ -26,10 +26,7 @@ use super::{E2bApiError, StatusCode, e2b_operation_failure};
 use crate::inline_operations::{InlineAnswer, Settled};
 use crate::metrics::operations::InlineAdmissionPath;
 use crate::metrics::sandbox::api::{ClientIdTag, SandboxApiMetricIdentity};
-use crate::public_operation_driver::OperationExecutionResult;
-use crate::public_operations::{
-    ApiProduct, CreatePublicOperationResult, PublicOperationRequeueReason, PublicOperationStore,
-};
+use crate::public_operations::{ApiProduct, CreatePublicOperationResult, PublicOperationStore};
 use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 use crate::routes::AppState;
 
@@ -213,19 +210,20 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             }),
             None => false,
         };
-        // What this process's execution answered decides the E2B answer
-        // as the in-request path would have, once it recorded that outcome
-        // under its own claim and the store still holds it: a claim that
-        // went stale, or an outcome that didn't persist, leaves the
-        // operation to the dispatcher, whose record answers instead. A
-        // requeue it recorded isn't claimable again before its backoff, so
-        // the store's queued state right after is that requeue.
+        // A failure this process's execution recorded under its own claim
+        // answers as the in-request path translated it, once the store
+        // holds it: a failure is terminal, so no later attempt can have
+        // replaced it. A claim that went stale, or an outcome that didn't
+        // persist, leaves the operation to the dispatcher, whose record
+        // answers instead.
         let mut inline = answer
             .filter(|_| recorded)
             .and_then(|mut answer| answer.try_recv().ok())
-            .and_then(|answer| inline_answer(&answer).map(|error| (answer.result.state, error)));
-        // Whoever ran the last attempt, its requeue's cause answers as the
-        // inline answer would: each requeue moves `updated_at`.
+            .and_then(|answer| inline_failure(&answer));
+        // A requeue answers from the latest requeue event, whoever ran its
+        // attempt (this process included), so a later attempt's disposition
+        // is never answered with an earlier one's: each requeue moves
+        // `updated_at`.
         let mut requeue_seen = None;
         let mut events_after = None;
         loop {
@@ -237,8 +235,8 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                     in_progress()
                 })?
                 .ok_or_else(|| E2bApiError::internal("Internal server error"))?;
-            if let Some((state, error)) = inline.take()
-                && state == operation.state
+            if let Some(error) = inline.take()
+                && operation.state == OperationState::Failed
             {
                 return Err(error);
             }
@@ -397,57 +395,23 @@ fn caused_answer(event: &serde_json::Value, fallback: &str) -> Option<E2bApiErro
     )
 }
 
-/// The E2B answer to an inline execution that didn't succeed, if it has
-/// one before the operation does: a failure is the controller error's own
-/// translation (its timeouts, lock contention and SDK-recoverable refusals),
-/// and a retry the answer the request gave at once: the SDK-recoverable
-/// timeout for a node RPC or convergence timeout, and the 429 of a rate
-/// limit or admission refusal (cluster activation admission, a client's
-/// live cap). The operation stays queued for a retry to join. Any other
-/// retry, a deferred wait included, is waited out.
-fn inline_answer(answer: &InlineAnswer) -> Option<E2bApiError> {
-    let cause = answer
-        .cause
-        .as_ref()
-        .and_then(|cause| cause.downcast_ref::<crate::controllers::ControllerError>());
-    match (answer.result.state.clone(), cause) {
-        // A 429 first, as the operation records it, so a waiter in another
-        // process answers the same.
-        (OperationState::Failed, Some(error)) => Some(
-            super::super::translate::rate_limited_e2b_error(error)
-                .unwrap_or_else(|| super::super::translate::controller_error(error.clone())),
-        ),
-        // A wait a step handed back to the dispatcher is waited out: the
-        // request's budget, not the step's grace, bounds it.
-        (OperationState::Queued, Some(_))
-            if answer.result.requeue_reason == PublicOperationRequeueReason::RetryDeferred =>
-        {
-            None
-        }
-        (OperationState::Queued, Some(error)) => {
-            super::super::translate::queued_controller_answer(error)
-        }
-        _ => backpressured(&answer.result),
-    }
-}
-
-/// The 429 a cluster activation admission rejection answers on the E2B
-/// wire, when that is why an execution went back to the queue.
-fn backpressured(answer: &OperationExecutionResult) -> Option<E2bApiError> {
-    if answer.state != OperationState::Queued
-        || answer.requeue_reason != PublicOperationRequeueReason::ActivationBackpressure
-    {
+/// The E2B answer to an inline execution that failed, as the in-request
+/// path translated its controller error: a 429 first, as the operation
+/// records it, then the error's own translation (its timeouts, lock
+/// contention and SDK-recoverable refusals). Anything else answers from the
+/// store.
+fn inline_failure(answer: &InlineAnswer) -> Option<E2bApiError> {
+    if answer.result.state != OperationState::Failed {
         return None;
     }
-    let error = E2bApiError::new(
-        StatusCode::TOO_MANY_REQUESTS,
-        answer.progress_message.clone(),
+    let error = answer
+        .cause
+        .as_ref()?
+        .downcast_ref::<crate::controllers::ControllerError>()?;
+    Some(
+        super::super::translate::rate_limited_e2b_error(error)
+            .unwrap_or_else(|| super::super::translate::controller_error(error.clone())),
     )
-    .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission);
-    Some(match answer.retry_after {
-        Some(retry_after) => error.with_retry_after(retry_after),
-        None => error,
-    })
 }
 
 /// A lifecycle operation's terminal failure on the E2B wire, with the
@@ -524,27 +488,55 @@ fn not_accepted(
 mod tests {
     use super::*;
     use crate::public_operation_driver::PublicOperationExecutionResult;
+    use crate::public_operations::PublicOperationRequeueReason;
+
+    /// What the waiter answers for an execution's outcome: a failure the
+    /// inline translation, and a requeue its event as the store records it
+    /// (the carried cause with the requeue's own message and backoff).
+    fn waiter_answer(answer: &InlineAnswer) -> Option<E2bApiError> {
+        let result = &answer.result;
+        if result.state != OperationState::Queued {
+            return inline_failure(answer);
+        }
+        let mut event = serde_json::json!({
+            "state": "queued",
+            "retry_after_secs": result.retry_after.map_or(0, |after| after.as_secs()),
+        });
+        if let (Some(cause), Some(fields)) = (
+            result
+                .terminal_error_json
+                .as_ref()
+                .and_then(|json| json.get("cause"))
+                .filter(|cause| cause.is_string()),
+            event.as_object_mut(),
+        ) {
+            fields.insert("cause".to_owned(), cause.clone());
+            fields.insert("message".to_owned(), result.progress_message.clone().into());
+        }
+        caused_answer(&event, REQUEUED_MESSAGE)
+    }
 
     /// A wake that cluster activation admission sent back to the queue
-    /// answers 429 with its `Retry-After`, as the in-request path does; any
-    /// other requeue is waited out.
-    #[test]
-    fn activation_backpressure_answers_429() {
+    /// answers 429 with its `Retry-After` from its requeue's record, as the
+    /// in-request path does.
+    #[tokio::test]
+    async fn activation_backpressure_answers_429() {
+        use crate::controllers::{ControllerError, ControllerRetryAfterCause};
         let backoff = Duration::from_secs(3);
-        let answer = OperationExecutionResult::from(
-            PublicOperationExecutionResult::retry("activation admission rejected", backoff)
-                .with_backpressure(),
+        let answer = crate::public_sandbox_operations::ecw_wake_answer_for_test(
+            ControllerError::rate_limited("activation shed")
+                .with_retry_after_header(backoff)
+                .with_retry_after_cause(ControllerRetryAfterCause::ClusterActivationAdmission),
+        )
+        .await;
+        assert_eq!(
+            answer.result.requeue_reason,
+            PublicOperationRequeueReason::ActivationBackpressure
         );
-        let error = backpressured(&answer).expect("backpressure answers 429");
+        let error = waiter_answer(&answer).expect("backpressure answers 429");
         assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(error.kind, ResponseKind::Admission);
         assert_eq!(error.retry_after(), Some(backoff));
-
-        let plain = OperationExecutionResult::from(PublicOperationExecutionResult::retry(
-            "node busy",
-            backoff,
-        ));
-        assert!(backpressured(&plain).is_none());
     }
 
     /// A controller error behind an inline execution answers as the
@@ -556,7 +548,7 @@ mod tests {
     fn an_inline_cause_answers_as_the_request_did() {
         use crate::controllers::ControllerError;
         let answered = |result: PublicOperationExecutionResult, error: ControllerError| {
-            inline_answer(&InlineAnswer {
+            inline_failure(&InlineAnswer {
                 result: result.into(),
                 cause: Some(std::sync::Arc::new(error)),
             })
@@ -573,31 +565,24 @@ mod tests {
         .expect("a failure answers");
         assert_eq!(timeout.status, E2bApiError::sandbox_timeout().status);
 
+        // A retry is never answered inline: its requeue's record answers,
+        // whichever attempt was the latest.
         let backoff = Duration::from_secs(5);
-        let live_cap = answered(
-            PublicOperationExecutionResult::retry("live cap", backoff),
-            ControllerError::rate_limited("live sandbox cap reached")
-                .with_retry_after_header(backoff),
-        )
-        .expect("a rate limit answers");
-        assert_eq!(live_cap.status, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(live_cap.retry_after(), Some(backoff));
-
         assert!(
             answered(
-                PublicOperationExecutionResult::retry("busy", backoff),
-                ControllerError::service_unavailable("node busy"),
+                PublicOperationExecutionResult::retry("live cap", backoff),
+                ControllerError::rate_limited("live sandbox cap reached")
+                    .with_retry_after_header(backoff),
             )
             .is_none()
         );
     }
 
-    /// A requeue another process recorded answers as the inline answer
-    /// would: a rate limit is its 429 with the requeue's `Retry-After` and
+    /// A requeue's record answers as the in-request path did: a rate limit is its 429 with the requeue's `Retry-After` and
     /// the controller's message, and a node RPC timeout the SDK's retryable
     /// timeout. Any other requeue is waited out.
     #[test]
-    fn a_requeue_cause_answers_as_the_inline_answer() {
+    fn a_requeue_cause_answers_as_the_request_did() {
         use crate::public_sandbox_operations::{NODE_RPC_TIMEOUT_CAUSE, RATE_LIMITED_CAUSE};
         let event = |cause: Option<&str>| {
             let mut event = serde_json::json!({ "state": "queued", "retry_after_secs": 4 });
@@ -663,7 +648,7 @@ mod tests {
     async fn a_deferred_wait_is_waited_out() {
         use crate::controllers::ControllerError;
         let deferral = crate::retry_deferral::RetryDeferral::new();
-        let mut answer = crate::retry_deferral::scope(Some(deferral.clone()), async {
+        let answer = crate::retry_deferral::scope(Some(deferral), async {
             assert!(crate::retry_deferral::defer_retry_wait("test"));
             crate::public_sandbox_operations::ecw_wake_answer_for_test(
                 ControllerError::service_unavailable(
@@ -681,13 +666,8 @@ mod tests {
             .as_ref()
             .and_then(|json| json.get("cause"));
         assert_eq!(recorded, None, "a deferred wait records no timeout cause");
-        crate::public_operation_driver::label_deferred_retry(&mut answer.result, Some(&deferral));
-        assert_eq!(
-            answer.result.requeue_reason,
-            PublicOperationRequeueReason::RetryDeferred
-        );
         assert!(
-            inline_answer(&answer).is_none(),
+            waiter_answer(&answer).is_none(),
             "a deferred wait is waited out"
         );
     }
@@ -765,7 +745,7 @@ mod tests {
         ];
         for (label, error, expected) in cases {
             let answer = crate::public_sandbox_operations::ecw_wake_answer_for_test(error).await;
-            let answered = inline_answer(&answer);
+            let answered = waiter_answer(&answer);
             assert_eq!(
                 answered.as_ref().map(|error| error.status),
                 expected,
@@ -795,7 +775,7 @@ mod tests {
             ControllerError::internal(secret),
         )
         .await;
-        if let Some(answered) = inline_answer(&answer) {
+        if let Some(answered) = waiter_answer(&answer) {
             assert!(!answered.message.contains(secret), "{}", answered.message);
         }
         for status in [StatusCode::REQUEST_TIMEOUT, StatusCode::GATEWAY_TIMEOUT] {
