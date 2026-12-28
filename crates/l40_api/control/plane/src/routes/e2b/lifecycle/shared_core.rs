@@ -751,6 +751,7 @@ where
     let wait = async {
         let mut current = sandbox;
         let mut poll = OPERATION_POLL;
+        let mut waited = false;
         loop {
             if current.lifecycle == "suspending" {
                 return Ok(current);
@@ -767,9 +768,12 @@ where
                     tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
                     in_progress()
                 })?;
+            // A suspend that ended after the last read left a newer row:
+            // the connect goes on from it.
             if pending.is_none() {
-                return Ok(current);
+                return if waited { reread().await } else { Ok(current) };
             }
+            waited = true;
             tokio::time::sleep(poll).await;
             poll = (poll * 2).min(OPERATION_POLL_MAX);
             current = reread().await?;
