@@ -209,16 +209,25 @@ impl SandboxController {
                     unavailable()
                 })?;
         let carried = || async {
-            let (upload, _) = pinned.filter(|(_, read_for)| *read_for == generation)?;
-            // Only an upload still in flight or committed is waited on.
+            let Some((upload, _)) = pinned.filter(|(_, read_for)| *read_for == generation) else {
+                return Ok::<_, crate::controllers::ControllerError>(None);
+            };
+            // Only an upload still in flight or committed is waited on. The
+            // pin may be the only evidence left of a VM paused in place, so
+            // an unreadable status isn't taken as none.
             let status = pplx_space_snapshot_store::attempt::state(db, upload.id)
                 .await
-                .ok()??;
-            matches!(status.as_str(), "creating" | "ready").then_some(upload)
+                .map_err(|error| {
+                    tracing::warn!(%error, "failed to read carried suspend");
+                    unavailable()
+                })?;
+            Ok(status
+                .filter(|status| matches!(status.as_str(), "creating" | "ready"))
+                .map(|_| upload))
         };
         let upload = match upload {
             Some(upload) => Some(upload),
-            None => carried().await,
+            None => carried().await?,
         };
         let Some(upload) = upload else {
             return Ok(None);

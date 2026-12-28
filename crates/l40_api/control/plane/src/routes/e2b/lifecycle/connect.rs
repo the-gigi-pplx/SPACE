@@ -169,7 +169,10 @@ const SUSPEND_FINALIZE_BUDGET: std::time::Duration = std::time::Duration::from_s
 /// as the fence settled it: its upload is waited on (an open suspend isn't
 /// while the supersede is on; the wake supersedes it) until the row moves
 /// on or the upload is gone.
-/// Returns the re-read row once it changed, `None` if nothing was pending.
+/// Returns the re-read row once it changed, `None` if nothing was pending
+/// and the row is as read. A suspend that rolled back since the row was
+/// read moved its lifecycle stamp past the upload's registration, so the
+/// row is read again to go on from the newer one.
 async fn settle_finalizing(
     state: &AppState,
     (scope, sandbox_id): (&super::SandboxAccessScope, &str),
@@ -178,7 +181,10 @@ async fn settle_finalizing(
 ) -> Result<Option<(Sandbox, Option<SuspendUpload>)>, E2bApiError> {
     let wait = async {
         let UploadWait::Pending(mut pinned) = suspend_upload_wait(state, sandbox).await else {
-            return Ok(None);
+            let fresh = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+            let moved = fresh.lifecycle != sandbox.lifecycle
+                || fresh.active_execution_generation != sandbox.active_execution_generation;
+            return Ok(moved.then_some((fresh, None)));
         };
         #[cfg(all(test, feature = "kubernetes"))]
         crate::controllers::sandbox::test_signals::suspend_settle_entered(sandbox.id);
