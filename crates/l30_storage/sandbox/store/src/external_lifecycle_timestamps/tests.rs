@@ -231,3 +231,29 @@ async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResu
     );
     Ok(())
 }
+
+/// A stop that took the row down ahead of the joined wake leaves the
+/// activation unstamped even while the wake is still queued or running:
+/// the executor refuses that wake.
+#[tokio::test(flavor = "current_thread")]
+async fn a_joining_activation_after_a_stop_leaves_the_stamps() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "stopped").await?;
+    let (operation, target) = running_wake(pool, id).await?;
+    assert!(record_external_stopped(pool, id).await?);
+    let stopped = get(pool, id).await?.expect("sandbox exists");
+    assert_eq!(
+        record_external_activated_joining(pool, id, operation.as_uuid(), &target).await?,
+        JoiningStamp::WakeEnded
+    );
+    let after = get(pool, id).await?.expect("sandbox exists");
+    assert_eq!(after.last_external_activated_at, None);
+    assert_eq!(
+        after.last_external_stopped_at,
+        stopped.last_external_stopped_at
+    );
+    Ok(())
+}

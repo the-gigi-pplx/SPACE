@@ -47,6 +47,9 @@ const OPERATION_DEADLINE_EXCEEDED: &str = "operation_deadline_exceeded";
 /// How often a request waiting on an operation another process runs reads
 /// its state.
 const OPERATION_POLL: Duration = Duration::from_millis(50);
+/// The longest a waiter's polls back off to, so many joiners of one slow
+/// operation read it a few times a second each rather than twenty.
+const OPERATION_POLL_MAX: Duration = Duration::from_millis(250);
 /// The answer when an operation outlasts the request's wait: it keeps
 /// running, and a retry joins it.
 const IN_PROGRESS_RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -248,6 +251,19 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         // `updated_at`.
         let mut requeue_seen = None;
         let mut events_after = None;
+        // Polls back off, and the last lands just before the deadline, so a
+        // result recorded late in the budget still answers.
+        let mut poll = OPERATION_POLL;
+        let mut back_off = || {
+            let now = tokio::time::Instant::now();
+            let last_read = deadline
+                .checked_sub(OPERATION_POLL)
+                .filter(|&last| last > now)
+                .unwrap_or(deadline);
+            let next = (now + poll).min(last_read);
+            poll = (poll * 2).min(OPERATION_POLL_MAX);
+            tokio::time::sleep_until(next)
+        };
         loop {
             let operation = store
                 .fetch_operation(sandbox_org, operation_id)
@@ -307,10 +323,10 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                         events_after = cursor;
                         requeue_seen = Some(operation.updated_at);
                     }
-                    tokio::time::sleep(OPERATION_POLL).await;
+                    back_off().await;
                 }
                 OperationState::Queued | OperationState::Running => {
-                    tokio::time::sleep(OPERATION_POLL).await;
+                    back_off().await;
                 }
                 OperationState::Other(_) => {
                     return Err(E2bApiError::internal("Internal server error"));

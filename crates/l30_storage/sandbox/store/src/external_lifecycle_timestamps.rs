@@ -74,7 +74,7 @@ pub enum JoiningStamp {
     /// The joined wake was active and the activation is recorded.
     Stamped,
     /// The wake already ended (its owner's stamp covers the intent), or the
-    /// sandbox row is gone.
+    /// sandbox row is gone or being torn down, so the wake can't run.
     WakeEnded,
     /// Another writer holds the sandbox row; nothing was written.
     RowBusy,
@@ -87,7 +87,9 @@ pub enum JoiningStamp {
 /// The wake's row is share-locked through the stamp, so the wake can't end
 /// (and a stop queued behind it can't run) until the stamp commits: it never
 /// lands after that stop. The sandbox row is taken with `SKIP LOCKED`, so the
-/// statement never waits on it while holding the wake's lock.
+/// statement never waits on it while holding the wake's lock. A row a stop
+/// ahead of the wake already took down is left as it is: the executor
+/// refuses that wake, and the stop's stamp stays the latest word.
 pub async fn record_external_activated_joining(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
@@ -104,9 +106,20 @@ pub async fn record_external_activated_joining(
                 AND state IN ('queued', 'running')
                 FOR SHARE
          ),
+         eligible AS (
+             SELECT 1 FROM sandboxes
+              WHERE id = $1
+                AND lifecycle NOT IN (
+                    'stopping', 'stopped', 'deleting', 'deleted', 'failed', 'quarantined'
+                )
+         ),
          locked AS (
              SELECT id FROM sandboxes
-              WHERE id = $1 AND EXISTS (SELECT 1 FROM wake)
+              WHERE id = $1
+                AND EXISTS (SELECT 1 FROM wake)
+                AND lifecycle NOT IN (
+                    'stopping', 'stopped', 'deleting', 'deleted', 'failed', 'quarantined'
+                )
                 FOR UPDATE SKIP LOCKED
          ),
          stamped AS (
@@ -120,8 +133,7 @@ pub async fn record_external_activated_joining(
               WHERE s.id = locked.id
              RETURNING 1
          )
-         SELECT EXISTS (SELECT 1 FROM wake)
-                AND EXISTS (SELECT 1 FROM sandboxes WHERE id = $1),
+         SELECT EXISTS (SELECT 1 FROM wake) AND EXISTS (SELECT 1 FROM eligible),
                 EXISTS (SELECT 1 FROM stamped)"
     ))
     .bind(sandbox_id)
