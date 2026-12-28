@@ -795,6 +795,37 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
         Err(StatusCode::SERVICE_UNAVAILABLE),
         "a running suspend that hasn't moved the row is waited out"
     );
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO sandboxes (
+             id, user_id, org_id, managed_by, lifecycle, placement, network_policy_generation,
+             op_kind, op_owner, op_origin, op_opened_at, op_deadline
+         )
+         VALUES ($1, $2, $3, 'space', 'suspending', 'on_node', 1,
+                 'suspend', 'api', 'started', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '1 hour')"
+    ))
+    .bind(sandbox.id)
+    .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
+    .bind(pplx_space_db_test_fixtures::SEED_ORG_ID)
+    .execute(&test_db.pool)
+    .await?;
+    let earlier = await_pending_suspend(&db, sandbox.clone(), soon(), || {
+        let row = suspending.clone();
+        async move { Ok(row) }
+    })
+    .await;
+    assert_eq!(
+        earlier
+            .map(|row| row.lifecycle)
+            .map_err(|error| error.status),
+        Err(StatusCode::SERVICE_UNAVAILABLE),
+        "a suspend open since before the running one was claimed isn't its own"
+    );
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE sandboxes SET op_opened_at = clock_timestamp() WHERE id = $1"
+    ))
+    .bind(sandbox.id)
+    .execute(&test_db.pool)
+    .await?;
     let moved = await_pending_suspend(&db, sandbox, soon(), || {
         let row = suspending.clone();
         async move { Ok(row) }

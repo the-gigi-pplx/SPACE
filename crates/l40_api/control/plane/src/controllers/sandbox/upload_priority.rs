@@ -271,27 +271,14 @@ impl SandboxController {
                     .await
                     .map_err(|_| unavailable())?;
                 if status.as_deref() == Some("ready")
+                    && current.active_pod_uid.is_none()
                     && (upload.source_node_id.is_none() || upload.local_artifact_id.is_none())
                 {
                     // A committed backup no node can speak for (a podless
-                    // execution's retained one, or a legacy row without its
-                    // promotion metadata) proves nothing and holds nothing:
-                    // the row goes on as it is, as the connect fence let a
-                    // committed upload go. A pod-backed carrier goes on
-                    // once the substrate reaches its pod; one it can't
-                    // reach waits for the substrate to retire it.
-                    if current.active_pod_uid.is_none() {
-                        return Ok(Some((current, None)));
-                    }
-                    let probe = self
-                        .lifecycle
-                        .substrate
-                        .reachable_runtime_client(current.id);
-                    if let Ok(Ok(Some(_))) =
-                        tokio::time::timeout(Duration::from_secs(1), probe).await
-                    {
-                        return Ok(Some((current, None)));
-                    }
+                    // execution's retained one) proves nothing and holds
+                    // nothing: the row goes on as it is. A pod-backed
+                    // carrier stays fenced until its pod is resolved.
+                    return Ok(Some((current, None)));
                 }
                 if status.as_deref() == Some("ready") {
                     // Only the substrate can confirm absence and retire the
