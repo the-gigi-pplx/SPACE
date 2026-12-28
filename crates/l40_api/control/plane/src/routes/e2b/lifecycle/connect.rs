@@ -221,6 +221,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     }
 
     let mut touched_by_wake = false;
+    let mut found_woken = false;
     let mut wake_attempted = false;
     if needs_wake {
         wake_attempted = true;
@@ -243,7 +244,24 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         // A wake that found the sandbox already running didn't reach the
         // runtime, so the connect still owes it its keepalive.
         touched_by_wake = ran == shared_core::Ran::Dispatched;
+        found_woken = ran == shared_core::Ran::AlreadyCompleted;
     }
+    // Another operation woke it: the keepalive and the answer go to the
+    // sandbox as that wake left it, not as this connect first read it.
+    let (sandbox, native) = if found_woken {
+        let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+        if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
+            return Err(err);
+        }
+        let native = state
+            .sandbox_controller
+            .tracked_response(&state.pool, sandbox.clone())
+            .await
+            .map_err(controller_error)?;
+        (sandbox, native)
+    } else {
+        (sandbox, native)
+    };
 
     let current_policy = native
         .auto_lifecycle

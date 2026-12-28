@@ -873,7 +873,7 @@ mod upload_priority;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle::reconnect::record_reconnect_attempt;
 pub(crate) use lifecycle_delegates::{
-    UNFINISHED_CREATE_MESSAGE, refuse_access_to_unfinished_create,
+    IfResidentGone, UNFINISHED_CREATE_MESSAGE, refuse_access_to_unfinished_create,
 };
 mod wake_completion;
 pub use spaced::{

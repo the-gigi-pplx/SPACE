@@ -2108,3 +2108,28 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
     }
     Ok(())
 }
+
+/// A resident resume whose resident is gone falls back to a wake only for
+/// a wake: an explicit resume answers its error rather than start or
+/// restore, and a connect's wake still refuses a stopped row.
+#[test]
+fn a_gone_resident_falls_back_only_for_a_wake() {
+    use super::IfResidentGone;
+    use pplx_space_public_api::SandboxLifecycleAction;
+    for (action, may_start, expected) in [
+        (SandboxLifecycleAction::Wake, true, IfResidentGone::Wake),
+        (
+            SandboxLifecycleAction::Wake,
+            false,
+            IfResidentGone::WakeUnlessStopped,
+        ),
+        (SandboxLifecycleAction::Resume, true, IfResidentGone::Fail),
+        (SandboxLifecycleAction::Resume, false, IfResidentGone::Fail),
+    ] {
+        assert_eq!(
+            IfResidentGone::for_action(action, may_start),
+            expected,
+            "{action:?} may_start={may_start}"
+        );
+    }
+}

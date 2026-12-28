@@ -349,8 +349,15 @@ impl SandboxController {
             // above), the open's wait for the row's lock and the node calls
             // (the resume's own arm), and the gate closes what opened.
             Some(SandboxLifecycleState::Paused) => {
-                Box::pin(self.resume_or_wake(db, sandbox, identity, client.clone(), started, false))
-                    .await
+                Box::pin(self.resume_or_wake(
+                    db,
+                    sandbox,
+                    identity,
+                    client.clone(),
+                    started,
+                    IfResidentGone::WakeUnlessStopped,
+                ))
+                .await
             }
             _ => return Box::pin(run(SandboxAction::Wake)).await,
         };
@@ -437,19 +444,19 @@ impl SandboxController {
         sandbox: &Sandbox,
         identity: SandboxApiMetricIdentity,
         client: ActivationClient,
-        may_start: bool,
+        if_gone: IfResidentGone,
     ) -> Result<(), ControllerError> {
         let started = std::time::Instant::now();
-        let resumed = self.resume_or_wake(db, sandbox, identity, client, started, may_start);
+        let resumed = self.resume_or_wake(db, sandbox, identity, client, started, if_gone);
         Box::pin(resumed).await
     }
 
     /// The resident resume of a VM proven paused in place, or, when the
     /// proof went stale before the resume reached it (its suspend went on
     /// to finish and retired the pod, or a peer's wake moved the row on), a
-    /// wake of the row as it now is, which only a caller that `may_start`
-    /// runs on a stopped row. The resident is gone only on the row's or
-    /// substrate's word, never on an error's text.
+    /// wake of the row as it now is, as `if_gone` allows: never for a
+    /// resume, which only ever reaches a resident. The resident is gone only
+    /// on the row's or substrate's word, never on an error's text.
     async fn resume_or_wake(
         &self,
         db: &Db,
@@ -457,7 +464,7 @@ impl SandboxController {
         identity: SandboxApiMetricIdentity,
         client: ActivationClient,
         started: std::time::Instant,
-        may_start: bool,
+        if_gone: IfResidentGone,
     ) -> Result<(), ControllerError> {
         use crate::controllers::substrate::SubstrateAdapter;
         let resume = self.gated_wake(
@@ -471,6 +478,9 @@ impl SandboxController {
         let Err(err) = Box::pin(resume).await else {
             return Ok(());
         };
+        if if_gone == IfResidentGone::Fail {
+            return Err(err);
+        }
         // The look is held to what is left of the connect's budget, like
         // the resume was: a pool that can't hand out a connection answers
         // the resume's error, not the pool's longer acquire timeout.
@@ -500,7 +510,7 @@ impl SandboxController {
             moved_on,
             "a resident proven paused was gone by its resume; waking the row as it now is"
         );
-        if !may_start {
+        if if_gone == IfResidentGone::WakeUnlessStopped {
             refuse_unless_connect_may_wake(&fresh)?;
         }
         Box::pin(self.gated_wake(db, &fresh, identity, SandboxAction::Wake, client, started)).await
@@ -726,5 +736,34 @@ fn refuse_unless_connect_may_wake(sandbox: &Sandbox) -> Result<(), ControllerErr
         Ok(())
     } else {
         Err(ControllerError::not_found("sandbox"))
+    }
+}
+
+/// What a resident resume does when the resident it was proven to have is
+/// gone by the time the resume reaches it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IfResidentGone {
+    /// Answer the resume's error: an explicit resume never starts or
+    /// restores.
+    Fail,
+    /// Wake the row as it now is, whatever its state.
+    Wake,
+    /// Wake the row as it now is unless it was stopped or torn down, which
+    /// a connect refuses.
+    WakeUnlessStopped,
+}
+
+impl IfResidentGone {
+    /// The fallback a lifecycle operation's resident resume takes: a wake
+    /// keeps waking, under its caller's policy; a resume stays a resume.
+    pub(crate) fn for_action(
+        action: pplx_space_public_api::SandboxLifecycleAction,
+        wake_may_start: bool,
+    ) -> Self {
+        match action {
+            pplx_space_public_api::SandboxLifecycleAction::Wake if wake_may_start => Self::Wake,
+            pplx_space_public_api::SandboxLifecycleAction::Wake => Self::WakeUnlessStopped,
+            _ => Self::Fail,
+        }
     }
 }

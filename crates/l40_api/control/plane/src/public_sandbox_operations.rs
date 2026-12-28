@@ -1088,7 +1088,10 @@ impl SandboxLifecycleOperationExecutor {
                     sandbox,
                     caller.metric_identity(payload.action),
                     caller.activation_client(),
-                    caller.wake_may_start(),
+                    crate::controllers::sandbox::IfResidentGone::for_action(
+                        payload.action,
+                        caller.wake_may_start(),
+                    ),
                 )
                 .await?;
             serde_json::json!({
