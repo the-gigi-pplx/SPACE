@@ -702,6 +702,10 @@ async fn a_requeue_event_names_its_cause() -> TestResult {
             .expect("a requeue event");
         let expected = carried.as_ref().map(|_| serde_json::json!("rate_limited"));
         assert_eq!(requeued.event.get("cause").cloned(), expected);
+        let message = carried
+            .as_ref()
+            .map(|_| serde_json::json!("live sandbox cap reached"));
+        assert_eq!(requeued.event.get("message").cloned(), message);
     }
     Ok(())
 }

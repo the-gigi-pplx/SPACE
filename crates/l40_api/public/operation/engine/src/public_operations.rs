@@ -2961,8 +2961,9 @@ async fn release_claimed_operation(
             "state": OperationState::Queued.as_str(),
             "retry_after_secs": duration_secs_i64(input.retry_after),
         });
-        // The cause the executor recorded, so a waiter that didn't run the
-        // attempt learns why it was requeued.
+        // The cause the executor recorded, with this requeue's message, so
+        // a waiter that didn't run the attempt learns why it was requeued
+        // even once a later attempt moved the operation's progress on.
         if let Some(cause) = input
             .carried_error
             .as_ref()
@@ -2971,6 +2972,10 @@ async fn release_claimed_operation(
             && let Some(fields) = event.as_object_mut()
         {
             fields.insert("cause".to_owned(), cause.clone());
+            fields.insert(
+                "message".to_owned(),
+                serde_json::Value::String(input.progress_message.clone()),
+            );
         }
         operation_store::events::append(
             &mut tx,

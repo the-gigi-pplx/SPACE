@@ -129,7 +129,15 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         rollback: None,
         wake_activity: None,
         delete_if_idle: None,
-        client_id: client_id.map(str::to_owned),
+        // The canonical activation client, as the executor reads it back
+        // (`unknown` for a missing, invalid or reserved header): a wake joins
+        // only one for the same client, so two callers admission counts as
+        // one client share it.
+        client_id: Some(
+            pplx_space_accounts::ClientId::from_header(client_id)
+                .as_str()
+                .to_owned(),
+        ),
     }
     .into_json();
     let store = PublicOperationStore::new(state.pool.clone());
@@ -168,16 +176,22 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     let wait = async {
         // This process runs it: its task ends with the execution, which has
         // recorded the outcome, or handed the operation to the dispatcher.
-        if let Some(execution) = execution
-            && let Err(error) = execution.await
-        {
-            tracing::warn!(%operation_id, %sandbox_id, %error, "inline ecw operation task ended abnormally");
-        }
+        let recorded = match execution {
+            Some(execution) => execution.await.unwrap_or_else(|error| {
+                tracing::warn!(%operation_id, %sandbox_id, %error, "inline ecw operation task ended abnormally");
+                false
+            }),
+            None => false,
+        };
         // What this process's execution answered decides the E2B answer
-        // as the in-request path would have, once the store holds the
-        // outcome it answered: a claim that went stale, or an outcome that
-        // didn't persist, leaves the operation to the dispatcher instead.
+        // as the in-request path would have, once it recorded that outcome
+        // under its own claim and the store still holds it: a claim that
+        // went stale, or an outcome that didn't persist, leaves the
+        // operation to the dispatcher, whose record answers instead. A
+        // requeue it recorded isn't claimable again before its backoff, so
+        // the store's queued state right after is that requeue.
         let mut inline = answer
+            .filter(|_| recorded)
             .and_then(|mut answer| answer.try_recv().ok())
             .and_then(|answer| inline_answer(&answer).map(|error| (answer.result.state, error)));
         // Whoever ran the last attempt, its requeue's cause answers as the
@@ -209,14 +223,8 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 }
                 OperationState::Queued if requeue_seen != Some(operation.updated_at) => {
                     requeue_seen = Some(operation.updated_at);
-                    if let Some(answered) = requeued_answer(
-                        &store,
-                        sandbox_org,
-                        operation_id,
-                        &operation.progress_message,
-                        &mut events_after,
-                    )
-                    .await
+                    if let Some(answered) =
+                        requeued_answer(&store, sandbox_org, operation_id, &mut events_after).await
                     {
                         return Err(answered);
                     }
@@ -283,7 +291,6 @@ async fn requeued_answer(
     store: &PublicOperationStore,
     org_id: OrgId,
     operation_id: OperationId,
-    progress_message: &str,
     events_after: &mut Option<i64>,
 ) -> Option<E2bApiError> {
     use pplx_space_public_api::PublicOperationEventType;
@@ -314,8 +321,13 @@ async fn requeued_answer(
             break;
         }
     }
-    caused_answer(&latest?, progress_message)
+    // The requeue's own message, which the event carries with its cause:
+    // the operation's progress message may already be a later attempt's.
+    caused_answer(&latest?, REQUEUED_MESSAGE)
 }
+
+/// What a requeue answers when its event carries no message of its own.
+const REQUEUED_MESSAGE: &str = "sandbox operation rate limited; retry later";
 
 /// How many events one read for a requeue takes; an operation records a
 /// handful per attempt.
@@ -325,8 +337,9 @@ const REQUEUE_EVENTS_PAGE_LEN: usize = 100;
 /// The E2B answer a stored `cause` has (a requeue event's, or a terminal
 /// error's once the retries ran out): a node RPC timeout is the SDK's
 /// retryable timeout, and a rate limit its 429 with the recorded
-/// `retry_after_secs` (at least a second). Any other cause has none.
-fn caused_answer(event: &serde_json::Value, progress_message: &str) -> Option<E2bApiError> {
+/// `retry_after_secs` (at least a second) and the event's own `message`,
+/// else `fallback`. Any other cause has none.
+fn caused_answer(event: &serde_json::Value, fallback: &str) -> Option<E2bApiError> {
     let cause = event.get("cause").and_then(serde_json::Value::as_str)?;
     if cause == crate::public_sandbox_operations::NODE_RPC_TIMEOUT_CAUSE {
         return Some(
@@ -343,9 +356,15 @@ fn caused_answer(event: &serde_json::Value, progress_message: &str) -> Option<E2
         .unwrap_or(1)
         .max(1);
     Some(
-        E2bApiError::new(StatusCode::TOO_MANY_REQUESTS, progress_message)
-            .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission)
-            .with_retry_after(Duration::from_secs(retry_after)),
+        E2bApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            event
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(fallback),
+        )
+        .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission)
+        .with_retry_after(Duration::from_secs(retry_after)),
     )
 }
 
@@ -542,6 +561,15 @@ mod tests {
         let timed_out = caused_answer(&event(Some(NODE_RPC_TIMEOUT_CAUSE)), "deadline exceeded")
             .expect("a timeout answers");
         assert_eq!(timed_out.status, E2bApiError::sandbox_timeout().status);
+        let mut own = event(Some(RATE_LIMITED_CAUSE));
+        if let Some(fields) = own.as_object_mut() {
+            fields.insert("message".to_owned(), "org activation limit reached".into());
+        }
+        let own = caused_answer(&own, "a later attempt's progress").expect("a rate limit answers");
+        assert_eq!(
+            own.message, "org activation limit reached",
+            "a requeue answers with its own message, not the operation's latest"
+        );
         assert!(caused_answer(&event(None), "sandbox lifecycle lock is held").is_none());
         assert!(caused_answer(&event(Some("node_draining_v2")), "draining").is_none());
     }

@@ -452,7 +452,7 @@ impl InlineOperations {
                     Ok(committed) => committed,
                     Err(error) => {
                         let _ = answer.send(Err(error));
-                        return;
+                        return false;
                     }
                 };
                 crate::metrics::operations::inline_admission(
@@ -475,23 +475,29 @@ impl InlineOperations {
                 )
                 .await
                 {
-                    Ok(report) => tracing::debug!(
-                        operation_id = %operation_id,
-                        kind = kind.as_str(),
-                        succeeded = report.succeeded,
-                        failed = report.failed,
-                        retried = report.retried,
-                        stale_claims = report.stale_claims,
-                        "inline operation completed"
-                    ),
+                    Ok(report) => {
+                        tracing::debug!(
+                            operation_id = %operation_id,
+                            kind = kind.as_str(),
+                            succeeded = report.succeeded,
+                            failed = report.failed,
+                            retried = report.retried,
+                            stale_claims = report.stale_claims,
+                            "inline operation completed"
+                        );
+                        recorded_under_its_claim(&report)
+                    }
                     // The claim is left to go stale, and the dispatcher
                     // re-drives the operation.
-                    Err(error) => tracing::warn!(
-                        operation_id = %operation_id,
-                        kind = kind.as_str(),
-                        %error,
-                        "inline operation could not record its outcome"
-                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            operation_id = %operation_id,
+                            kind = kind.as_str(),
+                            %error,
+                            "inline operation could not record its outcome"
+                        );
+                        false
+                    }
                 }
             }
             .instrument(span),
@@ -504,11 +510,19 @@ impl InlineOperations {
     }
 }
 
+/// Whether a drive's report says it recorded the operation's outcome under
+/// its own claim: an outcome, and no claim found stale (another driver's
+/// since).
+fn recorded_under_its_claim(report: &crate::public_operation_driver::TickReport) -> bool {
+    report.stale_claims == 0
+        && report.succeeded + report.failed + report.retried + report.expired + report.canceled > 0
+}
+
 /// An inline execution [`InlineOperations::start`] started.
 pub struct InlineStart {
     operation_id: OperationId,
     committed: oneshot::Receiver<Result<(), PublicOperationStoreError>>,
-    finished: tokio::task::JoinHandle<()>,
+    finished: tokio::task::JoinHandle<bool>,
 }
 
 impl InlineStart {
@@ -525,8 +539,10 @@ impl InlineStart {
         self.operation_id
     }
 
-    /// The task, which ends with the execution.
-    pub fn finished(self) -> tokio::task::JoinHandle<()> {
+    /// The task, which ends with the execution: true when it recorded the
+    /// outcome under its own claim, false when the claim didn't commit, went
+    /// stale, or the record failed (the dispatcher then re-drives it).
+    pub fn finished(self) -> tokio::task::JoinHandle<bool> {
         self.finished
     }
 }
@@ -704,7 +720,9 @@ impl InlineLifecycle {
 /// running the operation when this process claimed it.
 pub struct Settled {
     pub recorded: CreatePublicOperationResult,
-    pub execution: Option<tokio::task::JoinHandle<()>>,
+    /// The task running it here, which ends with the execution: true when
+    /// it recorded the outcome under its own claim.
+    pub execution: Option<tokio::task::JoinHandle<bool>>,
     /// What the inline execution answered, before the driver recorded it:
     /// a waiter reads why an operation went back to the queue (activation
     /// backpressure, say) without inferring it from the store.
@@ -835,5 +853,28 @@ mod inline_cause_tests {
             with_inline_cause(async { record_inline_cause(Arc::new("inside")) }).await;
         let cause = cause.expect("recorded");
         assert_eq!(cause.downcast_ref::<&str>(), Some(&"inside"));
+    }
+    /// An inline answer counts only when its drive recorded an outcome
+    /// under its own claim: a stale claim, or no outcome, leaves the
+    /// operation's answer to the store.
+    #[test]
+    fn an_inline_outcome_counts_only_under_its_own_claim() {
+        use crate::public_operation_driver::TickReport;
+        let retried = TickReport {
+            claimed: 1,
+            retried: 1,
+            ..TickReport::default()
+        };
+        assert!(recorded_under_its_claim(&retried));
+        assert!(!recorded_under_its_claim(&TickReport {
+            stale_claims: 1,
+            ..retried.clone()
+        }));
+        assert!(!recorded_under_its_claim(&TickReport {
+            claimed: 1,
+            stale_claims: 1,
+            ..TickReport::default()
+        }));
+        assert!(!recorded_under_its_claim(&TickReport::default()));
     }
 }
