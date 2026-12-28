@@ -137,8 +137,8 @@ impl SandboxController {
     {
         let proof = self.in_place_proof(db, sandbox, paused_too);
         match tokio::time::timeout(IN_PLACE_PROOF_WAIT, proof).await {
-            Ok(Ok(settled)) => Ok(settled),
-            Ok(Err(())) | Err(_) => Err(super::lifecycle::suspend_finalizing()),
+            Ok(settled) => settled,
+            Err(_) => Err(super::lifecycle::suspend_finalizing()),
         }
     }
 
@@ -147,7 +147,11 @@ impl SandboxController {
         db: &Db,
         sandbox: &Sandbox,
         paused_too: bool,
-    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, ()> {
+    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
+    {
+        use super::lifecycle::suspend_finalizing as unavailable;
+        // A row deleted meanwhile is not found, as the fence answered it.
+        let gone = || crate::controllers::ControllerError::not_found("Sandbox");
         use pplx_space_sandbox_model::SandboxLifecycle;
         let paused = paused_too && sandbox.lifecycle == "paused";
         // A podless started row (a direct execution keeps its live
@@ -160,7 +164,10 @@ impl SandboxController {
         let upload =
             pplx_space_snapshot_store::upload::reconnect_upload(db, sandbox.id, generation)
                 .await
-                .map_err(|error| tracing::warn!(%error, "failed to read pending suspend"))?;
+                .map_err(|error| {
+                    tracing::warn!(%error, "failed to read pending suspend");
+                    unavailable()
+                })?;
         let Some(upload) = upload else {
             return Ok(None);
         };
@@ -175,7 +182,7 @@ impl SandboxController {
             match current
                 .lifecycle
                 .parse::<SandboxLifecycle>()
-                .map_err(drop)?
+                .map_err(|_| unavailable())?
             {
                 SandboxLifecycle::Started if current.active_execution_generation > generation => {
                     return Ok(Some((current, None)));
@@ -188,7 +195,7 @@ impl SandboxController {
                 use crate::controllers::substrate::SubstrateAdapter;
                 let status = pplx_space_snapshot_store::attempt::state(db, upload.id)
                     .await
-                    .map_err(drop)?;
+                    .map_err(|_| unavailable())?;
                 if status.as_deref() == Some("ready") {
                     // Only the substrate can confirm absence and retire the
                     // exact pod under lock. A failed dial never releases it.
@@ -201,7 +208,7 @@ impl SandboxController {
                         let _ = tokio::time::timeout(Duration::from_secs(1), probe).await;
                     }
                 } else if status.as_deref() != Some("creating") {
-                    return Err(());
+                    return Err(unavailable());
                 }
                 if let Some(proof) = self
                     .lifecycle
@@ -210,8 +217,8 @@ impl SandboxController {
                 {
                     let fresh = super::fetch_sandbox(db, sandbox.id)
                         .await
-                        .map_err(drop)?
-                        .ok_or(())?;
+                        .map_err(|_| unavailable())?
+                        .ok_or_else(gone)?;
                     if (current.lifecycle == "started" && fresh.lifecycle != "started")
                         || !matches!(fresh.lifecycle.as_str(), "started" | "paused")
                         || fresh.active_node_id != current.active_node_id
@@ -220,7 +227,7 @@ impl SandboxController {
                         || fresh.active_activation_attempt_id
                             != current.active_activation_attempt_id
                     {
-                        return Err(());
+                        return Err(unavailable());
                     }
                     // Only a started row with its pod is a proven resident;
                     // the connect wakes a paused one.
@@ -233,8 +240,8 @@ impl SandboxController {
             delay = (delay * 2).min(Duration::from_secs(1));
             current = super::fetch_sandbox(db, sandbox.id)
                 .await
-                .map_err(drop)?
-                .ok_or(())?;
+                .map_err(|_| unavailable())?
+                .ok_or_else(gone)?;
         }
     }
 }

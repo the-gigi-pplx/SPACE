@@ -19,10 +19,15 @@ const CONNECT_UNREACHABLE_TOUCH_RETRY_ATTEMPTS: usize = 2;
 
 /// The rows as a wake left them, which the connect's keepalive and answer
 /// use instead of what it first read, refused if a teardown landed since.
+///
+/// Only a wake that didn't reach the runtime (`reached` false) is refused on
+/// a terminal node observation: after a restore, the node's cached status
+/// from before the suspend may still read terminal until it publishes anew.
 async fn reread_woken(
     state: &AppState,
     scope: &super::SandboxAccessScope,
     sandbox_id: &str,
+    reached: bool,
 ) -> Result<(Sandbox, SandboxResponse), E2bApiError> {
     let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
     if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
@@ -38,7 +43,7 @@ async fn reread_woken(
     }
     // A wake that found the row already woken didn't reach the runtime, so
     // a terminal answer from its node refuses the connect, as on admission.
-    if translate_sandbox_state(&native).is_none() {
+    if !reached && translate_sandbox_state(&native).is_none() {
         return Err(terminal_sandbox_error(&native));
     }
     Ok((sandbox, native))
@@ -621,7 +626,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         // A stop or delete queued behind the wake answers as it would have
         // up front, rather than a woken sandbox's credentials.
         None => {
-            let woken = reread_woken(&state, &scope, &sandbox_id).await?;
+            let woken = reread_woken(&state, &scope, &sandbox_id, wake_reported).await?;
             refuse_overtaken(&woken.0, &woken.1)?;
             woken
         }
@@ -701,7 +706,7 @@ async fn wake_for_connect(
     if reached_runtime(ran, identity, sandbox, started) {
         return Ok((true, None));
     }
-    let (sandbox, native) = reread_woken(state, scope, sandbox_id).await?;
+    let (sandbox, native) = reread_woken(state, scope, sandbox_id, false).await?;
     refuse_overtaken(&sandbox, &native)?;
     let dispatched = should_wake_on_connect(&sandbox, &native)
         && reached_runtime(
