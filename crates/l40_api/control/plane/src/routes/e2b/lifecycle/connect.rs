@@ -33,6 +33,11 @@ async fn reread_woken(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
+    // A wake that found the row already woken didn't reach the runtime, so
+    // a terminal answer from its node refuses the connect, as on admission.
+    if translate_sandbox_state(&native).is_none() {
+        return Err(terminal_sandbox_error(&native));
+    }
     Ok((sandbox, native))
 }
 
@@ -239,43 +244,47 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     // wake that meets one still finalizing settles it and retries.
     let needs_wake = matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
         || should_wake_on_connect(&sandbox, &native);
-    // A `started` row's suspend upload settles before the grant is renewed,
-    // as the fence once did, so a connect its settlement refuses, or whose
-    // row a teardown took meanwhile, renews nothing. The wake goes on from
-    // the settled row with the resident state the node proved, rather than
-    // settling again.
-    let (sandbox, native, in_place) =
-        if needs_wake && matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Started)) {
-            let settled = state
-                .sandbox_controller
-                .settle_connect_suspend(
-                    &state.pool,
-                    &sandbox,
-                    reconnect_identity,
-                    reconnect_started_at,
-                )
-                .await
-                .map_err(controller_error)?;
-            match settled {
-                Some((fresh, proof)) => {
-                    if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
-                        return Err(err);
-                    }
-                    let native = state
-                        .sandbox_controller
-                        .tracked_response(&state.pool, fresh.clone())
-                        .await
-                        .map_err(controller_error)?;
-                    if translate_sandbox_state(&native).is_none() {
-                        return Err(terminal_sandbox_error(&native));
-                    }
-                    (fresh, native, proof)
+    // A `started` or `paused` row's suspend upload settles before the grant
+    // is renewed, as the fence once did, so a connect its settlement
+    // refuses, or whose row a teardown took meanwhile, renews nothing. The
+    // wake goes on from the settled row with the resident state the node
+    // proved, rather than settling again.
+    let (sandbox, native, in_place) = if needs_wake
+        && matches!(
+            sandbox.lifecycle.parse(),
+            Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
+        ) {
+        let settled = state
+            .sandbox_controller
+            .settle_connect_suspend(
+                &state.pool,
+                &sandbox,
+                reconnect_identity,
+                reconnect_started_at,
+                true,
+            )
+            .await
+            .map_err(controller_error)?;
+        match settled {
+            Some((fresh, proof)) => {
+                if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
+                    return Err(err);
                 }
-                None => (sandbox, native, None),
+                let native = state
+                    .sandbox_controller
+                    .tracked_response(&state.pool, fresh.clone())
+                    .await
+                    .map_err(controller_error)?;
+                if translate_sandbox_state(&native).is_none() {
+                    return Err(terminal_sandbox_error(&native));
+                }
+                (fresh, native, proof)
             }
-        } else {
-            (sandbox, native, None)
-        };
+            None => (sandbox, native, None),
+        }
+    } else {
+        (sandbox, native, None)
+    };
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
     // preempt their answer and a refused sandbox gets no newer grant.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic

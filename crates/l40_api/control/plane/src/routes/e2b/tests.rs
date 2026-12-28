@@ -6133,7 +6133,7 @@ async fn assert_connect_success_response(
 #[case::committed("suspended")]
 #[case::stalled_promotion_with_live_pause("paused")]
 #[tokio::test(flavor = "current_thread")]
-async fn suspend_promotes_on_delete_and_connect_wakes_without_waiting_for_replication(
+async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
     #[case] lifecycle: &str,
 ) -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
@@ -6174,7 +6174,7 @@ async fn suspend_promotes_on_delete_and_connect_wakes_without_waiting_for_replic
     let key = id.to_string();
     assert_eq!(
         worker.state().take_suspend_promotion(&key).await,
-        Some(expected)
+        Some(expected.clone())
     );
     if lifecycle == "paused" {
         worker.state().ensure_default_running(&key).await?;
@@ -6192,8 +6192,13 @@ async fn suspend_promotes_on_delete_and_connect_wakes_without_waiting_for_replic
     let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(request)).await??;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(worker.state().wakes(&key).await.len(), 1);
-    // The connect's wake does not wait on, or re-send, the promotion.
-    assert_eq!(worker.state().take_suspend_promotion(&key).await, None);
+    // A paused row's pending upload settles before the connect renews its
+    // grant, which re-sends the promotion once, without waiting on it; a
+    // suspended row's wake neither waits on nor re-sends it.
+    assert_eq!(
+        worker.state().take_suspend_promotion(&key).await,
+        (lifecycle == "paused").then_some(expected)
+    );
     Ok(())
 }
 

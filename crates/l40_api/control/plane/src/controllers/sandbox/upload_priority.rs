@@ -113,7 +113,23 @@ impl SandboxController {
         sandbox: &Sandbox,
     ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
     {
-        match tokio::time::timeout(IN_PLACE_PROOF_WAIT, self.in_place_proof(db, sandbox)).await {
+        self.settle_pending_suspend(db, sandbox, false).await
+    }
+
+    /// [`Self::settle_started_suspend`], and for a connect also a `paused`
+    /// row's pending suspend upload, as the connect fence waited one out:
+    /// a v2 drain can tear down a paused VM before its snapshot is durable,
+    /// so the row moves on once the upload commits, and the connect wakes
+    /// what it left. A paused row is never proven a resident.
+    pub(crate) async fn settle_pending_suspend(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        paused_too: bool,
+    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
+    {
+        let proof = self.in_place_proof(db, sandbox, paused_too);
+        match tokio::time::timeout(IN_PLACE_PROOF_WAIT, proof).await {
             Ok(Ok(settled)) => Ok(settled),
             Ok(Err(())) | Err(_) => Err(super::lifecycle::suspend_finalizing()),
         }
@@ -123,9 +139,11 @@ impl SandboxController {
         &self,
         db: &Db,
         sandbox: &Sandbox,
+        paused_too: bool,
     ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, ()> {
         use pplx_space_sandbox_model::SandboxLifecycle;
-        if sandbox.lifecycle != "started" || sandbox.active_pod_uid.is_none() {
+        let paused = paused_too && sandbox.lifecycle == "paused";
+        if !paused && (sandbox.lifecycle != "started" || sandbox.active_pod_uid.is_none()) {
             return Ok(None);
         }
         let generation = sandbox.active_execution_generation;
@@ -152,7 +170,8 @@ impl SandboxController {
                 SandboxLifecycle::Started if current.active_execution_generation > generation => {
                     return Ok(Some((current, None)));
                 }
-                SandboxLifecycle::Started => {}
+                SandboxLifecycle::Started if !paused => {}
+                SandboxLifecycle::Paused if paused => {}
                 _ => return Ok(Some((current, None))),
             }
             if tokio::time::Instant::now() >= next_hint {
@@ -160,7 +179,7 @@ impl SandboxController {
                 let status = pplx_space_snapshot_store::attempt::state(db, upload.id)
                     .await
                     .map_err(drop)?;
-                if status.as_deref() == Some("ready") {
+                if status.as_deref() == Some("ready") && !paused {
                     // Only the substrate can confirm absence and retire the
                     // exact pod under lock. A failed dial never releases it.
                     let probe = self
@@ -180,7 +199,8 @@ impl SandboxController {
                         .await
                         .map_err(drop)?
                         .ok_or(())?;
-                    if fresh.lifecycle != "started"
+                    if (current.lifecycle == "started" && fresh.lifecycle != "started")
+                        || !matches!(fresh.lifecycle.as_str(), "started" | "paused")
                         || fresh.active_node_id != current.active_node_id
                         || fresh.active_execution_generation != current.active_execution_generation
                         || fresh.active_pod_uid != current.active_pod_uid
@@ -189,7 +209,10 @@ impl SandboxController {
                     {
                         return Err(());
                     }
-                    return Ok(Some((fresh, Some(proof))));
+                    // Only a started row with its pod is a proven resident;
+                    // the connect wakes a paused one.
+                    let resident = fresh.lifecycle == "started" && fresh.active_pod_uid.is_some();
+                    return Ok(Some((fresh, resident.then_some(proof))));
                 }
                 next_hint = tokio::time::Instant::now() + Duration::from_secs(3);
             }

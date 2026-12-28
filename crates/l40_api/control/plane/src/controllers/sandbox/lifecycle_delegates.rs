@@ -248,8 +248,8 @@ impl SandboxController {
             .await
     }
 
-    /// A connect's settlement of a `started` row's suspend upload
-    /// ([`Self::settle_started_suspend`]), held to what is left of the
+    /// A connect's settlement of a `started` or `paused` row's suspend
+    /// upload ([`Self::settle_pending_suspend`]), held to what is left of the
     /// connect's budget, which a wake this connect answered from first may
     /// have mostly spent. A settlement that fails refuses the reconnect,
     /// recorded here, before any attempt reports it.
@@ -259,6 +259,7 @@ impl SandboxController {
         sandbox: &Sandbox,
         identity: SandboxApiMetricIdentity,
         started: std::time::Instant,
+        paused_too: bool,
     ) -> Result<
         Option<(
             Sandbox,
@@ -268,7 +269,7 @@ impl SandboxController {
     > {
         let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
             .saturating_sub(started.elapsed());
-        tokio::time::timeout(left, self.settle_started_suspend(db, sandbox))
+        tokio::time::timeout(left, self.settle_pending_suspend(db, sandbox, paused_too))
             .await
             .unwrap_or_else(|_| Err(super::lifecycle::suspend_finalizing()))
             .inspect_err(|_| {
@@ -305,7 +306,9 @@ impl SandboxController {
         // A suspend proof that fails refuses the reconnect here, before any
         // attempt reports it.
         let settled = if in_place.is_none() {
-            self.settle_connect_suspend(db, sandbox, identity, started)
+            // A paused row's upload the route settled before it renewed the
+            // grant; a `started` row settles here unless its proof came in.
+            self.settle_connect_suspend(db, sandbox, identity, started, false)
                 .await?
         } else {
             None
