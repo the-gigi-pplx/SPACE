@@ -89,6 +89,31 @@ async fn settle_for_wake(
     Ok((fresh, native, proof, true))
 }
 
+/// Whether a `suspending` row is finalizing a suspend no longer open: its
+/// upload is still pending, so the wake waits on it rather than superseding
+/// it. An unreadable answer counts as finalizing, as the fence waited then.
+async fn suspend_finalizing(state: &AppState, sandbox: &Sandbox) -> bool {
+    if !matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending)) {
+        return false;
+    }
+    if matches!(
+        pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(&state.pool, sandbox.id)
+            .await,
+        Ok(Some(_))
+    ) {
+        return false;
+    }
+    !matches!(
+        pplx_space_snapshot_store::upload::reconnect_upload(
+            &state.pool,
+            sandbox.id,
+            sandbox.active_execution_generation,
+        )
+        .await,
+        Ok(None)
+    )
+}
+
 /// The timeout a connect answers once its keepalive retries are spent
 /// without reaching the runtime, reported as a rejected reconnect.
 fn touch_unavailable(
@@ -315,24 +340,32 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             || matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
             || should_wake_on_connect(&sandbox, &native));
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
-    // preempt their answer and a refused sandbox gets no newer grant.
+    // preempt their answer and a refused sandbox gets no newer grant: that
+    // of a `suspending` row still finalizing its upload only once its wake
+    // has answered, as the fence renewed it only after the upload settled.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
     // (the headers are optional here during the ramp) and a transient store
     // failure must not kill a reconnect that would otherwise succeed. Refresh
     // remains the enforced renewal path and still propagates.
-    if let Err(error) = persist_request_grant(
-        &state,
-        &sandbox,
-        federated_owner,
-        federated_service_grant.as_ref(),
-    )
-    .await
-    {
-        tracing::warn!(
-            sandbox_id = %sandbox.id,
-            %error,
-            "failed to renew the federated service grant on connect; refresh remains the enforced path"
-        );
+    let renew_grant = |sandbox: Sandbox| {
+        let state = &state;
+        let federated_service_grant = federated_service_grant.as_ref();
+        async move {
+            if let Err(error) =
+                persist_request_grant(state, &sandbox, federated_owner, federated_service_grant)
+                    .await
+            {
+                tracing::warn!(
+                    sandbox_id = %sandbox.id,
+                    %error,
+                    "failed to renew the federated service grant on connect; refresh remains the enforced path"
+                );
+            }
+        }
+    };
+    let renew_after_wake = needs_wake && suspend_finalizing(&state, &sandbox).await;
+    if !renew_after_wake {
+        renew_grant(sandbox.clone()).await;
     }
 
     let mut touched_by_wake = false;
@@ -360,6 +393,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             }
         };
         wake_trace.wake_completed();
+        if renew_after_wake {
+            renew_grant(sandbox.clone()).await;
+        }
         // A wake that found the sandbox already running didn't reach the
         // runtime, so the connect still owes it its keepalive.
         touched_by_wake = dispatched;
@@ -426,6 +462,11 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                         (reconnect_identity, reconnect_started_at),
                     )
                     .await?;
+                    // A suspend that landed while the upload settled is
+                    // not undone by a second wake either.
+                    if settled && wake_attempted {
+                        refuse_overtaken(&sandbox, &native)?;
+                    }
                     if settled && in_place.is_none() && !should_wake_on_connect(&sandbox, &native) {
                         if retries_remaining == 0 {
                             return Err(touch_unavailable(
