@@ -2670,8 +2670,8 @@ Each of these is a status code that changes:
   Any lifecycle action's `412`, refused there or by a guarded open that
   lost a race, records the progress message `sandbox lifecycle precondition
   failed`; main recorded `sandbox create precondition failed` for every
-  operation's `412`. A Native pause of a row with no resident VM still answers `409`
-  `sandbox_not_running`, as on main.
+  operation's `412`. A Native pause of a row with no resident VM still
+  answers `409` `sandbox_not_running`, as on main.
 - The busy `409`'s message reads `sandbox X has a K operation open`.
 
 ### Deliberate deviations
@@ -2715,6 +2715,99 @@ generations, which the row no longer names, are found by the
 `execution_generation`.
 
 ## Results
+
+### G14
+
+The raw output for every number here is in the same evidence tree as G12's
+and G13's, each figure naming its file relative to that tree.
+
+Gates on the build devbox at the final G14 tree, with the `kubernetes` and
+`test-support` features (`gates-g14/full5/g14-full5.cmd`, output
+`gates-g14/full5/g14l.mac.log` and the `gates-g14/full5/g14l-*.log` it
+names):
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --check` | Clean (`g14l.mac.log`) |
+| `cargo clippy --all-targets -D warnings` | 0 warnings (`g14l-clippy.log`) |
+| `cargo arch` | 0 required findings (`g14l-arch.log`) |
+| `cargo nextest run` | 11,954 run: 11,953 passed, 1 failed, 40 skipped (`g14l-nextest.log`) |
+| Bazel build of the touched crates and servers | Clean (`g14l-bazel.log`) |
+| Bazel test `//space_smoke:all` | 1 of 1 passed (`g14l-bazel-py.log`) |
+| Migration version check | Clean (`migration-check.log`) |
+
+The one failure is `ext4_rootfs_grows_without_a_block_device`, which needs
+`mkfs.ext4`, which the build box doesn't have, as at G12 and G13. An
+earlier full run of G14 (`gates-g14/full3/g14j-nextest.log`, and
+`gates-g14/full2/g14h-nextest.log` before it) also failed sandbox-manager's
+`wake_completion_record_is_visible_to_next_wake_lock_holder`. G14 doesn't
+change sandbox-manager, which reaches the touched crates only through a
+transitive dependency; the test passed 10 of 10 alone
+(`gates-g14/full2/g14flk-1.log` to `g14flk-10.log`), its whole package
+passed 3 of 3 runs (`gates-g14/flake/g14flp-1.log` to `g14flp-3.log`), it
+passed in the two full runs after it (`gates-g14/full4/g14k-nextest.log`,
+`gates-g14/full5/g14l-nextest.log`), and it failed before G14 too, at G12
+(`gates-g12/g12cf3-nextest.log`).
+
+Negative controls, each a one-line patch on the box tree, restored after
+(`gates-g14/g14-nc.cmd` with output `gates-g14/g14nc.log`, and
+`gates-g14/nc56/g14-nc5.cmd` with output `gates-g14/nc56/g14nc5.mac.log`):
+
+| Control | Patch | Failed |
+|---|---|---|
+| NC1 | A guarded open's allowed set leaves out the operation's target | 6 of 1,976 (`g14nc-nc1.log`) |
+| NC2 | `admit` never answers `Invalid` on a settled lifecycle | 6 of 1,976 (`g14nc-nc2.log`) |
+| NC3 | `Invalid` answers `409` instead of `412` | 18 of 1,976 (`g14nc-nc3.log`) |
+| NC4 | The access table treats a file access as a snapshot: in place on a paused sandbox, no wake | 1 of 1,976 (`g14nc-nc4.log`) |
+| NC5 | An unreadable open kind makes the facts unreadable again | 2 of 1,939 (`nc56/g14nc5-nc5.log`) |
+| NC6 | A lifecycle action's `412` goes back to the create progress message | 1 of 1,939 (`nc56/g14nc5-nc6.log`) |
+
+Create and wake add no statement. On a dedicated perf devbox (since
+deleted), the same harness as G13's (50k sandboxes, 25 s cells), G13
+(`fcc3627646`) against the first G14 commit, interleaved, medians of the
+runs (`perf-g14/table.md`, from the JSON under `perf-g14/c2n/` and
+`perf-g14/c2o/` by `perf-g14/table.py`; run log `perf-g14/runner-g14.log`):
+
+| Cell | Runs | G13 ok/s | G14 ok/s | G14 vs G13 | Statements/op, both |
+|---|---:|---:|---:|---:|---:|
+| create, 16 workers | 3 | 1,246 | 1,244 | -0.1% | 11.00 |
+| create, 64 workers | 3 | 3,188 | 3,181 | -0.2% | 11.00 |
+| disjoint, 16 workers | 5 | 1,612 | 1,607 | -0.3% | 12.19 |
+
+The per-run throughput ranges overlap (disjoint: G13 1,608 to 1,618, G14
+1,607 to 1,614), every verb's p50 in the disjoint cell moved by 0.04 ms or
+less, and all 22 cells failed 0.00% of their operations, so G14 isn't
+slower: the differences are within run-to-run noise. The later G14 commits
+change only refusal paths, which the harness doesn't run, so it wasn't
+repeated.
+
+KinD on the build devbox at commit 3's code (`0e87bcfd7a`; script
+`kind-g14/c2k-g14.sh`, output `kind-g14/kind-g14.mac.log` and the
+`kind-g14/scen-*.log` it names), with the durable suspend switch off for
+the first 12 scenarios and on for the last 2: all 14 passed, each `rc=0`.
+They're 11 `golden_lifecycle_*` scenarios and
+`concurrent_restore_converges_to_one_execution` with the switch off, then
+`golden_lifecycle_wake_before_capture_is_busy` and
+`golden_lifecycle_wake_mid_upload_resumes` with it on.
+`golden_lifecycle_warm_claim_is_a_create` now expects the gate's `412` for
+a start of a `created` row. The census after each phase printed no
+`sandboxes` rows, and the teardown left no kind cluster
+(`kind-g14/teardown.log`, and `TEARDOWN_RC=0` in the run log).
+
+A status probe on the same stack, one sandbox through the public API
+(`kind-g14/probe.txt`): a wake of a running sandbox, a second pause of a
+paused one, a second wake and a second suspend each answered `202` and
+their operations succeeded in the state they found, as on main. After the
+delete succeeded, a read and a wake both answered `404` `not_found`.
+
+Codex reviewed G14 against the G13 head in five rounds
+(`gates-g14/codex/codex-g14a.log` to `codex-g14e.log`). Every finding was
+fixed: access on a row with an operation kind this release can't read
+(round 1, and the gate's refusal reread in round 2), a Native resume's
+error code (round 1), the warm-claim smoke's expected code and the
+`createCommand` contract (round 2), and the lifecycle `412`'s progress
+message (round 3, and a raced guarded open in round 4). Round 5 found
+nothing.
 
 ### G12e
 
