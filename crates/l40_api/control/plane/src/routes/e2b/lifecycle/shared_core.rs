@@ -250,11 +250,14 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                     ));
                 }
                 OperationState::Queued if requeue_seen != Some(operation.updated_at) => {
-                    requeue_seen = Some(operation.updated_at);
-                    if let Some(answered) =
-                        requeued_answer(&store, sandbox_org, operation_id, &mut events_after).await
+                    // Observed only once its events were read: a failed
+                    // read is retried at the next poll.
+                    match requeued_answer(&store, sandbox_org, operation_id, &mut events_after)
+                        .await
                     {
-                        return Err(answered);
+                        Ok(Some(answered)) => return Err(answered),
+                        Ok(None) => requeue_seen = Some(operation.updated_at),
+                        Err(()) => {}
                     }
                     tokio::time::sleep(OPERATION_POLL).await;
                 }
@@ -319,7 +322,7 @@ async fn requeued_answer(
     org_id: OrgId,
     operation_id: OperationId,
     events_after: &mut Option<i64>,
-) -> Option<E2bApiError> {
+) -> Result<Option<E2bApiError>, ()> {
     use pplx_space_public_api::PublicOperationEventType;
     // Every page since the last look, so only a requeue that is still the
     // operation's latest disposition answers: a claim or completion
@@ -327,13 +330,16 @@ async fn requeued_answer(
     // operation to be observed on.
     let mut latest = None;
     loop {
-        let events = store
+        let Some(events) = store
             .fetch_operation_events(org_id, operation_id, *events_after, REQUEUE_EVENTS_PAGE)
             .await
             .map_err(
                 |error| tracing::warn!(%operation_id, %error, "failed to read ecw operation events"),
-            )
-            .ok()??;
+            )?
+        else {
+            // Gone: the operation's own read answers that.
+            return Ok(None);
+        };
         let Some(last) = events.last() else {
             break;
         };
@@ -346,7 +352,7 @@ async fn requeued_answer(
     }
     // The requeue's own message, which the event carries with its cause:
     // the operation's progress message may already be a later attempt's.
-    caused_answer(&latest?, REQUEUED_MESSAGE)
+    Ok(latest.and_then(|event| caused_answer(&event, REQUEUED_MESSAGE)))
 }
 
 /// What a requeue answers when its event carries no message of its own.
