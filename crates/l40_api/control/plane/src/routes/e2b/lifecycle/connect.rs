@@ -85,9 +85,25 @@ async fn settle_for_wake(
 ) -> Result<SettledForWake, E2bApiError> {
     let settled = match sandbox.lifecycle.parse() {
         Ok(SandboxLifecycle::Suspending) => {
-            settle_finalizing(state, target, &sandbox, (identity, started))
-                .await?
-                .map(|fresh| (fresh, None))
+            match settle_finalizing(state, target, &sandbox, (identity, started)).await? {
+                // A suspend that rolled back leaves a started (or paused)
+                // row whose upload is settled in turn, so a VM paused in
+                // place on its pod is resumed on the node's proof.
+                Some(fresh)
+                    if matches!(
+                        fresh.lifecycle.parse(),
+                        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
+                    ) =>
+                {
+                    let proven = state
+                        .sandbox_controller
+                        .settle_connect_suspend(&state.pool, &fresh, identity, started, true)
+                        .await
+                        .map_err(fence_error)?;
+                    Some(proven.unwrap_or((fresh, None)))
+                }
+                other => other.map(|fresh| (fresh, None)),
+            }
         }
         Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused) => state
             .sandbox_controller
@@ -651,7 +667,10 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             refuse_overtaken(&woken.0, &woken.1)?;
             // A newer restore that overtook the wake isn't ready to answer
             // with credentials; the connect is retried to join it.
-            if woken.0.lifecycle == SandboxLifecycle::Restoring.as_str() {
+            let restoring = SandboxLifecycle::Restoring.as_str();
+            if woken.0.lifecycle == restoring
+                || woken.1.state_input.stored_lifecycle() == Some(restoring)
+            {
                 return Err(shared_core::in_progress());
             }
             woken
