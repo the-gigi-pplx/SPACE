@@ -6,7 +6,9 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 use time::Duration;
 
-use super::{record_external_activated, record_external_stopped};
+use super::{
+    record_external_activated, record_external_activated_joining, record_external_stopped,
+};
 use crate::get;
 use crate::lifecycle_lease::{Settle, settle};
 
@@ -133,5 +135,51 @@ async fn record_external_timestamps_return_false_for_missing_sandbox() -> TestRe
     let missing = SandboxId::new();
     assert!(!record_external_stopped(&db.pool, missing).await?);
     assert!(!record_external_activated(&db.pool, missing).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResult {
+    let Some(db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &db.pool;
+    let id = insert_sandbox(pool, "restoring").await?;
+    let operation = uuid::Uuid::now_v7();
+    sqlx::query(sql!(
+        "INSERT INTO public_operations
+             (operation_id, org_id, actor_user_id, kind, target_type, target_id, state)
+         VALUES ($1, $2, $3, 'delete_template', 'template', 'joining-wake', 'running')"
+    ))
+    .bind(operation)
+    .bind(SEED_ORG_ID)
+    .bind(SEED_USER_ID)
+    .execute(pool)
+    .await?;
+
+    assert!(record_external_activated_joining(pool, id, operation).await?);
+    let joined = get(pool, id).await?.expect("sandbox exists");
+    let stamped = joined
+        .last_external_activated_at
+        .expect("joined activation stamped");
+
+    // Once the wake ended, a stop queued behind it may have finished: a late
+    // joiner leaves the stamps as they are.
+    sqlx::query(sql!(
+        "UPDATE public_operations SET state = 'succeeded', completed_at = NOW()
+          WHERE operation_id = $1"
+    ))
+    .bind(operation)
+    .execute(pool)
+    .await?;
+    assert!(record_external_stopped(pool, id).await?);
+    let stopped = get(pool, id).await?.expect("sandbox exists");
+    assert!(!record_external_activated_joining(pool, id, operation).await?);
+    let after = get(pool, id).await?.expect("sandbox exists");
+    assert_eq!(after.last_external_activated_at, Some(stamped));
+    assert_eq!(
+        after.last_external_stopped_at,
+        stopped.last_external_stopped_at
+    );
     Ok(())
 }

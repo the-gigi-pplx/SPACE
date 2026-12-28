@@ -68,5 +68,39 @@ pub async fn record_external_activated(
     Ok(result.rows_affected() > 0)
 }
 
+/// **Intent.** Record the activation of a caller that joined the active
+/// wake `operation_id` on `sandbox_id`, only while that wake is still
+/// queued or running.
+///
+/// A stop queued behind the wake can't finish until the wake is terminal, so
+/// a stamp written while the wake is active never lands after that stop.
+/// Returns `true` when it was recorded, `false` when the row is gone or the
+/// wake already ended (its owner's stamp then covers the intent).
+pub async fn record_external_activated_joining(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    operation_id: uuid::Uuid,
+) -> Result<bool, DbError> {
+    let result = sqlx::query(sql!(
+        "UPDATE sandboxes
+            SET last_external_activated_at = GREATEST(
+                    NOW(),
+                    clock_timestamp(),
+                    COALESCE(last_external_activated_at, '-infinity'::timestamptz)
+                )
+          WHERE id = $1
+            AND EXISTS (
+                SELECT 1 FROM public_operations
+                 WHERE operation_id = $2
+                   AND state IN ('queued', 'running')
+            )"
+    ))
+    .bind(sandbox_id)
+    .bind(operation_id)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 #[cfg(test)]
 mod tests;

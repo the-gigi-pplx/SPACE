@@ -199,12 +199,6 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     // A request that created the operation owns it; one that joined
     // answers from it, but leaves it to its owner.
     let owned = matches!(recorded, CreatePublicOperationResult::Created(_));
-    // A wake this request joined stamps its own activation intent now,
-    // before it waits: a stop queued behind the wake can't have finished
-    // yet, so the stamp never lands after one.
-    if !owned && matches!(action, PublicSandboxLifecycleAction::Wake) {
-        joined_activation(&state.pool, sandbox_id).await;
-    }
     let operation_id = match recorded {
         CreatePublicOperationResult::Created(operation_id)
         | CreatePublicOperationResult::Existing(operation_id) => operation_id,
@@ -213,6 +207,15 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             return Err(E2bApiError::internal("Internal server error"));
         }
     };
+    // A wake this request joined stamps its own activation intent now,
+    // before it waits, and only while that wake is active: a stop queued
+    // behind it can't have finished, so the stamp never lands after one.
+    if !owned && matches!(action, PublicSandboxLifecycleAction::Wake) {
+        let stamp = joined_activation(&state.pool, sandbox_id, operation_id);
+        if tokio::time::timeout_at(deadline, stamp).await.is_err() {
+            tracing::warn!(%sandbox_id, %operation_id, "joined wake activation stamp timed out");
+        }
+    }
     let wait = async {
         // This process runs it: its task ends with the execution, which has
         // recorded the outcome, or handed the operation to the dispatcher.
@@ -604,12 +607,14 @@ fn not_accepted(
 /// A connect that joined another's wake still stamps its own activation
 /// intent, as joining an in-flight restore did in the request: the
 /// runtime-upgrade fence reads the latest one. Warn-only, like that join.
-async fn joined_activation(db: &pplx_space_postgres_pool::Db, sandbox_id: SandboxId) {
+async fn joined_activation(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox_id: SandboxId,
+    operation_id: OperationId,
+) {
+    use pplx_space_sandbox_store::external_lifecycle_timestamps as stamps;
     let stamped =
-        pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
-            db, sandbox_id,
-        )
-        .await;
+        stamps::record_external_activated_joining(db, sandbox_id, operation_id.as_uuid()).await;
     if let Err(error) = stamped {
         tracing::warn!(
             sandbox_id = %sandbox_id,
