@@ -529,6 +529,14 @@ fn lifecycle_failure(
     if let Some(answer) = terminal_error.and_then(|json| caused_answer(json, message)) {
         return answer;
     }
+    // Contention a requeue waited out, until the retries ran out.
+    if terminal_error
+        .and_then(|json| json.get("cause"))
+        .and_then(serde_json::Value::as_str)
+        == Some(crate::public_sandbox_operations::LOCK_CONTENDED_CAUSE)
+    {
+        return E2bApiError::lock_contention();
+    }
     let mut failure = e2b_operation_failure(code, terminal_error, progress_message);
     if failure.status == StatusCode::INTERNAL_SERVER_ERROR {
         // The stored message is the controller's, which may carry internal

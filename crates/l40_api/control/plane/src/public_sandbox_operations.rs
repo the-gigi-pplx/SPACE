@@ -1122,6 +1122,10 @@ impl SandboxLifecycleOperationExecutor {
                         payload.action,
                         caller.wake_may_start(),
                     ),
+                    matches!(
+                        controller_action,
+                        SandboxAction::Wake | SandboxAction::ImplicitWake(_)
+                    ),
                 )
                 .await?;
             serde_json::json!({
@@ -1941,6 +1945,11 @@ pub(crate) const NODE_RPC_TIMEOUT_CAUSE: &str = "node_rpc_timeout";
 /// it as its 429, with the requeue's `Retry-After`.
 pub(crate) const RATE_LIMITED_CAUSE: &str = "rate_limited";
 
+/// The cause a result records when the controller's error was contention
+/// on its own database rows: a retry is waited out, and one the retries
+/// ended answers the retryable contention it was, not an internal error.
+pub(crate) const LOCK_CONTENDED_CAUSE: &str = "lock_contended";
+
 fn controller_error_result(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
@@ -1959,10 +1968,13 @@ fn controller_error_result(
     // A 429 is a rate limit whatever hint it carries; its `Retry-After` is
     // the limit's, so it doesn't make it a timeout.
     let rate_limited = error.status() == StatusCode::TOO_MANY_REQUESTS;
+    let contended = error.is_lock_contention();
     let retry_after = error.retry_after_header();
     let mut result = controller_error_outcome(operation, error);
     let cause = if rate_limited {
         Some(RATE_LIMITED_CAUSE)
+    } else if contended {
+        Some(LOCK_CONTENDED_CAUSE)
     } else if timed_out {
         Some(NODE_RPC_TIMEOUT_CAUSE)
     } else {

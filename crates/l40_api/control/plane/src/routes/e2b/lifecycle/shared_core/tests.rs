@@ -147,6 +147,13 @@ fn a_terminalized_retry_answers_as_its_cause() {
     let terminal = serde_json::json!({ "cause": NODE_RPC_TIMEOUT_CAUSE, "message": "x" });
     let timed_out = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
     assert_eq!(timed_out.status, E2bApiError::sandbox_timeout().status);
+    let terminal = serde_json::json!({
+        "cause": crate::public_sandbox_operations::LOCK_CONTENDED_CAUSE,
+        "message": "x",
+    });
+    let contended = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
+    assert_eq!(contended.status, E2bApiError::lock_contention().status);
+    assert!(contended.retry_after().is_some());
     let terminal = serde_json::json!({ "message": "boom at 10.0.0.1" });
     let internal = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
     assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);

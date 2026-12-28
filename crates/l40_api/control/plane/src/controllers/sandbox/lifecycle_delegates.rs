@@ -520,10 +520,26 @@ impl SandboxController {
         identity: SandboxApiMetricIdentity,
         client: ActivationClient,
         if_gone: IfResidentGone,
+        reports_reconnect: bool,
     ) -> Result<(), ControllerError> {
+        use crate::metrics::sandbox::api::{
+            ReconnectOutcome as Outcome, ReconnectReason as Reason, ReconnectTerminalPhase as Phase,
+        };
         let started = std::time::Instant::now();
         let resumed = self.resume_or_wake(db, sandbox, identity, client, started, if_gone);
-        Box::pin(resumed).await
+        let result = Box::pin(resumed).await;
+        // A wake's resident resume is its reconnect, reported as the
+        // connect's own resident arm reports it.
+        if reports_reconnect {
+            let (outcome, phase, reason) = if result.is_err() {
+                (Outcome::WakeFailed, Phase::Api, Reason::Unavailable)
+            } else {
+                (Outcome::WakeSubmitted, Phase::Ready, Reason::Ok)
+            };
+            let initial = &sandbox.lifecycle;
+            super::record_reconnect_attempt(identity, initial, outcome, phase, reason, started);
+        }
+        result
     }
 
     /// The resident resume of a VM proven paused in place, or, when the

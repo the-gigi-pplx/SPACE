@@ -861,7 +861,6 @@ fn a_non_drain_503_with_retry_after_still_spends_an_attempt() {
             ControllerError::service_unavailable("busy")
                 .with_retry_after_header(crate::controllers::NODE_DRAIN_RETRY_AFTER),
         ),
-        ("lock contention", ControllerError::lock_contention()),
         (
             "unschedulable",
             ControllerError::from(SubstrateError::Unschedulable {
@@ -882,6 +881,23 @@ fn a_non_drain_503_with_retry_after_still_spends_an_attempt() {
         assert_eq!(result.terminal_error_code, None, "{case}");
         assert_eq!(result.terminal_error_json, None, "{case}");
     }
+}
+
+/// Lock contention spends an attempt as before, and carries its cause, so a
+/// waiter whose retries ran out answers the retryable contention.
+#[test]
+fn lock_contention_spends_an_attempt_and_carries_its_cause() {
+    let op = claimed_create_operation();
+    let result = controller_error_result(&op, ControllerError::lock_contention());
+    assert_eq!(result.state, OperationState::Queued);
+    assert_eq!(
+        result.requeue_reason,
+        PublicOperationRequeueReason::TransientFailure
+    );
+    assert!(!result.requeue_reason.preserves_retry_budget());
+    assert_eq!(result.terminal_error_code, None);
+    let terminal = result.terminal_error_json.expect("a carried error");
+    assert_eq!(terminal["cause"], LOCK_CONTENDED_CAUSE);
 }
 
 /// A drain's refusal until the node is undrained (a stop, a kill or a
