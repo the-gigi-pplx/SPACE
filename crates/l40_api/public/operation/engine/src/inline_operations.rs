@@ -669,9 +669,7 @@ impl InlineLifecycle {
                     if let Some(hold) = hold {
                         wait_inline_test_hold(hold, release_file.as_deref()).await;
                     }
-                    let slot = InlineCauseSlot::default();
-                    let result = INLINE_CAUSE.scope(slot.clone(), execution).await;
-                    let cause = slot.lock().ok().and_then(|mut cause| cause.take());
+                    let (result, cause) = with_inline_cause(execution).await;
                     let _ = tell.send(InlineAnswer {
                         result: result.clone(),
                         cause,
@@ -730,6 +728,15 @@ type InlineCauseSlot = Arc<std::sync::Mutex<Option<InlineCause>>>;
 
 tokio::task_local! {
     static INLINE_CAUSE: InlineCauseSlot;
+}
+
+/// Run `execution`, answering with its output the cause it recorded with
+/// [`record_inline_cause`], if any.
+pub async fn with_inline_cause<F: Future>(execution: F) -> (F::Output, Option<InlineCause>) {
+    let slot = InlineCauseSlot::default();
+    let output = INLINE_CAUSE.scope(slot.clone(), execution).await;
+    let cause = slot.lock().ok().and_then(|mut cause| cause.take());
+    (output, cause)
 }
 
 /// Record the error behind an inline execution's result for the request
@@ -824,13 +831,9 @@ mod inline_cause_tests {
     #[tokio::test]
     async fn a_recorded_cause_reaches_only_its_own_execution() {
         record_inline_cause(Arc::new("outside"));
-        let slot = InlineCauseSlot::default();
-        INLINE_CAUSE
-            .scope(slot.clone(), async {
-                record_inline_cause(Arc::new("inside"))
-            })
-            .await;
-        let cause = slot.lock().expect("slot").take().expect("recorded");
+        let ((), cause) =
+            with_inline_cause(async { record_inline_cause(Arc::new("inside")) }).await;
+        let cause = cause.expect("recorded");
         assert_eq!(cause.downcast_ref::<&str>(), Some(&"inside"));
     }
 }

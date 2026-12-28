@@ -1198,6 +1198,22 @@ fn is_failed_terminal_restore_conflict(status: StatusCode, message: &str) -> boo
         && message.eq_ignore_ascii_case("sandbox cannot be restored while lifecycle is failed")
 }
 
+/// The answer the in-request path gave at once for a controller error that
+/// a lifecycle operation retries instead: a node RPC or convergence timeout
+/// is the SDK-recoverable sandbox timeout, and a rate limit or admission
+/// refusal its 429. Anything else (lock contention, a busy sandbox, a node
+/// drain) the operation waits out.
+pub(super) fn queued_controller_answer(err: &ControllerError) -> Option<E2bApiError> {
+    if err.is_lock_contention() {
+        return None;
+    }
+    let status = err.clone().into_response().status();
+    if sdk_recoverable_timeout(err).is_some() || is_node_rpc_timeout(status) {
+        return Some(controller_error(err.clone()));
+    }
+    rate_limited_e2b_error(err)
+}
+
 /// A controller failure the SDK recovers from as a sandbox timeout, kept
 /// so whether the request or a lifecycle operation saw it.
 pub(super) fn is_sdk_recoverable_lifecycle_failure(status: StatusCode, message: &str) -> bool {

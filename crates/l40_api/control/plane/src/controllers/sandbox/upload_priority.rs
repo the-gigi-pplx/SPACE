@@ -115,10 +115,7 @@ impl SandboxController {
     {
         match tokio::time::timeout(IN_PLACE_PROOF_WAIT, self.in_place_proof(db, sandbox)).await {
             Ok(Ok(settled)) => Ok(settled),
-            Ok(Err(())) | Err(_) => Err(crate::controllers::ControllerError::service_unavailable(
-                super::lifecycle::SUSPEND_FINALIZING,
-            )
-            .with_retry_after_header(Duration::from_secs(1))),
+            Ok(Err(())) | Err(_) => Err(super::lifecycle::suspend_finalizing()),
         }
     }
 

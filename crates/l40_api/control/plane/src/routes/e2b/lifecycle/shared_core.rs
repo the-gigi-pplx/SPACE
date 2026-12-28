@@ -174,13 +174,12 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             tracing::warn!(%operation_id, %sandbox_id, %error, "inline ecw operation task ended abnormally");
         }
         // What this process's execution answered decides the E2B answer
-        // as the in-request path would have.
-        if let Some(answered) = answer
+        // as the in-request path would have, once the store holds the
+        // outcome it answered: a claim that went stale, or an outcome that
+        // didn't persist, leaves the operation to the dispatcher instead.
+        let mut inline = answer
             .and_then(|mut answer| answer.try_recv().ok())
-            .and_then(|answer| inline_answer(&answer))
-        {
-            return Err(answered);
-        }
+            .and_then(|answer| inline_answer(&answer).map(|error| (answer.result.state, error)));
         loop {
             let operation = store
                 .fetch_operation(sandbox_org, operation_id)
@@ -190,6 +189,11 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                     in_progress()
                 })?
                 .ok_or_else(|| E2bApiError::internal("Internal server error"))?;
+            if let Some((state, error)) = inline.take()
+                && state == operation.state
+            {
+                return Err(error);
+            }
             match operation.state {
                 OperationState::Succeeded => return Ok(Ran::of(operation.result.as_ref())),
                 OperationState::Failed | OperationState::Canceled | OperationState::Expired => {
@@ -253,10 +257,11 @@ impl Ran {
 /// The E2B answer to an inline execution that didn't succeed, if it has
 /// one before the operation does: a failure is the controller error's own
 /// translation (its timeouts, lock contention and SDK-recoverable refusals),
-/// and a retry the 429 a rate limit or admission refusal answered in the
-/// request (cluster activation admission, a client's live cap), which the
-/// operation keeps queued for a retry to join. Any other retry is waited
-/// out.
+/// and a retry the answer the request gave at once: the SDK-recoverable
+/// timeout for a node RPC or convergence timeout, and the 429 of a rate
+/// limit or admission refusal (cluster activation admission, a client's
+/// live cap). The operation stays queued for a retry to join. Any other
+/// retry is waited out.
 fn inline_answer(answer: &InlineAnswer) -> Option<E2bApiError> {
     let cause = answer
         .cause
@@ -267,7 +272,7 @@ fn inline_answer(answer: &InlineAnswer) -> Option<E2bApiError> {
             Some(super::super::translate::controller_error(error.clone()))
         }
         (OperationState::Queued, Some(error)) => {
-            super::super::translate::rate_limited_e2b_error(error)
+            super::super::translate::queued_controller_answer(error)
         }
         _ => backpressured(&answer.result),
     }
@@ -301,7 +306,13 @@ fn lifecycle_failure(
     terminal_error: Option<&serde_json::Value>,
     progress_message: &str,
 ) -> E2bApiError {
-    let failure = e2b_operation_failure(code, terminal_error, progress_message);
+    let mut failure = e2b_operation_failure(code, terminal_error, progress_message);
+    if failure.status == StatusCode::INTERNAL_SERVER_ERROR {
+        // The stored message is the controller's, which may carry internal
+        // diagnostics; the in-request path answered it generically too.
+        tracing::warn!(message = %failure.message, "ecw lifecycle operation failed");
+        failure.message = "Internal server error".to_string();
+    }
     let message = terminal_error
         .and_then(|json| json.get("message"))
         .and_then(serde_json::Value::as_str)
@@ -406,6 +417,88 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// Through the executor's own conversion, a controller error answers an
+    /// inline ECW wake as the in-request path did: node RPC timeouts, bare or
+    /// budget-exhausted, and convergence waits are the SDK's retryable
+    /// timeout, rate limits and admission refusals 429 with `Retry-After`,
+    /// and a refusal the SDK recovers from its timeout too. Lock contention
+    /// and a busy node are waited out, and an internal failure never answers
+    /// its diagnostics.
+    #[tokio::test]
+    async fn a_controller_error_answers_an_inline_wake_as_the_request_did() {
+        use crate::controllers::ControllerError;
+        use crate::controllers::ControllerRetryAfterCause;
+        let backoff = Duration::from_secs(4);
+        let timeout = Some(E2bApiError::sandbox_timeout().status);
+        let rate_limited = Some(StatusCode::TOO_MANY_REQUESTS);
+        let cases = [
+            (
+                "node rpc 504",
+                ControllerError::new(StatusCode::GATEWAY_TIMEOUT, "deadline exceeded"),
+                timeout,
+            ),
+            (
+                "node rpc 408",
+                ControllerError::new(StatusCode::REQUEST_TIMEOUT, "cancelled"),
+                timeout,
+            ),
+            (
+                "converging",
+                ControllerError::service_unavailable("restore in flight").with_retry_after(backoff),
+                timeout,
+            ),
+            (
+                "live cap",
+                ControllerError::rate_limited("live sandbox cap reached")
+                    .with_retry_after_header(backoff),
+                rate_limited,
+            ),
+            (
+                "activation admission",
+                ControllerError::rate_limited("activation shed")
+                    .with_retry_after_header(backoff)
+                    .with_retry_after_cause(ControllerRetryAfterCause::ClusterActivationAdmission),
+                rate_limited,
+            ),
+            (
+                "not running",
+                ControllerError::conflict("sandbox is not running"),
+                timeout,
+            ),
+            ("lock contention", ControllerError::lock_contention(), None),
+            (
+                "node busy",
+                ControllerError::service_unavailable("node busy").with_retry_after_header(backoff),
+                None,
+            ),
+        ];
+        for (label, error, expected) in cases {
+            let answer = crate::public_sandbox_operations::ecw_wake_answer_for_test(error).await;
+            let answered = inline_answer(&answer);
+            assert_eq!(
+                answered.as_ref().map(|error| error.status),
+                expected,
+                "{label}"
+            );
+            if expected == rate_limited {
+                let answered = answered.expect("a rate limit answers");
+                assert_eq!(answered.retry_after(), Some(backoff), "{label}");
+            }
+        }
+        let secret = "substrate pod sandbox-abc on 10.0.0.7 refused";
+        let answer = crate::public_sandbox_operations::ecw_wake_answer_for_test(
+            ControllerError::internal(secret),
+        )
+        .await;
+        if let Some(answered) = inline_answer(&answer) {
+            assert!(!answered.message.contains(secret), "{}", answered.message);
+        }
+        let terminal = serde_json::json!({ "message": secret });
+        let failed = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), secret);
+        assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!failed.message.contains(secret), "{}", failed.message);
     }
 
     /// The SDK-recoverable translations hold when an operation, not the

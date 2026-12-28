@@ -2044,6 +2044,44 @@ fn terminal_error_json(operation: &ClaimedPublicOperation, message: String) -> s
     })
 }
 
+/// What an ECW wake's inline execution answers its waiter for a controller
+/// `error`, through the executor's own conversion, for the route's tests.
+#[cfg(test)]
+pub(crate) async fn ecw_wake_answer_for_test(
+    error: ControllerError,
+) -> crate::inline_operations::InlineAnswer {
+    let sandbox_id = PublicSandboxId::from(SandboxId::new());
+    let payload = SandboxLifecycleOperationPayload {
+        sandbox_id,
+        action: SandboxLifecycleAction::Wake,
+        rollback: None,
+        wake_activity: None,
+        delete_if_idle: None,
+        client_id: None,
+    };
+    let operation = ClaimedPublicOperation {
+        id: pplx_space_public_api::OperationId::new(),
+        org_id: OrgId::new(),
+        actor_user_id: None,
+        api_product: crate::public_operations::ApiProduct::Ecw,
+        kind: OperationKind::WakeSandbox,
+        target_type: Some(pplx_space_public_api::OperationTargetType::Sandbox),
+        target_id: Some(sandbox_id.to_string()),
+        payload: payload.into_json(),
+        attempts: 1,
+        claim_generation: 1,
+        traceparent: None,
+        age_at_first_claim_secs: None,
+    };
+    let converted =
+        async { SandboxLifecycleExecutionError::Controller(error).into_result(&operation) };
+    let (result, cause) = crate::inline_operations::with_inline_cause(converted).await;
+    crate::inline_operations::InlineAnswer {
+        result: result.into(),
+        cause,
+    }
+}
+
 pub(crate) mod inline;
 
 #[cfg(test)]

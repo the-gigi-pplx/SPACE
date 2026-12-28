@@ -287,7 +287,7 @@ impl SandboxController {
                 .await;
             match result {
                 Err(err)
-                    if err.to_string() == super::lifecycle::SUSPEND_FINALIZING
+                    if super::lifecycle::is_suspend_finalizing(&err)
                         && tokio::time::Instant::now() + delay < deadline =>
                 {
                     #[cfg(test)]
