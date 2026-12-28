@@ -5256,7 +5256,10 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
     let request = connect_route_request(fixture.sandbox_id, EMPTY_CONNECT)?;
     let pending = tokio::spawn(fixture.app.clone().oneshot(request));
     // Let the connect's wake meet the suspend and start retrying.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    use crate::controllers::sandbox::test_signals::await_suspend_finalizing_retry;
+    if !await_suspend_finalizing_retry(fixture.sandbox_id, Duration::from_secs(10)).await {
+        return Err("the connect's wake never met the finalizing suspend".into());
+    }
     if completes {
         use pplx_space_snapshot_model::SnapshotState::Ready;
         use pplx_space_snapshot_store::upload::finalize_attempt;

@@ -3336,9 +3336,9 @@ async fn an_actorless_wake_joins_only_its_own_products_wake() -> TestResult {
             .await
     };
     let first = match ecw(store.clone(), target_id.clone()).await? {
-        CreateInlinePublicOperationResult::NotCreated(CreatePublicOperationResult::Created(
-            id,
-        )) => id,
+        CreateInlinePublicOperationResult::NotCreated(CreatePublicOperationResult::Created(id)) => {
+            id
+        }
         other => panic!("an ECW connect must not join the system's wake: {other:?}"),
     };
     assert_ne!(first, system);

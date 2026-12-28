@@ -946,21 +946,26 @@ impl SandboxLifecycleOperationExecutor {
         if sandbox.lifecycle.trim() == SandboxLifecycle::Deleting.as_str() {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         }
+        let caller = OperationCaller::of(operation, &payload);
         // A `started` row whose suspend is still uploading isn't running:
-        // a wake or resume of it, from any product, waits for the row to
-        // move on, or resumes a VM it left paused in place on its pod,
-        // instead of answering it already running.
-        let settled = if matches!(
-            payload.action,
-            SandboxLifecycleAction::Wake | SandboxLifecycleAction::Resume
-        ) {
+        // a user's wake or resume, from any product, waits for the row to
+        // move on, resumes a VM it left paused in place on its pod, or finds
+        // it proven running, instead of answering it already running. The
+        // system's implicit wake keeps its own runtime call and policy.
+        let settled = if caller != OperationCaller::System
+            && matches!(
+                payload.action,
+                SandboxLifecycleAction::Wake | SandboxLifecycleAction::Resume
+            ) {
             self.controller
                 .settle_started_suspend(&self.pool, sandbox)
                 .await?
         } else {
             None
         };
-        let paused_in_place = settled.as_ref().is_some_and(|(_, paused)| *paused);
+        let paused_in_place = settled.as_ref().is_some_and(|(_, proof)| {
+            *proof == Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused)
+        });
         let sandbox = settled.as_ref().map_or(sandbox, |(fresh, _)| fresh);
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
         let completed = completed_lifecycle_target_state(payload.action, current_state.clone())
@@ -1044,7 +1049,6 @@ impl SandboxLifecycleOperationExecutor {
                 "sandbox rollback completed",
             ));
         }
-        let caller = OperationCaller::of(operation, &payload);
         // The system's wake answers to the sandbox's wake policy whichever
         // runtime call it makes, a resident resume included.
         let implicit = if caller == OperationCaller::System {
@@ -1056,9 +1060,7 @@ impl SandboxLifecycleOperationExecutor {
         } else {
             None
         };
-        let controller_action = if paused_in_place {
-            SandboxAction::Resume
-        } else if let Some(activity) = implicit {
+        let controller_action = if let Some(activity) = implicit {
             SandboxAction::ImplicitWake(activity)
         } else {
             sandbox_action(payload.action)?
@@ -1069,18 +1071,36 @@ impl SandboxLifecycleOperationExecutor {
             // a transient DB failure aborts before transitioning the sandbox.
             record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp).await?;
         }
-        let body = self
-            .controller
-            .action(
-                &self.pool,
-                sandbox_uuid.into(),
-                Some(sandbox),
-                caller.metric_identity(payload.action),
-                controller_action,
-                None,
-                caller.activation_client(),
-            )
-            .await?;
+        let body = if paused_in_place {
+            // The resident resume a connect runs, fenced to the row's
+            // execution generation, not a fresh activation.
+            self.controller
+                .resume_paused_in_place(
+                    &self.pool,
+                    sandbox,
+                    caller.metric_identity(payload.action),
+                    caller.activation_client(),
+                )
+                .await?;
+            serde_json::json!({
+                "ok": true,
+                "action": payload.action.as_str(),
+                "sandbox_id": payload.sandbox_id.to_string(),
+                "resumed_in_place": true,
+            })
+        } else {
+            self.controller
+                .action(
+                    &self.pool,
+                    sandbox_uuid.into(),
+                    Some(sandbox),
+                    caller.metric_identity(payload.action),
+                    controller_action,
+                    None,
+                    caller.activation_client(),
+                )
+                .await?
+        };
         if timestamp == Some(ExternalLifecycleTimestamp::Stopped) {
             record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp).await?;
         }

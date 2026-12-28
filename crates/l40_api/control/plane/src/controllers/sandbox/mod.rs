@@ -867,6 +867,8 @@ mod ports;
 mod queries;
 mod responses;
 pub mod spaced;
+#[cfg(test)]
+pub(crate) mod test_signals;
 mod upload_priority;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle::reconnect::record_reconnect_attempt;

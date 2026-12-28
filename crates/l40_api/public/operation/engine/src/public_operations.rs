@@ -746,7 +746,7 @@ impl PublicOperationStore {
                 Some(api_product),
             )
             .await?
-                .map(|joinable| joinable.operation_id)
+            .map(|joinable| joinable.operation_id)
         };
         if let Some(operation_id) = existing {
             tx.commit().await?;

@@ -104,13 +104,15 @@ impl SandboxController {
     /// (to `suspended`, say) or its suspend rolls back to a live VM paused in
     /// place on its pod, which only a resume on that node brings back.
     /// Answers `None` when there was nothing to wait for, and otherwise the
-    /// fresh row, paused in place or not. A wake of any product asks this
-    /// before treating a `started` row as already running.
+    /// fresh row with the resident state the node proved (`Paused` or
+    /// `Started`), or no proof when the row moved on. A wake of any product
+    /// asks this before treating a `started` row as already running.
     pub(crate) async fn settle_started_suspend(
         &self,
         db: &Db,
         sandbox: &Sandbox,
-    ) -> Result<Option<(Sandbox, bool)>, crate::controllers::ControllerError> {
+    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
+    {
         match tokio::time::timeout(IN_PLACE_PROOF_WAIT, self.in_place_proof(db, sandbox)).await {
             Ok(Ok(settled)) => Ok(settled),
             Ok(Err(())) | Err(_) => Err(crate::controllers::ControllerError::service_unavailable(
@@ -124,7 +126,7 @@ impl SandboxController {
         &self,
         db: &Db,
         sandbox: &Sandbox,
-    ) -> Result<Option<(Sandbox, bool)>, ()> {
+    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, ()> {
         use pplx_space_sandbox_model::SandboxLifecycle;
         if sandbox.lifecycle != "started" || sandbox.active_pod_uid.is_none() {
             return Ok(None);
@@ -149,10 +151,10 @@ impl SandboxController {
                 .map_err(drop)?
             {
                 SandboxLifecycle::Started if current.active_execution_generation > generation => {
-                    return Ok(Some((current, false)));
+                    return Ok(Some((current, None)));
                 }
                 SandboxLifecycle::Started => {}
-                _ => return Ok(Some((current, false))),
+                _ => return Ok(Some((current, None))),
             }
             if tokio::time::Instant::now() >= next_hint {
                 use crate::controllers::substrate::SubstrateAdapter;
@@ -188,8 +190,7 @@ impl SandboxController {
                     {
                         return Err(());
                     }
-                    let paused = proof == SandboxLifecycleState::Paused;
-                    return Ok(Some((fresh, paused)));
+                    return Ok(Some((fresh, Some(proof))));
                 }
                 next_hint = tokio::time::Instant::now() + Duration::from_secs(3);
             }

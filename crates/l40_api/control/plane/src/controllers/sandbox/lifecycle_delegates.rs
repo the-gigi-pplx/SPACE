@@ -265,11 +265,11 @@ impl SandboxController {
         let mut current = std::borrow::Cow::Borrowed(sandbox);
         let mut in_place = in_place;
         if in_place.is_none()
-            && let Some((fresh, paused)) = self.settle_started_suspend(db, sandbox).await?
+            && let Some((fresh, proof)) = self.settle_started_suspend(db, sandbox).await?
         {
-            if paused {
-                in_place = Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused);
-            }
+            // A proven resident runs its own arm: a VM paused in place
+            // resumes on its node, and a running one is only kept alive.
+            in_place = proof;
             current = std::borrow::Cow::Owned(fresh);
         }
         let mut delay = std::time::Duration::from_millis(100);
@@ -287,6 +287,8 @@ impl SandboxController {
                     if err.to_string() == super::lifecycle::SUSPEND_FINALIZING
                         && tokio::time::Instant::now() + delay < deadline =>
                 {
+                    #[cfg(test)]
+                    super::test_signals::suspend_finalizing_retried(sandbox.id);
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(std::time::Duration::from_secs(1));
                     let Ok(Some(fresh)) = super::fetch_sandbox(db, sandbox.id).await else {
@@ -322,57 +324,9 @@ impl SandboxController {
         };
         use AutoLifecycleTouchOutcome::{AlreadyCurrent, Applied, Disabled};
         use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
-        let lifecycle = &self.lifecycle;
-        let args = (None, client);
-        let gate = &self.golden_lifecycle;
         let stored = stored_lifecycle(Some(sandbox));
         refuse_unfinished_create(stored, SandboxAction::Wake)?;
-        let run = |action| {
-            let tracked = lifecycle.tracked_action(
-                db,
-                sandbox,
-                identity,
-                action,
-                args,
-                Some(started),
-                std::time::Duration::ZERO,
-            );
-            // A join waits only as long as the connect's own budget has
-            // left.
-            let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
-            // The connect's tracked action already spends from `started`.
-            let seen = sandbox.seen_lease(sandbox.id);
-            let kind = gate.operation_for(action, stored);
-            let joined = move || joined_wake_body(sandbox.id, action);
-            let wake = move |_| Box::pin(tracked);
-            async move {
-                if gate.supersedes(action) {
-                    gate.guard_waking_seen(
-                        db,
-                        sandbox.id,
-                        seen,
-                        kind,
-                        join_key(action, true),
-                        wake,
-                        within,
-                        joined,
-                    )
-                    .await
-                } else {
-                    gate.guard_joining_seen(
-                        db,
-                        sandbox.id,
-                        seen,
-                        kind,
-                        join_key(action, true),
-                        wake,
-                        within,
-                        joined,
-                    )
-                    .await
-                }
-            }
-        };
+        let run = |action| self.gated_wake(db, sandbox, identity, action, client.clone(), started);
         let now = std::time::SystemTime::now();
         let result = match in_place {
             Some(SandboxLifecycleState::Started) => self
@@ -390,10 +344,8 @@ impl SandboxController {
             // until its deadline. It bounds the gate's reads (`within`
             // above), the open's wait for the row's lock and the node calls
             // (the resume's own arm), and the gate closes what opened.
-            Some(SandboxLifecycleState::Paused) => {
-                Box::pin(run(SandboxAction::Resume)).await.map(drop)
-            }
-            _ => return Box::pin(run(SandboxAction::Wake)).await.map(drop),
+            Some(SandboxLifecycleState::Paused) => Box::pin(run(SandboxAction::Resume)).await,
+            _ => return Box::pin(run(SandboxAction::Wake)).await,
         };
         let (outcome, phase, reason) = if result.is_err() {
             (Outcome::WakeFailed, Phase::Api, Reason::Unavailable)
@@ -406,6 +358,89 @@ impl SandboxController {
         let initial = &sandbox.lifecycle;
         record(identity, initial, outcome, phase, reason, started);
         result
+    }
+
+    /// A wake or resume run in the request through the golden gate, on the
+    /// budget left from `started`: it supersedes a suspend whose capture
+    /// landed and answers busy to one still capturing. A resume here is the
+    /// resident one, fenced to the row's execution generation, for a VM the
+    /// node proved paused in place.
+    async fn gated_wake(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        identity: SandboxApiMetricIdentity,
+        action: SandboxAction,
+        client: ActivationClient,
+        started: std::time::Instant,
+    ) -> Result<(), ControllerError> {
+        let gate = &self.golden_lifecycle;
+        let stored = stored_lifecycle(Some(sandbox));
+        let tracked = self.lifecycle.tracked_action(
+            db,
+            sandbox,
+            identity,
+            action,
+            (None, client),
+            Some(started),
+            std::time::Duration::ZERO,
+        );
+        // A join waits only as long as the connect's own budget has left.
+        let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
+        // The tracked action already spends from `started`.
+        let seen = sandbox.seen_lease(sandbox.id);
+        let kind = gate.operation_for(action, stored);
+        let joined = move || joined_wake_body(sandbox.id, action);
+        let wake = move |_| Box::pin(tracked);
+        if gate.supersedes(action) {
+            gate.guard_waking_seen(
+                db,
+                sandbox.id,
+                seen,
+                kind,
+                join_key(action, true),
+                wake,
+                within,
+                joined,
+            )
+            .await
+            .map(drop)
+        } else {
+            gate.guard_joining_seen(
+                db,
+                sandbox.id,
+                seen,
+                kind,
+                join_key(action, true),
+                wake,
+                within,
+                joined,
+            )
+            .await
+            .map(drop)
+        }
+    }
+
+    /// Resumes a VM a wake's suspend proof found paused in place on its
+    /// pod: the resident, generation-fenced resume a connect runs, for any
+    /// product's wake.
+    pub(crate) async fn resume_paused_in_place(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        identity: SandboxApiMetricIdentity,
+        client: ActivationClient,
+    ) -> Result<(), ControllerError> {
+        let started = std::time::Instant::now();
+        Box::pin(self.gated_wake(
+            db,
+            sandbox,
+            identity,
+            SandboxAction::Resume,
+            client,
+            started,
+        ))
+        .await
     }
 
     /// Forwards to `LifecycleController::stats`.

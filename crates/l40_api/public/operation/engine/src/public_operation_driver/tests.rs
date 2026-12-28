@@ -420,5 +420,8 @@ fn ecw_lifecycle_kinds_share_the_tenant_deadline() {
         assert!(has_native_deadline(ApiProduct::Ecw, kind), "{kind:?}");
         assert!(!has_native_deadline(ApiProduct::Admin, kind), "{kind:?}");
     }
-    assert!(!has_native_deadline(ApiProduct::Ecw, OperationKind::StopSandbox));
+    assert!(!has_native_deadline(
+        ApiProduct::Ecw,
+        OperationKind::StopSandbox
+    ));
 }
