@@ -211,13 +211,19 @@ impl SandboxController {
                 // pending suspend is settled the same way, within the same
                 // budget, and only a successor with none goes on as it is.
                 SandboxLifecycle::Started if current.active_execution_generation > generation => {
-                    let successor = Box::pin(self.in_place_proof(db, &current, false)).await?;
+                    let successor = Box::pin(self.in_place_proof(db, &current, paused_too)).await?;
                     return Ok(successor.or(Some((current, None))));
                 }
                 // A paused carrier that turned started on the same
                 // execution is a rolled-back suspend, still to be proven.
                 SandboxLifecycle::Started => {}
                 SandboxLifecycle::Paused if paused => {}
+                // A carrier a drain paused meanwhile has its own upload to
+                // settle before a connect may wake it.
+                SandboxLifecycle::Paused if paused_too => {
+                    let settled = Box::pin(self.in_place_proof(db, &current, true)).await?;
+                    return Ok(settled.or(Some((current, None))));
+                }
                 _ => return Ok(Some((current, None))),
             }
             if tokio::time::Instant::now() >= next_hint {

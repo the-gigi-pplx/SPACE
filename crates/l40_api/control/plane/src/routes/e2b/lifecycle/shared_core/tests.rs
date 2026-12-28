@@ -530,3 +530,123 @@ fn a_refusal_after_an_ambiguous_attempt_is_not_ended() {
         "a claim whose disposition was never recorded may still land"
     );
 }
+
+/// The waiter's look at a persisted requeue, as `run_lifecycle` takes it: a
+/// busy refusal its owner meets is answered 409 and the operation ended, so
+/// the dispatcher never wakes the sandbox after the caller was told so. A
+/// joiner, a claim that got there first, or an earlier attempt that may
+/// have reached the node leaves the operation to its own end.
+#[tokio::test]
+async fn a_persisted_refusal_is_ended_only_by_its_owner_and_only_when_unambiguous()
+-> pplx_space_test_env::TestResult {
+    use crate::public_operations::{
+        ClaimLimits, ClaimPublicOperations, CreatePublicOperation, ReleaseClaimedPublicOperation,
+    };
+    use pplx_space_public_api::{OperationKind, OperationTargetType};
+    let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let store = PublicOperationStore::new(test_db.pool.clone());
+    let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
+    let busy = serde_json::json!({ "cause": "lifecycle_busy" });
+    let timeout = serde_json::json!({ "cause": "node_rpc_timeout" });
+    // A wake whose attempts end with `causes` in turn, each claimed then
+    // released with its cause; `claim_last` claims it once more after.
+    let wake = async |causes: &[&serde_json::Value], claim_last: bool| {
+        let sandbox_id = PublicSandboxId::new();
+        let target_id = sandbox_id.to_string();
+        let payload = SandboxLifecycleOperationPayload {
+            sandbox_id,
+            action: PublicSandboxLifecycleAction::Wake,
+            rollback: None,
+            wake_activity: None,
+            delete_if_idle: None,
+            client_id: None,
+            metric_client_id: None,
+            metric_client_class: None,
+        }
+        .into_json();
+        let CreatePublicOperationResult::Created(id) = store
+            .create_operation(CreatePublicOperation {
+                org_id,
+                actor_user_id: None,
+                api_product: ApiProduct::Ecw,
+                kind: OperationKind::WakeSandbox,
+                target_type: Some(OperationTargetType::Sandbox),
+                target_id: Some(&target_id),
+                payload_json: payload,
+                idempotency: None,
+                traceparent: None,
+            })
+            .await?
+        else {
+            return Err("the wake was not created".into());
+        };
+        let claim = async || {
+            store
+                .claim_operations(ClaimPublicOperations {
+                    limits: ClaimLimits::any(1),
+                    claim_stale_after: Duration::from_secs(60),
+                    claimable_kinds: &[OperationKind::WakeSandbox],
+                })
+                .await
+        };
+        for cause in causes {
+            let claimed = claim().await?;
+            store
+                .release_claimed_operation(ReleaseClaimedPublicOperation {
+                    claim_token: claimed.claim_token,
+                    operation_id: id,
+                    progress_message: "sandbox busy".to_string(),
+                    retry_after: Duration::ZERO,
+                    count_attempt: true,
+                    undo_first_start: false,
+                    cancel_if_superseded: false,
+                    carried_error: Some((*cause).clone()),
+                })
+                .await?;
+        }
+        if claim_last {
+            claim().await?;
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(id)
+    };
+    let look = async |id, owned| {
+        let mut cursor = None;
+        let mut attempts = Attempts::default();
+        let answer = observe_requeue(&store, org_id, id, owned, &mut cursor, &mut attempts)
+            .await
+            .map_err(|()| "the look failed")?;
+        let state = store
+            .fetch_operation(org_id, id)
+            .await?
+            .ok_or("the operation exists")?
+            .state;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((answer.map(|error| error.status), state))
+    };
+
+    let refused = wake(&[&busy], false).await?;
+    assert_eq!(
+        look(refused, false).await?,
+        (None, OperationState::Queued),
+        "a joiner leaves its owner's operation be"
+    );
+    assert_eq!(
+        look(refused, true).await?,
+        (Some(StatusCode::CONFLICT), OperationState::Canceled),
+        "its owner answers the gate's 409 and ends it"
+    );
+    let after_timeout = wake(&[&timeout, &busy], false).await?;
+    assert_eq!(
+        look(after_timeout, true).await?,
+        (None, OperationState::Queued),
+        "a timed-out attempt may still land"
+    );
+    let reclaimed = wake(&[&busy], true).await?;
+    assert_eq!(
+        look(reclaimed, true).await?,
+        (None, OperationState::Running),
+        "a claim that got there first runs on"
+    );
+    Ok(())
+}

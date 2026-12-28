@@ -300,40 +300,22 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 }
                 OperationState::Queued if requeue_seen != Some(operation.updated_at) => {
                     // Observed, and its events read past, only once they
-                    // were read and settled: a failed read or cancel is
-                    // retried at the next poll, from the same cursor.
-                    let settled = match requeued_answer(
+                    // were read and settled.
+                    match observe_requeue(
                         &store,
                         sandbox_org,
                         operation_id,
-                        events_after,
+                        owned,
+                        &mut events_after,
                         &mut attempts,
                     )
                     .await
                     {
-                        Ok((cursor, Some(requeue))) => {
-                            match settle_refusal(
-                                &store,
-                                sandbox_org,
-                                operation_id,
-                                owned && !attempts.may_have_dispatched,
-                                &requeue,
-                            )
-                            .await
-                            {
-                                Ok(true) => return Err(requeue.answer),
-                                // A claim or a later attempt got there
-                                // first: its record answers.
-                                Ok(false) => Some(cursor),
-                                Err(()) => None,
-                            }
-                        }
-                        Ok((cursor, None)) => Some(cursor),
-                        Err(()) => None,
-                    };
-                    if let Some(cursor) = settled {
-                        events_after = cursor;
-                        requeue_seen = Some(operation.updated_at);
+                        Ok(Some(answer)) => return Err(answer),
+                        Ok(None) => requeue_seen = Some(operation.updated_at),
+                        // A failed read or cancel is retried at the next
+                        // poll, from the same cursor.
+                        Err(()) => {}
                     }
                     back_off().await;
                 }
@@ -408,6 +390,37 @@ impl Ran {
     }
 }
 
+/// One look at a queued operation's events past `events_after`: the answer
+/// its latest requeue gives, once a refusal this request owns was ended
+/// (see [`settle_refusal`]), or `None` to keep observing it. The cursor and
+/// the attempt history move on only once the events were read and settled.
+async fn observe_requeue(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    operation_id: OperationId,
+    owned: bool,
+    events_after: &mut Option<i64>,
+    attempts: &mut Attempts,
+) -> Result<Option<E2bApiError>, ()> {
+    let mut read = attempts.clone();
+    let (cursor, requeue) =
+        requeued_answer(store, org_id, operation_id, *events_after, &mut read).await?;
+    let answer = match requeue {
+        Some(requeue) => {
+            let ends = owned && !read.may_have_dispatched;
+            // A claim or a later attempt got there first, or an earlier
+            // attempt may still land: its record answers.
+            settle_refusal(store, org_id, operation_id, ends, &requeue)
+                .await?
+                .then_some(requeue.answer)
+        }
+        None => None,
+    };
+    *events_after = cursor;
+    *attempts = read;
+    Ok(answer)
+}
+
 /// The E2B answer to the latest requeue of `operation_id` since
 /// `events_after`, if its cause has one: a rate limit's 429 with the
 /// requeue's `Retry-After` (its stored progress is the controller's message,
@@ -471,7 +484,7 @@ async fn requeued_answer(
 /// claim taken while an earlier one never recorded its disposition (a
 /// lease that lapsed mid-call), leaves a mutation that may still land, and
 /// the operation is observed to its own end instead.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Attempts {
     claim_open: bool,
     may_have_dispatched: bool,
