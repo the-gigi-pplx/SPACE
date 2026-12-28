@@ -81,8 +81,8 @@ pub enum JoiningStamp {
 }
 
 /// **Intent.** Record the activation of a caller that joined the active
-/// wake `operation_id` on `sandbox_id`, only while that wake is still
-/// queued or running.
+/// wake `operation_id` on `sandbox_id` (whose public operation target is
+/// `target_id`), only while that wake is still queued or running.
 ///
 /// The wake's row is share-locked through the stamp, so the wake can't end
 /// (and a stop queued behind it can't run) until the stamp commits: it never
@@ -92,11 +92,15 @@ pub async fn record_external_activated_joining(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     operation_id: uuid::Uuid,
+    target_id: &str,
 ) -> Result<JoiningStamp, DbError> {
     let (active, stamped) = sqlx::query_as::<_, (bool, bool)>(sql!(
         "WITH wake AS (
              SELECT 1 FROM public_operations
               WHERE operation_id = $2
+                AND kind = 'wake_sandbox'
+                AND target_type = 'sandbox'
+                AND target_id = $3
                 AND state IN ('queued', 'running')
                 FOR SHARE
          ),
@@ -122,6 +126,7 @@ pub async fn record_external_activated_joining(
     ))
     .bind(sandbox_id)
     .bind(operation_id)
+    .bind(target_id)
     .fetch_one(executor.into_sqlx())
     .await?;
     Ok(match (active, stamped) {

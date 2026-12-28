@@ -211,7 +211,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     // before it waits, and only while that wake is active: a stop queued
     // behind it can't have finished, so the stamp never lands after one.
     if !owned && matches!(action, PublicSandboxLifecycleAction::Wake) {
-        let stamp = joined_activation(&state.pool, sandbox_id, operation_id);
+        let stamp = joined_activation(&state.pool, sandbox_id, operation_id, &target_id);
         if tokio::time::timeout_at(deadline, stamp).await.is_err() {
             tracing::warn!(%sandbox_id, %operation_id, "joined wake activation stamp timed out");
         }
@@ -611,6 +611,7 @@ async fn joined_activation(
     db: &pplx_space_postgres_pool::Db,
     sandbox_id: SandboxId,
     operation_id: OperationId,
+    target_id: &str,
 ) {
     use pplx_space_sandbox_store::external_lifecycle_timestamps::{
         JoiningStamp, record_external_activated_joining,
@@ -620,7 +621,9 @@ async fn joined_activation(
     // within the caller's deadline.
     const RETRY: Duration = Duration::from_millis(25);
     loop {
-        match record_external_activated_joining(db, sandbox_id, operation_id.as_uuid()).await {
+        let stamped =
+            record_external_activated_joining(db, sandbox_id, operation_id.as_uuid(), target_id);
+        match stamped.await {
             Ok(JoiningStamp::Stamped | JoiningStamp::WakeEnded) => return,
             Ok(JoiningStamp::RowBusy) => tokio::time::sleep(RETRY).await,
             Err(error) => {

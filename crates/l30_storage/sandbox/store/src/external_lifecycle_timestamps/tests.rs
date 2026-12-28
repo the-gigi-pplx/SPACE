@@ -1,5 +1,8 @@
+use pplx_space_accounts::OrgId;
 use pplx_space_db_test_fixtures::{SEED_ORG_ID, SEED_USER_ID, try_pg_test_db};
 use pplx_space_node_model::SubstrateKind;
+use pplx_space_public_api::{OperationId, OperationKind, OperationTargetType, PublicSandboxId};
+use pplx_space_public_operation_store::operations;
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -139,6 +142,32 @@ async fn record_external_timestamps_return_false_for_missing_sandbox() -> TestRe
     Ok(())
 }
 
+/// A wake on `sandbox`, recorded and claimed through its own store.
+async fn running_wake(pool: &PgPool, sandbox: SandboxId) -> TestResult<(OperationId, String)> {
+    let operation_id = OperationId::new();
+    let target = PublicSandboxId::from(sandbox).to_string();
+    operations::insert(
+        pool,
+        operations::NewOperation {
+            operation_id,
+            org_id: OrgId::from_uuid(SEED_ORG_ID),
+            actor_user_id: None,
+            api_product: "ecw",
+            kind: OperationKind::WakeSandbox,
+            target_type: Some(&OperationTargetType::Sandbox),
+            target_id: Some(&target),
+            payload_json: serde_json::json!({}),
+            gc_after_days: 1,
+            traceparent: None,
+        },
+    )
+    .await?;
+    let mut tx = pool.begin().await?;
+    operations::claim_created(&mut *tx, operation_id, "joining-test").await?;
+    tx.commit().await?;
+    Ok((operation_id, target))
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResult {
     let Some(db) = try_pg_test_db().await? else {
@@ -146,17 +175,16 @@ async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResu
     };
     let pool = &db.pool;
     let id = insert_sandbox(pool, "restoring").await?;
-    let operation = uuid::Uuid::now_v7();
-    sqlx::query(sql!(
-        "INSERT INTO public_operations
-             (operation_id, org_id, actor_user_id, kind, target_type, target_id, state)
-         VALUES ($1, $2, $3, 'delete_template', 'template', 'joining-wake', 'running')"
-    ))
-    .bind(operation)
-    .bind(SEED_ORG_ID)
-    .bind(SEED_USER_ID)
-    .execute(pool)
-    .await?;
+    let (operation, target) = running_wake(pool, id).await?;
+    let stamp = |target: &str| {
+        let target = target.to_owned();
+        async move { record_external_activated_joining(pool, id, operation.as_uuid(), &target).await }
+    };
+
+    // A wake on another sandbox authorizes nothing here.
+    let other = insert_sandbox(pool, "restoring").await?;
+    let (_, other_target) = running_wake(pool, other).await?;
+    assert_eq!(stamp(&other_target).await?, JoiningStamp::WakeEnded);
 
     // A sandbox row another writer holds is skipped, not waited on.
     let mut holder = pool.begin().await?;
@@ -164,10 +192,7 @@ async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResu
         .bind(id)
         .execute(&mut *holder)
         .await?;
-    assert_eq!(
-        record_external_activated_joining(pool, id, operation).await?,
-        JoiningStamp::RowBusy
-    );
+    assert_eq!(stamp(&target).await?, JoiningStamp::RowBusy);
     holder.rollback().await?;
     assert_eq!(
         get(pool, id)
@@ -177,10 +202,7 @@ async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResu
         None
     );
 
-    assert_eq!(
-        record_external_activated_joining(pool, id, operation).await?,
-        JoiningStamp::Stamped
-    );
+    assert_eq!(stamp(&target).await?, JoiningStamp::Stamped);
     let joined = get(pool, id).await?.expect("sandbox exists");
     let stamped = joined
         .last_external_activated_at
@@ -188,19 +210,19 @@ async fn a_joining_activation_stamps_only_while_its_wake_is_active() -> TestResu
 
     // Once the wake ended, a stop queued behind it may have finished: a late
     // joiner leaves the stamps as they are.
-    sqlx::query(sql!(
-        "UPDATE public_operations SET state = 'succeeded', completed_at = NOW()
-          WHERE operation_id = $1"
-    ))
-    .bind(operation)
-    .execute(pool)
-    .await?;
+    assert!(
+        operations::complete_claimed(
+            pool,
+            operation,
+            "joining-test",
+            "woken",
+            serde_json::json!({})
+        )
+        .await?
+    );
     assert!(record_external_stopped(pool, id).await?);
     let stopped = get(pool, id).await?.expect("sandbox exists");
-    assert_eq!(
-        record_external_activated_joining(pool, id, operation).await?,
-        JoiningStamp::WakeEnded
-    );
+    assert_eq!(stamp(&target).await?, JoiningStamp::WakeEnded);
     let after = get(pool, id).await?.expect("sandbox exists");
     assert_eq!(after.last_external_activated_at, Some(stamped));
     assert_eq!(
