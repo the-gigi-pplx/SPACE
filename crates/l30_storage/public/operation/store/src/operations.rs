@@ -1009,6 +1009,48 @@ where
     Ok(duration_ms)
 }
 
+/// Record `operation_id` of `org_id` `canceled` with `code` and `error` if
+/// it is still queued and unclaimed, returning its product, kind and duration; `None`
+/// when a claim or an outcome got there first.
+pub async fn cancel_unclaimed<C>(
+    tx: &mut C,
+    org_id: OrgId,
+    operation_id: OperationId,
+    progress_message: &str,
+    code: &str,
+    error: serde_json::Value,
+) -> Result<Option<(String, String, f64)>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    let canceled = sqlx::query_as::<_, (String, String, f64)>(sql!(
+        "UPDATE public_operations
+         SET state = $3,
+             completed_at = NOW(),
+             progress_message = $5,
+             terminal_error_code = $6,
+             terminal_error_json = $7,
+             updated_at = NOW()
+         WHERE operation_id = $1
+           AND org_id = $2
+           AND state = $4
+           AND claim_token = ''
+         RETURNING api_product,
+                   kind,
+                   GREATEST(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000, 0)::DOUBLE PRECISION"
+    ))
+    .bind(operation_id.as_uuid())
+    .bind(org_id)
+    .bind(OperationState::Canceled.as_str())
+    .bind(OperationState::Queued.as_str())
+    .bind(progress_message)
+    .bind(code)
+    .bind(Json(error))
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(canceled)
+}
+
 /// One expiry for [`expire_each`]: the operations, and for each, at the
 /// same index, its progress message and terminal error.
 #[derive(Debug)]

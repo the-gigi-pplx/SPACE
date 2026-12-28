@@ -264,9 +264,28 @@ impl SandboxController {
     ) -> Result<(), ControllerError> {
         let mut current = std::borrow::Cow::Borrowed(sandbox);
         let mut in_place = in_place;
-        if in_place.is_none()
-            && let Some((fresh, proof)) = self.settle_started_suspend(db, sandbox).await?
-        {
+        // A suspend proof that fails refuses the reconnect here, before any
+        // attempt reports it.
+        let settled = if in_place.is_none() {
+            self.settle_started_suspend(db, sandbox)
+                .await
+                .inspect_err(|_| {
+                    use crate::metrics::sandbox::api::{
+                        ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase,
+                    };
+                    super::record_reconnect_attempt(
+                        identity,
+                        &sandbox.lifecycle,
+                        ReconnectOutcome::Rejected,
+                        ReconnectTerminalPhase::Api,
+                        ReconnectReason::Unavailable,
+                        started,
+                    );
+                })?
+        } else {
+            None
+        };
+        if let Some((fresh, proof)) = settled {
             // A proven resident runs its own arm: a VM paused in place
             // resumes on its node, and a running one is only kept alive.
             in_place = proof;

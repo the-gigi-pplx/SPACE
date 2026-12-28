@@ -192,6 +192,9 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     .await
     .map_err(|_| admission_past_budget(sandbox_id, action))?
     .map_err(|error| not_accepted(sandbox_id, &error))?;
+    // A request that created the operation owns it; one that joined
+    // answers from it, but leaves it to its owner.
+    let owned = matches!(recorded, CreatePublicOperationResult::Created(_));
     let operation_id = match recorded {
         CreatePublicOperationResult::Created(operation_id)
         | CreatePublicOperationResult::Existing(operation_id) => operation_id,
@@ -255,7 +258,22 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                     match requeued_answer(&store, sandbox_org, operation_id, &mut events_after)
                         .await
                     {
-                        Ok(Some(answered)) => return Err(answered),
+                        Ok(Some((answered, event))) => {
+                            match settle_rate_limited(
+                                &store,
+                                sandbox_org,
+                                operation_id,
+                                owned,
+                                event,
+                            )
+                            .await
+                            {
+                                Ok(true) => return Err(answered),
+                                // A claim got there first: its attempt answers.
+                                Ok(false) => requeue_seen = Some(operation.updated_at),
+                                Err(()) => {}
+                            }
+                        }
                         Ok(None) => requeue_seen = Some(operation.updated_at),
                         Err(()) => {}
                     }
@@ -322,7 +340,7 @@ async fn requeued_answer(
     org_id: OrgId,
     operation_id: OperationId,
     events_after: &mut Option<i64>,
-) -> Result<Option<E2bApiError>, ()> {
+) -> Result<Option<(E2bApiError, serde_json::Value)>, ()> {
     use pplx_space_public_api::PublicOperationEventType;
     // Every page since the last look, so only a requeue that is still the
     // operation's latest disposition answers: a claim or completion
@@ -352,7 +370,44 @@ async fn requeued_answer(
     }
     // The requeue's own message, which the event carries with its cause:
     // the operation's progress message may already be a later attempt's.
-    Ok(latest.and_then(|event| caused_answer(&event, REQUEUED_MESSAGE)))
+    Ok(latest.and_then(|event| Some((caused_answer(&event, REQUEUED_MESSAGE)?, event))))
+}
+
+/// Whether a requeue whose `event` answers may be answered: a rate limit
+/// refused the attempt at admission, before any node call, so the operation
+/// is ended first if this request owns it, and the dispatcher never wakes or
+/// pauses the sandbox after its caller was told 429. Its terminal error is
+/// the requeue's, which answers any joiner the same 429. A claim that got
+/// there first leaves it running (`false`); a timeout's requeue stays queued
+/// for the dispatcher, whose retry or the reconciler settles what the node
+/// did.
+async fn settle_rate_limited(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    operation_id: OperationId,
+    owned: bool,
+    event: serde_json::Value,
+) -> Result<bool, ()> {
+    let rate_limited = event.get("cause").and_then(serde_json::Value::as_str)
+        == Some(crate::public_sandbox_operations::RATE_LIMITED_CAUSE);
+    if !owned || !rate_limited {
+        return Ok(true);
+    }
+    let message = event
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(REQUEUED_MESSAGE)
+        .to_owned();
+    store
+        .cancel_unclaimed_operation(
+            org_id,
+            operation_id,
+            &message,
+            PublicErrorCode::OperationFailed,
+            event,
+        )
+        .await
+        .map_err(|error| tracing::warn!(%operation_id, %error, "failed to end rate-limited ecw operation"))
 }
 
 /// What a requeue answers when its event carries no message of its own.

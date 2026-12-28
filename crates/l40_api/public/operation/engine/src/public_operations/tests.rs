@@ -710,6 +710,73 @@ async fn a_requeue_event_names_its_cause() -> TestResult {
     Ok(())
 }
 
+/// A waiter cancels an operation only while it is queued and unclaimed: a
+/// claimed one is left to its attempt, and the cancel records its terminal
+/// error and a `Canceled` event.
+#[tokio::test]
+async fn a_waiter_cancels_only_an_unclaimed_queued_operation() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let target_id = PublicSandboxId::new().to_string();
+    let id =
+        create_test_operation_for_target(&store, org_id, OperationKind::CreateSandbox, &target_id)
+            .await?
+            .expect_created();
+    let error = serde_json::json!({ "cause": "rate_limited", "retry_after_secs": 2 });
+    let claim = store
+        .claim_operations(ClaimPublicOperations {
+            limits: ClaimLimits::any(4),
+            claim_stale_after: Duration::from_secs(60),
+            claimable_kinds: &[OperationKind::CreateSandbox],
+        })
+        .await?;
+    assert_eq!(claim.operations.len(), 1);
+    let cancel = || {
+        store.cancel_unclaimed_operation(
+            org_id,
+            id,
+            "live sandbox cap reached",
+            PublicErrorCode::OperationFailed,
+            error.clone(),
+        )
+    };
+    assert!(
+        !cancel().await?,
+        "a claimed operation is left to its attempt"
+    );
+    let released = store
+        .release_claimed_operation(ReleaseClaimedPublicOperation {
+            claim_token: claim.claim_token,
+            operation_id: id,
+            progress_message: "live sandbox cap reached".to_string(),
+            retry_after: Duration::ZERO,
+            count_attempt: true,
+            undo_first_start: false,
+            cancel_if_superseded: true,
+            carried_error: Some(error.clone()),
+        })
+        .await?;
+    assert_eq!(released, ReleasedClaim::Requeued);
+    assert!(cancel().await?);
+    assert!(!cancel().await?, "a canceled operation stays as it ended");
+    let operation = store
+        .fetch_operation(org_id, id)
+        .await?
+        .expect("the operation exists");
+    assert_eq!(operation.state, OperationState::Canceled);
+    assert_eq!(operation.terminal_error.as_ref(), Some(&error));
+    let events = store
+        .fetch_operation_events(org_id, id, None, 100)
+        .await?
+        .expect("the operation exists");
+    let last = events.last().expect("events");
+    assert_eq!(last.event_type, PublicOperationEventType::Canceled);
+    Ok(())
+}
+
 /// The sandbox queue lock comes before row locks: a delete holds it while it
 /// waits for a create's row, so a later insert for the sandbox waits behind
 /// the delete. Claims and releases, which lock rows, never wait for it, so a

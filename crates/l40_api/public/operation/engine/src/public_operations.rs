@@ -997,6 +997,58 @@ impl PublicOperationStore {
         release_claimed_operation(&self.db, input).await
     }
 
+    /// Cancel `operation_id` of `org_id` with `code` and `error` if it is
+    /// still queued and unclaimed, for a waiter that answered its caller
+    /// with an outcome and owns the operation, so nothing runs it after the
+    /// caller was told it didn't. `false` when a claim or an outcome got
+    /// there first: the operation's own record answers then.
+    pub async fn cancel_unclaimed_operation(
+        &self,
+        org_id: OrgId,
+        operation_id: OperationId,
+        progress_message: &str,
+        code: PublicErrorCode,
+        error: serde_json::Value,
+    ) -> Result<bool, PublicOperationStoreError> {
+        let mut tx = self.db.begin().await?;
+        let Some((api_product, kind, duration_ms)) = operation_store::operations::cancel_unclaimed(
+            &mut tx,
+            org_id,
+            operation_id,
+            progress_message,
+            code.as_str(),
+            error.clone(),
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        operation_store::events::append(
+            &mut tx,
+            operation_id,
+            PublicOperationEventType::Canceled,
+            serde_json::json!({
+                "state": OperationState::Canceled.as_str(),
+                "code": code.as_str(),
+                "error": error,
+            }),
+        )
+        .await?;
+        tx.commit().await?;
+        crate::metrics::operations::completed(
+            &api_product,
+            &kind,
+            OperationState::Canceled.as_str(),
+        );
+        crate::metrics::operations::duration(
+            &api_product,
+            &kind,
+            OperationState::Canceled.as_str(),
+            duration_ms,
+        );
+        Ok(true)
+    }
+
     pub async fn update_claimed_payload(
         &self,
         input: UpdateClaimedPublicOperationPayload,
