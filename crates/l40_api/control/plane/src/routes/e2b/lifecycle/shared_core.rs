@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use pplx_space_accounts::OrgId;
 use pplx_space_public_api::{
-    OperationState, PublicSandboxId, SandboxLifecycleAction as PublicSandboxLifecycleAction,
+    OperationState, PublicErrorCode, PublicSandboxId,
+    SandboxLifecycleAction as PublicSandboxLifecycleAction,
 };
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxId;
@@ -24,7 +25,10 @@ use pplx_space_sandbox_model::SandboxId;
 use super::{E2bApiError, StatusCode, e2b_operation_failure};
 use crate::inline_operations::Settled;
 use crate::metrics::operations::InlineAdmissionPath;
-use crate::public_operations::{ApiProduct, CreatePublicOperationResult, PublicOperationStore};
+use crate::public_operation_driver::OperationExecutionResult;
+use crate::public_operations::{
+    ApiProduct, CreatePublicOperationResult, PublicOperationRequeueReason, PublicOperationStore,
+};
 use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 use crate::routes::AppState;
 
@@ -147,6 +151,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     let Settled {
         recorded,
         execution,
+        answer,
     } = state
         .inline_lifecycle
         .settle_with_execution(path, &store, recorded)
@@ -168,6 +173,16 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         {
             tracing::warn!(%operation_id, %sandbox_id, %error, "inline ecw operation task ended abnormally");
         }
+        // Cluster activation admission sent it back to the queue: answer
+        // the 429 and its `Retry-After` the in-request path answered, rather
+        // than hold the request through the backoff. The operation stays
+        // queued, and a retry joins it.
+        if let Some(rate_limited) = answer
+            .and_then(|mut answer| answer.try_recv().ok())
+            .and_then(|answer| backpressured(&answer))
+        {
+            return Err(rate_limited);
+        }
         loop {
             let operation = store
                 .fetch_operation(sandbox_org, operation_id)
@@ -180,7 +195,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             match operation.state {
                 OperationState::Succeeded => return Ok(Ran::of(operation.result.as_ref())),
                 OperationState::Failed | OperationState::Canceled | OperationState::Expired => {
-                    return Err(e2b_operation_failure(
+                    return Err(lifecycle_failure(
                         operation.terminal_error_code,
                         operation.terminal_error.as_ref(),
                         &operation.progress_message,
@@ -237,6 +252,46 @@ impl Ran {
     }
 }
 
+/// The 429 a cluster activation admission rejection answers on the E2B
+/// wire, when that is why an execution went back to the queue.
+fn backpressured(answer: &OperationExecutionResult) -> Option<E2bApiError> {
+    if answer.state != OperationState::Queued
+        || answer.requeue_reason != PublicOperationRequeueReason::ActivationBackpressure
+    {
+        return None;
+    }
+    let error = E2bApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        answer.progress_message.clone(),
+    )
+    .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission);
+    Some(match answer.retry_after {
+        Some(retry_after) => error.with_retry_after(retry_after),
+        None => error,
+    })
+}
+
+/// A lifecycle operation's terminal failure on the E2B wire, with the
+/// translations the in-request path makes for the SDK: a sandbox found not
+/// running, or one that can't wake for access, is the retryable timeout the
+/// SDK recovers from, not a 409 or 412.
+fn lifecycle_failure(
+    code: Option<PublicErrorCode>,
+    terminal_error: Option<&serde_json::Value>,
+    progress_message: &str,
+) -> E2bApiError {
+    let failure = e2b_operation_failure(code, terminal_error, progress_message);
+    let message = terminal_error
+        .and_then(|json| json.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(progress_message);
+    if super::super::translate::is_sdk_recoverable_lifecycle_failure(failure.status, message) {
+        return E2bApiError::sandbox_timeout()
+            .with_classification(ResponseOrigin::Cluster, ResponseKind::RouteNotReady);
+    }
+    failure
+}
+
 fn in_progress() -> E2bApiError {
     E2bApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -258,4 +313,61 @@ fn not_accepted(
     )
     .with_classification(ResponseOrigin::Api, ResponseKind::Internal)
     .with_retry_after(IN_PROGRESS_RETRY_AFTER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::public_operation_driver::PublicOperationExecutionResult;
+
+    /// A wake that cluster activation admission sent back to the queue
+    /// answers 429 with its `Retry-After`, as the in-request path does; any
+    /// other requeue is waited out.
+    #[test]
+    fn activation_backpressure_answers_429() {
+        let backoff = Duration::from_secs(3);
+        let answer = OperationExecutionResult::from(
+            PublicOperationExecutionResult::retry("activation admission rejected", backoff)
+                .with_backpressure(),
+        );
+        let error = backpressured(&answer).expect("backpressure answers 429");
+        assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(error.kind, ResponseKind::Admission);
+        assert_eq!(error.retry_after(), Some(backoff));
+
+        let plain = OperationExecutionResult::from(PublicOperationExecutionResult::retry(
+            "node busy",
+            backoff,
+        ));
+        assert!(backpressured(&plain).is_none());
+    }
+
+    /// The SDK-recoverable translations hold when an operation, not the
+    /// request, ran the action.
+    #[test]
+    fn a_failed_lifecycle_operation_keeps_the_sdk_translations() {
+        let timeout = E2bApiError::sandbox_timeout().status;
+        for (code, message, expected) in [
+            (PublicErrorCode::Conflict, "sandbox is not running", timeout),
+            (
+                PublicErrorCode::FailedPrecondition,
+                "sandbox cannot wake for access: no snapshot",
+                timeout,
+            ),
+            (
+                PublicErrorCode::Conflict,
+                "sandbox is busy",
+                StatusCode::CONFLICT,
+            ),
+            (
+                PublicErrorCode::FailedPrecondition,
+                "restore context is missing",
+                StatusCode::PRECONDITION_FAILED,
+            ),
+        ] {
+            let terminal = serde_json::json!({ "message": message });
+            let error = lifecycle_failure(Some(code.clone()), Some(&terminal), "failed");
+            assert_eq!(error.status, expected, "{code:?} {message}");
+        }
+    }
 }

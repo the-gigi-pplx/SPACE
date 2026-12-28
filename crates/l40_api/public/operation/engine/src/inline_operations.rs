@@ -664,17 +664,21 @@ impl InlineLifecycle {
                 let execution = self.executor.execute(claim.operation().clone());
                 let hold = self.runner.inner.config.test_hold;
                 let release_file = self.runner.inner.config.test_release_file.clone();
+                let (tell, answer) = oneshot::channel();
                 let execution = async move {
                     if let Some(hold) = hold {
                         wait_inline_test_hold(hold, release_file.as_deref()).await;
                     }
-                    execution.await
+                    let result = execution.await;
+                    let _ = tell.send(result.clone());
+                    result
                 };
                 let mut start = self.runner.start(store.clone(), claim, execution);
                 start.committed().await?;
                 Ok(Settled {
                     recorded: CreatePublicOperationResult::Created(operation_id),
                     execution: Some(start.finished()),
+                    answer: Some(answer),
                 })
             }
             CreateInlinePublicOperationResult::Queued(operation_id, reason) => {
@@ -698,6 +702,10 @@ impl InlineLifecycle {
 pub struct Settled {
     pub recorded: CreatePublicOperationResult,
     pub execution: Option<tokio::task::JoinHandle<()>>,
+    /// What the inline execution answered, before the driver recorded it:
+    /// a waiter reads why an operation went back to the queue (activation
+    /// backpressure, say) without inferring it from the store.
+    pub answer: Option<oneshot::Receiver<OperationExecutionResult>>,
 }
 
 impl Settled {
@@ -705,6 +713,7 @@ impl Settled {
         Self {
             recorded,
             execution: None,
+            answer: None,
         }
     }
 }

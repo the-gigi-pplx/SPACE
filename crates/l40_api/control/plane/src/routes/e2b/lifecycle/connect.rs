@@ -15,6 +15,25 @@ use super::{
 };
 
 const CONNECT_UNREACHABLE_TOUCH_RETRY_ATTEMPTS: usize = 2;
+
+/// The rows as a wake another operation completed left them, which the
+/// connect's keepalive and answer use instead of what it first read.
+async fn reread_woken(
+    state: &AppState,
+    scope: &super::SandboxAccessScope,
+    sandbox_id: &str,
+) -> Result<(Sandbox, SandboxResponse), E2bApiError> {
+    let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+    if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
+        return Err(err);
+    }
+    let native = state
+        .sandbox_controller
+        .tracked_response(&state.pool, sandbox.clone())
+        .await
+        .map_err(controller_error)?;
+    Ok((sandbox, native))
+}
 const CONNECT_UNREACHABLE_TOUCH_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(50);
 const CONNECT_V2_DEFAULT_TIMEOUT_SECS: u32 = 300;
@@ -249,16 +268,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     // Another operation woke it: the keepalive and the answer go to the
     // sandbox as that wake left it, not as this connect first read it.
     let (sandbox, native) = if found_woken {
-        let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-        if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
-            return Err(err);
-        }
-        let native = state
-            .sandbox_controller
-            .tracked_response(&state.pool, sandbox.clone())
-            .await
-            .map_err(controller_error)?;
-        (sandbox, native)
+        reread_woken(&state, &scope, &sandbox_id).await?
     } else {
         (sandbox, native)
     };
@@ -314,12 +324,22 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                         client_id.as_deref(),
                         reconnect_started_at,
                     );
-                    if let Err(err) = woken.await {
-                        wake_trace.failed();
-                        return Err(err);
-                    }
+                    let ran = match woken.await {
+                        Ok(ran) => ran,
+                        Err(err) => {
+                            wake_trace.failed();
+                            return Err(err);
+                        }
+                    };
                     wake_trace.wake_completed();
-                    break;
+                    if ran == shared_core::Ran::Dispatched {
+                        break;
+                    }
+                    // A peer's wake restored it without reaching the
+                    // runtime for this connect: touch the sandbox it left,
+                    // within the same retries.
+                    retried = Some(reread_woken(&state, &scope, &sandbox_id).await?);
+                    retries_remaining = retries_remaining.saturating_sub(1);
                 }
                 ConnectTouchRecovery::Timeout => {
                     crate::controllers::sandbox::record_reconnect_attempt(
