@@ -321,9 +321,10 @@ async fn requeued_answer(
     events_after: &mut Option<i64>,
 ) -> Option<E2bApiError> {
     use pplx_space_public_api::PublicOperationEventType;
-    // Every page since the last look, so the latest requeue is the one
-    // answered, however many an operation deferred without an attempt
-    // recorded meanwhile.
+    // Every page since the last look, so only a requeue that is still the
+    // operation's latest disposition answers: a claim or completion
+    // recorded after it, between the state read and this one, leaves the
+    // operation to be observed on.
     let mut latest = None;
     loop {
         let events = store
@@ -337,13 +338,8 @@ async fn requeued_answer(
             break;
         };
         *events_after = Some(last.sequence);
-        if let Some(requeued) = events
-            .iter()
-            .rev()
-            .find(|event| event.event_type == PublicOperationEventType::Requeued)
-        {
-            latest = Some(requeued.event.clone());
-        }
+        latest =
+            (last.event_type == PublicOperationEventType::Requeued).then(|| last.event.clone());
         if events.len() < REQUEUE_EVENTS_PAGE_LEN {
             break;
         }
