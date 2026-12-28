@@ -267,8 +267,13 @@ impl SandboxController {
         // A suspend proof that fails refuses the reconnect here, before any
         // attempt reports it.
         let settled = if in_place.is_none() {
-            self.settle_started_suspend(db, sandbox)
+            // Held to what is left of the connect's budget, which a wake
+            // this connect answered from first may have mostly spent.
+            let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
+                .saturating_sub(started.elapsed());
+            tokio::time::timeout(left, self.settle_started_suspend(db, sandbox))
                 .await
+                .unwrap_or_else(|_| Err(super::lifecycle::suspend_finalizing()))
                 .inspect_err(|_| {
                     use crate::metrics::sandbox::api::{
                         ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase,

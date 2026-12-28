@@ -397,7 +397,11 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         None if !wake_attempted => (sandbox, native),
         // A stop or delete queued behind the wake answers as it would have
         // up front, rather than a woken sandbox's credentials.
-        None => reread_woken(&state, &scope, &sandbox_id).await?,
+        None => {
+            let woken = reread_woken(&state, &scope, &sandbox_id).await?;
+            refuse_overtaken(&woken.0, &woken.1)?;
+            woken
+        }
     };
     if let Some(timeout) = requested_timeout_secs {
         let until = prost_types::Timestamp {
@@ -473,19 +477,8 @@ async fn wake_for_connect(
         return Ok((true, None));
     }
     let (sandbox, native) = reread_woken(state, scope, sandbox_id).await?;
-    let wake = should_wake_on_connect(&sandbox, &native);
-    // Only a `started` row is the rolled-back suspend's, and a `restoring`
-    // one is a peer's wake to join. A row a later suspend took is not
-    // woken again behind that suspend, nor answered as connected: the
-    // connect is retried.
-    use pplx_space_sandbox_model::SandboxLifecycle;
-    let joinable = [SandboxLifecycle::Started, SandboxLifecycle::Restoring]
-        .iter()
-        .any(|lifecycle| sandbox.lifecycle == lifecycle.as_str());
-    if wake && !joinable {
-        return Err(shared_core::in_progress());
-    }
-    let dispatched = wake
+    refuse_overtaken(&sandbox, &native)?;
+    let dispatched = should_wake_on_connect(&sandbox, &native)
         && reached_runtime(
             connect_wake(state, &sandbox, identity, client_id, started).await?,
             identity,
@@ -493,6 +486,22 @@ async fn wake_for_connect(
             started,
         );
     Ok((dispatched, Some((sandbox, native))))
+}
+
+/// A row a suspend took after this connect's wake answered: it is not
+/// woken again behind that suspend, nor answered as connected, so the
+/// connect is retried. Only a `started` row (the rolled-back suspend's,
+/// which the repair wakes) or a `restoring` one (a peer's wake to join)
+/// goes on.
+fn refuse_overtaken(sandbox: &Sandbox, native: &SandboxResponse) -> Result<(), E2bApiError> {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    let goes_on = [SandboxLifecycle::Started, SandboxLifecycle::Restoring]
+        .iter()
+        .any(|lifecycle| sandbox.lifecycle == lifecycle.as_str());
+    if should_wake_on_connect(sandbox, native) && !goes_on {
+        return Err(shared_core::in_progress());
+    }
+    Ok(())
 }
 
 /// Whether a wake reached the runtime, which reported the reconnect: one
