@@ -33,12 +33,27 @@ async fn reread_woken(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
+    if let Some(err) = stored_teardown_error(&sandbox, &native) {
+        return Err(err);
+    }
     // A wake that found the row already woken didn't reach the runtime, so
     // a terminal answer from its node refuses the connect, as on admission.
     if translate_sandbox_state(&native).is_none() {
         return Err(terminal_sandbox_error(&native));
     }
     Ok((sandbox, native))
+}
+
+/// The teardown answer for a stop or delete the native view's own read saw
+/// land after the row was read, as the initial connect answers one.
+fn stored_teardown_error(sandbox: &Sandbox, native: &SandboxResponse) -> Option<E2bApiError> {
+    let stored = native.state_input.stored_lifecycle()?;
+    if stored == sandbox.lifecycle {
+        return None;
+    }
+    let mut newer = sandbox.clone();
+    stored.clone_into(&mut newer.lifecycle);
+    teardown_lifecycle_connect_error(&newer)
 }
 
 /// A settled row, its native view, any proven resident state, and whether
@@ -722,6 +737,9 @@ fn refuse_overtaken(sandbox: &Sandbox, native: &SandboxResponse) -> Result<(), E
             .iter()
             .any(|lifecycle| stored == lifecycle.as_str())
     });
+    if let Some(err) = stored_teardown_error(sandbox, native) {
+        return Err(err);
+    }
     if suspending || suspended_since || (should_wake_on_connect(sandbox, native) && !goes_on) {
         return Err(shared_core::in_progress());
     }

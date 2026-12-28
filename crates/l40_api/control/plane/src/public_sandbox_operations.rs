@@ -969,8 +969,14 @@ impl SandboxLifecycleOperationExecutor {
                 payload.action,
                 SandboxLifecycleAction::Wake | SandboxLifecycleAction::Resume
             ) {
+            // A connect's wake, which never starts a sandbox, also waits out
+            // a paused row's upload, as its route did: a drain that began
+            // while the wake was queued may tear the VM down before its
+            // snapshot is durable.
+            let paused_too =
+                payload.action == SandboxLifecycleAction::Wake && !caller.wake_may_start();
             self.controller
-                .settle_started_suspend(&self.pool, sandbox)
+                .settle_pending_suspend(&self.pool, sandbox, paused_too)
                 .await?
         } else {
             None
