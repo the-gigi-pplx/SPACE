@@ -276,9 +276,22 @@ impl SandboxController {
                 {
                     // A committed backup no node can speak for (a podless
                     // execution's retained one) proves nothing and holds
-                    // nothing: the row goes on as it is. A pod-backed
-                    // carrier stays fenced until its pod is resolved.
-                    return Ok(Some((current, None)));
+                    // nothing: the row goes on as it reads after the
+                    // commit, and one a finalize moved on meanwhile is
+                    // settled from there. A pod-backed carrier stays fenced
+                    // until its pod is resolved.
+                    let fresh = super::fetch_sandbox(db, sandbox.id)
+                        .await
+                        .map_err(|_| unavailable())?
+                        .ok_or_else(gone)?;
+                    if fresh.lifecycle == current.lifecycle
+                        && fresh.active_execution_generation == current.active_execution_generation
+                        && fresh.active_pod_uid.is_none()
+                    {
+                        return Ok(Some((fresh, None)));
+                    }
+                    current = fresh;
+                    continue;
                 }
                 if status.as_deref() == Some("ready") {
                     // Only the substrate can confirm absence and retire the

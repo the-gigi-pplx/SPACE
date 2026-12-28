@@ -749,10 +749,10 @@ pub(in crate::routes::e2b) fn holds_for_pending_suspend(lifecycle: &str) -> bool
 /// as it did before (or as an earlier operation leaves it), and a
 /// keepalive or a joined restore would be undone by it. `reread` reads the
 /// row again. The wait holds while any suspend is queued, and while one
-/// runs that hasn't opened its own suspend on the row (an earlier suspend
-/// open there doesn't count); it ends with the row once none is queued and
-/// any running one is open, which the connect settles as any other
-/// suspend, the supersede included. Another
+/// runs that hasn't opened its own suspend on the row (a suspend open
+/// there under another operation's key doesn't count); it ends with the
+/// row once none is queued and any running one is open, which the connect
+/// settles as any other suspend, the supersede included. Another
 /// operation's move of the row doesn't end it. A wait that outlasts the
 /// budget, its reads included, answers in progress, and a retry waits
 /// again. Only a shared-core pause (an `ecw` suspend) can be left queued
@@ -775,7 +775,11 @@ where
         loop {
             let (queued, unopened) =
                 pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_suspends_ahead(
-                    db, sandbox_id, org_id, &target_id,
+                    db,
+                    sandbox_id,
+                    org_id,
+                    &target_id,
+                    pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
                 )
                 .await
                 .map_err(|error| {

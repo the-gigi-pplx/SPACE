@@ -711,7 +711,7 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
         metric_client_class: None,
     }
     .into_json();
-    let CreatePublicOperationResult::Created(_) = store
+    let CreatePublicOperationResult::Created(suspend_id) = store
         .create_operation(CreatePublicOperation {
             org_id: sandbox.org_id,
             actor_user_id: None,
@@ -798,10 +798,10 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
     sqlx::query(pplx_space_sql_locator::sql!(
         "INSERT INTO sandboxes (
              id, user_id, org_id, managed_by, lifecycle, placement, network_policy_generation,
-             op_kind, op_owner, op_origin, op_opened_at, op_deadline
+             op_kind, op_owner, op_origin, op_opened_at, op_deadline, op_key
          )
          VALUES ($1, $2, $3, 'space', 'suspending', 'on_node', 1,
-                 'suspend', 'api', 'started', NOW() - INTERVAL '1 hour', NOW() + INTERVAL '1 hour')"
+                 'suspend', 'api', 'started', NOW(), NOW() + INTERVAL '1 hour', 'op_other')"
     ))
     .bind(sandbox.id)
     .bind(pplx_space_db_test_fixtures::SEED_USER_ID)
@@ -818,12 +818,13 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
             .map(|row| row.lifecycle)
             .map_err(|error| error.status),
         Err(StatusCode::SERVICE_UNAVAILABLE),
-        "a suspend open since before the running one was claimed isn't its own"
+        "a suspend open under another operation's key isn't the running one's"
     );
     sqlx::query(pplx_space_sql_locator::sql!(
-        "UPDATE sandboxes SET op_opened_at = clock_timestamp() WHERE id = $1"
+        "UPDATE sandboxes SET op_key = $2 WHERE id = $1"
     ))
     .bind(sandbox.id)
+    .bind(suspend_id.to_string())
     .execute(&test_db.pool)
     .await?;
     let moved = await_pending_suspend(&db, sandbox, soon(), || {
