@@ -210,7 +210,13 @@ async fn settle_finalizing(
             }
             match suspend_upload_wait(state, &fresh).await {
                 UploadWait::Pending(upload) => pinned = upload.or(pinned),
-                UploadWait::Settled => return Ok(Some((fresh, pinned))),
+                // A rollback after the read moved the lifecycle stamp past
+                // the upload's registration: the row is read again, so a
+                // rolled-back suspend's started row is settled with the pin.
+                UploadWait::Settled => {
+                    let settled = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+                    return Ok(Some((settled, pinned)));
+                }
             }
         }
     };
@@ -457,12 +463,18 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     // did before (or as an earlier restore leaves it), and a keepalive or a
     // joined restore now would be undone by it. The connect goes on from
     // the row the suspend leaves.
-    if matches!(
+    // Every lifecycle the wire can still connect to is held, the transient
+    // ones included; a suspend already open (`suspending`) is settled as
+    // the wake settles it, and a row being torn down is refused below.
+    if !matches!(
         sandbox.lifecycle.parse(),
-        Ok(SandboxLifecycle::Started
-            | SandboxLifecycle::Paused
-            | SandboxLifecycle::Restoring
-            | SandboxLifecycle::Suspended)
+        Ok(SandboxLifecycle::Suspending
+            | SandboxLifecycle::Stopping
+            | SandboxLifecycle::Stopped
+            | SandboxLifecycle::Deleting
+            | SandboxLifecycle::Quarantined
+            | SandboxLifecycle::Failed)
+            | Err(_)
     ) {
         sandbox = shared_core::await_pending_suspend(
             &state.pool,
