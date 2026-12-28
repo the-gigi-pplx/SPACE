@@ -940,3 +940,39 @@ async fn in_flight_launch_or_snapshot_load_admits_concurrent_startup_rpcs() {
         assert_unowned(&service, &sandbox_id, in_flight.rpc);
     }
 }
+
+/// Node-manager marks the pause and resume failures it answers as of known
+/// outcome, which tells sandbox-manager they aren't a response cut short on
+/// the way.
+#[tokio::test(flavor = "current_thread")]
+async fn node_managers_pause_and_resume_failures_are_marked_known() {
+    use pplx_space_common_grpc::MutationOutcome;
+
+    let service = service_for_unit_tests().await;
+    let paused = crate::proto::node_manager_server::NodeManager::pause_sandbox(
+        &service,
+        root(PauseSandboxRequest {
+            sandbox_id: "not a sandbox id".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .map(drop);
+    let resumed = crate::proto::node_manager_server::NodeManager::resume_sandbox(
+        &service,
+        root(ResumeSandboxRequest {
+            sandbox_id: "not a sandbox id".into(),
+            ..Default::default()
+        }),
+    )
+    .await
+    .map(drop);
+    for (rpc, result) in [("PauseSandbox", paused), ("ResumeSandbox", resumed)] {
+        let status = result.expect_err(rpc);
+        assert_eq!(
+            MutationOutcome::from_status(&status),
+            Some(MutationOutcome::Known),
+            "{rpc}: {status:?}"
+        );
+    }
+}

@@ -41,10 +41,16 @@ pub(super) async fn marked<T>(
 }
 
 /// Note a node-manager pause or resume call that failed with `status`. Its
-/// answer was lost unless node-manager answered it (a status it sent
-/// carries no local source, and isn't a deadline or a cancel) or the call
-/// never started (its connection never opened, or node-manager refused it
-/// before starting). Outside [`marked`] this does nothing.
+/// answer was lost unless the call never started (its connection never
+/// opened, or node-manager refused it before starting) or node-manager
+/// answered it. Node-manager marks its own failures as of known outcome,
+/// so an unmarked `Unknown`, `Internal` or `Unavailable` wasn't its answer:
+/// tonic makes those, with no source, from a response cut short (a stream
+/// that ends without its message or its status) or an HTTP error status
+/// on the way, and a node-manager from before G13 answers without a mark,
+/// which during a rollout counts as lost too. A deadline, a cancel or a
+/// failure with a local source (the transport's own error) counts as lost
+/// whatever its mark. Outside [`marked`] this does nothing.
 pub(crate) fn note_node_mutation_failure(status: &Status) {
     if answer_lost(status) {
         let _ = ANSWER_LOST.try_with(|lost| lost.set(true));
@@ -57,11 +63,17 @@ fn answer_lost(status: &Status) -> bool {
     {
         return false;
     }
-    std::error::Error::source(status).is_some()
-        || matches!(
-            status.code(),
-            tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
-        )
+    let mark = MutationOutcome::from_status(status);
+    if std::error::Error::source(status).is_some() || mark == Some(MutationOutcome::Unknown) {
+        return true;
+    }
+    match status.code() {
+        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled => true,
+        tonic::Code::Unknown | tonic::Code::Internal | tonic::Code::Unavailable => {
+            mark != Some(MutationOutcome::Known)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

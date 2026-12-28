@@ -114,10 +114,10 @@ impl RelayTransportLost {
     }
 }
 
-/// What a server that mutates a VM through a next hop knows about the
-/// mutation when it fails the call: it saw how it ended (`Known`), or it
-/// couldn't, and the next hop may still be making it (`Unknown`). The server
-/// marks its own failures, so a failure without a mark of a kind a lost
+/// What a server that mutates a VM, itself or through a next hop, knows
+/// about the mutation when it fails the call: it saw how it ended (`Known`),
+/// or it couldn't, and the next hop may still be making it (`Unknown`). The
+/// server marks its own failures, so a failure without a mark of a kind a lost
 /// connection takes (`Unknown`, `Internal`, `Unavailable`) is one its
 /// caller can't take as the end of the mutation: the transport made it on
 /// the way, or a server from before the mark did. The code stays the

@@ -3,7 +3,10 @@
 //! The server listens on a socket in a test-owned temporary directory and
 //! answers only the RPCs a test scripts. Every other call is refused with
 //! `Unimplemented`, so code that regresses into an unexpected node-manager
-//! call stops at the fake instead of reaching the host's node-manager.
+//! call stops at the fake instead of reaching the host's node-manager. As
+//! node-manager does for a pause or a resume, it marks a scripted failure as
+//! of known outcome ([`MutationOutcome`]), unless the test asks for an
+//! answer from a node-manager from before the mark.
 
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -11,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::BoxFuture;
+use pplx_space_common_grpc::MutationOutcome;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
@@ -30,9 +34,17 @@ type Route = Arc<
 #[derive(Default)]
 pub struct FakeNodeManager {
     routes: HashMap<&'static str, Route>,
+    unmarked: bool,
 }
 
 impl FakeNodeManager {
+    /// Answer the failures of RPCs scripted after this without a
+    /// [`MutationOutcome`] mark, as a node-manager from before the mark does.
+    pub fn unmarked(mut self) -> Self {
+        self.unmarked = true;
+        self
+    }
+
     /// Answer `method` (for example `"StopProcess"`) with `handler`.
     pub fn unary<Req, Resp, F>(self, method: &'static str, handler: F) -> Self
     where
@@ -53,11 +65,12 @@ impl FakeNodeManager {
         Fut: std::future::Future<Output = Result<Resp, Status>> + Send + 'static,
     {
         let handler = Arc::new(handler);
+        let marked = !self.unmarked;
         let route: Route = Arc::new(move |request| {
             let handler = Arc::clone(&handler);
             Box::pin(async move {
                 tonic::server::Grpc::new(tonic_prost::ProstCodec::<Resp, Req>::default())
-                    .unary(Unary(handler, PhantomData), request)
+                    .unary(Unary(handler, marked, PhantomData), request)
                     .await
             })
         });
@@ -196,6 +209,55 @@ impl StalledNodeManager {
     }
 }
 
+/// A node-manager whose every answer is cut short: a response with its
+/// headers, then an end of stream with neither its message nor its status,
+/// as a connection lost mid-answer leaves it.
+pub struct TruncatingNodeManager {
+    connector: NodeManagerConnector,
+    stop: CancellationToken,
+    _sockets: tempfile::TempDir,
+}
+
+impl TruncatingNodeManager {
+    pub fn bind() -> Self {
+        let sockets = tempfile::tempdir().unwrap();
+        let socket = sockets.path().join("node-manager.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let rpc = tower::service_fn(|_: http::Request<tonic::body::Body>| async {
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .header(http::header::CONTENT_TYPE, "application/grpc")
+                    .body(tonic::body::Body::empty())
+                    .unwrap(),
+            )
+        });
+        let stop = CancellationToken::new();
+        tokio::spawn(
+            tonic::transport::Server::builder().serve_with_incoming_shutdown(
+                rpc,
+                tokio_stream::wrappers::UnixListenerStream::new(listener),
+                stop.clone().cancelled_owned(),
+            ),
+        );
+        Self {
+            connector: fixed_client(lazy_client(&socket)),
+            stop,
+            _sockets: sockets,
+        }
+    }
+
+    /// A connector whose clients all reach this server.
+    pub fn connector(&self) -> NodeManagerConnector {
+        self.connector.clone()
+    }
+}
+
+impl Drop for TruncatingNodeManager {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
 fn lazy_client(socket: &Path) -> NodeManagerGrpcClient {
     let channel = pplx_space_common_grpc::connect_uds_channel_lazy(socket, endpoint());
     client(channel)
@@ -255,7 +317,9 @@ impl NodeManagerTransport for InProcess {
     }
 }
 
-struct Unary<F, Resp>(Arc<F>, PhantomData<fn() -> Resp>);
+/// A scripted handler, and whether it marks its failures as of known
+/// outcome.
+struct Unary<F, Resp>(Arc<F>, bool, PhantomData<fn() -> Resp>);
 
 impl<Req, Resp, F, Fut> tonic::server::UnaryService<Req> for Unary<F, Resp>
 where
@@ -267,6 +331,15 @@ where
 
     fn call(&mut self, request: tonic::Request<Req>) -> Self::Future {
         let response = (self.0)(request.into_inner());
-        Box::pin(async move { response.await.map(tonic::Response::new) })
+        let marked = self.1;
+        Box::pin(async move {
+            response.await.map(tonic::Response::new).map_err(|status| {
+                if marked {
+                    MutationOutcome::known_unless_marked(status)
+                } else {
+                    status
+                }
+            })
+        })
     }
 }

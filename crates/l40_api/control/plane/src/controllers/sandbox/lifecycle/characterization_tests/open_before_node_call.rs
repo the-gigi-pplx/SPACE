@@ -520,8 +520,10 @@ enum Answer {
 /// sandbox-manager answers that way when its own dial to the node-manager
 /// fails, before anything runs. Unmarked (from a sandbox-manager from
 /// before G13, or made by a transport from a lost connection), an
-/// `Unknown`, an `Internal` or an `Unavailable` counts as lost too, and a
-/// refusal still closes it. An answer sandbox-manager marks as of unknown
+/// `Unknown`, an `Internal`, an `Unavailable` or an `Aborted` (a
+/// sandbox-manager from before G13 answers one when its rollback after a
+/// lost answer is superseded) counts as lost too, and a refusal still
+/// closes it. An answer sandbox-manager marks as of unknown
 /// outcome counts as lost whatever its code.
 #[rstest::rstest]
 #[case::pause_lost(
@@ -644,6 +646,32 @@ enum Answer {
     "pause",
     (tonic::Code::Unavailable, "sim: call failed", Answer::Unmarked),
     true
+)]
+#[case::pause_unmarked_aborted(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    (
+        tonic::Code::Aborted,
+        "roll back pause: superseded",
+        Answer::Unmarked
+    ),
+    true
+)]
+#[case::pause_known_aborted(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    (
+        tonic::Code::Aborted,
+        "roll back pause: superseded",
+        Answer::Known
+    ),
+    false
 )]
 #[case::pause_outcome_unknown(
     SandboxAction::Pause,

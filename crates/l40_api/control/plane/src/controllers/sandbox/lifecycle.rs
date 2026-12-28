@@ -2628,7 +2628,9 @@ async fn open_before_node_call(
 /// lost under the call (node-api's dropped connection to sandbox-manager,
 /// or an HTTP/2 stream reset), and a sandbox-manager from before G13
 /// answers with them without saying whether the VM changed, so during a
-/// rollout or a rollback each counts as lost. A call that never left (its
+/// rollout or a rollback each counts as lost. So does a bare `Aborted`: a
+/// sandbox-manager from before G13 answers one when the rollback or the
+/// quarantine write after a lost node-manager answer is superseded. A call that never left (its
 /// connection never opened), or that the node marked as refused before it
 /// started or before its handoff to a successor, did nothing. The message
 /// text proves nothing: sandbox-manager answers with a transport error's
@@ -2658,6 +2660,7 @@ fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
             | tonic::Code::Unknown
             | tonic::Code::Internal
             | tonic::Code::Unavailable
+            | tonic::Code::Aborted
     ) || failure.is_transport_lost()
         || pplx_space_common_grpc::is_client_transport_failure(status)
 }

@@ -435,19 +435,32 @@ async fn pause_writes_only_over_its_own_pausing_row(
     }
 }
 
-/// A pause whose node-manager calls lose their answer (a deadline here)
-/// fails as of unknown outcome even though every probe saw the VM running:
-/// node-manager may still be pausing it, and a probe doesn't wait for that
-/// work. The row rolls back to `started` as for an answered failure.
+/// A pause whose node-manager calls lose their answer fails as of unknown
+/// outcome even though every probe saw the VM running: node-manager may
+/// still be pausing it, and a probe doesn't wait for that work. The row
+/// rolls back to `started` as for an answered failure. A deadline is lost
+/// whatever node-manager's mark, and an unmarked `Unavailable`, as a
+/// node-manager from before the mark answers, counts as lost too.
+#[rstest::rstest]
+#[case::deadline(false, tonic::Code::DeadlineExceeded)]
+#[case::unmarked_unavailable(true, tonic::Code::Unavailable)]
 #[tokio::test]
-async fn a_pause_whose_node_answer_was_lost_fails_as_of_unknown_outcome() {
+async fn a_pause_whose_node_answer_was_lost_fails_as_of_unknown_outcome(
+    #[case] unmarked: bool,
+    #[case] code: tonic::Code,
+) {
     let conn = crate::db::test_conn();
     let id = SandboxId::new().to_string();
     insert_test_sandbox_with_runtime(&conn, &id, SandboxState::Started);
     let scratch = tempfile::tempdir().unwrap();
-    let node_manager = FakeNodeManager::default()
-        .unary("PauseSandbox", |_: PauseSandboxRequest| {
-            Err::<PauseSandboxResponse, _>(Status::deadline_exceeded("test pause timed out"))
+    let node_manager = if unmarked {
+        FakeNodeManager::default().unmarked()
+    } else {
+        FakeNodeManager::default()
+    };
+    let node_manager = node_manager
+        .unary("PauseSandbox", move |_: PauseSandboxRequest| {
+            Err::<PauseSandboxResponse, _>(Status::new(code, "test pause failed"))
         })
         .unary("GetVmState", |_: GetVmStateRequest| {
             Ok(GetVmStateResponse {
