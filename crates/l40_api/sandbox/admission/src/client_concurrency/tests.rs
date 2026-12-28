@@ -514,6 +514,11 @@ fn persisted_client_id_resolves_to_a_bounded_tag() {
         persisted_client_id_tag(Some("persisted-client")).as_str(),
         "persisted-client"
     );
+    assert_eq!(
+        persisted_client_id_tag(Some(ClientIdTag::OVERFLOW.as_str())),
+        ClientIdTag::OVERFLOW,
+        "an overflowed client stays in the overflow bucket"
+    );
     for unattributed in [
         None,
         Some(" "),

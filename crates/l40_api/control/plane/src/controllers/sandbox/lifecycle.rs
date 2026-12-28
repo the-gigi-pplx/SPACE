@@ -23,6 +23,7 @@ pub(super) fn suspend_finalizing() -> ControllerError {
 pub(super) fn is_suspend_finalizing(error: &ControllerError) -> bool {
     error.retry_after_cause() == Some(ControllerRetryAfterCause::SuspendFinalizing)
 }
+use super::reconnect_hold::{record_reconnect_attempt, record_reconnect_substrate_error};
 use crate::client_live_cap::{LiveHandoff, LiveReservation};
 use crate::controllers::ControllerRetryAfterCause;
 #[cfg(all(test, feature = "kubernetes"))]
@@ -70,10 +71,7 @@ use pplx_space_sbx_mgr_client::proto::{
 #[cfg(test)]
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::ReconcileFacet;
-use reconnect::{
-    reconnect_admission_refusal_outcome, record_reconnect_attempt,
-    record_reconnect_substrate_error, resolve_activation_options,
-};
+use reconnect::{reconnect_admission_refusal_outcome, resolve_activation_options};
 #[cfg(test)]
 use std::time::Duration;
 use user_admission::{UserLifecycleRequest, admit_user_lifecycle};

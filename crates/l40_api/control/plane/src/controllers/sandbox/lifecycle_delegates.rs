@@ -281,15 +281,28 @@ impl SandboxController {
         let mut was_uploading = true;
         let deadline =
             tokio::time::Instant::now() + SUSPEND_FINALIZING_WAIT.saturating_sub(started.elapsed());
+        // The reconnect reports of the attempt last retried past: the
+        // connect reports only its last attempt, which a return reports.
+        let mut retried: Option<super::reconnect_hold::Held> = None;
         loop {
-            let result = self
-                .connect_wake_once(db, &current, identity, in_place, client.clone(), started)
-                .await;
+            let (result, held) = super::reconnect_hold::held(self.connect_wake_once(
+                db,
+                &current,
+                identity,
+                in_place,
+                client.clone(),
+                started,
+            ))
+            .await;
+            if let Some(superseded) = retried.take() {
+                superseded.discard();
+            }
             match result {
                 Err(err)
                     if super::lifecycle::is_suspend_finalizing(&err)
                         && tokio::time::Instant::now() + delay < deadline =>
                 {
+                    retried = Some(held);
                     #[cfg(test)]
                     super::test_signals::suspend_finalizing_retried(sandbox.id);
                     tokio::time::sleep(delay).await;

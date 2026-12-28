@@ -865,16 +865,17 @@ pub mod memory_drop;
 mod org;
 mod ports;
 mod queries;
+mod reconnect_hold;
 mod responses;
 pub mod spaced;
 #[cfg(test)]
 pub(crate) mod test_signals;
 mod upload_priority;
 pub(crate) use ingress::ingress_activation;
-pub(crate) use lifecycle::reconnect::record_reconnect_attempt;
 pub(crate) use lifecycle_delegates::{
     IfResidentGone, UNFINISHED_CREATE_MESSAGE, refuse_access_to_unfinished_create,
 };
+pub(crate) use reconnect_hold::record_reconnect_attempt;
 mod wake_completion;
 pub use spaced::{
     SpacedFileChunkStream, SpacedFileEventStream, SpacedFileInfoStream, SpacedListOptions,

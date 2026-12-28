@@ -260,23 +260,23 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     }
 
     let mut touched_by_wake = false;
-    let mut found_woken = false;
     let mut wake_attempted = false;
     // Whether a wake of this connect's reached the controller, which then
     // reported the reconnect: one a peer's wake answered didn't.
     let mut wake_reported = false;
-    if needs_wake {
+    let (sandbox, native) = if needs_wake {
         wake_attempted = true;
         wake_trace.wake_required();
-        let woken = connect_wake(
+        let woken = wake_for_connect(
             &state,
+            &scope,
+            &sandbox_id,
             &sandbox,
-            reconnect_identity,
+            (reconnect_identity, reconnect_started_at),
             client_id.as_deref(),
-            reconnect_started_at,
         );
-        let ran = match woken.await {
-            Ok(ran) => ran,
+        let (dispatched, reread) = match woken.await {
+            Ok(woken) => woken,
             Err(err) => {
                 wake_trace.failed();
                 return Err(err);
@@ -285,39 +285,12 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         wake_trace.wake_completed();
         // A wake that found the sandbox already running didn't reach the
         // runtime, so the connect still owes it its keepalive.
-        touched_by_wake = ran == shared_core::Ran::Dispatched;
-        wake_reported = touched_by_wake;
-        found_woken = ran == shared_core::Ran::AlreadyCompleted;
-    }
-    // Another operation woke it: the keepalive and the answer go to the
-    // sandbox as that wake left it, not as this connect first read it.
-    let (sandbox, native) = if found_woken {
-        reread_woken(&state, &scope, &sandbox_id).await?
+        touched_by_wake = dispatched;
+        wake_reported = dispatched;
+        reread.unwrap_or((sandbox, native))
     } else {
         (sandbox, native)
     };
-    // The operation reads a `started` row as woken even when its node still
-    // reports the VM paused (a suspend that rolled back leaves one): such a
-    // row gets the repair a connect that first found it so runs, once.
-    if found_woken && should_wake_on_connect(&sandbox, &native) {
-        let woken = connect_wake(
-            &state,
-            &sandbox,
-            reconnect_identity,
-            client_id.as_deref(),
-            reconnect_started_at,
-        );
-        match woken.await {
-            Ok(ran) => {
-                touched_by_wake = ran == shared_core::Ran::Dispatched;
-                wake_reported |= touched_by_wake;
-            }
-            Err(err) => {
-                wake_trace.failed();
-                return Err(err);
-            }
-        }
-    }
 
     let current_policy = native
         .auto_lifecycle
@@ -363,22 +336,23 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                 ConnectTouchRecovery::Wake => {
                     wake_attempted = true;
                     wake_trace.wake_required();
-                    let woken = connect_wake(
+                    let woken = wake_for_connect(
                         &state,
+                        &scope,
+                        &sandbox_id,
                         &sandbox,
-                        reconnect_identity,
+                        (reconnect_identity, reconnect_started_at),
                         client_id.as_deref(),
-                        reconnect_started_at,
                     );
-                    let ran = match woken.await {
-                        Ok(ran) => ran,
+                    let (dispatched, reread) = match woken.await {
+                        Ok(woken) => woken,
                         Err(err) => {
                             wake_trace.failed();
                             return Err(err);
                         }
                     };
                     wake_trace.wake_completed();
-                    if ran == shared_core::Ran::Dispatched {
+                    if dispatched {
                         wake_reported = true;
                         break;
                     }
@@ -392,7 +366,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                             reconnect_started_at,
                         ));
                     }
-                    retried = Some(reread_woken(&state, &scope, &sandbox_id).await?);
+                    retried = reread;
                     retries_remaining -= 1;
                 }
                 ConnectTouchRecovery::Timeout => {
@@ -487,6 +461,31 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 /// not a lifecycle change: the operation would read the row as running and
 /// answer it done, so that one always runs the in-request wake, which
 /// re-establishes the runtime.
+/// A connect's wake, and whether it reached the runtime. One another
+/// operation's wake answered leaves the rows as that wake left them, which
+/// are re-read and returned. The operation reads a `started` row as woken
+/// even when its node still reports the VM paused (a suspend that rolled
+/// back leaves one): such a row gets the repair a connect that first found
+/// it so runs, once.
+async fn wake_for_connect(
+    state: &AppState,
+    scope: &super::SandboxAccessScope,
+    sandbox_id: &str,
+    sandbox: &Sandbox,
+    (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
+    client_id: Option<&str>,
+) -> Result<(bool, Option<(Sandbox, SandboxResponse)>), E2bApiError> {
+    let ran = connect_wake(state, sandbox, identity, client_id, started).await?;
+    if ran == shared_core::Ran::Dispatched {
+        return Ok((true, None));
+    }
+    let (sandbox, native) = reread_woken(state, scope, sandbox_id).await?;
+    let dispatched = should_wake_on_connect(&sandbox, &native)
+        && connect_wake(state, &sandbox, identity, client_id, started).await?
+            == shared_core::Ran::Dispatched;
+    Ok((dispatched, Some((sandbox, native))))
+}
+
 async fn connect_wake(
     state: &AppState,
     sandbox: &Sandbox,
