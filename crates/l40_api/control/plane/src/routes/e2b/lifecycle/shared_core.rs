@@ -743,8 +743,8 @@ pub(in crate::routes::e2b) fn holds_for_pending_suspend(lifecycle: &str) -> bool
     )
 }
 
-/// Wait, until `deadline`, for every suspend recorded on the sandbox before
-/// the connect, so a connect lands after a pause recorded before it, even
+/// Wait, until `deadline`, for every ECW suspend recorded on the sandbox
+/// before the connect, so a connect lands after a pause recorded before it, even
 /// one whose waiter already answered: until a suspend opens, the row reads
 /// as it did before (or as an earlier operation leaves it), and a
 /// keepalive or a joined restore would be undone by it. `reread` reads the
@@ -754,7 +754,9 @@ pub(in crate::routes::e2b) fn holds_for_pending_suspend(lifecycle: &str) -> bool
 /// settles as any other suspend, the supersede included. Another
 /// operation's move of the row doesn't end it. A wait that outlasts the
 /// budget, its reads included, answers in progress, and a retry waits
-/// again.
+/// again. Only a shared-core pause (an `ecw` suspend) can be left queued
+/// behind the connect's back, so only those are waited on, whatever this
+/// process's own pause switch says: another process may have recorded one.
 pub(in crate::routes::e2b) async fn await_pending_suspend<F, Fut>(
     db: &pplx_space_postgres_pool::Db,
     sandbox: Sandbox,
@@ -776,6 +778,7 @@ where
                 pplx_space_public_operation_store::operations::active_kind_states_on_sandbox(
                     db,
                     org_id,
+                    ApiProduct::Ecw.as_str(),
                     pplx_space_public_api::OperationKind::SuspendSandbox,
                     &target_id,
                 )

@@ -463,10 +463,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     // did before (or as an earlier restore leaves it), and a keepalive or a
     // joined restore now would be undone by it. The connect goes on from
     // the row the suspend leaves. Only a pause on the shared core can be
-    // left queued; with its switch off, a connect goes on as before.
-    if state.ecw_shared_core.enabled(EcwVerb::Pause)
-        && shared_core::holds_for_pending_suspend(&sandbox.lifecycle)
-    {
+    // left queued, so only those hold it, whichever process recorded them;
+    // with none recorded, a connect goes on as before.
+    if shared_core::holds_for_pending_suspend(&sandbox.lifecycle) {
         sandbox = shared_core::await_pending_suspend(
             &state.pool,
             sandbox,

@@ -589,13 +589,14 @@ pub async fn earliest_active_on_sandbox(
     .await?)
 }
 
-/// Whether a `kind` operation on the sandbox `target_id` of `org_id` is
-/// queued, and whether one is running: a caller that must land behind every
-/// one recorded before it waits while any is queued, and while one runs
-/// that hasn't yet moved the row.
+/// Whether a `kind` operation `api_product` recorded on the sandbox
+/// `target_id` of `org_id` is queued, and whether one is running: a caller
+/// that must land behind every one recorded before it waits while any is
+/// queued, and while one runs that hasn't yet moved the row.
 pub async fn active_kind_states_on_sandbox(
     executor: impl Executor<'_>,
     org_id: OrgId,
+    api_product: &str,
     kind: OperationKind,
     target_id: &str,
 ) -> Result<(bool, bool), DbError> {
@@ -607,11 +608,13 @@ pub async fn active_kind_states_on_sandbox(
             AND kind = $3
             AND target_type = 'sandbox'
             AND target_id = $2
+            AND api_product = $4
             AND state IN ('queued', 'running')"
     ))
     .bind(org_id)
     .bind(target_id)
     .bind(kind.as_str())
+    .bind(api_product)
     .fetch_one(executor.into_sqlx())
     .await?)
 }
