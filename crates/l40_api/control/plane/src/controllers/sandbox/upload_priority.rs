@@ -221,6 +221,14 @@ impl SandboxController {
                 let status = pplx_space_snapshot_store::attempt::state(db, upload.id)
                     .await
                     .map_err(|_| unavailable())?;
+                if status.as_deref() == Some("ready")
+                    && (upload.source_node_id.is_none() || upload.local_artifact_id.is_none())
+                {
+                    // A committed backup no node can speak for (a direct
+                    // execution's retained one) proves nothing and holds
+                    // nothing: the row goes on as it is.
+                    return Ok(Some((current, None)));
+                }
                 if status.as_deref() == Some("ready") {
                     // Only the substrate can confirm absence and retire the
                     // exact pod under lock. A failed dial never releases it.

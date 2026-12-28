@@ -3250,3 +3250,81 @@ fn lifecycle_payload_without_client_matches_the_previous_release() -> TestResult
     assert_eq!(with_client["client_id"], "ci-runner");
     Ok(())
 }
+
+/// A running execution's retained, committed backup that no node can speak
+/// for (no source node) holds no wake: the settle answers at once with the
+/// row as it is, rather than waiting out its budget for a proof that can't
+/// come and requeueing the wake or resume.
+#[tokio::test(flavor = "current_thread")]
+async fn a_retained_backup_no_node_speaks_for_holds_no_wake() -> TestResult {
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let sandbox_id = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            org_id,
+            user_id,
+            lifecycle: SandboxLifecycle::Started,
+            placement: SeedSandboxPlacement::OnNode(NodeId::new()),
+        },
+    )
+    .await?;
+    // The lifecycle trigger stamps a lifecycle change with NOW(), so the
+    // backdated stamp is its own write.
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '2 hours' WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&db.pool)
+    .await?;
+    let snapshot_id = SnapshotId::new();
+    sqlx::query(sql!(
+        "INSERT INTO snapshots (
+             id, sandbox_id, type, state, artifact_kind, artifact_origin, local_artifact_id,
+             timestamp
+         )
+         VALUES ($1, $2, 'full', 'ready', 'full', 'suspend', $3, NOW() - INTERVAL '1 hour')"
+    ))
+    .bind(snapshot_id)
+    .bind(sandbox_id)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandbox_execution
+            SET execution_generation = 1, execution_active = TRUE, execution_state = 'running',
+                execution_pod_uid = NULL, execution_route_activation_id = $2,
+                execution_created_at = NOW(), execution_updated_at = NOW()
+          WHERE execution_sandbox_id = $1"
+    ))
+    .bind(sandbox_id)
+    .bind(Uuid::now_v7())
+    .execute(&db.pool)
+    .await?;
+    let sandbox = fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the seeded sandbox")?;
+    let upload = pplx_space_snapshot_store::upload::reconnect_upload(
+        &db.pool,
+        sandbox_id,
+        sandbox.active_execution_generation,
+    )
+    .await?;
+    assert_eq!(
+        upload.map(|upload| upload.id),
+        Some(snapshot_id),
+        "the retained backup is the reconnect upload"
+    );
+    let pool = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    let settled = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        direct_sandbox_controller(&db.pool).settle_pending_suspend(&pool, &sandbox, false),
+    )
+    .await
+    .map_err(|_| "the settle waited on a backup that proves nothing")??;
+    let (row, proof) = settled.ok_or("the backup was found")?;
+    assert_eq!(row.lifecycle, "started");
+    assert_eq!(proof, None);
+    Ok(())
+}
