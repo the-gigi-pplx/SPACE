@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use pplx_space_common_grpc::is_client_transport_failure;
+use pplx_space_common_grpc::{is_client_transport_failure, is_transport_made};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -326,7 +326,8 @@ async fn status_from(target: Target) -> Status {
 /// A status counts only when the client's transport failed: the dial failed
 /// or the connection was lost. A peer that answered, reset the call's stream
 /// or shed load was reached and waits, and so does a call the client timed
-/// out.
+/// out. Each of those but the answer is still made by the transport
+/// ([`is_transport_made`]).
 #[tokio::test]
 async fn only_a_failed_dial_or_lost_connection_is_a_client_transport_failure() {
     let cases = [
@@ -406,15 +407,19 @@ async fn only_a_failed_dial_or_lost_connection_is_a_client_transport_failure() {
     let mut misclassified = Vec::new();
     for (target, code, carries, retried) in cases {
         let status = status_from(target).await;
+        // Every row but the ones with no source is made by the transport,
+        // a reset or a load-shedding GOAWAY included.
+        let made = !matches!(carries, Carries::NoSource);
         let observed = (
             status.code(),
             carries.in_chain(&status),
             is_client_transport_failure(&status),
+            is_transport_made(&status),
         );
-        if observed != (code, true, retried) {
+        if observed != (code, true, retried, made) {
             misclassified.push(format!(
                 "{status:?} (sources {:?}): expected {code:?} carrying {carries:?}, \
-                 retried={retried}",
+                 retried={retried}, transport made={made}",
                 source_chain(&status)
             ));
         }

@@ -268,6 +268,28 @@ pub fn is_client_transport_failure(status: &Status) -> bool {
     transport
 }
 
+/// Whether the transport made `status`: an error of its own (an HTTP/2
+/// reset or GOAWAY, a hyper or an I/O error, or the client's own call
+/// timeout) is in its source chain. Unlike [`is_client_transport_failure`],
+/// a remote reset, an `ENHANCE_YOUR_CALM` and a timeout count: a caller that
+/// must know whether a mutation may still be running takes each as its
+/// answer lost, whatever the code.
+pub fn is_transport_made(status: &Status) -> bool {
+    let mut source = std::error::Error::source(status);
+    while let Some(error) = source {
+        if error.is::<tonic::TimeoutExpired>()
+            || error.is::<h2::Error>()
+            || error.is::<tonic::transport::Error>()
+            || error.is::<hyper::Error>()
+            || error.is::<std::io::Error>()
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 pub fn is_temporary_tcp_failure(status: &Status) -> bool {
     // A server refusing the request before starting it (an admission limit,
     // a guest shutting down) answered over a working transport; the caller,

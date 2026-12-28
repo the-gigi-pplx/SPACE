@@ -1135,3 +1135,61 @@ async fn cloud_hypervisor_pre_capture_refusal_never_stops_the_runtime() {
     assert!(staging.join(REFUSED).exists());
     assert!(!staging.join(INTENT).exists());
 }
+
+/// A pause's or a resume's failure is of unknown outcome after a deadline,
+/// a cancel or a Firecracker call that lost its answer, and of known
+/// outcome after Firecracker's own error answer or a refusal.
+#[test]
+fn a_vm_change_whose_runtime_answer_was_lost_is_of_unknown_outcome() {
+    use pplx_space_common_grpc::MutationOutcome;
+    use pplx_space_node_runtime_core::fc_api::FcApiError;
+
+    fn from_firecracker(error: FcApiError) -> tonic::Status {
+        let mut status = tonic::Status::internal(format!("set VM pause state: {error}"));
+        status.set_source(std::sync::Arc::new(error));
+        status
+    }
+
+    let cases = [
+        (
+            from_firecracker(FcApiError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset",
+            ))),
+            MutationOutcome::Unknown,
+        ),
+        (
+            from_firecracker(FcApiError::InvalidResponseField { field: "state" }),
+            MutationOutcome::Unknown,
+        ),
+        (
+            tonic::Status::deadline_exceeded("Firecracker did not pause the VM"),
+            MutationOutcome::Unknown,
+        ),
+        (
+            tonic::Status::cancelled("cancelled"),
+            MutationOutcome::Unknown,
+        ),
+        (
+            from_firecracker(FcApiError::Status {
+                method: "PATCH".into(),
+                path: "/vm".into(),
+                status: hyper::StatusCode::BAD_REQUEST,
+                body: "invalid state".into(),
+            }),
+            MutationOutcome::Known,
+        ),
+        (
+            tonic::Status::failed_precondition("sandbox execution identity is missing"),
+            MutationOutcome::Known,
+        ),
+    ];
+    for (status, outcome) in cases {
+        let marked = super::with_vm_change_outcome(status.clone());
+        assert_eq!(
+            MutationOutcome::from_status(&marked),
+            Some(outcome),
+            "{status:?}"
+        );
+    }
+}

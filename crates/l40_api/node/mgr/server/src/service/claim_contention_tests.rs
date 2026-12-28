@@ -941,11 +941,11 @@ async fn in_flight_launch_or_snapshot_load_admits_concurrent_startup_rpcs() {
     }
 }
 
-/// Node-manager marks the pause and resume failures it answers as of known
-/// outcome, which tells sandbox-manager they aren't a response cut short on
-/// the way.
+/// Node-manager marks a pause or a resume it refused before any VM change
+/// as of known outcome through its gRPC service, which tells
+/// sandbox-manager it isn't a response cut short on the way.
 #[tokio::test(flavor = "current_thread")]
-async fn node_managers_pause_and_resume_failures_are_marked_known() {
+async fn node_managers_pause_and_resume_refusals_are_marked_known() {
     use pplx_space_common_grpc::MutationOutcome;
 
     let service = service_for_unit_tests().await;

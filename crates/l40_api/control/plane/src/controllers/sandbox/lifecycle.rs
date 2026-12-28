@@ -2623,7 +2623,8 @@ async fn open_before_node_call(
 /// sandbox-manager from before G13. Its answer was lost on the way, so the
 /// node's work may still be running, when it's a deadline or a cancel, a
 /// transport failure on this side (an error of the transport's own in the
-/// status's source chain), a relay's lost connection, or a bare `Unknown`,
+/// status's source chain, an HTTP/2 reset or a load-shedding
+/// `ResourceExhausted` included), a relay's lost connection, or a bare `Unknown`,
 /// `Internal` or `Unavailable`: a transport makes those from a connection
 /// lost under the call (node-api's dropped connection to sandbox-manager,
 /// or an HTTP/2 stream reset), and a sandbox-manager from before G13
@@ -2662,7 +2663,7 @@ fn node_call_outcome_unknown(status: &tonic::Status) -> bool {
             | tonic::Code::Unavailable
             | tonic::Code::Aborted
     ) || failure.is_transport_lost()
-        || pplx_space_common_grpc::is_client_transport_failure(status)
+        || pplx_space_common_grpc::is_transport_made(status)
 }
 
 /// The error for a pause or a resume call to the node that failed with

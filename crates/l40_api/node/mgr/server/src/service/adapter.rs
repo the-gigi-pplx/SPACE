@@ -289,16 +289,16 @@ impl NodeManager for NodeManagerService {
         NodeManagerService::list_orphan_candidates(self, request).await
     }
 
-    // Node-manager answers its own pause and resume failures, so it marks
-    // them as of known outcome: sandbox-manager can then tell them from one
-    // a transport made from a lost or cut-short answer.
+    // Node-manager marks its pause and resume failures with what it knows
+    // of the VM change, so sandbox-manager can tell its answer from one a
+    // transport cut short on the way.
     async fn pause_sandbox(
         &self,
         request: Request<PauseSandboxRequest>,
     ) -> Result<Response<PauseSandboxResponse>, Status> {
         NodeManagerService::pause_sandbox(self, request)
             .await
-            .map_err(pplx_space_common_grpc::MutationOutcome::known_unless_marked)
+            .map_err(super::snapshots::with_vm_change_outcome)
     }
 
     async fn resume_sandbox(
@@ -307,7 +307,7 @@ impl NodeManager for NodeManagerService {
     ) -> Result<Response<ResumeSandboxResponse>, Status> {
         NodeManagerService::resume_sandbox(self, request)
             .await
-            .map_err(pplx_space_common_grpc::MutationOutcome::known_unless_marked)
+            .map_err(super::snapshots::with_vm_change_outcome)
     }
 
     async fn get_vm_state(

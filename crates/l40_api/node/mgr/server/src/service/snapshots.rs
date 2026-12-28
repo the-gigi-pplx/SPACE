@@ -1765,6 +1765,37 @@ async fn prepare_balloon_for_snapshot(
 }
 
 /// Pause or resume the VM behind `client`, failing once `timeout` passes.
+/// A pause's or a resume's failure, marked with what node-manager knows of
+/// its VM change ([`MutationOutcome`](pplx_space_common_grpc::MutationOutcome)).
+/// It's unknown after a deadline, a cancel, or a runtime call that failed
+/// without the runtime's answer (a lost connection to Firecracker's API, an
+/// unreadable response): the request may have landed, or still land. It's
+/// known otherwise, a refusal before the change or Firecracker's own error
+/// answer included.
+pub(super) fn with_vm_change_outcome(status: Status) -> Status {
+    use pplx_space_common_grpc::MutationOutcome;
+    let answered = std::error::Error::source(&status).is_none_or(|source| {
+        source
+            .downcast_ref::<pplx_space_node_runtime_core::fc_api::FcApiError>()
+            .is_some_and(|error| {
+                matches!(
+                    error,
+                    pplx_space_node_runtime_core::fc_api::FcApiError::Status { .. }
+                )
+            })
+    });
+    let unknown = !answered
+        || matches!(
+            status.code(),
+            tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+        );
+    if unknown {
+        MutationOutcome::Unknown.mark(status)
+    } else {
+        MutationOutcome::known_unless_marked(status)
+    }
+}
+
 pub(super) async fn set_firecracker_paused(
     client: &crate::fc_api::FcApiClient,
     paused: bool,

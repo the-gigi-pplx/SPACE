@@ -1180,3 +1180,21 @@ async fn a_connect_resume_without_a_connection_answers_at_its_budget() -> TestRe
     );
     Ok(())
 }
+
+/// A failure the transport on this side made, a reset tonic reports as
+/// `ResourceExhausted` included, counts as a lost answer whatever its code;
+/// the same code with no source, as a peer answers it, doesn't.
+#[test]
+fn a_failure_made_by_the_transport_here_is_a_lost_answer_whatever_its_code() {
+    let mut reset = tonic::Status::resource_exhausted("stream reset: enhance your calm");
+    reset.set_source(std::sync::Arc::new(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "stream reset",
+    )));
+    assert!(crate::controllers::sandbox::lifecycle::node_call_outcome_unknown(&reset));
+    assert!(
+        !crate::controllers::sandbox::lifecycle::node_call_outcome_unknown(
+            &tonic::Status::resource_exhausted("node at capacity")
+        )
+    );
+}
