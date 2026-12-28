@@ -1,12 +1,15 @@
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use pplx_space_golden_lifecycle::admission::{Admission, Blocker};
+use pplx_space_golden_lifecycle::admission::{
+    Access, AccessAdmission, Admission, Blocker, admit_access,
+};
 use pplx_space_golden_lifecycle::graph::OperationKind;
 use pplx_space_sandbox_lifecycle::action::SandboxAction;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
+use pplx_space_sandbox_store::lifecycle_lease::LeaseColumns;
 
-use super::{answer, guarded_kind, opens_before_node_call, refusal, request_for};
+use super::{answer, facts_seen, guarded_kind, opens_before_node_call, refusal, request_for};
 use crate::controllers::ControllerRetryAfterCause;
 
 /// Every admission maps to one answer: gone is not found, invalid a failed
@@ -126,4 +129,28 @@ fn a_guarded_open_is_a_pause_or_a_resume() {
             "{action:?}"
         );
     }
+}
+
+/// An operation open of a kind this release can't read, as a newer release
+/// may leave during a rolling deploy, doesn't lift what the lifecycle alone
+/// refuses: a `deleting` row is still gone and a legacy `created` one still
+/// invalid. Only a lifecycle this release can't read leaves no facts.
+#[test]
+fn an_unreadable_open_kind_keeps_the_lifecycle_refusals() {
+    let columns = LeaseColumns {
+        epoch: 3,
+        op_kind: Some("teleport".to_owned()),
+        op_join: None,
+        hold_reason: None,
+    };
+    for (lifecycle, want) in [
+        ("deleting", AccessAdmission::Gone),
+        ("created", AccessAdmission::Invalid),
+        ("started", AccessAdmission::Allowed),
+    ] {
+        let answered =
+            facts_seen(lifecycle, Some(&columns)).map(|facts| admit_access(Access::Exec, &facts));
+        assert_eq!(answered, Some(want), "{lifecycle}");
+    }
+    assert_eq!(facts_seen("teleporting", Some(&columns)), None);
 }

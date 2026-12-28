@@ -1898,6 +1898,77 @@ async fn every_action_on_an_accepted_delete_is_not_found() -> TestResult {
     Ok(())
 }
 
+/// Any other action on a lifecycle it doesn't run from fails for good with
+/// the admission gate's failed precondition, from the row the operation
+/// read and before the controller, and leaves the sandbox as it was.
+#[tokio::test]
+async fn an_action_from_a_lifecycle_it_doesnt_run_from_fails_its_precondition() -> TestResult {
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let executor = SandboxLifecycleOperationExecutor::new(
+        db.pool.clone(),
+        direct_sandbox_controller(&db.pool),
+    );
+    for (lifecycle, kind, action) in [
+        (
+            SandboxLifecycle::Stopped,
+            OperationKind::ResumeSandbox,
+            SandboxLifecycleAction::Resume,
+        ),
+        (
+            SandboxLifecycle::Failed,
+            OperationKind::ResumeSandbox,
+            SandboxLifecycleAction::Resume,
+        ),
+        (
+            SandboxLifecycle::Stopped,
+            OperationKind::SuspendSandbox,
+            SandboxLifecycleAction::Suspend,
+        ),
+    ] {
+        let case = format!("{action:?} of {lifecycle:?}");
+        let sandbox_id = seed_sandbox(
+            &db.pool,
+            SandboxSeed {
+                org_id,
+                user_id,
+                lifecycle,
+                placement: SeedSandboxPlacement::Unplaced,
+            },
+        )
+        .await?;
+        let operation = ClaimedPublicOperation {
+            kind,
+            payload: serde_json::to_value(SandboxLifecycleOperationPayload {
+                sandbox_id: PublicSandboxId::from(sandbox_id),
+                action,
+                rollback: None,
+                wake_activity: None,
+                delete_if_idle: None,
+            })?,
+            ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
+        };
+
+        let result = executor.execute(&operation).await;
+
+        assert_eq!(result.state, OperationState::Failed, "{case}");
+        assert_eq!(
+            result.terminal_error_code,
+            Some(PublicErrorCode::FailedPrecondition),
+            "{case}"
+        );
+        assert_eq!(
+            fetch_sandbox(&db.pool, sandbox_id)
+                .await?
+                .map(|sandbox| sandbox.lifecycle),
+            Some(lifecycle.as_str().to_string()),
+            "{case}: a refused action leaves the sandbox as it was"
+        );
+    }
+    Ok(())
+}
+
 /// A pause of a sandbox without a resident runtime fails at once as a
 /// conflict naming the sandbox's state and the request that brings it back,
 /// rather than retrying until its attempts run out.

@@ -966,19 +966,30 @@ impl SandboxLifecycleOperationExecutor {
             ));
         }
         if admitted == Admission::Invalid {
-            // A legacy `created` row never finished being created, so no
-            // action names a way back to running.
-            if sandbox.lifecycle.trim() == SandboxLifecycle::Created.as_str() {
-                return Err(ControllerError::precondition_failed(
-                    crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE,
-                )
-                .into());
+            let lifecycle = sandbox.lifecycle.trim().parse::<SandboxLifecycle>().ok();
+            // A pause of a row with no resident VM answers not running, as
+            // on main. Any other action that doesn't run from the row's
+            // lifecycle, and any action on a legacy `created` row, fails for
+            // good with the admission gate's `412`, as the controller's own
+            // refusal of it does.
+            if payload.action == SandboxLifecycleAction::Pause
+                && lifecycle != Some(SandboxLifecycle::Created)
+            {
+                return Err(SandboxLifecycleExecutionError::NotRunning {
+                    sandbox_id: payload.sandbox_id,
+                    action: payload.action,
+                    state: current_state,
+                });
             }
-            return Err(SandboxLifecycleExecutionError::NotRunning {
-                sandbox_id: payload.sandbox_id,
-                action: payload.action,
-                state: current_state,
-            });
+            let action = sandbox_action(payload.action)?;
+            if let Some(error) = crate::golden_lifecycle::admission::refusal(
+                sandbox.id,
+                action,
+                Admission::Invalid,
+                lifecycle,
+            ) {
+                return Err(error.into());
+            }
         }
         if payload.action == SandboxLifecycleAction::Rollback {
             admit_user_lifecycle(sandbox_uuid.into(), UserLifecycleRequest::Rollback);
