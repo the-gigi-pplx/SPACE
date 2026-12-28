@@ -1717,7 +1717,12 @@ impl SandboxLifecycleExecutionError {
                     CREATE_RETRY_AFTER,
                 )
             }
-            Self::Controller(error) => controller_error_result(operation, error),
+            Self::Controller(error) => {
+                // An ECW request waiting inline answers the error as its
+                // in-request path did.
+                crate::inline_operations::record_inline_cause(std::sync::Arc::new(error.clone()));
+                controller_error_result(operation, error)
+            }
         }
     }
 }

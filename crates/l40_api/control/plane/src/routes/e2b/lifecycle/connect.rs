@@ -452,11 +452,18 @@ async fn connect_wake(
         return woken;
     };
     // A stop, delete or failure that landed while the wake waited or was
-    // queued answers as it would have up front.
-    match crate::controllers::sandbox::fetch_sandbox(&state.pool, sandbox.id).await {
-        Ok(Some(fresh)) => Err(teardown_lifecycle_connect_error(&fresh).unwrap_or(err)),
-        Ok(None) => Err(E2bApiError::not_found("Sandbox")),
-        Err(_) => Err(err),
+    // queued answers as it would have up front. The look is held to what is
+    // left of the connect's budget, and skipped once none is.
+    let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
+        .saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(err);
+    }
+    let look = crate::controllers::sandbox::fetch_sandbox(&state.pool, sandbox.id);
+    match tokio::time::timeout(left, look).await {
+        Ok(Ok(Some(fresh))) => Err(teardown_lifecycle_connect_error(&fresh).unwrap_or(err)),
+        Ok(Ok(None)) => Err(E2bApiError::not_found("Sandbox")),
+        Ok(Err(_)) | Err(_) => Err(err),
     }
 }
 

@@ -669,8 +669,13 @@ impl InlineLifecycle {
                     if let Some(hold) = hold {
                         wait_inline_test_hold(hold, release_file.as_deref()).await;
                     }
-                    let result = execution.await;
-                    let _ = tell.send(result.clone());
+                    let slot = InlineCauseSlot::default();
+                    let result = INLINE_CAUSE.scope(slot.clone(), execution).await;
+                    let cause = slot.lock().ok().and_then(|mut cause| cause.take());
+                    let _ = tell.send(InlineAnswer {
+                        result: result.clone(),
+                        cause,
+                    });
                     result
                 };
                 let mut start = self.runner.start(store.clone(), claim, execution);
@@ -705,7 +710,37 @@ pub struct Settled {
     /// What the inline execution answered, before the driver recorded it:
     /// a waiter reads why an operation went back to the queue (activation
     /// backpressure, say) without inferring it from the store.
-    pub answer: Option<oneshot::Receiver<OperationExecutionResult>>,
+    pub answer: Option<oneshot::Receiver<InlineAnswer>>,
+}
+
+/// What an inline execution answered, for the request waiting on it.
+#[derive(Debug)]
+pub struct InlineAnswer {
+    pub result: OperationExecutionResult,
+    /// The error behind the result, as the executor recorded it with
+    /// [`record_inline_cause`]: a waiter that speaks another wire translates
+    /// the error itself, as its in-request path would have, rather than the
+    /// operation's generic record of it.
+    pub cause: Option<InlineCause>,
+}
+
+/// An executor's error, type-erased for the engine; the waiter downcasts it.
+pub type InlineCause = Arc<dyn std::any::Any + Send + Sync>;
+type InlineCauseSlot = Arc<std::sync::Mutex<Option<InlineCause>>>;
+
+tokio::task_local! {
+    static INLINE_CAUSE: InlineCauseSlot;
+}
+
+/// Record the error behind an inline execution's result for the request
+/// waiting on it. Outside an inline execution (the dispatcher's), nothing
+/// waits in process, and this does nothing.
+pub fn record_inline_cause(cause: InlineCause) {
+    let _ = INLINE_CAUSE.try_with(|slot| {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(cause);
+        }
+    });
 }
 
 impl Settled {
@@ -779,3 +814,23 @@ impl Drop for InFlight {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod inline_cause_tests {
+    use super::*;
+
+    /// A cause recorded inside an inline execution reaches its waiter;
+    /// outside one, recording does nothing.
+    #[tokio::test]
+    async fn a_recorded_cause_reaches_only_its_own_execution() {
+        record_inline_cause(Arc::new("outside"));
+        let slot = InlineCauseSlot::default();
+        INLINE_CAUSE
+            .scope(slot.clone(), async {
+                record_inline_cause(Arc::new("inside"))
+            })
+            .await;
+        let cause = slot.lock().expect("slot").take().expect("recorded");
+        assert_eq!(cause.downcast_ref::<&str>(), Some(&"inside"));
+    }
+}

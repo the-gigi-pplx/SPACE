@@ -23,7 +23,7 @@ use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxId;
 
 use super::{E2bApiError, StatusCode, e2b_operation_failure};
-use crate::inline_operations::Settled;
+use crate::inline_operations::{InlineAnswer, Settled};
 use crate::metrics::operations::InlineAdmissionPath;
 use crate::public_operation_driver::OperationExecutionResult;
 use crate::public_operations::{
@@ -173,15 +173,13 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         {
             tracing::warn!(%operation_id, %sandbox_id, %error, "inline ecw operation task ended abnormally");
         }
-        // Cluster activation admission sent it back to the queue: answer
-        // the 429 and its `Retry-After` the in-request path answered, rather
-        // than hold the request through the backoff. The operation stays
-        // queued, and a retry joins it.
-        if let Some(rate_limited) = answer
+        // What this process's execution answered decides the E2B answer
+        // as the in-request path would have.
+        if let Some(answered) = answer
             .and_then(|mut answer| answer.try_recv().ok())
-            .and_then(|answer| backpressured(&answer))
+            .and_then(|answer| inline_answer(&answer))
         {
-            return Err(rate_limited);
+            return Err(answered);
         }
         loop {
             let operation = store
@@ -249,6 +247,29 @@ impl Ran {
         } else {
             Self::Dispatched
         }
+    }
+}
+
+/// The E2B answer to an inline execution that didn't succeed, if it has
+/// one before the operation does: a failure is the controller error's own
+/// translation (its timeouts, lock contention and SDK-recoverable refusals),
+/// and a retry the 429 a rate limit or admission refusal answered in the
+/// request (cluster activation admission, a client's live cap), which the
+/// operation keeps queued for a retry to join. Any other retry is waited
+/// out.
+fn inline_answer(answer: &InlineAnswer) -> Option<E2bApiError> {
+    let cause = answer
+        .cause
+        .as_ref()
+        .and_then(|cause| cause.downcast_ref::<crate::controllers::ControllerError>());
+    match (answer.result.state.clone(), cause) {
+        (OperationState::Failed, Some(error)) => {
+            Some(super::super::translate::controller_error(error.clone()))
+        }
+        (OperationState::Queued, Some(error)) => {
+            super::super::translate::rate_limited_e2b_error(error)
+        }
+        _ => backpressured(&answer.result),
     }
 }
 
@@ -340,6 +361,51 @@ mod tests {
             backoff,
         ));
         assert!(backpressured(&plain).is_none());
+    }
+
+    /// A controller error behind an inline execution answers as the
+    /// in-request path translated it: a node RPC timeout that failed the
+    /// operation is the SDK's retryable sandbox timeout, a live-cap 429 that
+    /// sent it back to the queue is a 429 with `Retry-After`, and any other
+    /// retry is waited out.
+    #[test]
+    fn an_inline_cause_answers_as_the_request_did() {
+        use crate::controllers::ControllerError;
+        let answered = |result: PublicOperationExecutionResult, error: ControllerError| {
+            inline_answer(&InlineAnswer {
+                result: result.into(),
+                cause: Some(std::sync::Arc::new(error)),
+            })
+        };
+        let failed = PublicOperationExecutionResult::failed(
+            "sandbox lifecycle action failed",
+            PublicErrorCode::OperationFailed,
+            serde_json::json!({ "message": "node rpc timed out" }),
+        );
+        let timeout = answered(
+            failed,
+            ControllerError::new(StatusCode::GATEWAY_TIMEOUT, "node rpc timed out"),
+        )
+        .expect("a failure answers");
+        assert_eq!(timeout.status, E2bApiError::sandbox_timeout().status);
+
+        let backoff = Duration::from_secs(5);
+        let live_cap = answered(
+            PublicOperationExecutionResult::retry("live cap", backoff),
+            ControllerError::rate_limited("live sandbox cap reached")
+                .with_retry_after_header(backoff),
+        )
+        .expect("a rate limit answers");
+        assert_eq!(live_cap.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(live_cap.retry_after(), Some(backoff));
+
+        assert!(
+            answered(
+                PublicOperationExecutionResult::retry("busy", backoff),
+                ControllerError::service_unavailable("node busy"),
+            )
+            .is_none()
+        );
     }
 
     /// The SDK-recoverable translations hold when an operation, not the

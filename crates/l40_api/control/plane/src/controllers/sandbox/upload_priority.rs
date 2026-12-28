@@ -139,6 +139,8 @@ impl SandboxController {
         let Some(upload) = upload else {
             return Ok(None);
         };
+        #[cfg(test)]
+        super::test_signals::suspend_settle_entered(sandbox.id);
         let mut delay = Duration::from_millis(100);
         let mut next_hint = tokio::time::Instant::now();
         let mut current = sandbox.clone();
