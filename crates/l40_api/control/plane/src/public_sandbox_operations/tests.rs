@@ -3257,6 +3257,15 @@ fn lifecycle_payload_without_client_matches_the_previous_release() -> TestResult
 /// come and requeueing the wake or resume.
 #[tokio::test(flavor = "current_thread")]
 async fn a_retained_backup_no_node_speaks_for_holds_no_wake() -> TestResult {
+    // A podless execution's, and a pod-backed one's legacy shape: the pod
+    // the substrate reaches goes on as it is too.
+    for pod_uid in [None, Some("retained-pod-uid")] {
+        retained_backup_holds_no_wake(pod_uid).await?;
+    }
+    Ok(())
+}
+
+async fn retained_backup_holds_no_wake(pod_uid: Option<&str>) -> TestResult {
     let db = pg_test_db().await?;
     let org_id = seed_org(&db.pool).await?;
     let user_id = seed_user(&db.pool, org_id).await?;
@@ -3294,12 +3303,13 @@ async fn a_retained_backup_no_node_speaks_for_holds_no_wake() -> TestResult {
     sqlx::query(sql!(
         "UPDATE sandbox_execution
             SET execution_generation = 1, execution_active = TRUE, execution_state = 'running',
-                execution_pod_uid = NULL, execution_route_activation_id = $2,
+                execution_pod_uid = $3, execution_route_activation_id = $2,
                 execution_created_at = NOW(), execution_updated_at = NOW()
           WHERE execution_sandbox_id = $1"
     ))
     .bind(sandbox_id)
     .bind(Uuid::now_v7())
+    .bind(pod_uid)
     .execute(&db.pool)
     .await?;
     let sandbox = fetch_sandbox(&db.pool, sandbox_id)
