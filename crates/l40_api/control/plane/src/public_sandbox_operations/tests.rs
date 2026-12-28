@@ -1959,6 +1959,10 @@ async fn an_action_from_a_lifecycle_it_doesnt_run_from_fails_its_precondition() 
             "{case}"
         );
         assert_eq!(
+            result.progress_message, "sandbox lifecycle precondition failed",
+            "{case}"
+        );
+        assert_eq!(
             fetch_sandbox(&db.pool, sandbox_id)
                 .await?
                 .map(|sandbox| sandbox.lifecycle),

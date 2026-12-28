@@ -37,7 +37,7 @@ winner) and was built in three slices:
 
 | Pillar | What it is | Status |
 |---|---|---|
-| Golden lifecycle (G2 and G3) | C1's golden states, classifier, reconciler, operations with deadlines and one epoch per sandbox | In place, from C1. This branch moves its state onto the row and folds the open into each operation's first statement |
+| Golden lifecycle (G2 and G3) | C1's golden states, classifier, reconciler, operations with deadlines and one epoch per sandbox | In place, from C1. This branch moves its state onto the row and folds the open into each operation's first statement, and G14 makes the graph the admission gate for every request. See [Admission gate (G14)](#admission-gate-g14) |
 | Sandbox aggregate (G1) | One typed `sandboxes` row holds the lease and the current execution, with no JSONB | In place (slices A, B and C), with statement-count folds in progress |
 | Unified placement (G6) | One execution shape for Kubernetes and Direct: Direct's route identity moves onto `sandbox_execution`, its provenance table goes, and the generation is the lifecycle epoch for both | In place (slice E). See [Unified placement (G6)](#unified-placement-g6) |
 
@@ -744,6 +744,12 @@ From G11 a start, wake, resume, restore or connect of a row still `created`
 answers `409` `conflict` with no `Retry-After` ("sandbox never finished being
 created; delete it and create a new one"), where main starts it. See
 "Golden states without Created (G11)" below.
+
+From G14 every lifecycle request is answered by the admission gate, read off
+the operation graph: an operation that doesn't run from the row's lifecycle
+is `412`, a legacy `created` row's included, and a refused pause or resume
+answers from admission on the row it reads again. "Admission gate (G14)"
+lists each code that changes ("API behavior changes vs main (G14)").
 
 ## Delete contract vs main
 
@@ -1846,7 +1852,10 @@ over (`Settle::opens_from`: the lifecycles the settle write lands on,
 `SETTLES_FROM`, but `restoring`, `suspended` and `stopped`, so never
 `failed`, `quarantined` or `deleting`). A test pins `SETTLES_FROM` to the
 settle write's own list. One whose open misses is refused before its node call, and the
-VM is untouched. What it answers depends on what the lease shows then:
+VM is untouched. From G14 the list is the admission gate's (the operation's
+origins, its transitional lifecycle and its target) and a refused open
+answers from admission on the row it reads again; see "Admission gate
+(G14)". Before G14, what it answered depended on what the lease showed then:
 
 | What the lease shows | Answer |
 |---|---|
@@ -2490,6 +2499,211 @@ row over again and the sandbox's delete queues behind it.
 It then restores storage and waits for the held copy's upload to land,
 since a delete is refused while a suspend-snapshot upload is in flight; the
 row it leaves then is recorded, not judged.
+
+## Admission gate (G14)
+
+G14 completes G2's design: the operation graph is the admission gate. G2
+gave every operation its origins (the golden states it opens from) and its
+target, and the guarded writes enforced them one statement at a time, while
+each verb, the wake path and the Native operations kept checks of their own
+in front. G14 answers all of them from the graph, in one place.
+
+### One answer from the graph
+
+`pplx_space_golden_lifecycle::admission::admit(request, facts)` reads
+nothing and writes nothing. `facts` is what the `sandboxes` row shows: its
+lifecycle, the operation open on it and whether a hold is set. The answer is
+one of:
+
+| Admission | When | HTTP |
+|---|---|---|
+| `Gone` | No live row, a `deleting` row, or a delete open | `404` |
+| `Done` | The row rests at the operation's target | No refusal: a repeat runs as on main, or answers already completed where main does (the Native operations) |
+| `Busy(Hold)` | An operator hold is set | Plain `409` |
+| `Busy(Operation)` | Another operation is open | Typed busy `409` with `Retry-After` |
+| `Busy(Converging)` | A transitional lifecycle no open operation guards, which settles where the request runs | Typed busy `409` with `Retry-After` |
+| `Invalid` | The operation doesn't run from the lifecycle, or the transitional lifecycle settles where it doesn't | `412` (`failed_precondition`) |
+| `Allowed` | The lifecycle is one the operation opens from | No refusal |
+
+In order: gone, then done (a repeat answers before what's open, as on main,
+which has no lease), then hold, then open operation, then the graph. An
+operation opens from its graph origins and its own transitional lifecycle,
+which a retry finds after an attempt that failed before its result. A stop
+or a kill runs from any live lifecycle but a legacy `created` row, and a
+delete from any live lifecycle, as both do on main: they're how a row the
+graph can't move (a `failed` one, one stuck converging) comes to rest. A
+start or a restore is a bring-up and a wake is a wake; both resolve through
+`OperationKind::for_wake` (resume from paused, restore from suspended, and
+for a bring-up start from stopped), and a wake never starts a stopped
+sandbox.
+
+What each lifecycle request answers on a row with nothing open and no hold
+(`every_request_on_every_resting_lifecycle_answers_its_table_cell`): run is
+`Allowed`, done is `Done`, busy is `Busy(Converging)`.
+
+| Stored lifecycle | Pause | Resume | Suspend | Stop, kill | Delete | Start, restore | Wake |
+|---|---|---|---|---|---|---|---|
+| `created` | 412 | 412 | 412 | 412 | run | 412 | 412 |
+| `creating`, `starting` | busy | busy | busy | run | run | busy | busy |
+| `started` | run | done | run | run | run | done | done |
+| `restoring` | busy | busy | busy | run | run | run | run |
+| `pausing` | run | busy | busy | run | run | busy | busy |
+| `paused` | done | run | run | run | run | run | run |
+| `resuming` | busy | run | busy | run | run | busy | busy |
+| `suspending` | 412 | 412 | run | run | run | busy | busy |
+| `suspended` | 412 | 412 | done | run | run | run | run |
+| `stopping` | 412 | 412 | 412 | run | run | busy | 412 |
+| `stopped` | 412 | 412 | 412 | done | run | run | 412 |
+| `checkpointing` | busy | busy | busy | run | run | busy | busy |
+| `failed`, `quarantined` | 412 | 412 | 412 | run | run | 412 | 412 |
+| `deleting` | 404 | 404 | 404 | 404 | 404 | 404 | 404 |
+
+Another operation open or a hold makes every cell busy but the done and the
+404 ones (`an_open_operation_makes_every_request_busy_unless_done_or_gone`,
+`a_hold_makes_every_request_busy_unless_done_or_gone`).
+
+`admit_access(access, facts)` is the per-state table for what uses a
+sandbox without moving its lifecycle (exec, connect, files, ports) and for
+a snapshot (a checkpoint or a rollback), from the same facts
+(`every_access_on_every_lifecycle_answers_its_table_cell`):
+
+| Stored lifecycle | Exec, connect, files, ports | Snapshot |
+|---|---|---|
+| `created` | 412 | 412 |
+| `started` | Runs | Runs |
+| `paused` | Runs after a resume | Runs in place |
+| `restoring`, `suspending`, `suspended` | Runs after a restore | Not running |
+| `deleting` | 404 | 404 |
+| Any other | Not running | Not running |
+
+The public command surface answers the `created` cell with main's `409`,
+not `412` ("Deliberate deviations").
+
+### One mapping, every entry
+
+`golden_lifecycle::admission::answer` in the control plane is the only
+place an admission becomes an HTTP answer (`each_admission_maps_to_its_answer`).
+Every entry uses it:
+
+- The lifecycle verbs and the wake path, explicit and implicit, admit the
+  request on the row the caller already read (`admit_entry`), before the
+  gate reads anything.
+- A pause or a resume admits itself with its guarded open before the node
+  call. When the open lands nothing, `refused_open` reads the row once and
+  answers from admission on it. That read is the one the refusal made
+  before G14 too.
+- The gate's own refusals (a refused open, a wake behind an open suspend)
+  answer through the same mapping.
+- The Native lifecycle operations answer done, not running, `412` and `404`
+  from admission on the row the operation read.
+- The guest daemon's access (exec and files, which share the table's
+  column), the control runtime, ports, a rollback and the E2B connect
+  admit through `admit_access`.
+
+None of this adds a statement. Every entry answers from a row it already
+read, or from the row a guarded write's refusal reads again, so create and
+wake run the statements they ran on G13.
+
+The guarded writes stay as the backstop, and their lists come from the
+graph. `lifecycle_lease::opens_from(kind)` is
+`admission::guarded_open_from(kind)`: the lifecycles the operation opens
+from and its target, where a repeat runs to the node as on main. Tests pin
+the lists to the graph from both ends:
+`an_operation_opens_from_its_graph_origins_and_its_own_transitional_lifecycle`
+and `a_guarded_open_lands_where_admission_allows_or_finds_it_done` in the
+domain, and `a_guarded_open_lands_exactly_where_admission_lets_it_run`
+against PostgreSQL, which opens a pause and a resume on a row in every
+lifecycle and checks the open landed exactly where admission runs or finds
+it done, and answered admission's mapping where it didn't.
+
+### What G14 deleted
+
+The checks the gate replaces are gone, not kept beside it:
+
+- The per-verb unfinished-create checks (`refuse_unfinished_create`,
+  `refuse_access_to_unfinished_create`): a legacy `created` row is
+  `Invalid` (and `Invalid` on the access table).
+- The wake entry's terminal-state check and its lifecycle predicates
+  (`wake_lifecycle_allows_started_update`,
+  `post_wake_lifecycle_allows_started_update`).
+- The Native operations' `completed_lifecycle_target_state` and
+  `pause_cannot_succeed`: done is `Done` and not running is `Invalid`.
+- `missed_open_refusal`, the pause and resume refusal's own lease read and
+  classification: `refused_open` answers from admission.
+- `Settle::opens_from`, the per-result open lists: the lists are the
+  graph's. `SETTLES_FROM` stays only as a test pin of the settle write.
+- The gate's own `deleted` answer and its busy `409` construction, now the
+  mapping's.
+
+### API behavior changes vs main (G14)
+
+Each of these is a status code that changes:
+
+- A legacy `created` row: a start, wake, resume, restore, connect, file or
+  port access, or rollback answers `412` `failed_precondition` where G11
+  answered `409` (main starts it). A durable operation fails instead of
+  being requeued. A new command or process session still answers `409`,
+  since the frozen stable contract declares no `412` for `createCommand`.
+- A wake of a `stopping`, `stopped`, `failed` or `quarantined` row answers
+  `412` (`sandbox X is L; wake doesn't run from there`) where G13 answered
+  `409`. A wake of a `deleting` row answers `404`.
+- A pause or a resume whose guarded open lands nothing answers from
+  admission on the row as it reads then: `412` on `stopped`, `stopping`,
+  `suspended`, `suspending`, `failed` or `quarantined`; the typed busy `409`
+  on a row converging (`restoring`, `starting`, `checkpointing` and the
+  others) or with an operation open; a plain `409` for a hold; `404` on
+  `deleting`. G13 answered the converging and moved-row cases as retryable
+  contention (`503`).
+- A pause or a resume opens from fewer lifecycles than G13's list (every
+  lifecycle a settle lands on but `restoring`, `suspended` and `stopped`):
+  its graph origins, its transitional lifecycle and its target. Where G13
+  opened one from `creating`, `starting`, `checkpointing` or the other's
+  transitional lifecycle and let the node answer, G14 answers busy, and on
+  `suspending` or `stopping`, `412`.
+- A start or a restore of a `failed` or `quarantined` row answers `412`
+  at entry. Main goes on to the substrate, where Kubernetes can't place a
+  pod for those lifecycles (`sandbox_allows_fenced_node_placement`); the
+  way back is a stop or a delete.
+- A Native action on a lifecycle admission finds `Invalid` fails for good
+  with `failed_precondition` from the row the operation read, before the
+  controller (`an_action_from_a_lifecycle_it_doesnt_run_from_fails_its_precondition`).
+  Any lifecycle action's `412`, refused there or by a guarded open that
+  lost a race, records the progress message `sandbox lifecycle precondition
+  failed`; main recorded `sandbox create precondition failed` for every
+  operation's `412`. A Native pause of a row with no resident VM still answers `409`
+  `sandbox_not_running`, as on main.
+- The busy `409`'s message reads `sandbox X has a K operation open`.
+
+### Deliberate deviations
+
+- An entry refuses only `Gone` and `Invalid` on the row it read. A busy row
+  goes on to the gate, which joins a wake to an open wake or hands a
+  captured suspend to a wake before it refuses, and to the paths main lets a
+  converging row through (an E2B connect of a `starting` row answers `200`
+  on main and here).
+- The access table decides `404` and `412`. Where it says a wake is needed
+  or the sandbox isn't running, each surface's own path answers as on main
+  (a stopped sandbox's dormant start, the not-running refusal), since
+  answering those from the table would change main's codes for them.
+- A stop and a kill open unconditionally before their node call, as on
+  G13: a teardown runs from any lifecycle on main, so a guarded list would
+  only name every lifecycle.
+- During a rolling deploy a row may carry an operation kind a newer
+  release opened, which this one can't read. Every admission read (entry,
+  access, a refused open and the gate's refusal reread) then reads it as
+  none open and admits from the lifecycle and the hold alone, so a
+  `deleting` row is still `404` and a `created` one still `412`
+  (`an_unreadable_open_kind_keeps_the_lifecycle_refusals`,
+  `an_unreadable_open_kind_reads_as_none_open`), and the guarded write
+  still refuses the open, as before G14.
+- A new command or process session on a legacy `created` row answers `409`
+  `conflict`, not the gate's `412`: the stable `createCommand` contract is
+  frozen and declares no `412`, and old replicas answer `409` during a
+  rollout.
+- The reconciler's `decide_expired` isn't routed through `admit`. It doesn't
+  admit a request: it takes over an operation whose deadline passed and
+  rolls it back to the origin the operation recorded, which may be a
+  lifecycle the graph wouldn't open from now.
 
 ## Teardown and label GC
 

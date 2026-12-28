@@ -287,8 +287,10 @@ fn admit(
         // A `deleting` sandbox's delete was accepted: it's not found.
         (AccessAdmission::Gone, _) => Err(PublicApiError::not_found("sandbox not found")),
         // A legacy `created` row: no action returns it to running, so the
-        // answer names none, and the wake refuses it the same way.
-        (AccessAdmission::Invalid, _) => Err(PublicApiError::failed_precondition(
+        // answer names none. It stays the `409` main answers, not the gate's
+        // `412`: the frozen stable contract declares no `412` for a new
+        // command.
+        (AccessAdmission::Invalid, _) => Err(PublicApiError::conflict(
             crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE,
         )),
         (_, CommandAdmission::Admit | CommandAdmission::AdmitAndWake) => Ok(()),

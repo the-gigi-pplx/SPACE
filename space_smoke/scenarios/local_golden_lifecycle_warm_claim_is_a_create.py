@@ -40,7 +40,7 @@ def golden_lifecycle_warm_claim_is_a_create(test: smoke.KindEcw) -> None:
     """A create that claims a warm-pool slot settles `started` under a
     completed operation, and no row rests `created`. The claimed sandbox,
     then left `created` as an earlier release did, is refused a wake with a
-    `409` and no `Retry-After`, opening nothing, and once the cleanup switch
+    `412` and no `Retry-After`, opening nothing, and once the cleanup switch
     is on the reconciler deletes the row and tears down its pod, leaving no
     lease expired or held."""
 
@@ -83,8 +83,8 @@ def golden_lifecycle_warm_claim_is_a_create(test: smoke.KindEcw) -> None:
             }
             test.record("legacy_created_wake", record)
             test.verify(
-                outcome.status == 409 and outcome.retry_after is None,
-                "a wake of a legacy created row wasn't a 409 without a Retry-After",
+                outcome.status == 412 and outcome.retry_after is None,
+                "a wake of a legacy created row wasn't a 412 without a Retry-After",
                 **record,
             )
             test.verify(

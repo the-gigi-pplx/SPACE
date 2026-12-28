@@ -1420,3 +1420,39 @@ fn settles_from_is_the_settle_filters_list() {
         }
     }
 }
+
+/// A refused request that rereads a row with an operation open of a kind
+/// this release can't read, as a newer release may leave during a rolling
+/// deploy, still sees its lifecycle and hold: a `deleting` row reads as
+/// gone and a held one as held, not as facts it can't read.
+#[test]
+fn an_unreadable_open_kind_reads_as_none_open() {
+    use pplx_space_golden_lifecycle::admission::Facts;
+    let facts = |lifecycle: &str, held| {
+        lifecycle_lease::RefusalFacts {
+            lifecycle: lifecycle.to_owned(),
+            op_kind: Some("teleport".to_owned()),
+            op_deadline: None,
+            held,
+            now: time::OffsetDateTime::UNIX_EPOCH,
+        }
+        .admission()
+    };
+    assert_eq!(
+        facts("deleting", false),
+        Some(Facts {
+            lifecycle: Some(L::Deleting),
+            open: None,
+            held: false,
+        })
+    );
+    assert_eq!(
+        facts("started", true),
+        Some(Facts {
+            lifecycle: Some(L::Started),
+            open: None,
+            held: true,
+        })
+    );
+    assert_eq!(facts("teleporting", false), None);
+}

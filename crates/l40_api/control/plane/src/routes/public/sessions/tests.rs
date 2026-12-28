@@ -547,14 +547,13 @@ mod not_running {
             }
         }
         // A legacy `created` row is a create that never finished: no action
-        // returns it to running, so it's a failed precondition that names
-        // none, whatever the policy.
+        // returns it to running, so the 409 names none, whatever the policy.
         for wake_on in [&[][..], &["command"]] {
             let created = sandbox(&fixture, "created", wake_on).await?;
             for route in PROCESS_ROUTES {
                 let (status, retry_after, body) = command(&fixture, created, route).await?;
-                assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
-                assert_eq!(body["code"], "failed_precondition", "{body}");
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(body["code"], "conflict", "{body}");
                 assert_eq!(body["retryable"], false, "{body}");
                 assert_eq!(retry_after, None, "{body}");
                 assert_eq!(

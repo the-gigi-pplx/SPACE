@@ -73,16 +73,12 @@ pub(crate) fn seen_facts(sandbox: &Sandbox) -> Option<Facts> {
     facts_seen(&sandbox.lifecycle, sandbox.lease.as_ref())
 }
 
-/// [`seen_facts`] from a stored lifecycle and lease columns. An operation
-/// open of a kind this release can't read (a newer release's) doesn't lift
-/// what the lifecycle alone refuses: the facts fall back to the lifecycle
-/// and the hold, and what's open is left to the gate, whose own read
-/// refuses a kind it can't read.
+/// [`seen_facts`] from a stored lifecycle and lease columns.
 fn facts_seen(lifecycle: &str, columns: Option<&lease::LeaseColumns>) -> Option<Facts> {
-    let held = columns.is_some_and(|columns| columns.hold_reason.is_some());
-    columns
-        .and_then(|columns| lease::seen_admission_facts(columns, lifecycle))
-        .or_else(|| lease::admission_facts(lifecycle, None, held))
+    match columns {
+        Some(columns) => lease::seen_admission_facts(columns, lifecycle),
+        None => lease::admission_facts(lifecycle, None, false),
+    }
 }
 
 /// The answer for `admission`, `None` when it lets the request run.

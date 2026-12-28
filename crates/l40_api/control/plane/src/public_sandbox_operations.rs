@@ -1590,6 +1590,15 @@ impl SandboxLifecycleExecutionError {
                     CREATE_RETRY_AFTER,
                 )
             }
+            // An action the row's lifecycle doesn't run from, whether the
+            // admission gate refuses it or its guarded open loses a race.
+            Self::Controller(error) if error.status() == StatusCode::PRECONDITION_FAILED => {
+                PublicOperationExecutionResult::failed(
+                    "sandbox lifecycle precondition failed",
+                    PublicErrorCode::FailedPrecondition,
+                    terminal_error_json(operation, error.to_string()),
+                )
+            }
             Self::Controller(error) => controller_error_result(operation, error),
         }
     }

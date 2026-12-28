@@ -63,17 +63,16 @@ pub async fn refusal_facts(
 
 /// The admission gate's facts from a row's stored `lifecycle`, its open
 /// operation's kind and whether a hold is set: a tombstone has no live
-/// row. `None` when this release can't read the lifecycle or the kind,
-/// which the gate's own read refuses as unreadable.
+/// row. `None` when this release can't read the lifecycle. An operation
+/// open of a kind it can't read, as a newer release may leave during a
+/// rolling deploy, reads as none open: it doesn't lift what the lifecycle
+/// and the hold refuse, and the guarded write still refuses the open.
 pub fn admission_facts(
     lifecycle: &str,
     op_kind: Option<&str>,
     held: bool,
 ) -> Option<admission::Facts> {
-    let open = match op_kind {
-        Some(kind) => Some(kind.parse().ok()?),
-        None => None,
-    };
+    let open = op_kind.and_then(|kind| kind.parse().ok());
     let lifecycle = lifecycle.trim().to_ascii_lowercase();
     let lifecycle = if is_tombstone(&lifecycle) {
         None
