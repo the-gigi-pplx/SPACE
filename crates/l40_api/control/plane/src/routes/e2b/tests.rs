@@ -6089,7 +6089,7 @@ async fn assert_connect_success_response(
 #[case::committed("suspended")]
 #[case::stalled_promotion_with_live_pause("paused")]
 #[tokio::test(flavor = "current_thread")]
-async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
+async fn suspend_promotes_on_delete_and_connect_wakes_without_waiting_for_replication(
     #[case] lifecycle: &str,
 ) -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
@@ -6130,7 +6130,7 @@ async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
     let key = id.to_string();
     assert_eq!(
         worker.state().take_suspend_promotion(&key).await,
-        Some(expected.clone())
+        Some(expected)
     );
     if lifecycle == "paused" {
         worker.state().ensure_default_running(&key).await?;
@@ -6148,10 +6148,8 @@ async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
     let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(request)).await??;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(worker.state().wakes(&key).await.len(), 1);
-    assert_eq!(
-        worker.state().take_suspend_promotion(&key).await,
-        Some(expected)
-    );
+    // The connect's wake does not wait on, or re-send, the promotion.
+    assert_eq!(worker.state().take_suspend_promotion(&key).await, None);
     Ok(())
 }
 
@@ -8564,6 +8562,30 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
     Ok(())
 }
 
+/// An inline runner for `state` as a process with a route-signing authority
+/// has one, so the ECW verbs it admits run in this process: these tests run
+/// no dispatcher.
+fn shared_core_inline_lifecycle(state: &AppState) -> crate::inline_operations::InlineLifecycle {
+    crate::public_sandbox_operations::inline::with_native_executors(
+        crate::inline_operations::InlineOperations::new(
+            crate::inline_operations::InlineOperationsConfig::default(),
+            tokio_util::task::TaskTracker::new(),
+            pplx_space_service_lifecycle::DrainSignal::new(),
+            crate::public_operation_driver::OperationExecutionConfig::default(),
+            true,
+        ),
+        crate::public_sandbox_operations::CreateSandboxOperationExecutor::new(
+            state.pool.clone(),
+            state.sandbox_controller.clone(),
+        ),
+        crate::public_sandbox_operations::SandboxLifecycleOperationExecutor::new(
+            state.pool.clone(),
+            state.sandbox_controller.clone(),
+        ),
+        pplx_space_feature_flags::FeatureFlagClient::disabled(),
+    )
+}
+
 /// The same stamps whether connect and pause run in the request or as
 /// operations on the shared executor, which then sets them once.
 #[rstest]
@@ -8592,6 +8614,7 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
     configure_test_ecw_credential_keyring(&mut state);
     if shared_core {
         state.ecw_shared_core = crate::routes::e2b::EcwSharedCore::all();
+        state.inline_lifecycle = shared_core_inline_lifecycle(&state);
     }
     let app = e2b_api_routes()
         .layer(Extension(AuthOrg(org)))

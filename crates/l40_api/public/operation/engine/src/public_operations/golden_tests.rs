@@ -181,7 +181,7 @@ fn exported_advisory_lock_key_equals_the_engines_copy() -> TestResult {
             }
         }
     }
-    assert_eq!(compared, 3 * 2 * 3 * 4 * 4);
+    assert_eq!(compared, 3 * ApiProduct::ALL.len() * 3 * 4 * 4);
     Ok(())
 }
 
