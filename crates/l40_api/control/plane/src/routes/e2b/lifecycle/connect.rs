@@ -93,7 +93,7 @@ async fn settle_for_wake(
             .sandbox_controller
             .settle_connect_suspend(&state.pool, &sandbox, identity, started, true)
             .await
-            .map_err(controller_error)?,
+            .map_err(fence_error)?,
         Ok(SandboxLifecycle::Suspended | SandboxLifecycle::Restoring) => {
             state
                 .sandbox_controller
@@ -118,6 +118,19 @@ async fn settle_for_wake(
         return Err(terminal_sandbox_error(&native));
     }
     Ok((fresh, native, proof, true))
+}
+
+/// A suspend settlement's error, a finalizing one classified as the connect
+/// fence classified its retryable 503: a route not ready yet.
+fn fence_error(err: crate::controllers::ControllerError) -> E2bApiError {
+    let finalizing = err.retry_after_cause()
+        == Some(crate::controllers::ControllerRetryAfterCause::SuspendFinalizing);
+    let error = controller_error(err);
+    if finalizing {
+        error.with_classification(ResponseOrigin::Cluster, ResponseKind::RouteNotReady)
+    } else {
+        error
+    }
 }
 
 /// The longest a connect waits on a `suspending` row's upload, as the
@@ -177,7 +190,7 @@ async fn settle_finalizing(
                 crate::metrics::sandbox::api::ReconnectReason::Unavailable,
                 started,
             );
-            Err(controller_error(
+            Err(fence_error(
                 crate::controllers::sandbox::lifecycle::suspend_finalizing(),
             ))
         }
@@ -636,6 +649,11 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         None => {
             let woken = reread_woken(&state, &scope, &sandbox_id, wake_reported).await?;
             refuse_overtaken(&woken.0, &woken.1)?;
+            // A newer restore that overtook the wake isn't ready to answer
+            // with credentials; the connect is retried to join it.
+            if woken.0.lifecycle == SandboxLifecycle::Restoring.as_str() {
+                return Err(shared_core::in_progress());
+            }
             woken
         }
     };
