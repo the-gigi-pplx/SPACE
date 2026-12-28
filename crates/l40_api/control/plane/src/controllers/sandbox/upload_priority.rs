@@ -268,12 +268,18 @@ impl SandboxController {
                     // the connect wakes a paused one.
                     let resident = fresh.lifecycle == "started" && fresh.active_pod_uid.is_some();
                     // A podless started row whose VM is proven paused isn't
-                    // running yet: it waits for its upload to move the row on.
+                    // running: once its upload is durable (a retained backup
+                    // needn't move the row on) its proof goes to the
+                    // generation-fenced resident resume; until then it waits
+                    // on the upload. A paused row the node proves live goes
+                    // on without waiting for replication, as under the fence.
                     let podless_paused = fresh.lifecycle == "started"
                         && !resident
                         && proof == SandboxLifecycleState::Paused;
-                    if !podless_paused {
-                        return Ok(Some((fresh, resident.then_some(proof))));
+                    let durable = status.as_deref() == Some("ready");
+                    if durable || !podless_paused {
+                        let proven = resident || podless_paused;
+                        return Ok(Some((fresh, proven.then_some(proof))));
                     }
                 }
                 next_hint = tokio::time::Instant::now() + Duration::from_secs(3);
