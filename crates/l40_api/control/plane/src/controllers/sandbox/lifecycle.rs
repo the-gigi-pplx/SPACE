@@ -395,25 +395,6 @@ async fn finalize_sandbox_db_delete_user_initiated_resilient(
     unreachable!("sandbox delete finalization loop must return before exhausting attempts")
 }
 
-fn post_wake_lifecycle_allows_started_update(lifecycle: SandboxLifecycle) -> bool {
-    !matches!(
-        lifecycle,
-        SandboxLifecycle::Failed
-            | SandboxLifecycle::Quarantined
-            | SandboxLifecycle::Stopped
-            | SandboxLifecycle::Stopping
-            | SandboxLifecycle::Deleting
-    )
-}
-
-fn wake_lifecycle_allows_started_update(lifecycle: &str) -> bool {
-    let lifecycle = lifecycle.trim().to_ascii_lowercase();
-    match lifecycle.parse::<SandboxLifecycle>() {
-        Ok(lifecycle) => post_wake_lifecycle_allows_started_update(lifecycle),
-        Err(_) => !pplx_space_sandbox_model::is_tombstone(&lifecycle),
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WakeLifecycleCompletion {
     Completed,
@@ -1415,8 +1396,8 @@ impl super::lifecycle_controller::LifecycleController {
             // the request's own checks and before the `*_requested` event, so
             // one refused as busy leaves none. Outside an operation's scope
             // it opens nothing.
-            if opens_before_node_call(action) {
-                open_before_node_call(db, id, action, entry_lifecycle, connect_start).await?;
+            if crate::golden_lifecycle::admission::opens_before_node_call(action) {
+                open_before_node_call(db, id, action, connect_start).await?;
             }
 
             // Gate cluster activation admission BEFORE emitting the `*_requested`
@@ -1425,9 +1406,10 @@ impl super::lifecycle_controller::LifecycleController {
             // operation dispatcher re-drives the action on every requeue, so an
             // early requested-without-terminal would repeat indefinitely. Admission
             // is a rate-limit decision on the lifecycle observed at request entry,
-            // not a consistency guard for races with other lifecycle writers. For
-            // Wake the terminal-lifecycle check runs first — a Wake the guard
-            // rejects must not spend a shared token or draw a 429 either.
+            // not a consistency guard for races with other lifecycle writers. A
+            // Wake of a lifecycle it can't bring up is refused at the entry's
+            // admission, before this, so it spends no shared token and draws
+            // no 429 either.
             let live = match action {
                 SandboxAction::Start | SandboxAction::Restore => {
                     let lifecycle = sandbox.lifecycle.parse::<SandboxLifecycle>().ok();
@@ -1447,20 +1429,6 @@ impl super::lifecycle_controller::LifecycleController {
                     }
                 }
                 SandboxAction::Wake | SandboxAction::ImplicitWake(_) => {
-                    if !wake_lifecycle_allows_started_update(sandbox.lifecycle.as_str()) {
-                        record_reconnect_attempt(
-                            metric_identity,
-                            sandbox.lifecycle.as_str(),
-                            ReconnectOutcome::Rejected,
-                            ReconnectTerminalPhase::Api,
-                            ReconnectReason::TerminalLifecycle,
-                            reconnect_started_at,
-                        );
-                        return Err(ControllerError::conflict(format!(
-                            "sandbox cannot be woken while lifecycle is {}",
-                            sandbox.lifecycle
-                        )));
-                    }
                     let lifecycle =
                         sandbox
                             .lifecycle
@@ -2497,13 +2465,15 @@ impl super::lifecycle_controller::LifecycleController {
 }
 
 /// Opens `action`'s operation before its node call
-/// ([`opens_before_node_call`]). A pause or a resume opens only from a
-/// lifecycle its result may be written over ([`Settle::opens_from`]): one
-/// whose row another operation stopped, suspended or started restoring
-/// after the request read it, or that's gone, opens nothing and is refused
-/// here as a retryable conflict, before its node call, and its retry
-/// answers from the row as it is. A stop or a kill opens over any
-/// lifecycle.
+/// ([`crate::golden_lifecycle::admission::opens_before_node_call`]); a
+/// pause's or a resume's
+/// ([`crate::golden_lifecycle::admission::guarded_kind`]) only from the
+/// lifecycles the admission gate lets it run from
+/// ([`lifecycle_lease::opens_from`]): a row another operation moved out of
+/// them after the request read it, or one that's gone, opens nothing, and
+/// the request is refused here, before its node call, with what admission
+/// answers on the row as it reads it then
+/// ([`crate::golden_lifecycle::admission::refused_open`]).
 ///
 /// A connect's in-place resume spends at most what's left of its budget
 /// getting there: its wait for a connection and its open are cut off here
@@ -2514,18 +2484,10 @@ impl super::lifecycle_controller::LifecycleController {
 /// own, so a wait that reaches `statement_timeout` is the same lost race as
 /// one that reaches `lock_timeout`, and both are answered as retryable
 /// contention.
-///
-/// An open that finds the row outside the lifecycles it opens from answers
-/// with what the lease shows ([`crate::golden_lifecycle::missed_open_refusal`]):
-/// the operation or hold that moved it there, as the gate's refused open
-/// does. When nothing holds it, a request that read the row (`entry`)
-/// stopped or suspended fails for good with a `412`, and one that read it
-/// in a lifecycle it opens from lost a race and gets retryable contention.
 async fn open_before_node_call(
     db: &Db,
     id: SandboxId,
     action: SandboxAction,
-    entry: Option<SandboxLifecycle>,
     connect_start: Option<std::time::Instant>,
 ) -> Result<(), ControllerError> {
     let failed = |error: &DbError| {
@@ -2534,18 +2496,15 @@ async fn open_before_node_call(
             error,
         )
     };
-    let from = match action {
-        SandboxAction::Pause => Settle::Paused.opens_from(),
-        SandboxAction::Resume => Settle::Started.opens_from(),
-        _ => {
-            return lifecycle_lease::open_pending_now(db, id)
-                .await
-                .map_err(|error| failed(&error));
-        }
+    let Some(kind) = crate::golden_lifecycle::admission::guarded_kind(action) else {
+        return lifecycle_lease::open_pending_now(db, id)
+            .await
+            .map_err(|error| failed(&error));
     };
     if !lifecycle_lease::open_must_run(id) {
         return Ok(());
     }
+    let from = lifecycle_lease::opens_from(kind);
     match connect_start.filter(|_| matches!(action, SandboxAction::Resume)) {
         None => lifecycle_lease::open_pending_now_from(db, id, &from)
             .await
@@ -2575,36 +2534,11 @@ async fn open_before_node_call(
             %action,
             "lifecycle operation not opened: the row left the lifecycles it opens from"
         );
-        let kind = match action {
-            SandboxAction::Pause => pplx_space_golden_lifecycle::graph::OperationKind::Pause,
-            _ => pplx_space_golden_lifecycle::graph::OperationKind::Resume,
-        };
         let until =
             connect_start.map(|start| tokio::time::Instant::now() + connect_budget_left(start));
-        if let Some(refusal) =
-            crate::golden_lifecycle::missed_open_refusal(db, id, kind, until).await
-        {
-            return Err(refusal);
-        }
-        // Nothing holds the row. A request that read it stopped,
-        // suspended, failed or quarantined was never one this action runs
-        // on, and no retry makes it one, so it fails for good with a `412`,
-        // which a durable operation records as a failed precondition instead
-        // of requeueing it. A row that moved there after the request read it
-        // is a lost race the caller retries.
-        if let Some(
-            entry @ (SandboxLifecycle::Stopped
-            | SandboxLifecycle::Suspended
-            | SandboxLifecycle::Failed
-            | SandboxLifecycle::Quarantined),
-        ) = entry
-        {
-            return Err(ControllerError::new(
-                StatusCode::PRECONDITION_FAILED,
-                format!("sandbox {id} is {entry}; {action} needs a resident VM"),
-            ));
-        }
-        return Err(ControllerError::lock_contention());
+        return Err(
+            crate::golden_lifecycle::admission::refused_open(db, id, action, kind, until).await,
+        );
     }
     Ok(())
 }
@@ -2705,16 +2639,6 @@ async fn within_connect_budget<T>(
     tokio::time::timeout(connect_budget_left(start), work)
         .await
         .unwrap_or_else(|_| Err(connect_deadline_elapsed()))
-}
-
-/// Whether `action` opens its operation before its node call
-/// ([`open_before_node_call`]) rather than in its first write:
-/// the ones whose node call is one effect and whose result is one write.
-fn opens_before_node_call(action: SandboxAction) -> bool {
-    matches!(
-        action,
-        SandboxAction::Stop | SandboxAction::Kill | SandboxAction::Pause | SandboxAction::Resume
-    )
 }
 
 /// The result a successful run of `action` writes after its substrate call.

@@ -3,6 +3,7 @@ load("//bazel:rust.bzl", "space_rust_library", "space_rust_test")
 space_rust_library(
     name = "lib",
     srcs = [
+        "src/admission.rs",
         "src/classify.rs",
         "src/graph.rs",
         "src/lease.rs",
@@ -25,9 +26,11 @@ space_rust_library(
 space_rust_test(
     name = "unit_test",
     srcs = [
+        "src/admission.rs",
         "src/classify.rs",
         "src/graph.rs",
         "src/lease.rs",
+        "src/admission/tests.rs",
         "src/lib.rs",
         "src/tests.rs",
     ],

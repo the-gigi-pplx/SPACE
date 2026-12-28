@@ -235,7 +235,7 @@ async fn a_pause_or_a_resume_opens_before_its_node_call_and_closes_in_its_result
     ] {
         let (db_op, pool_op) = (db.clone(), pool.clone());
         gate.guard(&db, id, Some(kind), async move {
-            lease::open_pending_now_from(&db_op, id, &result.opens_from())
+            lease::open_pending_now_from(&db_op, id, &lease::opens_from(kind))
                 .await
                 .map_err(internal)?;
             // The node call would run here, with the operation open.
@@ -262,6 +262,57 @@ async fn a_pause_or_a_resume_opens_before_its_node_call_and_closes_in_its_result
             .await?
             .is_some_and(|lease| lease.open.is_none())
     );
+    Ok(())
+}
+
+/// The admission gate and the guarded writes agree: on a row resting in
+/// each lifecycle, a pause's or a resume's open before its node call lands
+/// exactly where admission allows it or finds it done, and where it lands
+/// nothing, the refusal answers as admission's mapping does.
+#[tokio::test]
+async fn a_guarded_open_lands_exactly_where_admission_lets_it_run() -> TestResult {
+    use pplx_space_golden_lifecycle::admission::{Admission, Facts, Request, admit};
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let gate = gate(Duration::from_secs(60));
+    for lifecycle in L::all() {
+        for (kind, action) in [
+            (OperationKind::Pause, SandboxAction::Pause),
+            (OperationKind::Resume, SandboxAction::Resume),
+        ] {
+            let case = format!("{kind} on {lifecycle:?}");
+            let id = insert_sandbox(pool, lifecycle.as_str()).await?;
+            let admitted = admit(Request::Op(kind), &Facts::resting(*lifecycle));
+            let db_op = db.clone();
+            let outcome = gate
+                .guard(&db, id, Some(kind), async move {
+                    lease::open_pending_now_from(&db_op, id, &lease::opens_from(kind))
+                        .await
+                        .map_err(internal)?;
+                    if lease::open_must_run(id) {
+                        return Err(
+                            super::admission::refused_open(&db_op, id, action, kind, None).await,
+                        );
+                    }
+                    Ok(())
+                })
+                .await;
+            let (epoch, _, _) = lease_row(pool, id).await?;
+            let runs = matches!(admitted, Admission::Allowed | Admission::Done);
+            assert_eq!(epoch == 1, runs, "{case}: {admitted:?} opened at {epoch}");
+            if runs {
+                outcome.map_err(|error| format!("{case}: {error}"))?;
+            } else {
+                let status = outcome.err().map(|error| error.status());
+                let want = super::admission::refusal(id, action, admitted, Some(*lifecycle))
+                    .map(|error| error.status());
+                assert_eq!(status, want, "{case}: {admitted:?}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -298,15 +349,12 @@ async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held(
     for (id, supersede) in [(open, false), (open, true), (held, false), (held, true)] {
         let gate = super::supersede_tests::gate(supersede);
         let before = lease_row(pool, id).await?;
-        for (kind, result) in [
-            (OperationKind::Pause, Settle::Paused),
-            (OperationKind::Resume, Settle::Started),
-        ] {
+        for kind in [OperationKind::Pause, OperationKind::Resume] {
             let ran = Arc::new(AtomicBool::new(false));
             let (db_op, flag) = (db.clone(), ran.clone());
             let refused = gate
                 .guard(&db, id, Some(kind), async move {
-                    lease::open_pending_now_from(&db_op, id, &result.opens_from())
+                    lease::open_pending_now_from(&db_op, id, &lease::opens_from(kind))
                         .await
                         .map_err(internal)?;
                     flag.store(true, Ordering::SeqCst);

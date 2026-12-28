@@ -34,8 +34,12 @@ impl LifecycleController {
         // names the operation the user actually invoked instead of the
         // misleading literal `wake`.
         super::ensure_resolved_node_not_draining(db, sandbox.id, action).await?;
-        // Neither call below may bring a legacy `created` row up.
-        crate::controllers::sandbox::refuse_access_to_unfinished_create(sandbox)?;
+        // Neither call below may bring a legacy `created` row up, or reach
+        // a sandbox an accepted delete holds.
+        crate::golden_lifecycle::admission::admit_access(
+            pplx_space_golden_lifecycle::admission::Access::Exec,
+            sandbox,
+        )?;
         // Pass the limiter into the first `runtime_client` call: on the k8s
         // substrate it does in-line recovery (recreating a pod) for a
         // recoverable non-dormant lifecycle whose pod is gone, and that

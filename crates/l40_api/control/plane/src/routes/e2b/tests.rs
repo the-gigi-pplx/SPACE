@@ -4033,7 +4033,7 @@ fn connect_teardown_check_answers_tombstones_not_found() {
         ("deleted", StatusCode::NOT_FOUND),
         ("stopping", StatusCode::CONFLICT),
         ("deleting", StatusCode::NOT_FOUND),
-        ("created", StatusCode::CONFLICT),
+        ("created", StatusCode::PRECONDITION_FAILED),
     ] {
         let mut sandbox = test_sandbox();
         sandbox.lifecycle = lifecycle.to_string();
@@ -7378,12 +7378,20 @@ fn grant_offer_outcome(stored: StoredSandboxLifecycle, route: &str) -> GrantOffe
         // An accepted delete is not found to connect and refresh alike.
         SandboxLifecycle::Deleting => GrantOfferOutcome::Refused(StatusCode::NOT_FOUND),
         // Connect's teardown check refuses these; refresh has none. A legacy
-        // `created` row is a create that never finished.
-        SandboxLifecycle::Stopping | SandboxLifecycle::Created => {
+        // `created` row is a create that never finished, a failed
+        // precondition.
+        SandboxLifecycle::Stopping => {
             if refresh {
                 renewed
             } else {
                 GrantOfferOutcome::Refused(StatusCode::CONFLICT)
+            }
+        }
+        SandboxLifecycle::Created => {
+            if refresh {
+                renewed
+            } else {
+                GrantOfferOutcome::Refused(StatusCode::PRECONDITION_FAILED)
             }
         }
         SandboxLifecycle::Creating

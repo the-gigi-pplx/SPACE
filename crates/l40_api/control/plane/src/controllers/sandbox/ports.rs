@@ -251,7 +251,10 @@ impl GuestAccess<'_> {
         source: &str,
     ) -> Result<SandboxPortExposure, ControllerError> {
         let port = validate_sandbox_port(port)?;
-        super::refuse_access_to_unfinished_create(sandbox)?;
+        crate::golden_lifecycle::admission::admit_access(
+            pplx_space_golden_lifecycle::admission::Access::Ports,
+            sandbox,
+        )?;
         let exposure = self
             .ensure_sandbox_port_exposure(db, sandbox, port, source)
             .await?;
@@ -268,7 +271,10 @@ impl GuestAccess<'_> {
         let active_node_id = sandbox.active_node_id.ok_or_else(|| {
             ControllerError::conflict("sandbox has no active node for port exposure")
         })?;
-        super::refuse_access_to_unfinished_create(&sandbox)?;
+        crate::golden_lifecycle::admission::admit_access(
+            pplx_space_golden_lifecycle::admission::Access::Ports,
+            &sandbox,
+        )?;
 
         super::lifecycle::user_admission::admit_user_lifecycle(
             sandbox.id,

@@ -279,18 +279,20 @@ fn admit(
     sandbox_id: PublicSandboxId,
     lifecycle: SandboxLifecycle,
 ) -> Result<(), PublicApiError> {
-    match admission {
-        CommandAdmission::Admit | CommandAdmission::AdmitAndWake => Ok(()),
+    use pplx_space_golden_lifecycle::admission::{Access, AccessAdmission, Facts, admit_access};
+    match (
+        admit_access(Access::Exec, &Facts::resting(lifecycle)),
+        admission,
+    ) {
         // A `deleting` sandbox's delete was accepted: it's not found.
-        CommandAdmission::Refuse if lifecycle == SandboxLifecycle::Deleting => {
-            Err(PublicApiError::not_found("sandbox not found"))
-        }
-        // No action returns it to running, so the answer names none: the
-        // wake refuses it with the same message.
-        CommandAdmission::Refuse if lifecycle == SandboxLifecycle::Created => Err(
-            PublicApiError::conflict(crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE),
-        ),
-        CommandAdmission::Refuse => Err(PublicApiError::sandbox_not_running(
+        (AccessAdmission::Gone, _) => Err(PublicApiError::not_found("sandbox not found")),
+        // A legacy `created` row: no action returns it to running, so the
+        // answer names none, and the wake refuses it the same way.
+        (AccessAdmission::Invalid, _) => Err(PublicApiError::failed_precondition(
+            crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE,
+        )),
+        (_, CommandAdmission::Admit | CommandAdmission::AdmitAndWake) => Ok(()),
+        (_, CommandAdmission::Refuse) => Err(PublicApiError::sandbox_not_running(
             sandbox_id,
             &public_lifecycle_state(lifecycle),
         )),

@@ -22,12 +22,14 @@
 //! operation that failed or that ended without such a write.
 //!
 //! Stop, kill, pause and resume open on their own before their node call
-//! (`lifecycle_lease::open_pending_now`), so an operation racing one is
+//! (`lifecycle_lease::open_pending_now_from`), so an operation racing one is
 //! refused as busy while its node call is in flight, and their result is
-//! the closing write at that epoch. A pause or a resume opens only from a
-//! lifecycle its result may be written over
-//! (`lifecycle_lease::open_pending_now_from`), and skips the gate's read,
-//! since that open refuses it the same way. An operation whose only
+//! the closing write at that epoch. Each opens only from the lifecycles
+//! the admission gate lets it run from ([`admission`]), and a pause or a
+//! resume skips the gate's read, since that open refuses it the same way.
+//! A refused open answers from admission on the row as it reads it then.
+//! Every other lifecycle action is admitted from the row the caller read,
+//! before the gate reads anything ([`admission::admit_entry`]). An operation whose only
 //! write is its result (a Direct suspend that writes nothing before its node
 //! call) opens and closes in that one write, which lands only while no
 //! operation is open and no hold is set.
@@ -39,6 +41,7 @@
 use std::future::Future;
 use std::time::Duration;
 
+use pplx_space_golden_lifecycle::admission::{Admission, Blocker};
 use pplx_space_golden_lifecycle::classify::Bounds;
 use pplx_space_golden_lifecycle::graph::OperationKind;
 use pplx_space_golden_lifecycle::lease::{Epoch, Outcome};
@@ -47,8 +50,9 @@ use pplx_space_sandbox_lifecycle::action::SandboxAction;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
 use pplx_space_sandbox_store::lifecycle_lease::{self as lease, Acquired};
 
-use crate::controllers::{ControllerError, ControllerRetryAfterCause};
+use crate::controllers::ControllerError;
 
+pub(crate) mod admission;
 pub mod reconciler;
 
 mod join;
@@ -681,9 +685,9 @@ impl Gate {
         // answers with that refusal instead. The write landed nothing, so
         // it's the typed busy result, which a caller retries.
         let again = |refusal: &str| {
-            ControllerError::conflict(refusal.to_owned())
-                .with_retry_after_header(BUSY_RETRY_AFTER)
-                .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
+            let busy = Admission::Busy(Blocker::Operation(kind));
+            admission::answer(sandbox_id, busy, || refusal.to_owned(), BUSY_RETRY_AFTER)
+                .unwrap_or_else(ControllerError::lock_contention)
         };
         // The first check answers from the row the caller read, when it
         // read one; a check after a refusal reads the row again.
@@ -1086,11 +1090,13 @@ impl Gate {
                 kind: OperationKind::Suspend,
                 epoch,
                 ..
-            })) if is_wake(kind) => Err(ControllerError::conflict(format!(
-                "sandbox {sandbox_id} has a suspend operation open at epoch {epoch}"
-            ))
-            .with_retry_after_header(BUSY_RETRY_AFTER)
-            .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)),
+            })) if is_wake(kind) => Err(admission::answer(
+                sandbox_id,
+                Admission::Busy(Blocker::Operation(OperationKind::Suspend)),
+                || format!("sandbox {sandbox_id} has a suspend operation open at epoch {epoch}"),
+                BUSY_RETRY_AFTER,
+            )
+            .unwrap_or_else(ControllerError::lock_contention)),
             // As every operation an accepted delete refuses answers.
             Ok(lease::Peeked::Refused(Acquired::Busy {
                 kind: OperationKind::Delete,
@@ -1440,10 +1446,7 @@ fn is_admission_refusal(error: &ControllerError) -> bool {
     error.activation_rejection().is_some() || error.is_live_cap_refusal()
 }
 
-/// The answer for an operation on a sandbox whose delete was accepted.
-fn deleted(sandbox_id: SandboxId) -> ControllerError {
-    ControllerError::not_found(format!("sandbox {sandbox_id} not found"))
-}
+use admission::deleted;
 
 /// Whether a stored lifecycle is a delete's mark.
 fn is_deleting(lifecycle: &str) -> bool {
@@ -1464,7 +1467,8 @@ pub(crate) const BUSY_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Answers a request the lease refused with `refusal`. On a row whose delete
 /// was accepted (`deleting`, a tombstone, or gone), every operation answers
 /// not-found. Otherwise it's the typed busy result: a `409` with a
-/// `Retry-After` and [`ControllerRetryAfterCause::LifecycleOperationOpen`],
+/// `Retry-After` and
+/// [`crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen`],
 /// which the public API answers with the `sandbox_busy` reason and the
 /// dispatcher polls as workflow progress. A delete's `Retry-After` runs to
 /// the open operation's deadline (at least a second), any other's is
@@ -1494,69 +1498,27 @@ async fn refused(
             return ControllerError::conflict(refusal);
         }
     };
-    if is_deleting(&facts.lifecycle)
-        || pplx_space_sandbox_model::is_tombstone(&facts.lifecycle.trim().to_ascii_lowercase())
-    {
-        return deleted(sandbox_id);
-    }
-    let conflict = ControllerError::conflict(refusal);
-    if held {
-        return conflict;
-    }
+    // The refusal stands as the lease answered it; the read decides only
+    // whether a delete was accepted since, and a delete's `Retry-After`.
+    let gone = facts
+        .admission()
+        .is_some_and(|row| matches!(row.lifecycle, None | Some(SandboxLifecycle::Deleting)));
+    let answered = if gone {
+        Admission::Gone
+    } else if held {
+        Admission::Busy(Blocker::Hold)
+    } else {
+        let open = facts.op_kind.as_deref().and_then(|open| open.parse().ok());
+        Admission::Busy(Blocker::Operation(open.unwrap_or(kind)))
+    };
     let retry_after = if kind == OperationKind::Delete {
         delete_retry_after(facts.op_deadline, facts.now)
     } else {
         BUSY_RETRY_AFTER
     };
-    conflict
-        .with_retry_after_header(retry_after)
-        .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
-}
-
-/// The answer for a pause or a resume whose own open, before its node call,
-/// found the row outside the lifecycles it opens from, when what the lease
-/// shows now explains it: an open operation or a hold that moved the row
-/// there answers as the gate's refused open does ([`refused`]), with the
-/// typed busy `409`, a hold's plain `409`, or not-found for a sandbox an
-/// accepted delete holds; a retired row or one that's gone answers
-/// not-found, as a delete that finished does to every later operation; a
-/// lease it can't read is retryable contention. `None` when nothing holds
-/// a live row (another operation's finished result), which the caller
-/// answers. Reads by `until` when the caller brings its own deadline.
-pub(crate) async fn missed_open_refusal(
-    db: &Db,
-    sandbox_id: SandboxId,
-    kind: OperationKind,
-    until: Option<tokio::time::Instant>,
-) -> Option<ControllerError> {
-    let peeked = match until {
-        Some(until) => tokio::time::timeout_at(until, lease::peek(db, sandbox_id)).await,
-        None => Ok(lease::peek(db, sandbox_id).await),
-    };
-    let Ok(peeked) = peeked else {
-        return Some(ControllerError::service_unavailable(
-            "the caller's lifecycle deadline elapsed",
-        ));
-    };
-    let (held, refusal) = match peeked {
-        Ok(lease::Peeked::Refused(Acquired::Busy {
-            kind: open, epoch, ..
-        })) => (
-            false,
-            format!("sandbox {sandbox_id} has a {open} operation open at epoch {epoch}"),
-        ),
-        Ok(lease::Peeked::Refused(Acquired::Held { reason })) => (
-            true,
-            format!("sandbox {sandbox_id} is held for an operator: {reason}"),
-        ),
-        Ok(lease::Peeked::Refused(Acquired::NotFound)) => return Some(deleted(sandbox_id)),
-        Ok(_) => return None,
-        Err(error) => {
-            tracing::warn!(%sandbox_id, op = kind.as_str(), %error, "golden lifecycle: lease unavailable");
-            return Some(ControllerError::lock_contention());
-        }
-    };
-    Some(refused(db, sandbox_id, kind, held, refusal, until).await)
+    let conflict = || ControllerError::conflict(refusal.clone());
+    admission::answer(sandbox_id, answered, || refusal.clone(), retry_after)
+        .unwrap_or_else(conflict)
 }
 
 /// A refused delete's `Retry-After`: the time left until the open

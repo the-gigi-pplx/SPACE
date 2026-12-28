@@ -9,6 +9,8 @@ use pplx_space_events::{
     SandboxEvent, SandboxEventDetails, SandboxEventSource, SandboxEventTrigger, SandboxEventType,
 };
 use pplx_space_federated_identity_resolver::MaterializeOwnerError;
+use pplx_space_golden_lifecycle::admission::{self, Admission, Request};
+use pplx_space_golden_lifecycle::graph::OperationKind as GoldenOperation;
 use pplx_space_node_model::NodePoolName;
 use pplx_space_postgres_pool::{Db, DbError};
 use pplx_space_public_api::{
@@ -932,15 +934,18 @@ impl SandboxLifecycleOperationExecutor {
         let Some(sandbox) = sandbox.as_ref() else {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         };
-        // An accepted delete is not found to every other action, before any
-        // shortcut below (an already-completed answer, pause's refusal or a
-        // rollback's runtime call) can answer for it.
-        if sandbox.lifecycle.trim() == SandboxLifecycle::Deleting.as_str() {
+        // The admission gate answers from the row read here, before any
+        // runtime call: an accepted delete is not found to every action, a
+        // rollback included; a repeat on the target is already completed,
+        // as on main; and an action that doesn't run from the lifecycle the
+        // row rests in fails for good. An open operation, a hold or a
+        // lifecycle still converging is the controller's to answer.
+        let admitted = native_admission(payload.action, sandbox);
+        if admitted == Admission::Gone {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         }
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
-        if let Some(state) = completed_lifecycle_target_state(payload.action, current_state.clone())
-        {
+        if admitted == Admission::Done {
             record_external_lifecycle_timestamp(
                 &self.pool,
                 sandbox_uuid.into(),
@@ -950,7 +955,7 @@ impl SandboxLifecycleOperationExecutor {
             return Ok(lifecycle_success_result(
                 payload.sandbox_id,
                 payload.action,
-                state,
+                current_state,
                 serde_json::json!({
                     "ok": true,
                     "action": payload.action.as_str(),
@@ -960,9 +965,15 @@ impl SandboxLifecycleOperationExecutor {
                 "sandbox lifecycle action already completed",
             ));
         }
-        if payload.action == SandboxLifecycleAction::Pause
-            && pause_cannot_succeed(sandbox.lifecycle.parse()?)
-        {
+        if admitted == Admission::Invalid {
+            // A legacy `created` row never finished being created, so no
+            // action names a way back to running.
+            if sandbox.lifecycle.trim() == SandboxLifecycle::Created.as_str() {
+                return Err(ControllerError::precondition_failed(
+                    crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE,
+                )
+                .into());
+            }
             return Err(SandboxLifecycleExecutionError::NotRunning {
                 sandbox_id: payload.sandbox_id,
                 action: payload.action,
@@ -1345,57 +1356,21 @@ async fn record_post_rollback_stop_timestamp(db: &Db, sandbox_id: SandboxId) {
     }
 }
 
-fn completed_lifecycle_target_state(
-    action: SandboxLifecycleAction,
-    current_state: SandboxLifecycleState,
-) -> Option<SandboxLifecycleState> {
-    match action {
-        SandboxLifecycleAction::Start
-        | SandboxLifecycleAction::Wake
-        | SandboxLifecycleAction::Resume
-        | SandboxLifecycleAction::Restore
-            if current_state == SandboxLifecycleState::Running =>
-        {
-            Some(SandboxLifecycleState::Running)
-        }
-        SandboxLifecycleAction::Pause if current_state == SandboxLifecycleState::Paused => {
-            Some(SandboxLifecycleState::Paused)
-        }
-        SandboxLifecycleAction::Suspend if current_state == SandboxLifecycleState::Suspended => {
-            Some(SandboxLifecycleState::Suspended)
-        }
-        SandboxLifecycleAction::Stop | SandboxLifecycleAction::Kill
-            if current_state == SandboxLifecycleState::Stopped =>
-        {
-            Some(SandboxLifecycleState::Stopped)
-        }
-        _ => None,
-    }
-}
-
-/// Whether a pause of a sandbox in `lifecycle` can only fail: it needs the
-/// resident runtime these lifecycles lack or are giving up, and no retry
-/// brings it back. A checkpoint returns the sandbox to the state it left, so
-/// it reaches the node like the other transient lifecycles, and the node
-/// pauses a running sandbox or answers why it cannot.
-fn pause_cannot_succeed(lifecycle: SandboxLifecycle) -> bool {
-    match lifecycle {
-        SandboxLifecycle::Suspending
-        | SandboxLifecycle::Suspended
-        | SandboxLifecycle::Stopping
-        | SandboxLifecycle::Stopped
-        | SandboxLifecycle::Deleting
-        | SandboxLifecycle::Failed
-        | SandboxLifecycle::Quarantined => true,
-        SandboxLifecycle::Created
-        | SandboxLifecycle::Creating
-        | SandboxLifecycle::Starting
-        | SandboxLifecycle::Started
-        | SandboxLifecycle::Restoring
-        | SandboxLifecycle::Pausing
-        | SandboxLifecycle::Paused
-        | SandboxLifecycle::Resuming
-        | SandboxLifecycle::Checkpointing => false,
+/// What the admission gate answers for `action` on `sandbox`, the row the
+/// operation read. A rollback isn't a lifecycle operation, so only an
+/// accepted delete refuses it here; an action or a row this release can't
+/// read is left to run, and its own path answers.
+fn native_admission(action: SandboxLifecycleAction, sandbox: &crate::models::Sandbox) -> Admission {
+    use crate::golden_lifecycle::admission::{request_for, seen_facts};
+    let Some(facts) = seen_facts(sandbox) else {
+        return Admission::Allowed;
+    };
+    match sandbox_action(action).ok().and_then(request_for) {
+        Some(request) => admission::admit(request, &facts),
+        None => match admission::admit(Request::Op(GoldenOperation::Delete), &facts) {
+            Admission::Gone => Admission::Gone,
+            _ => Admission::Allowed,
+        },
     }
 }
 

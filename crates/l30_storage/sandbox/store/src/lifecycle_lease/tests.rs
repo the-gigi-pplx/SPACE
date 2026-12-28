@@ -1386,8 +1386,8 @@ fn the_epoch_floor_macro_and_function_agree() {
 }
 
 /// [`super::SETTLES_FROM`] is the list [`settle_filter!`] lands a result
-/// write on, so an operation that opens only from it never opens on a row
-/// its result can't land on.
+/// write on, and an operation that opens before its node call
+/// ([`super::opens_from`]) never opens on a row its result can't land on.
 #[test]
 fn settles_from_is_the_settle_filters_list() {
     let filter = settle_filter!();
@@ -1400,24 +1400,23 @@ fn settles_from_is_the_settle_filters_list() {
         .map(|name| name.trim().trim_matches('\''))
         .collect();
     assert_eq!(listed, super::SETTLES_FROM);
-    for result in [
-        super::Settle::Started,
-        super::Settle::StartedOnNode,
-        super::Settle::Paused,
-        super::Settle::Suspended,
-        super::Settle::Stopped,
+    // The operations whose open before their node call is guarded open
+    // only where their result lands, and never where a result that's an
+    // operation's only write refuses to.
+    for (kind, result) in [
+        (OperationKind::Pause, super::Settle::Paused),
+        (OperationKind::Resume, super::Settle::Started),
     ] {
-        let opens = result.opens_from();
-        for terminal in ["created", "deleting", "quarantined", "failed"] {
+        let opens = super::opens_from(kind);
+        for lifecycle in &opens {
             assert!(
-                !opens.contains(&terminal),
-                "{result:?} opens from {terminal}"
+                super::SETTLES_FROM.contains(lifecycle),
+                "{kind} opens from {lifecycle}"
+            );
+            assert!(
+                !result.one_write_refuses().contains(lifecycle),
+                "{kind} opens from {lifecycle}, which {result:?} refuses"
             );
         }
-        assert!(
-            opens
-                .iter()
-                .all(|lifecycle| super::SETTLES_FROM.contains(lifecycle))
-        );
     }
 }

@@ -184,48 +184,6 @@ fn cluster_delete_miss_reason_classifies_by_substrate_error() {
     );
 }
 
-#[test]
-fn wake_entry_accepts_recoverable_states_and_rejects_teardown_states() {
-    for lifecycle in [
-        SandboxLifecycle::Created,
-        SandboxLifecycle::Creating,
-        SandboxLifecycle::Starting,
-        SandboxLifecycle::Started,
-        SandboxLifecycle::Restoring,
-        SandboxLifecycle::Pausing,
-        SandboxLifecycle::Paused,
-        SandboxLifecycle::Resuming,
-        SandboxLifecycle::Suspending,
-        SandboxLifecycle::Suspended,
-        SandboxLifecycle::Checkpointing,
-    ] {
-        assert!(
-            post_wake_lifecycle_allows_started_update(lifecycle),
-            "{lifecycle} should allow post-wake completion"
-        );
-    }
-
-    for lifecycle in [
-        SandboxLifecycle::Stopping,
-        SandboxLifecycle::Stopped,
-        SandboxLifecycle::Deleting,
-        SandboxLifecycle::Quarantined,
-        SandboxLifecycle::Failed,
-    ] {
-        assert!(
-            !post_wake_lifecycle_allows_started_update(lifecycle),
-            "{lifecycle} should reject post-wake completion"
-        );
-    }
-
-    for lifecycle in pplx_space_sandbox_store::StoredSandboxLifecycle::tombstones_as_str() {
-        assert!(
-            !wake_lifecycle_allows_started_update(lifecycle),
-            "{lifecycle} should reject wake before substrate work"
-        );
-    }
-}
-
 /// Admission refusals at request entry and those the substrate charges later
 /// share one constructor, [`ActivationRejectionKind::controller_error`], which
 /// marks them as admission refusals. Only a rate-limited refusal carries the

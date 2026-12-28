@@ -1463,66 +1463,6 @@ fn lifecycle_projection_hides_internal_started_label() {
 }
 
 #[test]
-fn completed_lifecycle_target_state_accepts_idempotent_targets() {
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Start,
-            SandboxLifecycleState::Running
-        ),
-        Some(SandboxLifecycleState::Running),
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Wake,
-            SandboxLifecycleState::Running
-        ),
-        Some(SandboxLifecycleState::Running),
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Resume,
-            SandboxLifecycleState::Running
-        ),
-        Some(SandboxLifecycleState::Running),
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Restore,
-            SandboxLifecycleState::Running
-        ),
-        Some(SandboxLifecycleState::Running),
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Pause,
-            SandboxLifecycleState::Paused
-        ),
-        Some(SandboxLifecycleState::Paused),
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Suspend,
-            SandboxLifecycleState::Suspended
-        ),
-        Some(SandboxLifecycleState::Suspended),
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Stop,
-            SandboxLifecycleState::Stopped
-        ),
-        Some(SandboxLifecycleState::Stopped),
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Kill,
-            SandboxLifecycleState::Stopped
-        ),
-        Some(SandboxLifecycleState::Stopped),
-    );
-}
-
-#[test]
 fn firecracker_snapshot_restore_incompatibility_is_terminal() {
     let operation = claimed_create_operation();
     let error = ControllerError::internal(
@@ -1608,31 +1548,6 @@ fn create_from_a_template_with_no_release_fails_with_its_own_reason() {
         assert_eq!(terminal["message"], message);
         assert_eq!(terminal.get("reason").and_then(|r| r.as_str()), reason);
     }
-}
-
-#[test]
-fn completed_lifecycle_target_state_rejects_active_transitions() {
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Start,
-            SandboxLifecycleState::Stopped
-        ),
-        None,
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Pause,
-            SandboxLifecycleState::Running
-        ),
-        None,
-    );
-    assert_eq!(
-        completed_lifecycle_target_state(
-            SandboxLifecycleAction::Stop,
-            SandboxLifecycleState::Suspended
-        ),
-        None,
-    );
 }
 
 fn public_create_request() -> pplx_space_public_api::CreateSandboxRequest {

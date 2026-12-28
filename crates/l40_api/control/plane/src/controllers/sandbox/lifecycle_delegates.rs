@@ -23,51 +23,32 @@ fn stored_lifecycle(sandbox: Option<&Sandbox>) -> Option<SandboxLifecycle> {
     sandbox.and_then(|sandbox| sandbox.lifecycle.parse().ok())
 }
 
-/// What a wake of a legacy `created` row answers.
-pub(crate) const UNFINISHED_CREATE_MESSAGE: &str =
-    "sandbox never finished being created; delete it and create a new one";
-
-/// Refuses a lifecycle action on a legacy `created` row before the gate
-/// opens anything or the node is called: one that would bring it up (start,
-/// wake, resume, restore) and one that would move its runtime (pause,
-/// suspend, checkpoint, stop, kill), whose settle no longer matches a
-/// `created` row, so the node's result couldn't be recorded. Rollback isn't
-/// an action here; its own route refuses the same way.
-/// `created` isn't a golden state, and a row still holding it is a create
-/// that never finished, which the reconciler discards rather than boots. A
-/// `409` with no `Retry-After`, since retrying can't help; delete still
-/// works.
-pub(crate) fn refuse_unfinished_create(
-    lifecycle: Option<SandboxLifecycle>,
+/// Admits `action` from the row the caller read
+/// ([`crate::golden_lifecycle::admission::admit_entry`]), before the gate
+/// reads or opens anything. A wake it refuses is recorded as a reconnect
+/// the API rejected for its lifecycle.
+fn admit_entry(
+    id: SandboxId,
+    sandbox: Option<&Sandbox>,
+    identity: SandboxApiMetricIdentity,
     action: SandboxAction,
 ) -> Result<(), ControllerError> {
-    use SandboxAction as A;
-    let moves_the_runtime = matches!(
-        action,
-        A::Start
-            | A::Wake
-            | A::ImplicitWake(_)
-            | A::Resume
-            | A::Restore
-            | A::Pause
-            | A::Suspend
-            | A::Checkpoint
-            | A::Stop
-            | A::Kill
-    );
-    if lifecycle == Some(SandboxLifecycle::Created) && moves_the_runtime {
-        return Err(ControllerError::conflict(UNFINISHED_CREATE_MESSAGE));
+    use crate::metrics::sandbox::api::{ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase};
+    let started = std::time::Instant::now();
+    let admitted = crate::golden_lifecycle::admission::admit_entry(id, sandbox, action);
+    if let (Err(_), Some(sandbox), SandboxAction::Wake | SandboxAction::ImplicitWake(_)) =
+        (&admitted, sandbox, action)
+    {
+        super::record_reconnect_attempt(
+            identity,
+            sandbox.lifecycle.as_str(),
+            ReconnectOutcome::Rejected,
+            ReconnectTerminalPhase::Api,
+            ReconnectReason::TerminalLifecycle,
+            started,
+        );
     }
-    Ok(())
-}
-
-/// [`refuse_unfinished_create`] for an implicit wake (spaced access, a port
-/// exposure, a control verb's fallback wake): they bypass
-/// [`SandboxController::action`] and would otherwise bring a legacy
-/// `created` row up with no activation charge, since `created` no longer
-/// counts as a wake.
-pub(crate) fn refuse_access_to_unfinished_create(sandbox: &Sandbox) -> Result<(), ControllerError> {
-    refuse_unfinished_create(stored_lifecycle(Some(sandbox)), SandboxAction::Wake)
+    admitted
 }
 
 impl SandboxController {
@@ -166,7 +147,7 @@ impl SandboxController {
         activation: Option<SandboxActivationRequest>,
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
-        refuse_unfinished_create(stored_lifecycle(sandbox), action)?;
+        admit_entry(id, sandbox, metric_identity, action)?;
         let kind = self
             .golden_lifecycle
             .operation_for(action, stored_lifecycle(sandbox));
@@ -262,7 +243,7 @@ impl SandboxController {
         let args = (None, client);
         let gate = &self.golden_lifecycle;
         let stored = stored_lifecycle(Some(sandbox));
-        refuse_unfinished_create(stored, SandboxAction::Wake)?;
+        admit_entry(sandbox.id, Some(sandbox), identity, SandboxAction::Wake)?;
         let run = |action| {
             let tracked = lifecycle.tracked_action(
                 db,

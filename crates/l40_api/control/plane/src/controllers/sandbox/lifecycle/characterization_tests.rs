@@ -31,8 +31,8 @@ use pplx_space_test_env::TestResult;
 use sqlx::PgPool;
 
 use super::*;
-use crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE;
 use crate::controllers::sandbox::wake_completion::wake_completion_redrive;
+use crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE;
 use crate::public_sandbox_operations::ImplicitWakeActivity;
 use crate::test_support::direct_substrate;
 
@@ -469,15 +469,36 @@ async fn set_drain_phase(pool: &PgPool, node_id: NodeId, phase: &'static str) ->
 // `action` refusal arms that return before any substrate call.
 // ---------------------------------------------------------------------------
 
-/// Wake (explicit or implicit) of a teardown or terminal lifecycle is a 409
-/// naming the lifecycle. It is refused before cluster admission, so it is
-/// never a 429 even with an exhausted limiter, and it writes nothing. A
-/// legacy `created` row is refused the same way, with a 409 saying the create
-/// never finished. Every other stored lifecycle passes the entry guard and is refused later (by the
-/// empty cluster's admission, or by the substrate for a restore-shaped wake)
-/// with something other than a 409.
+/// What the admission gate answers a wake of a row stored as `lifecycle`
+/// at entry: a sandbox that's gone (a `deleting` row, a tombstone) is not
+/// found, and a lifecycle a wake doesn't run from, or settles where it
+/// doesn't (`stopping`), is a failed precondition naming it.
+fn wake_entry_refusal(sandbox_id: SandboxId, lifecycle: &str) -> (StatusCode, String) {
+    let gone = lifecycle == "deleting"
+        || StoredSandboxLifecycle::tombstones_as_str().any(|retired| retired == lifecycle);
+    if gone {
+        (
+            StatusCode::NOT_FOUND,
+            format!("sandbox {sandbox_id} not found"),
+        )
+    } else {
+        (
+            StatusCode::PRECONDITION_FAILED,
+            format!("sandbox {sandbox_id} is {lifecycle}; wake doesn't run from there"),
+        )
+    }
+}
+
+/// Wake (explicit or implicit) of a teardown or terminal lifecycle is
+/// refused by the admission gate at entry ([`wake_entry_refusal`]), before
+/// cluster admission, so it is never a 429 even with an exhausted limiter,
+/// and it writes nothing. A legacy `created` row is refused the same way,
+/// with a 412 saying the create never finished. Every other stored
+/// lifecycle passes entry and is refused later (by the empty cluster's
+/// admission, or by the substrate for a restore-shaped wake) with something
+/// other than those.
 ///
-/// The entry guard is deliberately narrower than the completion CAS
+/// Entry is deliberately narrower than the completion CAS
 /// (`complete_wake_lifecycle`): `suspending` passes here and the CAS defers
 /// to it (as it does to `suspended` on Kubernetes); on direct, `suspended` is
 /// the restore baseline the CAS advances from.
@@ -487,23 +508,18 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
     let pool = &db.pool;
     let controller = controller_with_empty_cluster_admission(pool);
 
-    let stored = StoredSandboxLifecycle::all().iter().map(|stored| {
-        // The 409's message, for a lifecycle refused before admission.
-        let refused = match stored {
+    for stored in StoredSandboxLifecycle::all() {
+        let lifecycle = stored.as_str();
+        let refused_at_entry = match stored {
             StoredSandboxLifecycle::Live(
                 SandboxLifecycle::Stopping
                 | SandboxLifecycle::Stopped
                 | SandboxLifecycle::Deleting
                 | SandboxLifecycle::Quarantined
-                | SandboxLifecycle::Failed,
+                | SandboxLifecycle::Failed
+                | SandboxLifecycle::Created,
             )
-            | StoredSandboxLifecycle::Deleted => Some(format!(
-                "sandbox cannot be woken while lifecycle is {}",
-                stored.as_str()
-            )),
-            StoredSandboxLifecycle::Live(SandboxLifecycle::Created) => {
-                Some(UNFINISHED_CREATE_MESSAGE.to_owned())
-            }
+            | StoredSandboxLifecycle::Deleted => true,
             StoredSandboxLifecycle::Live(
                 SandboxLifecycle::Creating
                 | SandboxLifecycle::Starting
@@ -515,11 +531,8 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
                 | SandboxLifecycle::Checkpointing
                 | SandboxLifecycle::Suspending
                 | SandboxLifecycle::Suspended,
-            ) => None,
+            ) => false,
         };
-        (stored.as_str(), refused)
-    });
-    for (lifecycle, refused) in stored {
         for action in [
             SandboxAction::Wake,
             SandboxAction::ImplicitWake(ExecutionActivityKind::Access),
@@ -531,23 +544,31 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
             let error = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None)
                 .await
                 .expect_err("the empty cluster admits no wake");
+            let answer = (error.status(), error.to_string());
 
-            if let Some(refusal) = &refused {
-                assert_eq!(
-                    error.status(),
-                    StatusCode::CONFLICT,
-                    "{action:?} on {lifecycle}"
-                );
-                assert_eq!(&error.to_string(), refusal);
+            if refused_at_entry {
+                let expected = if lifecycle == "created" {
+                    (
+                        StatusCode::PRECONDITION_FAILED,
+                        UNFINISHED_CREATE_MESSAGE.to_owned(),
+                    )
+                } else {
+                    wake_entry_refusal(sandbox_id, lifecycle)
+                };
+                assert_eq!(answer, expected, "{action:?} on {lifecycle}");
                 assert_eq!(
                     row(pool, sandbox_id).await?,
                     Some(Row::new(lifecycle, "unplaced"))
                 );
             } else {
-                assert_ne!(
-                    error.status(),
-                    StatusCode::CONFLICT,
-                    "{action:?} on {lifecycle} passes the entry guard: {error}"
+                assert!(
+                    !matches!(
+                        answer.0,
+                        StatusCode::CONFLICT
+                            | StatusCode::PRECONDITION_FAILED
+                            | StatusCode::NOT_FOUND
+                    ),
+                    "{action:?} on {lifecycle} passes entry: {error}"
                 );
             }
         }
@@ -556,7 +577,7 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission() -> Tes
 }
 
 /// A verb that would move a legacy `created` row's runtime (pause, suspend,
-/// checkpoint, stop, kill) is refused with the unfinished-create 409 before
+/// checkpoint, stop, kill) is refused with the unfinished-create 412 before
 /// the gate or the node: its settle no longer matches `created`, so the
 /// node's result couldn't be recorded. The row is left as it was.
 #[tokio::test(flavor = "current_thread")]
@@ -581,7 +602,11 @@ async fn runtime_verbs_refuse_a_legacy_created_row_before_the_node() -> TestResu
             .await
             .expect_err("a legacy created row has no runtime to move");
 
-        assert_eq!(error.status(), StatusCode::CONFLICT, "{action:?}");
+        assert_eq!(
+            error.status(),
+            StatusCode::PRECONDITION_FAILED,
+            "{action:?}"
+        );
         assert_eq!(error.to_string(), UNFINISHED_CREATE_MESSAGE, "{action:?}");
         assert_eq!(
             row(pool, sandbox_id).await?,
@@ -846,6 +871,23 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
     Ok(())
 }
 
+/// What a pause or a resume refused at its guarded open answers, for a row
+/// that moved to `landed` after the request read it: admission on the row
+/// as the refusal reads it. A sandbox that's gone (`deleting`, a retired
+/// stored value) is not found; one converging toward where the operation
+/// runs (`restoring`) is busy; the rest are a failed precondition.
+fn refused_open_status(landed: &str) -> StatusCode {
+    if landed == "deleting"
+        || StoredSandboxLifecycle::tombstones_as_str().any(|retired| retired == landed)
+    {
+        StatusCode::NOT_FOUND
+    } else if landed == "restoring" {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::PRECONDITION_FAILED
+    }
+}
+
 /// Every runtime action that reports a resulting lifecycle (start, resume,
 /// pause, stop, kill, suspend) settles it with `lifecycle_lease::settle`.
 /// Here another write moved the row before the action ran; start and suspend
@@ -856,12 +898,14 @@ async fn wake_completion_outcome_maps_to_the_wake_response(
 /// placement while the action still reports success. Any live lifecycle
 /// (`stopping`, `stopped`, `suspended`, `restoring`) is written over:
 /// inside an operation no other writer can land, and outside one nothing
-/// owns the row. Except that a pause or a resume doesn't open over another
-/// operation's finished result it contradicts (`stopped`, `suspended`,
-/// `restoring`), over a lifecycle its result can't land on (failed,
-/// quarantined, deleting; `Settle::opens_from`), nor over a retired stored
-/// value: it's refused before its node call as a retryable conflict, the VM
-/// is untouched and the row keeps what landed. Direct start reserves a route
+/// owns the row. Except that a pause or a resume opens only from where the
+/// admission gate lets it run (`lifecycle_lease::opens_from`), so not over
+/// another operation's finished result it contradicts (`stopped`,
+/// `suspended`), one converging (`restoring`) or one that settles where it
+/// doesn't run (`stopping`), a terminal row or a retired stored value:
+/// it's refused before its node call with admission's answer on the row it
+/// finds ([`refused_open_status`]), the VM is untouched and the row keeps
+/// what landed. Direct start reserves a route
 /// generation before calling the node and refuses a landed `deleting` row
 /// with a 409. Only start also writes the placement (`on_node`), so the row
 /// is seeded `unplaced` with its active node still assigned.
@@ -911,8 +955,8 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
         }
 
         let result = run_action(&controller, pool, sandbox_id, Some(&sandbox), action, None).await;
-        // A pause or a resume opens only from a lifecycle its result may be
-        // written over, and none of these is one.
+        // A pause or a resume opens only from a lifecycle admission lets it
+        // run from, and none of these is one.
         let tombstone = landed.is_some_and(|lifecycle| {
             StoredSandboxLifecycle::tombstones_as_str().any(|retired| retired == lifecycle)
         });
@@ -921,7 +965,8 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
                 || matches!(
                     landed,
                     Some(
-                        "stopped"
+                        "stopping"
+                            | "stopped"
                             | "suspended"
                             | "restoring"
                             | "failed"
@@ -929,18 +974,11 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
                             | "deleting"
                     )
                 ));
-        if refused {
-            // A retired row answers as a finished delete does; one that
-            // moved to a live lifecycle after the read is a lost race.
+        if let Some(landed) = landed.filter(|_| refused) {
             let error = result.expect_err("refused before the node call");
-            let expected = if tombstone {
-                (StatusCode::NOT_FOUND, false)
-            } else {
-                (StatusCode::SERVICE_UNAVAILABLE, true)
-            };
             assert_eq!(
                 (error.status(), error.is_lock_contention()),
-                expected,
+                (refused_open_status(landed), false),
                 "{action:?} with {landed:?}: {error:?}"
             );
             let rt_status = worker.state().get(&sandbox_id.to_string()).await?.status;

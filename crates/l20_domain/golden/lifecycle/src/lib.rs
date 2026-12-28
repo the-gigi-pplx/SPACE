@@ -20,10 +20,13 @@
 //! - [`classify`]: the classifier from a sandbox's facts to
 //!   [`classify::Cell`] (golden, converging or problem) and, for a problem,
 //!   its one [`classify::Repair`];
-//! - [`lease`]: the lease vocabulary the store and the actors share.
+//! - [`lease`]: the lease vocabulary the store and the actors share;
+//! - [`admission`]: the admission gate, which answers whether a request may
+//!   run from the graph's origins and targets and the row's facts.
 //!
 //! Nothing here does I/O. Callers pass the current time in.
 
+pub mod admission;
 pub mod classify;
 pub mod graph;
 pub mod lease;

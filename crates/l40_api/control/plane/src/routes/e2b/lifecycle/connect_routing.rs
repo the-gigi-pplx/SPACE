@@ -96,27 +96,28 @@ fn legacy_connect_should_touch(
 pub(in crate::routes::e2b) fn teardown_lifecycle_connect_error(
     sandbox: &Sandbox,
 ) -> Option<E2bApiError> {
-    let lifecycle = sandbox.lifecycle.trim().to_ascii_lowercase();
-    match lifecycle.parse::<SandboxLifecycle>() {
-        Ok(SandboxLifecycle::Failed | SandboxLifecycle::Quarantined) => {
-            Some(E2bApiError::failed_to_place_sandbox())
-        }
-        // A `deleting` row's delete was accepted: not found, as a tombstone.
-        Ok(SandboxLifecycle::Stopped | SandboxLifecycle::Deleting) => {
-            Some(E2bApiError::not_found("Sandbox"))
-        }
-        Ok(SandboxLifecycle::Stopping) => Some(E2bApiError::sandbox_not_ready()),
+    use pplx_space_golden_lifecycle::admission::{Access, AccessAdmission, admit_access};
+    let facts = crate::golden_lifecycle::admission::seen_facts(sandbox)?;
+    match admit_access(Access::Connect, &facts) {
+        // Gone, or a `deleting` row whose delete was accepted: not found,
+        // as a tombstone.
+        AccessAdmission::Gone => Some(E2bApiError::not_found("Sandbox")),
         // A legacy `created` row is a create that never finished: connect
         // neither wakes it nor touches whatever pod it may still have.
-        Ok(SandboxLifecycle::Created) => Some(E2bApiError::new(
-            axum::http::StatusCode::CONFLICT,
-            crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE,
+        AccessAdmission::Invalid => Some(E2bApiError::new(
+            axum::http::StatusCode::PRECONDITION_FAILED,
+            crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE,
         )),
-        Ok(_) => None,
-        Err(_) if pplx_space_sandbox_model::is_tombstone(&lifecycle) => {
-            Some(E2bApiError::not_found("Sandbox"))
-        }
-        Err(_) => None,
+        // The ones connect doesn't wake, as E2B answers them.
+        AccessAdmission::NotRunning => match facts.lifecycle? {
+            SandboxLifecycle::Failed | SandboxLifecycle::Quarantined => {
+                Some(E2bApiError::failed_to_place_sandbox())
+            }
+            SandboxLifecycle::Stopped => Some(E2bApiError::not_found("Sandbox")),
+            SandboxLifecycle::Stopping => Some(E2bApiError::sandbox_not_ready()),
+            _ => None,
+        },
+        AccessAdmission::Allowed | AccessAdmission::Wake(_) => None,
     }
 }
 

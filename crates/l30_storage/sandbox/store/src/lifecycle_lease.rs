@@ -37,6 +37,7 @@
 
 use std::time::Duration;
 
+use pplx_space_golden_lifecycle::admission;
 use pplx_space_golden_lifecycle::classify::{Facts, ObservedFact, StoredFact};
 use pplx_space_golden_lifecycle::graph::OperationKind;
 use pplx_space_golden_lifecycle::lease::{Epoch, LeaseView, OpenOperation, Outcome};
@@ -2473,8 +2474,7 @@ impl Settle {
     /// `stopped`, `restoring` or `suspended` row, a stop not on `suspended`).
     /// The control plane's stop, kill, pause and resume open before their
     /// node call, so there only a Direct suspend's result is its only write;
-    /// a pause or a resume keeps the rule by opening only from
-    /// [`Self::opens_from`].
+    /// they keep the rule by opening only from [`opens_from`].
     pub const fn one_write_refuses(self) -> &'static [&'static str] {
         match self {
             Self::Started | Self::Paused => &["restoring", "suspended", "stopped"],
@@ -2482,21 +2482,6 @@ impl Settle {
             Self::Stopped => &["suspended"],
             Self::StartedOnNode => &[],
         }
-    }
-
-    /// The lifecycles an operation whose result is this may open from
-    /// before its node call ([`open_pending_now_from`]): the ones its result
-    /// write lands on ([`SETTLES_FROM`]) but the ones
-    /// [`Self::one_write_refuses`] lists, so a row another operation moved
-    /// out of them after the request read it is refused before the node
-    /// call rather than left for a result that can never land.
-    pub fn opens_from(self) -> Vec<&'static str> {
-        let refused = self.one_write_refuses();
-        SETTLES_FROM
-            .iter()
-            .copied()
-            .filter(|lifecycle| !refused.contains(lifecycle))
-            .collect()
     }
 
     /// The lifecycle this result writes.
@@ -2508,6 +2493,18 @@ impl Settle {
             Self::Suspended => SandboxLifecycle::Suspended,
         }
     }
+}
+
+/// The lifecycles a guarded open of `kind` before its node call
+/// ([`open_pending_now_from`]) lands on: the admission gate's
+/// ([`admission::guarded_open_from`]), from `kind`'s graph. Each is one its
+/// result write lands on too (`settle_filter!`'s list), so an open never
+/// lands where its result can't.
+pub fn opens_from(kind: OperationKind) -> Vec<&'static str> {
+    admission::guarded_open_from(kind)
+        .into_iter()
+        .map(SandboxLifecycle::as_str)
+        .collect()
 }
 
 /// The `SET` of [`settle`]'s write: `$2` the lifecycle, `$3` whether it's a
@@ -2531,9 +2528,9 @@ macro_rules! settle_set {
     };
 }
 
-/// The filter of [`settle`]'s write: `$1` the sandbox.
 /// The lifecycles [`settle_filter!`] lets a result write land on, the
 /// same list. Not `created`, `deleting`, `quarantined` or `failed`.
+#[cfg(test)]
 pub(crate) const SETTLES_FROM: &[&str] = &[
     "creating",
     "starting",
@@ -2549,6 +2546,7 @@ pub(crate) const SETTLES_FROM: &[&str] = &[
     "checkpointing",
 ];
 
+/// The filter of [`settle`]'s write: `$1` the sandbox.
 macro_rules! settle_filter {
     () => {
         "id = $1
@@ -3166,7 +3164,7 @@ mod refusal;
 pub mod retries;
 pub mod supersede;
 pub mod unfinished_create;
-pub use refusal::{RefusalFacts, refusal_facts};
+pub use refusal::{RefusalFacts, admission_facts, refusal_facts, seen_admission_facts};
 pub use unfinished_create::adopt_legacy_created;
 
 #[cfg(test)]

@@ -16,12 +16,12 @@ use std::time::Duration;
 use k8s_openapi::api::core::v1::Pod;
 
 use super::*;
-use crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE;
 use crate::controllers::substrate::kubernetes::KubernetesSubstrate;
 use crate::controllers::substrate::kubernetes::test_fixtures::KubeLog;
 use crate::controllers::substrate::kubernetes::test_fixtures::{
     substrate_with_store, substrate_with_store_and_client,
 };
+use crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE;
 use crate::test_support::kubernetes::{
     LiveExecution, RouteIdentity, insert_kubernetes_resident, insert_live_execution, kubernetes,
     pod_creates, start_kubernetes_sim_worker, substrate_over_pods, unavailable_apiserver,
@@ -230,9 +230,10 @@ async fn suspend_finalizations(pool: &PgPool, sandbox_id: SandboxId) -> TestResu
 /// Which check refuses a wake on the empty cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WakeRefusal {
-    /// The shared entry guard: a 409 naming the lifecycle.
+    /// The admission gate's refusal at entry: not found for a sandbox
+    /// that's gone, a 412 naming the lifecycle for the others.
     EntryGuard,
-    /// A legacy `created` row's refusal: a 409 with no `Retry-After`.
+    /// A legacy `created` row's refusal: a 412 with no `Retry-After`.
     UnfinishedCreate,
     /// Cluster admission's 429, at entry or in the restore-lease claim.
     Admission,
@@ -242,11 +243,11 @@ enum WakeRefusal {
     PodCreate,
 }
 
-/// The entry guard is shared, so the same lifecycles are refused with the
-/// same 409 before admission and write nothing, as on direct. The direct test
-/// asserts only that every other lifecycle is refused with something else;
-/// here each is pinned. A legacy `created` row is refused first, with a 409
-/// saying the create never finished.
+/// The entry admission is shared, so the same lifecycles are refused with
+/// the same answer before cluster admission and write nothing, as on
+/// direct. The direct test asserts only that every other lifecycle is
+/// refused with something else; here each is pinned. A legacy `created` row
+/// is refused first, with a 412 saying the create never finished.
 /// `restoring` and `suspended` defer their charge to the restore-lease
 /// claim, which refuses with the same 429 and releases the claim, leaving
 /// the row as it was. `suspending` reaches the substrate, which refuses a
@@ -315,10 +316,10 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
         let message = error.to_string();
         match refusal {
             WakeRefusal::EntryGuard => {
-                assert_eq!(error.status(), StatusCode::CONFLICT, "{case}");
                 assert_eq!(
-                    message,
-                    format!("sandbox cannot be woken while lifecycle is {lifecycle}"),
+                    (error.status(), message),
+                    super::wake_entry_refusal(sandbox_id, lifecycle),
+                    "{case}"
                 );
                 assert_eq!(
                     row(pool, sandbox_id).await?,
@@ -326,7 +327,7 @@ async fn wake_refuses_teardown_and_terminal_lifecycles_before_admission(
                 );
             }
             WakeRefusal::UnfinishedCreate => {
-                assert_eq!(error.status(), StatusCode::CONFLICT, "{case}");
+                assert_eq!(error.status(), StatusCode::PRECONDITION_FAILED, "{case}");
                 assert_eq!(message, UNFINISHED_CREATE_MESSAGE, "{case}");
                 assert_eq!(error.retry_after(), None, "{case}");
                 assert_eq!(
@@ -821,8 +822,8 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             };
             assert_eq!(landed_writes, 1, "{case}: the hook's write never landed");
         }
-        // A pause or a resume opens only from a lifecycle its result may be
-        // written over and can land on.
+        // A pause or a resume opens only from a lifecycle admission lets it
+        // run from.
         let opens_nothing = landing == Landing::BeforeAction
             && matches!(action, SandboxAction::Pause | SandboxAction::Resume)
             && landed.is_some_and(|lifecycle| {
@@ -843,20 +844,12 @@ async fn a_completed_action_never_brings_back_a_terminal_lifecycle(
             (Some(_), SandboxAction::Pause | SandboxAction::Resume, Landing::BeforeAction)
                 if opens_nothing =>
             {
-                // A retired row answers as a finished delete does; one that
-                // moved to a live lifecycle after the read is a lost race.
+                // Admission's answer on the row the refused open finds.
                 let error = result.expect_err("refused before the node call");
-                let tombstone = landed.is_some_and(|lifecycle| {
-                    StoredSandboxLifecycle::tombstones_as_str().any(|retired| retired == lifecycle)
-                });
-                let expected = if tombstone {
-                    (StatusCode::NOT_FOUND, false)
-                } else {
-                    (StatusCode::SERVICE_UNAVAILABLE, true)
-                };
+                let expected = landed.map(super::refused_open_status);
                 assert_eq!(
-                    (error.status(), error.is_lock_contention()),
-                    expected,
+                    (Some(error.status()), error.is_lock_contention()),
+                    (expected, false),
                     "{case}: {error:?}"
                 );
             }

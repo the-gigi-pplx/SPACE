@@ -794,7 +794,7 @@ async fn a_disconnected_wake_keeps_the_reservation_its_request_took(
 
 /// An implicit wake of a legacy `created` row (spaced access with or
 /// without an activity, and a control verb) is refused with the unfinished
-/// create's `409` before any substrate call: `created` no longer charges a
+/// create's `412` before any substrate call: `created` no longer charges a
 /// wake, so nothing may bring the row up, and the limiter, which would
 /// reject with a `429`, is never reached.
 #[tokio::test(flavor = "current_thread")]
@@ -827,12 +827,12 @@ async fn implicit_wakes_refuse_a_legacy_created_row_before_the_substrate() -> Re
         let error = result.err();
         assert_eq!(
             error.as_ref().map(|error| error.status()),
-            Some(StatusCode::CONFLICT),
+            Some(StatusCode::PRECONDITION_FAILED),
             "{case}"
         );
         assert_eq!(
             error.as_ref().map(ToString::to_string).as_deref(),
-            Some(crate::controllers::sandbox::UNFINISHED_CREATE_MESSAGE),
+            Some(crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE),
             "{case}"
         );
         assert_eq!(error.and_then(|error| error.retry_after()), None, "{case}");

@@ -797,7 +797,10 @@ impl super::lifecycle_controller::LifecycleController {
         // move, so it is also refused while the sandbox's node has a v2 drain
         // recorded, as a stop is, from the same read; a restarting rollback's
         // restart is refused by the sealed node itself.
-        super::refuse_access_to_unfinished_create(sandbox)?;
+        crate::golden_lifecycle::admission::admit_access(
+            pplx_space_golden_lifecycle::admission::Access::Snapshot,
+            sandbox,
+        )?;
         if auto_restart {
             super::lifecycle::ensure_access_path_not_blocked_by_drain(
                 db,
