@@ -113,7 +113,17 @@ async fn settle_finalizing(
         #[cfg(all(test, feature = "kubernetes"))]
         crate::controllers::sandbox::test_signals::suspend_settle_entered(sandbox.id);
         let mut delay = std::time::Duration::from_millis(100);
+        let mut next_hint = tokio::time::Instant::now();
         loop {
+            // Helped along as the fence did: a gone pod is retired, and the
+            // upload's priority raised, every few seconds.
+            if tokio::time::Instant::now() >= next_hint {
+                state
+                    .sandbox_controller
+                    .help_finalizing_suspend(&state.pool, sandbox.id)
+                    .await;
+                next_hint = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            }
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(std::time::Duration::from_secs(1));
             let fresh = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
@@ -700,7 +710,19 @@ fn refuse_overtaken(sandbox: &Sandbox, native: &SandboxResponse) -> Result<(), E
         .any(|lifecycle| sandbox.lifecycle == lifecycle.as_str());
     // ECW shows a suspending row as running, so it is named outright.
     let suspending = sandbox.lifecycle == SandboxLifecycle::Suspending.as_str();
-    if suspending || (should_wake_on_connect(sandbox, native) && !goes_on) {
+    // The native view reads the row again: a suspend that committed between
+    // the two reads shows in its stored lifecycle, not the row's.
+    let suspended_since = native.state_input.stored_lifecycle().is_some_and(|stored| {
+        stored != sandbox.lifecycle
+            && [
+                SandboxLifecycle::Suspending,
+                SandboxLifecycle::Suspended,
+                SandboxLifecycle::Paused,
+            ]
+            .iter()
+            .any(|lifecycle| stored == lifecycle.as_str())
+    });
+    if suspending || suspended_since || (should_wake_on_connect(sandbox, native) && !goes_on) {
         return Err(shared_core::in_progress());
     }
     Ok(())

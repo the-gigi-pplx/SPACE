@@ -116,6 +116,13 @@ impl SandboxController {
         self.settle_pending_suspend(db, sandbox, false).await
     }
 
+    /// A connect waiting on a `suspending` row's upload helps it along, as
+    /// a wake that met the finalizing suspend would: a gone pod is retired
+    /// and the upload's priority raised.
+    pub(crate) async fn help_finalizing_suspend(&self, db: &Db, id: SandboxId) {
+        self.lifecycle.settle_finalizing_suspend(db, id).await;
+    }
+
     /// [`Self::settle_started_suspend`], and for a connect also a `paused`
     /// row's pending suspend upload, as the connect fence waited one out:
     /// a v2 drain can tear down a paused VM before its snapshot is durable,
