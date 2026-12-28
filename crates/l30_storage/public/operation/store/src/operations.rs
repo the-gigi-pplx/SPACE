@@ -695,13 +695,16 @@ pub struct JoinableOperation {
 /// `target_id` of `org_id` that no later operation in the sandbox's queue
 /// (of another kind, outside `outside_queue_kinds`) is queued or running
 /// behind. With `joiner`, only a native one that `joiner` requested, or the
-/// system's while it is still queued.
+/// system's while it is still queued. With `api_product`, only one that
+/// product recorded: an operation recorded with no actor joins only its own
+/// product's, whose payload carries the same caller semantics.
 pub async fn joinable_on_sandbox(
     executor: impl Executor<'_>,
     org_id: OrgId,
     kind: OperationKind,
     target_id: &str,
     joiner: Option<UserId>,
+    api_product: Option<&str>,
     outside_queue_kinds: &[OperationKind],
 ) -> Result<Option<JoinableOperation>, DbError> {
     let joinable = sqlx::query_as::<_, (Uuid, bool)>(sql!(
@@ -716,6 +719,7 @@ pub async fn joinable_on_sandbox(
                  OR (active.api_product = 'native'
                      AND (active.actor_user_id = $4
                           OR (active.actor_user_id IS NULL AND active.state = 'queued'))))
+            AND ($6::TEXT IS NULL OR active.api_product = $6)
             AND NOT EXISTS (
                 SELECT 1
                   FROM public_operations later
@@ -736,6 +740,7 @@ pub async fn joinable_on_sandbox(
     .bind(kind.as_str())
     .bind(joiner)
     .bind(kind_labels(outside_queue_kinds))
+    .bind(api_product)
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(joinable.map(|(operation_id, system)| JoinableOperation {

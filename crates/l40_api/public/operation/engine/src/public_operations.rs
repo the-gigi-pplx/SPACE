@@ -734,8 +734,18 @@ impl PublicOperationStore {
             )
             .await?
         } else {
-            joinable_active_sandbox_operation(&mut tx, org_id, kind, target_id, None)
-                .await?
+            // It records no actor, so it joins only its own product's
+            // operation: a system wake keeps its policy check and an ECW
+            // connect its explicit caller.
+            joinable_active_sandbox_operation(
+                &mut tx,
+                org_id,
+                kind,
+                target_id,
+                None,
+                Some(api_product),
+            )
+            .await?
                 .map(|joinable| joinable.operation_id)
         };
         if let Some(operation_id) = existing {
@@ -1717,6 +1727,7 @@ impl PublicOperationAdmission {
             input.kind,
             target_id,
             Some(actor_user_id),
+            None,
         )
         .await?
         else {
@@ -2550,8 +2561,8 @@ where
 /// that instead. Only committed operations are seen: other kinds never take
 /// this lock, so a `:suspend` still uncommitted here is missed, the new
 /// request joins the earlier wake, and the suspend then sorts after it, so a
-/// command finds the sandbox at rest. The system (`joiner` `None`) joins any
-/// such operation. A caller joins only a native one: their own, or the
+/// command finds the sandbox at rest. An actorless creator (`joiner` `None`)
+/// joins any such operation of its own `api_product`. A caller joins only a native one: their own, or the
 /// system's while it is still queued (see
 /// [`PublicOperationAdmission::create_or_join_active_wake`]).
 async fn joinable_active_sandbox_operation(
@@ -2560,6 +2571,7 @@ async fn joinable_active_sandbox_operation(
     kind: OperationKind,
     target_id: &str,
     joiner: Option<UserId>,
+    api_product: Option<ApiProduct>,
 ) -> Result<Option<JoinableOperation>, DbError> {
     operation_store::operations::joinable_on_sandbox(
         &mut *tx,
@@ -2567,6 +2579,7 @@ async fn joinable_active_sandbox_operation(
         kind,
         target_id,
         joiner,
+        api_product.map(ApiProduct::as_str),
         OUTSIDE_SANDBOX_QUEUE_KINDS,
     )
     .await

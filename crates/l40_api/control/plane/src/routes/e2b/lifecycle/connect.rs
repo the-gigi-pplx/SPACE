@@ -392,6 +392,11 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 /// which stamps the activation, when the connect switch is on, and otherwise
 /// the in-request wake this route ran before. Either one resumes a VM paused
 /// in place on a `started` row, as a native wake would.
+///
+/// A `started` row this connect found unreachable or not started is a repair,
+/// not a lifecycle change: the operation would read the row as running and
+/// answer it done, so that one always runs the in-request wake, which
+/// re-establishes the runtime.
 async fn connect_wake(
     state: &AppState,
     sandbox: &Sandbox,
@@ -399,7 +404,8 @@ async fn connect_wake(
     client_id: Option<&str>,
     started: std::time::Instant,
 ) -> Result<(), E2bApiError> {
-    if state.ecw_shared_core.enabled(EcwVerb::Connect) {
+    let repair = sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Started.as_str();
+    if state.ecw_shared_core.enabled(EcwVerb::Connect) && !repair {
         return shared_core::run_lifecycle(
             state,
             sandbox.org_id,

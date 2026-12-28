@@ -83,8 +83,11 @@ fn native_expiry(
     }
 }
 
+/// A tenant's (native or ECW) operation of one of [`NATIVE_EXPIRING_KINDS`]:
+/// an ECW pause or connect queued behind other work is as stale past the
+/// deadline as a native one.
 fn expires_unrun(api_product: ApiProduct, kind: OperationKind) -> bool {
-    api_product == ApiProduct::Native && NATIVE_EXPIRING_KINDS.contains(&kind)
+    api_product.is_tenant() && NATIVE_EXPIRING_KINDS.contains(&kind)
 }
 
 /// The root span of one claimed attempt of an operation, linked to the
@@ -935,10 +938,28 @@ pub async fn expire_overdue_queued_operations(
     let Some(max_age) = config.native_max_age else {
         return Ok(0);
     };
+    let (mut total, mut left) = (0, limit);
+    for api_product in ApiProduct::ALL.into_iter().filter(|p| p.is_tenant()) {
+        if left == 0 {
+            break;
+        }
+        let expired = expire_overdue_queued_product(store, api_product, max_age, left).await?;
+        left = left.saturating_sub(u32::try_from(expired).unwrap_or(u32::MAX));
+        total += expired;
+    }
+    Ok(total)
+}
+
+async fn expire_overdue_queued_product(
+    store: &PublicOperationStore,
+    api_product: ApiProduct,
+    max_age: Duration,
+    limit: u32,
+) -> Result<usize, PublicOperationStoreError> {
     let expired = store
         .expire_overdue_queued_operations(
             OverdueQueuedPublicOperations {
-                api_product: ApiProduct::Native,
+                api_product,
                 kinds: NATIVE_EXPIRING_KINDS,
                 max_age,
                 limit,
@@ -948,12 +969,12 @@ pub async fn expire_overdue_queued_operations(
         .await?;
     for operation in &expired {
         crate::metrics::operations::completed(
-            ApiProduct::Native.as_str(),
+            api_product.as_str(),
             operation.kind.as_str(),
             OperationState::Expired.as_str(),
         );
         crate::metrics::operations::duration(
-            ApiProduct::Native.as_str(),
+            api_product.as_str(),
             operation.kind.as_str(),
             OperationState::Expired.as_str(),
             operation.duration_ms,

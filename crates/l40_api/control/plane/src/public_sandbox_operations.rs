@@ -963,9 +963,9 @@ impl SandboxLifecycleOperationExecutor {
         let paused_in_place = settled.as_ref().is_some_and(|(_, paused)| *paused);
         let sandbox = settled.as_ref().map_or(sandbox, |(fresh, _)| fresh);
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
-        if let Some(state) = completed_lifecycle_target_state(payload.action, current_state.clone())
-            .filter(|_| !paused_in_place)
-        {
+        let completed = completed_lifecycle_target_state(payload.action, current_state.clone())
+            .filter(|_| !paused_in_place);
+        if let Some(state) = completed {
             record_external_lifecycle_timestamp(
                 &self.pool,
                 sandbox_uuid.into(),
@@ -1045,13 +1045,20 @@ impl SandboxLifecycleOperationExecutor {
             ));
         }
         let caller = OperationCaller::of(operation, &payload);
-        let controller_action = if paused_in_place {
-            SandboxAction::Resume
-        } else if caller == OperationCaller::System {
+        // The system's wake answers to the sandbox's wake policy whichever
+        // runtime call it makes, a resident resume included.
+        let implicit = if caller == OperationCaller::System {
             let activity = implicit_wake_activity(payload.wake_activity);
             if !activity.allows_implicit_wake(&sandbox.auto_lifecycle) {
                 return Err(SandboxLifecycleExecutionError::ImplicitWakeNotAllowed);
             }
+            Some(activity)
+        } else {
+            None
+        };
+        let controller_action = if paused_in_place {
+            SandboxAction::Resume
+        } else if let Some(activity) = implicit {
             SandboxAction::ImplicitWake(activity)
         } else {
             sandbox_action(payload.action)?

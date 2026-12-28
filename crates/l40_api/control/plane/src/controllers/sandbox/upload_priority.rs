@@ -115,7 +115,8 @@ impl SandboxController {
             Ok(Ok(settled)) => Ok(settled),
             Ok(Err(())) | Err(_) => Err(crate::controllers::ControllerError::service_unavailable(
                 super::lifecycle::SUSPEND_FINALIZING,
-            )),
+            )
+            .with_retry_after_header(Duration::from_secs(1))),
         }
     }
 

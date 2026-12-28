@@ -3297,3 +3297,70 @@ async fn operation_reads_survive_a_column_change_on_the_same_connection() -> Tes
     );
     Ok(())
 }
+
+/// An operation recorded with no actor joins only its own product's: an ECW
+/// connect never joins the system's queued wake, whose payload runs under the
+/// sandbox's implicit wake policy, and the system's wake never joins ECW's.
+/// Two ECW connects still share one wake.
+#[tokio::test]
+async fn an_actorless_wake_joins_only_its_own_products_wake() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let target_id = PublicSandboxId::new().to_string();
+    let system = match store
+        .create_or_join_active_sandbox_wake(
+            org_id,
+            &target_id,
+            serde_json::json!({"action": "wake"}),
+            None,
+        )
+        .await?
+    {
+        CreatePublicOperationResult::Created(id) => id,
+        other => panic!("the system's wake is recorded: {other:?}"),
+    };
+    let ecw = |store: PublicOperationStore, target_id: String| async move {
+        store
+            .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+                ApiProduct::Ecw,
+                org_id,
+                OperationKind::WakeSandbox,
+                &target_id,
+                serde_json::json!({"action": "wake"}),
+                None,
+                offer(None),
+            )
+            .await
+    };
+    let first = match ecw(store.clone(), target_id.clone()).await? {
+        CreateInlinePublicOperationResult::NotCreated(CreatePublicOperationResult::Created(
+            id,
+        )) => id,
+        other => panic!("an ECW connect must not join the system's wake: {other:?}"),
+    };
+    assert_ne!(first, system);
+    match ecw(store.clone(), target_id.clone()).await? {
+        CreateInlinePublicOperationResult::NotCreated(CreatePublicOperationResult::Existing(
+            id,
+        )) => assert_eq!(id, first, "a second ECW connect joins the first"),
+        other => panic!("a second ECW connect joins the first: {other:?}"),
+    }
+    match store
+        .create_or_join_active_sandbox_wake(
+            org_id,
+            &target_id,
+            serde_json::json!({"action": "wake"}),
+            None,
+        )
+        .await?
+    {
+        CreatePublicOperationResult::Existing(id) => {
+            assert_eq!(id, system, "the system joins its own wake, not ECW's");
+        }
+        other => panic!("the system joins its own wake: {other:?}"),
+    }
+    Ok(())
+}
