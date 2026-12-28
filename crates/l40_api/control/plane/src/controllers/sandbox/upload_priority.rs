@@ -179,14 +179,17 @@ impl SandboxController {
                 let status = pplx_space_snapshot_store::attempt::state(db, upload.id)
                     .await
                     .map_err(drop)?;
-                if status.as_deref() == Some("ready") && !paused {
+                if status.as_deref() == Some("ready") {
                     // Only the substrate can confirm absence and retire the
                     // exact pod under lock. A failed dial never releases it.
-                    let probe = self
-                        .lifecycle
-                        .substrate
-                        .reachable_runtime_client(current.id);
-                    let _ = tokio::time::timeout(Duration::from_secs(1), probe).await;
+                    // A paused row waits for its lifecycle to move on.
+                    if !paused {
+                        let probe = self
+                            .lifecycle
+                            .substrate
+                            .reachable_runtime_client(current.id);
+                        let _ = tokio::time::timeout(Duration::from_secs(1), probe).await;
+                    }
                 } else if status.as_deref() != Some("creating") {
                     return Err(());
                 }

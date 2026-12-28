@@ -41,6 +41,45 @@ async fn reread_woken(
     Ok((sandbox, native))
 }
 
+/// A wake of a `started` or `paused` row settles its pending suspend upload
+/// first, as the connect fence did: the wake goes on from the settled row,
+/// refused if a teardown or terminal state landed meanwhile, with the
+/// resident state the node proved, so it isn't probed again. Other rows go
+/// on as they are.
+async fn settle_for_wake(
+    state: &AppState,
+    sandbox: Sandbox,
+    native: SandboxResponse,
+    (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
+) -> Result<(Sandbox, SandboxResponse, Option<SandboxLifecycleState>), E2bApiError> {
+    if !matches!(
+        sandbox.lifecycle.parse(),
+        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
+    ) {
+        return Ok((sandbox, native, None));
+    }
+    let settled = state
+        .sandbox_controller
+        .settle_connect_suspend(&state.pool, &sandbox, identity, started, true)
+        .await
+        .map_err(controller_error)?;
+    let Some((fresh, proof)) = settled else {
+        return Ok((sandbox, native, None));
+    };
+    if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
+        return Err(err);
+    }
+    let native = state
+        .sandbox_controller
+        .tracked_response(&state.pool, fresh.clone())
+        .await
+        .map_err(controller_error)?;
+    if translate_sandbox_state(&native).is_none() {
+        return Err(terminal_sandbox_error(&native));
+    }
+    Ok((fresh, native, proof))
+}
+
 /// The timeout a connect answers once its keepalive retries are spent
 /// without reaching the runtime, reported as a rejected reconnect.
 fn touch_unavailable(
@@ -246,42 +285,15 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         || should_wake_on_connect(&sandbox, &native);
     // A `started` or `paused` row's suspend upload settles before the grant
     // is renewed, as the fence once did, so a connect its settlement
-    // refuses, or whose row a teardown took meanwhile, renews nothing. The
-    // wake goes on from the settled row with the resident state the node
-    // proved, rather than settling again.
-    let (sandbox, native, in_place) = if needs_wake
-        && matches!(
-            sandbox.lifecycle.parse(),
-            Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
-        ) {
-        let settled = state
-            .sandbox_controller
-            .settle_connect_suspend(
-                &state.pool,
-                &sandbox,
-                reconnect_identity,
-                reconnect_started_at,
-                true,
-            )
-            .await
-            .map_err(controller_error)?;
-        match settled {
-            Some((fresh, proof)) => {
-                if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
-                    return Err(err);
-                }
-                let native = state
-                    .sandbox_controller
-                    .tracked_response(&state.pool, fresh.clone())
-                    .await
-                    .map_err(controller_error)?;
-                if translate_sandbox_state(&native).is_none() {
-                    return Err(terminal_sandbox_error(&native));
-                }
-                (fresh, native, proof)
-            }
-            None => (sandbox, native, None),
-        }
+    // refuses, or whose row a teardown took meanwhile, renews nothing.
+    let (sandbox, native, in_place) = if needs_wake {
+        settle_for_wake(
+            &state,
+            sandbox,
+            native,
+            (reconnect_identity, reconnect_started_at),
+        )
+        .await?
     } else {
         (sandbox, native, None)
     };
@@ -389,6 +401,14 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                 ConnectTouchRecovery::Wake => {
                     wake_attempted = true;
                     wake_trace.wake_required();
+                    // A recovery wake settles a pending suspend upload too.
+                    let (sandbox, _, in_place) = settle_for_wake(
+                        &state,
+                        sandbox,
+                        native,
+                        (reconnect_identity, reconnect_started_at),
+                    )
+                    .await?;
                     let woken = wake_for_connect(
                         &state,
                         &scope,
@@ -396,7 +416,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                         &sandbox,
                         (reconnect_identity, reconnect_started_at),
                         client_id.as_deref(),
-                        None,
+                        in_place,
                     );
                     let (dispatched, reread) = match woken.await {
                         Ok(woken) => woken,
