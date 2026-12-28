@@ -2142,6 +2142,11 @@ pub struct OverdueQueuedPublicOperation {
     pub duration_ms: f64,
 }
 
+/// The field a carried error sets, beside its `cause`, when the executor
+/// proved its attempt reached nothing that can still land (a typed refusal
+/// before any node call). A requeue's event carries it with the cause.
+pub const REFUSED_BEFORE_DISPATCH: &str = "refused_before_dispatch";
+
 #[derive(Debug, Clone)]
 pub struct ReleaseClaimedPublicOperation {
     pub claim_token: String,
@@ -3031,6 +3036,14 @@ async fn release_claimed_operation(
                 "message".to_owned(),
                 serde_json::Value::String(input.progress_message.clone()),
             );
+            if let Some(refused) = input
+                .carried_error
+                .as_ref()
+                .and_then(|error| error.get(REFUSED_BEFORE_DISPATCH))
+                .filter(|refused| refused.is_boolean())
+            {
+                fields.insert(REFUSED_BEFORE_DISPATCH.to_owned(), refused.clone());
+            }
         }
         operation_store::events::append(
             &mut tx,

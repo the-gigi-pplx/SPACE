@@ -484,8 +484,9 @@ fn an_expired_operation_answers_retryable() {
 #[test]
 fn a_refusal_after_an_ambiguous_attempt_is_not_ended() {
     use pplx_space_public_api::PublicOperationEventType::{Claimed, Created, Requeued};
-    let busy = serde_json::json!({ "cause": "lifecycle_busy" });
-    let limited = serde_json::json!({ "cause": "rate_limited" });
+    let busy = serde_json::json!({ "cause": "lifecycle_busy", "refused_before_dispatch": true });
+    let limited = serde_json::json!({ "cause": "rate_limited", "refused_before_dispatch": true });
+    let bare_limited = serde_json::json!({ "cause": "rate_limited" });
     let timeout = serde_json::json!({ "cause": "node_rpc_timeout" });
     let none = serde_json::json!({});
     let history = |events: &[(
@@ -524,6 +525,14 @@ fn a_refusal_after_an_ambiguous_attempt_is_not_ended() {
         history(&[
             (Created, &none),
             (Claimed, &none),
+            (Requeued, &bare_limited)
+        ]),
+        "a node's bare 429 may have landed"
+    );
+    assert!(
+        history(&[
+            (Created, &none),
+            (Claimed, &none),
             (Claimed, &none),
             (Requeued, &busy),
         ]),
@@ -548,7 +557,8 @@ async fn a_persisted_refusal_is_ended_only_by_its_owner_and_only_when_unambiguou
     };
     let store = PublicOperationStore::new(test_db.pool.clone());
     let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
-    let busy = serde_json::json!({ "cause": "lifecycle_busy" });
+    let busy = serde_json::json!({ "cause": "lifecycle_busy", "refused_before_dispatch": true });
+    let bare_limited = serde_json::json!({ "cause": "rate_limited", "retry_after_secs": 1 });
     let timeout = serde_json::json!({ "cause": "node_rpc_timeout" });
     // A wake whose attempts end with `causes` in turn, each claimed then
     // released with its cause; `claim_last` claims it once more after.
@@ -641,6 +651,12 @@ async fn a_persisted_refusal_is_ended_only_by_its_owner_and_only_when_unambiguou
         look(after_timeout, true).await?,
         (None, OperationState::Queued),
         "a timed-out attempt may still land"
+    );
+    let unproven = wake(&[&bare_limited], false).await?;
+    assert_eq!(
+        look(unproven, true).await?,
+        (None, OperationState::Queued),
+        "a 429 with no proof it was refused before dispatch may still land"
     );
     let reclaimed = wake(&[&busy], true).await?;
     assert_eq!(

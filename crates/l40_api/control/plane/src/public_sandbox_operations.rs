@@ -1968,6 +1968,11 @@ pub(crate) const CONVERGENCE_TIMEOUT_CAUSE: &str = "convergence_timeout";
 /// it as its 429, with the requeue's `Retry-After`.
 pub(crate) const RATE_LIMITED_CAUSE: &str = "rate_limited";
 
+/// The field a result records, beside its cause, when the controller's
+/// refusal proves the attempt reached no node: a waiter may end such an
+/// operation without a mutation left to land.
+pub(crate) use pplx_space_public_operation_engine::public_operations::REFUSED_BEFORE_DISPATCH;
+
 /// The cause a result records when the golden gate refused it as busy
 /// behind an open lifecycle operation: the dispatcher polls it as progress,
 /// and an ECW waiter answers the gate's typed `409` as the in-request path
@@ -2019,6 +2024,15 @@ fn controller_error_result(
     let unavailable = error.status() == StatusCode::SERVICE_UNAVAILABLE;
     let internal =
         error.status().is_server_error() && is_non_retryable_create_controller_error(&error);
+    // Only a typed refusal proves the attempt reached no node: the gate's
+    // busy answer, admission and the live cap, or a backend's own refused
+    // before start. A bare 429 (a node's `ResourceExhausted`) may have
+    // landed, so it carries its cause but not this proof.
+    let refused_before_dispatch = busy
+        || (rate_limited
+            && (error.is_cluster_admission_rejection()
+                || error.is_live_cap_refusal()
+                || error.is_refused_before_start()));
     let retry_after = error.retry_after_header();
     let mut result = controller_error_outcome(operation, error);
     let cause = if rate_limited {
@@ -2048,6 +2062,9 @@ fn controller_error_result(
         });
         if let Some(fields) = terminal_error.as_object_mut() {
             fields.entry("cause").or_insert_with(|| cause.into());
+            if refused_before_dispatch {
+                fields.insert(REFUSED_BEFORE_DISPATCH.to_owned(), true.into());
+            }
             // A retry the budget ends terminalizes with this record, so a
             // rate limit keeps its hint for the reader that answers it.
             if (rate_limited || cause == UNAVAILABLE_CAUSE)

@@ -477,13 +477,16 @@ async fn requeued_answer(
 }
 
 /// What an operation's history, read so far, says about its attempts:
-/// whether any of them may have reached the node. A refusal (a rate limit,
-/// the gate's busy answer) proves only that its own attempt didn't, so a
-/// refused operation is ended only when every claim before it was refused
-/// too. A requeue with any other cause (a timeout after dispatch), or a
-/// claim taken while an earlier one never recorded its disposition (a
-/// lease that lapsed mid-call), leaves a mutation that may still land, and
-/// the operation is observed to its own end instead.
+/// whether any of them may have reached the node. A typed refusal (a rate
+/// limit from admission or the live cap, the gate's busy answer, recorded
+/// with `refused_before_dispatch`) proves only that its own attempt didn't,
+/// so a refused operation is ended only when every claim, the latest
+/// included, was refused that way. A requeue recorded without that proof
+/// (a node's bare 429, an older executor's) or with any other cause (a
+/// timeout after dispatch), or a claim taken while an earlier one never
+/// recorded its disposition (a lease that lapsed mid-call), leaves a
+/// mutation that may still land, and the operation is observed to its own
+/// end instead.
 #[derive(Clone, Default)]
 struct Attempts {
     claim_open: bool,
@@ -504,10 +507,15 @@ impl Attempts {
                 self.claim_open = true;
             }
             PublicOperationEventType::Requeued => {
+                // Its cause alone isn't proof: a node's bare 429 may have
+                // landed. Only the executor's typed refusal is.
                 let refused = matches!(
                     event.get("cause").and_then(serde_json::Value::as_str),
                     Some(RATE_LIMITED_CAUSE | LIFECYCLE_BUSY_CAUSE)
-                );
+                ) && event
+                    .get(crate::public_sandbox_operations::REFUSED_BEFORE_DISPATCH)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true);
                 self.may_have_dispatched |= !refused;
                 self.claim_open = false;
             }

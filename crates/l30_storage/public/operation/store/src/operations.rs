@@ -240,7 +240,9 @@ pub async fn fetch(
 
 /// Whether `operation_id` of `org_id` is in the owner scope of `subject_id`:
 /// a native operation that subject requested, or, with no subject, one with
-/// no actor or a local actor.
+/// no actor or a local actor. An `ecw` operation is in no native owner
+/// scope: it has no actor, and its sandbox may be a federated owner's that
+/// a local credential in the same organization can't see.
 pub async fn in_owner_scope(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -253,6 +255,7 @@ pub async fn in_owner_scope(
              LEFT JOIN users actor ON actor.id = op.actor_user_id
              WHERE op.org_id = $1 AND op.operation_id = $2
                AND ($3::UUID IS NULL OR op.api_product = 'native')
+               AND op.api_product <> 'ecw'
                AND (($3::UUID IS NOT NULL AND op.actor_user_id = $3)
                  OR ($3::UUID IS NULL AND
                      (op.actor_user_id IS NULL OR actor.owner_source = 'local')))
