@@ -1818,6 +1818,35 @@ fn a_busy_kind_without_a_native_deadline_is_deferred_instead() {
     }
 }
 
+#[test]
+fn a_start_refused_for_an_open_suspend_waits_as_busy() {
+    // With the supersede off, the gate's refusal keeps the wake's `503`, as
+    // before the supersede, and the dispatcher waits for the suspend
+    // without spending an attempt. The same `503` from the substrate, not
+    // the lease, still spends one.
+    let sandbox_id = SandboxId::new();
+    let mut op = claimed_delete_operation(sandbox_id, OrgId::new(), None, ApiProduct::Native);
+    op.kind = OperationKind::StartSandbox;
+    let refused = crate::golden_lifecycle::suspend_in_flight(sandbox_id);
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let result = controller_error_result(&op, refused);
+    assert_eq!(result.state, OperationState::Queued);
+    assert_eq!(
+        result.requeue_reason,
+        PublicOperationRequeueReason::RetryDeferred
+    );
+    assert!(result.requeue_reason.preserves_retry_budget());
+
+    let substrate = ControllerError::from(
+        crate::controllers::substrate::SubstrateError::suspend_in_flight(sandbox_id),
+    );
+    let result = controller_error_result(&op, substrate);
+    assert_eq!(
+        result.requeue_reason,
+        PublicOperationRequeueReason::TransientFailure
+    );
+}
+
 #[tokio::test]
 async fn admitted_create_re_execution_after_success_does_not_create_again() -> TestResult {
     let db = pg_test_db().await?;

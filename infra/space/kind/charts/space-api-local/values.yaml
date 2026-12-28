@@ -356,6 +356,16 @@ inlineOperations:
 drainV2:
   enabled: "false"
 
+# SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED: whether a wake supersedes a suspend
+# that recorded its capture, resuming it instead of waiting on its upload.
+# Off, as in the binary: a release before the supersede can't honor one, so
+# it's turned on once every API and cluster-controller replica runs a
+# release that does. Must equal `durableSuspendSupersede.enabled` in
+# space-cluster-controller-local, whose public-operation dispatcher runs
+# wakes too. The Kind bench turns it on in values-kind.yaml, in both charts.
+durableSuspendSupersede:
+  enabled: "false"
+
 # SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED: "true" lets `POST
 # /firewall-rollouts` and its rollback target every live worker. Empty, which
 # renders no env var, so every push and rollback is refused as not enabled.

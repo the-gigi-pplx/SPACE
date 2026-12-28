@@ -10,7 +10,6 @@ use super::lifecycle_controller::LifecycleController;
 use super::updates::{AccessIdleTimeoutOutcome, AutoLifecycleTouchOutcome};
 use crate::controllers::ControllerError;
 use crate::controllers::substrate::{ActivationClient, RuntimeClient};
-use crate::golden_lifecycle::operation_for;
 use crate::metrics::sandbox::api::SandboxApiMetricIdentity;
 use crate::models::{Sandbox, SandboxActivationRequest};
 use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
@@ -168,7 +167,9 @@ impl SandboxController {
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
         refuse_unfinished_create(stored_lifecycle(sandbox), action)?;
-        let kind = operation_for(action, stored_lifecycle(sandbox));
+        let kind = self
+            .golden_lifecycle
+            .operation_for(action, stored_lifecycle(sandbox));
         // Resolve the activation options before the gate, as the action
         // itself does first: a malformed request is refused even when it
         // would join another wake, and a join waits only the caller's own
@@ -212,8 +213,9 @@ impl SandboxController {
         };
         let seen = sandbox.and_then(|s| s.seen_lease(id));
         let joined = move || joined_wake_body(id, action);
-        // Only a wake's substrate wake hands a captured suspend over to it.
-        if supersedes(action) {
+        // Only a wake's substrate wake hands a captured suspend over to it,
+        // and only with the supersede on.
+        if self.golden_lifecycle.supersedes(action) {
             return self
                 .golden_lifecycle
                 .guard_waking_seen(
@@ -276,11 +278,11 @@ impl SandboxController {
             let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
             // The connect's tracked action already spends from `started`.
             let seen = sandbox.seen_lease(sandbox.id);
-            let kind = operation_for(action, stored);
+            let kind = gate.operation_for(action, stored);
             let joined = move || joined_wake_body(sandbox.id, action);
             let wake = move |_| Box::pin(tracked);
             async move {
-                if supersedes(action) {
+                if gate.supersedes(action) {
                     gate.guard_waking_seen(
                         db,
                         sandbox.id,
@@ -520,15 +522,6 @@ impl SandboxController {
 /// What a wake joins on: its action, the activity of an implicit one (each
 /// activity has its own wake policy, so an implicit wake only joins one for
 /// the same activity, never an explicit wake), and whether it blocks.
-/// Whether `action`'s wake may supersede a suspend that recorded its
-/// capture ([`crate::golden_lifecycle::Gate::guard_waking_seen`]): only a
-/// wake or an implicit wake, whose substrate wake resumes the capture under
-/// the suspend it supersedes. A start or an explicit restore takes a path
-/// that doesn't, so it stays refused as busy behind the suspend.
-fn supersedes(action: SandboxAction) -> bool {
-    matches!(action, SandboxAction::Wake | SandboxAction::ImplicitWake(_))
-}
-
 fn join_key(action: SandboxAction, blocking: bool) -> String {
     let what = match action {
         SandboxAction::ImplicitWake(activity) => format!("{}/{activity:?}", action.as_str()),

@@ -84,11 +84,11 @@ pub(super) fn redrive_budget() -> Duration {
     crate::controllers::substrate::NODE_RPC_TIMEOUT + Duration::from_secs(60)
 }
 
-/// Whether the cancellation shield applies to this wake: only restore-shaped
-/// wakes (`suspended`/`restoring` pre-wake lifecycle, or `suspending`, whose
-/// wake supersedes a captured suspend and restores its capture) on a
-/// substrate that leaves `restoring -> started` to the caller's completion
-/// CAS (Kubernetes).
+/// Whether the cancellation shield applies to `sandbox_id`'s wake: only
+/// restore-shaped wakes (`suspended`/`restoring` pre-wake lifecycle, or
+/// `suspending` when the wake carries a pending supersede of a captured
+/// suspend, whose capture it restores) on a substrate that leaves
+/// `restoring -> started` to the caller's completion CAS (Kubernetes).
 /// Everything else keeps existing semantics:
 /// * the direct substrate does not guarantee this: its worker-local
 ///   wake leaves the pre-wake lifecycle (`suspended`, or `restoring` kept by
@@ -102,11 +102,15 @@ pub(super) fn redrive_budget() -> Duration {
 pub(super) fn shield_applies(
     capabilities: SubstrateCapabilities,
     pre_wake_lifecycle: SandboxLifecycle,
+    sandbox_id: SandboxId,
 ) -> bool {
-    let restore_shaped = matches!(
-        pre_wake_lifecycle,
-        SandboxLifecycle::Suspended | SandboxLifecycle::Restoring | SandboxLifecycle::Suspending
-    );
+    let restore_shaped = match pre_wake_lifecycle {
+        SandboxLifecycle::Suspended | SandboxLifecycle::Restoring => true,
+        SandboxLifecycle::Suspending => {
+            sandbox_store::lifecycle_lease::supersede_is_pending(sandbox_id)
+        }
+        _ => false,
+    };
     restore_shaped && capabilities.caller_completes_claimed_restore
 }
 

@@ -21,6 +21,13 @@ k8s:
 drainV2:
   enabled: "true"
 
+# A wake's supersede of a captured suspend (SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED),
+# so the wake-mid-upload scenario resumes the capture; off in the chart
+# default. space-cluster-controller-local's values-kind.yaml turns the
+# controller's side on too.
+durableSuspendSupersede:
+  enabled: "true"
+
 # Kind's data plane serves Native files (space-data-plane-local's nativeFiles),
 # deciding each request through the listener. Helm replaces a list, so this
 # names internal-api again.

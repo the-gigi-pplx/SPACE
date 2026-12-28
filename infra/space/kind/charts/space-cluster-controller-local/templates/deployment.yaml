@@ -230,6 +230,10 @@ spec:
             # The drain's v2 engine; see `drainV2` in values.yaml.
             - name: SPACE_DRAIN_V2_ENABLED
               value: {{ .Values.drainV2.enabled | quote }}
+            # A wake's supersede of a captured suspend; see
+            # `durableSuspendSupersede` in values.yaml.
+            - name: SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED
+              value: {{ .Values.durableSuspendSupersede.enabled | quote }}
             {{- with .Values.firewallRulesController }}
             {{- /* Rendered only when set; see `firewallRulesController` in values.yaml. */}}
             {{- if and (not (kindIs "invalid" .enabled)) (not (empty (toString .enabled))) }}

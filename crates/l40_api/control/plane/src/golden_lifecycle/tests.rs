@@ -275,7 +275,6 @@ async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held(
     };
     let pool = &test_db.pool;
     let db = Db::from(pool.clone());
-    let gate = gate(Duration::from_secs(60));
     let open = insert_sandbox(pool, "started").await?;
     assert!(matches!(
         lease::acquire(
@@ -296,7 +295,8 @@ async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held(
     .bind(held)
     .execute(pool)
     .await?;
-    for id in [open, held] {
+    for (id, supersede) in [(open, false), (open, true), (held, false), (held, true)] {
+        let gate = super::supersede_tests::gate(supersede);
         let before = lease_row(pool, id).await?;
         for (kind, result) in [
             (OperationKind::Pause, Settle::Paused),
@@ -315,9 +315,20 @@ async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held(
                 .await
                 .expect_err("refused");
             assert!(!ran.load(Ordering::SeqCst), "{kind:?}: the node call ran");
-            // A wake refused by an open suspend gets the typed busy answer.
-            assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
-            if (id, kind) == (open, OperationKind::Resume) {
+            // A wake refused by an open suspend answers retry-shortly with
+            // the supersede off, as before it, and gets the typed busy
+            // answer with it on.
+            if (id, kind, supersede) == (open, OperationKind::Resume, false) {
+                assert_eq!(
+                    refused.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{kind:?}"
+                );
+                assert!(refused.is_refused_by_open_suspend(), "{kind:?}");
+            } else {
+                assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
+            }
+            if (id, kind, supersede) == (open, OperationKind::Resume, true) {
                 assert!(refused.retry_after_header().is_some(), "{kind:?}");
             }
         }

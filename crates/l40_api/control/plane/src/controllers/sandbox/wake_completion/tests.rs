@@ -827,3 +827,46 @@ async fn redrive_terminates_immediately_when_row_is_deleted() -> TestResult {
     );
     Ok(())
 }
+
+/// The shield covers a wake of a `suspending` row only while that wake
+/// carries a pending supersede of a captured suspend: with the supersede
+/// off nothing opens one, so the wake keeps the unshielded semantics it had
+/// before the supersede.
+#[tokio::test]
+async fn a_suspending_wake_is_shielded_only_when_it_supersedes() {
+    let kubernetes = SubstrateCapabilities::KUBERNETES;
+    let id = SandboxId::new();
+    assert!(shield_applies(kubernetes, SandboxLifecycle::Suspended, id));
+    assert!(shield_applies(kubernetes, SandboxLifecycle::Restoring, id));
+    assert!(!shield_applies(
+        kubernetes,
+        SandboxLifecycle::Suspending,
+        id
+    ));
+    assert!(!shield_applies(kubernetes, SandboxLifecycle::Started, id));
+    for supersede in [false, true] {
+        let open = lease::PendingOpen {
+            kind: OperationKind::Restore,
+            owner: "waker".into(),
+            key: None,
+            deadline: Duration::from_secs(60),
+            join: None,
+            open_by: None,
+            retry_bound: None,
+            supersede,
+        };
+        let ((shielded, direct), _) = lease::deferred(id, open, async {
+            (
+                shield_applies(kubernetes, SandboxLifecycle::Suspending, id),
+                shield_applies(
+                    SubstrateCapabilities::DIRECT,
+                    SandboxLifecycle::Suspending,
+                    id,
+                ),
+            )
+        })
+        .await;
+        assert_eq!(shielded, supersede, "supersede {supersede}");
+        assert!(!direct, "supersede {supersede}");
+    }
+}

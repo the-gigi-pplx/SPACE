@@ -21,7 +21,11 @@ use crate::controllers::ControllerError;
 
 /// Opens a suspend on a started sandbox, moves it to `suspending` and, when
 /// `captured`, records its capture, all under the suspend's epoch.
-async fn suspending(db: &Db, pool: &PgPool, captured: bool) -> TestResult<(SandboxId, Epoch)> {
+pub(super) async fn suspending(
+    db: &Db,
+    pool: &PgPool,
+    captured: bool,
+) -> TestResult<(SandboxId, Epoch)> {
     let id = insert_sandbox(pool, "started").await?;
     run_execution(pool, id).await?;
     let Acquired::Opened { epoch, .. } =
@@ -38,15 +42,15 @@ async fn suspending(db: &Db, pool: &PgPool, captured: bool) -> TestResult<(Sandb
 }
 
 #[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
-struct Row {
-    lifecycle: String,
-    lifecycle_epoch: i64,
-    op_kind: Option<String>,
-    hold_reason: Option<String>,
-    last_outcome: Option<String>,
+pub(super) struct Row {
+    pub(super) lifecycle: String,
+    pub(super) lifecycle_epoch: i64,
+    pub(super) op_kind: Option<String>,
+    pub(super) hold_reason: Option<String>,
+    pub(super) last_outcome: Option<String>,
 }
 
-async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
+pub(super) async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
     Ok(sqlx::query_as(sql!(
         "SELECT lifecycle, lifecycle_epoch, op_kind, hold_reason, last_outcome
            FROM sandboxes
@@ -57,13 +61,23 @@ async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
     .await?)
 }
 
+/// A gate with the supersede switch (`supersede`) as given and the rest of
+/// its configuration at the defaults.
+pub(super) fn gate(supersede: bool) -> super::Gate {
+    super::Gate::new(super::Config {
+        supersede_captured_suspends: supersede,
+        ..super::Config::default()
+    })
+}
+
 /// Runs `wake` as a wake that may supersede a captured suspend
-/// ([`super::Gate::guard_waking_seen`]), as a restore of a `suspending` row.
+/// ([`super::Gate::guard_waking_seen`]), as a restore of a `suspending` row,
+/// with the supersede on.
 async fn waking<F>(db: &Db, id: SandboxId, wake: F) -> Result<(), ControllerError>
 where
     F: std::future::Future<Output = Result<(), ControllerError>>,
 {
-    super::Gate::new(super::Config::default())
+    gate(true)
         .guard_waking_seen(
             db,
             id,
@@ -79,7 +93,7 @@ where
 
 /// The wake's first write: the open of its supersede, once the substrate
 /// admitted the restore.
-async fn first_write(db: &Db, id: SandboxId) -> Result<(), ControllerError> {
+pub(super) async fn first_write(db: &Db, id: SandboxId) -> Result<(), ControllerError> {
     lease::admit_supersede(id);
     lease::open_pending_now(db, id)
         .await
@@ -226,7 +240,7 @@ async fn a_wake_refused_before_it_opens_leaves_the_suspend() -> TestResult {
 /// A wake of a suspend that hasn't recorded its capture is refused by its
 /// first write's open: the typed busy answer, and the suspend as it was.
 /// So is a start or an explicit restore of a captured one, which doesn't
-/// supersede.
+/// supersede even with the supersede on.
 #[tokio::test]
 async fn a_wake_before_the_capture_is_busy() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -245,7 +259,7 @@ async fn a_wake_before_the_capture_is_busy() -> TestResult {
 
     let (captured, _) = suspending(&db, pool, true).await?;
     let before = row(pool, captured).await?;
-    let error = super::Gate::new(super::Config::default())
+    let error = gate(true)
         .guard_joining_seen(
             &db,
             captured,

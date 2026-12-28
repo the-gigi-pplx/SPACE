@@ -1616,7 +1616,7 @@ impl super::lifecycle_controller::LifecycleController {
                         .lifecycle
                         .parse::<SandboxLifecycle>()
                         .is_ok_and(|lc| {
-                            wake_completion::shield_applies(self.substrate.capabilities(), lc)
+                            wake_completion::shield_applies(self.substrate.capabilities(), lc, id)
                         })
                     {
                         completion_guard.arm(wake_completion::wake_completion_redrive(
@@ -1805,7 +1805,7 @@ impl super::lifecycle_controller::LifecycleController {
                         .lifecycle
                         .parse::<SandboxLifecycle>()
                         .is_ok_and(|lc| {
-                            wake_completion::shield_applies(self.substrate.capabilities(), lc)
+                            wake_completion::shield_applies(self.substrate.capabilities(), lc, id)
                         })
                     {
                         completion_guard.arm(wake_completion::wake_completion_redrive(

@@ -28,10 +28,12 @@ fn suspend_pending() -> E2bApiError {
 /// wake and recovery after a missed keepalive pass through here.
 ///
 /// Also whether the connect wakes into a suspend that's still open on a
-/// `suspending` row: one whose capture landed, which the wake supersedes
-/// instead of waiting on its upload, or one still capturing, which answers
-/// the wake busy. A `suspending` row with no suspend open waits on its
-/// upload as before.
+/// `suspending` row, with the supersede on
+/// ([`crate::golden_lifecycle::Gate::supersedes_captured_suspends`]): one
+/// whose capture landed, which the wake supersedes instead of waiting on its
+/// upload, or one still capturing, which answers the wake busy. A
+/// `suspending` row with no suspend open, or any with the supersede off,
+/// waits on its upload as before.
 pub(super) async fn fenced_connect(
     state: &AppState,
     scope: &SandboxAccessScope,
@@ -49,10 +51,15 @@ pub(super) async fn fenced_connect(
             .await;
         return Ok(((sandbox, native, None), false));
     }
-    // An open suspend doesn't hold a connect behind its upload: the
-    // connect's wake supersedes it once its capture landed, and is busy
-    // before that. An unreadable answer waits as before.
-    if matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+    // With the supersede on, an open suspend doesn't hold a connect behind
+    // its upload: the connect's wake supersedes it once its capture landed,
+    // and is busy before that. An unreadable answer waits as before, and so
+    // does every connect with the supersede off.
+    if state
+        .sandbox_controller
+        .golden_lifecycle()
+        .supersedes_captured_suspends()
+        && matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
         && matches!(
             pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(
                 &state.pool,
