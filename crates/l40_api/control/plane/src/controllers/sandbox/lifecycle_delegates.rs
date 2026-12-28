@@ -424,7 +424,7 @@ impl SandboxController {
             // above), the open's wait for the row's lock and the node calls
             // (the resume's own arm), and the gate closes what opened.
             Some(SandboxLifecycleState::Paused) => {
-                Box::pin(self.resume_or_wake(
+                let (result, reported) = Box::pin(self.resume_or_wake(
                     db,
                     sandbox,
                     identity,
@@ -432,7 +432,12 @@ impl SandboxController {
                     started,
                     IfResidentGone::WakeUnlessStopped,
                 ))
-                .await
+                .await;
+                // A fallback wake reported its own reconnect.
+                if reported {
+                    return result;
+                }
+                result
             }
             _ => return Box::pin(run(SandboxAction::Wake)).await,
         };
@@ -527,10 +532,11 @@ impl SandboxController {
         };
         let started = std::time::Instant::now();
         let resumed = self.resume_or_wake(db, sandbox, identity, client, started, if_gone);
-        let result = Box::pin(resumed).await;
+        let (result, reported) = Box::pin(resumed).await;
         // A wake's resident resume is its reconnect, reported as the
-        // connect's own resident arm reports it.
-        if reports_reconnect {
+        // connect's own resident arm reports it, unless a fallback wake
+        // already reported it.
+        if reports_reconnect && !reported {
             let (outcome, phase, reason) = if result.is_err() {
                 (Outcome::WakeFailed, Phase::Api, Reason::Unavailable)
             } else {
@@ -551,6 +557,8 @@ impl SandboxController {
     /// that retires its pod, so a pod it retired has always moved the row
     /// on first. Neither an error's text nor a failed dial is proof; the
     /// resume's error answers then, and a retry resumes the resident.
+    /// Also answers whether a fallback wake ran, which reports its own
+    /// reconnect, so the caller doesn't report the attempt twice.
     async fn resume_or_wake(
         &self,
         db: &Db,
@@ -559,7 +567,7 @@ impl SandboxController {
         client: ActivationClient,
         started: std::time::Instant,
         if_gone: IfResidentGone,
-    ) -> Result<(), ControllerError> {
+    ) -> (Result<(), ControllerError>, bool) {
         let resume = self.gated_wake(
             db,
             sandbox,
@@ -569,10 +577,10 @@ impl SandboxController {
             started,
         );
         let Err(err) = Box::pin(resume).await else {
-            return Ok(());
+            return (Ok(()), false);
         };
         if if_gone == IfResidentGone::Fail {
-            return Err(err);
+            return (Err(err), false);
         }
         // The look is held to what is left of the connect's budget, like
         // the resume was: a pool that can't hand out a connection answers
@@ -584,17 +592,20 @@ impl SandboxController {
             row_moved_on(sandbox, &fresh).then_some(fresh)
         };
         let Ok(Some(fresh)) = tokio::time::timeout(left, look).await else {
-            return Err(err);
+            return (Err(err), false);
         };
         tracing::info!(
             sandbox_id = %sandbox.id,
             %err,
             "a resident proven paused was gone by its resume; waking the row as it now is"
         );
-        if if_gone == IfResidentGone::WakeUnlessStopped {
-            refuse_unless_connect_may_wake(&fresh)?;
+        if if_gone == IfResidentGone::WakeUnlessStopped
+            && let Err(refused) = refuse_unless_connect_may_wake(&fresh)
+        {
+            return (Err(refused), false);
         }
-        Box::pin(self.gated_wake(db, &fresh, identity, SandboxAction::Wake, client, started)).await
+        let wake = self.gated_wake(db, &fresh, identity, SandboxAction::Wake, client, started);
+        (Box::pin(wake).await, true)
     }
 
     /// Forwards to `LifecycleController::stats`.

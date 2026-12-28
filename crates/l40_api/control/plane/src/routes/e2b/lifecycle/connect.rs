@@ -473,7 +473,11 @@ async fn wake_for_connect(
         return Ok((true, None));
     }
     let (sandbox, native) = reread_woken(state, scope, sandbox_id).await?;
-    let dispatched = should_wake_on_connect(&sandbox, &native)
+    // Only a `started` row is the rolled-back suspend's: one a later
+    // suspend paused, or a peer's wake is restoring, is left as it is.
+    let repair = sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Started.as_str();
+    let dispatched = repair
+        && should_wake_on_connect(&sandbox, &native)
         && reached_runtime(
             connect_wake(state, &sandbox, identity, client_id, started).await?,
             identity,
@@ -551,7 +555,7 @@ async fn connect_wake_once(
     let in_request = sandbox.lifecycle == SandboxLifecycle::Started.as_str()
         || sandbox.lifecycle == SandboxLifecycle::Suspending.as_str();
     if state.ecw_shared_core.enabled(EcwVerb::Connect) && !in_request {
-        return shared_core::run_lifecycle(
+        let ran = shared_core::run_lifecycle(
             state,
             sandbox.org_id,
             sandbox.id,
@@ -560,7 +564,11 @@ async fn connect_wake_once(
             identity,
             shared_core::wait_deadline(started),
         )
-        .await;
+        .await?;
+        if ran == shared_core::Ran::Joined {
+            joined_activation(&state.pool, sandbox.id).await;
+        }
+        return Ok(ran);
     }
     record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle).await?;
     state
@@ -576,4 +584,25 @@ async fn connect_wake_once(
         .await
         .map(|()| shared_core::Ran::Dispatched)
         .map_err(controller_error)
+}
+
+/// A connect that joined another's wake still stamps its own activation
+/// intent, as joining an in-flight restore did in the request: the
+/// runtime-upgrade fence reads the latest one. Warn-only, like that join.
+async fn joined_activation(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+) {
+    let stamped =
+        pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
+            db, sandbox_id,
+        )
+        .await;
+    if let Err(error) = stamped {
+        tracing::warn!(
+            sandbox_id = %sandbox_id,
+            %error,
+            "failed to record external sandbox activation timestamp while joining a wake"
+        );
+    }
 }
