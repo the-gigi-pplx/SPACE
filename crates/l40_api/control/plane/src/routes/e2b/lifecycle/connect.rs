@@ -753,14 +753,18 @@ async fn wake_for_connect(
     }
     let (sandbox, native) = reread_woken(state, scope, sandbox_id, false).await?;
     refuse_overtaken(&sandbox, &native)?;
-    let dispatched = should_wake_on_connect(&sandbox, &native)
-        && reached_runtime(
-            connect_wake(state, &sandbox, identity, client_id, started, None).await?,
-            identity,
-            &sandbox,
-            started,
-        );
-    Ok((dispatched, Some((sandbox, native))))
+    if !should_wake_on_connect(&sandbox, &native) {
+        return Ok((false, Some((sandbox, native))));
+    }
+    let ran = connect_wake(state, &sandbox, identity, client_id, started, None).await?;
+    if reached_runtime(ran, identity, &sandbox, started) {
+        return Ok((true, Some((sandbox, native))));
+    }
+    // A peer finished the wake before this one ran: the rows it left are
+    // read again rather than the ones before it.
+    let (sandbox, native) = reread_woken(state, scope, sandbox_id, false).await?;
+    refuse_overtaken(&sandbox, &native)?;
+    Ok((false, Some((sandbox, native))))
 }
 
 /// A row a suspend took after this connect's wake answered, `suspending`

@@ -210,7 +210,9 @@ impl SandboxController {
                 SandboxLifecycle::Started if current.active_execution_generation > generation => {
                     return Ok(Some((current, None)));
                 }
-                SandboxLifecycle::Started if !paused => {}
+                // A paused carrier that turned started on the same
+                // execution is a rolled-back suspend, still to be proven.
+                SandboxLifecycle::Started => {}
                 SandboxLifecycle::Paused if paused => {}
                 _ => return Ok(Some((current, None))),
             }
@@ -223,7 +225,7 @@ impl SandboxController {
                     // Only the substrate can confirm absence and retire the
                     // exact pod under lock. A failed dial never releases it.
                     // A paused row waits for its lifecycle to move on.
-                    if !paused && current.active_pod_uid.is_some() {
+                    if current.lifecycle == "started" && current.active_pod_uid.is_some() {
                         let probe = self
                             .lifecycle
                             .substrate
