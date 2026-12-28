@@ -462,20 +462,11 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     // waiter is still there: until its suspend opens, the row reads as it
     // did before (or as an earlier restore leaves it), and a keepalive or a
     // joined restore now would be undone by it. The connect goes on from
-    // the row the suspend leaves.
-    // Every lifecycle the wire can still connect to is held, the transient
-    // ones and `suspending` included (its open suspend is settled as the
-    // wake settles it, but one queued behind it is waited out); a row
-    // being torn down is refused below.
-    if !matches!(
-        sandbox.lifecycle.parse(),
-        Ok(SandboxLifecycle::Stopping
-            | SandboxLifecycle::Stopped
-            | SandboxLifecycle::Deleting
-            | SandboxLifecycle::Quarantined
-            | SandboxLifecycle::Failed)
-            | Err(_)
-    ) {
+    // the row the suspend leaves. Only a pause on the shared core can be
+    // left queued; with its switch off, a connect goes on as before.
+    if state.ecw_shared_core.enabled(EcwVerb::Pause)
+        && shared_core::holds_for_pending_suspend(&sandbox.lifecycle)
+    {
         sandbox = shared_core::await_pending_suspend(
             &state.pool,
             sandbox,

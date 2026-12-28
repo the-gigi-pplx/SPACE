@@ -753,6 +753,18 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
         "a restore that lands meanwhile doesn't end the wait"
     );
 
+    let torn_down = await_pending_suspend(&db, sandbox.clone(), soon(), || {
+        let mut row = sandbox.clone();
+        row.lifecycle = "deleting".to_owned();
+        async move { Ok(row) }
+    })
+    .await
+    .map_err(|error| format!("{}", error.status))?;
+    assert_eq!(
+        torn_down.lifecycle, "deleting",
+        "a row torn down meanwhile is answered as it is"
+    );
+
     let mut suspending = sandbox.clone();
     suspending.lifecycle = "suspending".to_owned();
     let behind_open = await_pending_suspend(&db, suspending.clone(), soon(), || {

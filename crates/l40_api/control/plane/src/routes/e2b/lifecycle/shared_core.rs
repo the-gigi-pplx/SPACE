@@ -725,6 +725,24 @@ fn lifecycle_failure(
     failure
 }
 
+/// Whether a connect to a row in `lifecycle` is held behind the sandbox's
+/// pending suspends: every lifecycle the wire can still connect to, the
+/// transient ones and `suspending` included (its open suspend is settled
+/// as the wake settles it, but one queued behind it is waited out). A row
+/// being torn down isn't held; the connect refuses it as before.
+pub(in crate::routes::e2b) fn holds_for_pending_suspend(lifecycle: &str) -> bool {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    !matches!(
+        lifecycle.parse(),
+        Ok(SandboxLifecycle::Stopping
+            | SandboxLifecycle::Stopped
+            | SandboxLifecycle::Deleting
+            | SandboxLifecycle::Quarantined
+            | SandboxLifecycle::Failed)
+            | Err(_)
+    )
+}
+
 /// Wait, until `deadline`, for every suspend recorded on the sandbox before
 /// the connect, so a connect lands after a pause recorded before it, even
 /// one whose waiter already answered: until a suspend opens, the row reads
@@ -766,9 +784,11 @@ where
                     tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
                     in_progress()
                 })?;
-            // A suspend that ended or opened after the last read left a
-            // newer row: the connect goes on from it.
-            if !queued && (!running || current.lifecycle == "suspending") {
+            // A suspend that ended or opened after the last read, or a
+            // teardown since, left a newer row: the connect goes on from it.
+            if !holds_for_pending_suspend(&current.lifecycle)
+                || (!queued && (!running || current.lifecycle == "suspending"))
+            {
                 return if waited { reread().await } else { Ok(current) };
             }
             waited = true;
