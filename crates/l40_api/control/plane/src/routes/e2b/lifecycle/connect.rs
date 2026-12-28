@@ -50,28 +50,31 @@ type SettledForWake = (
     bool,
 );
 
-/// A wake of a `started` or `paused` row settles its pending suspend upload
-/// first, as the connect fence did: the wake goes on from the settled row,
+/// A wake of a `started`, `paused` or finalizing `suspending` row settles
+/// its pending suspend upload first, as the connect fence did: the wake goes on from the settled row,
 /// refused if a teardown or terminal state landed meanwhile, with the
 /// resident state the node proved, so it isn't probed again, and whether
 /// there was an upload to settle. Other rows go on as they are.
 async fn settle_for_wake(
     state: &AppState,
+    target: (&super::SandboxAccessScope, &str),
     sandbox: Sandbox,
     native: SandboxResponse,
     (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
 ) -> Result<SettledForWake, E2bApiError> {
-    if !matches!(
-        sandbox.lifecycle.parse(),
-        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
-    ) {
-        return Ok((sandbox, native, None, false));
-    }
-    let settled = state
-        .sandbox_controller
-        .settle_connect_suspend(&state.pool, &sandbox, identity, started, true)
-        .await
-        .map_err(controller_error)?;
+    let settled = match sandbox.lifecycle.parse() {
+        Ok(SandboxLifecycle::Suspending) => {
+            settle_finalizing(state, target, &sandbox, (identity, started))
+                .await?
+                .map(|fresh| (fresh, None))
+        }
+        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused) => state
+            .sandbox_controller
+            .settle_connect_suspend(&state.pool, &sandbox, identity, started, true)
+            .await
+            .map_err(controller_error)?,
+        _ => return Ok((sandbox, native, None, false)),
+    };
     let Some((fresh, proof)) = settled else {
         return Ok((sandbox, native, None, false));
     };
@@ -89,20 +92,62 @@ async fn settle_for_wake(
     Ok((fresh, native, proof, true))
 }
 
-/// Whether a `suspending` row is finalizing a suspend no longer open: its
-/// upload is still pending, so the wake waits on it rather than superseding
-/// it. An unreadable or slow answer counts as finalizing, so the grant
-/// waits on the wake rather than the wake on the catalog.
-async fn suspend_finalizing(state: &AppState, sandbox: &Sandbox) -> bool {
-    const LOOKUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
-    if !matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending)) {
-        return false;
+/// The longest a connect waits on a `suspending` row's upload, as the
+/// connect fence did, before answering the retryable finalizing 503.
+const SUSPEND_FINALIZE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A `suspending` row finalizing a suspend no longer open is settled first,
+/// as the fence settled it: its upload is waited on (an open suspend isn't;
+/// the wake supersedes it) until the row moves on or the upload is gone.
+/// Returns the re-read row once it changed, `None` if nothing was pending.
+async fn settle_finalizing(
+    state: &AppState,
+    (scope, sandbox_id): (&super::SandboxAccessScope, &str),
+    sandbox: &Sandbox,
+    (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
+) -> Result<Option<Sandbox>, E2bApiError> {
+    let wait = async {
+        if !suspend_upload_pending(state, sandbox).await {
+            return Ok(None);
+        }
+        #[cfg(all(test, feature = "kubernetes"))]
+        crate::controllers::sandbox::test_signals::suspend_settle_entered(sandbox.id);
+        let mut delay = std::time::Duration::from_millis(100);
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(1));
+            let fresh = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+            if fresh.lifecycle != sandbox.lifecycle
+                || fresh.active_execution_generation != sandbox.active_execution_generation
+                || !suspend_upload_pending(state, &fresh).await
+            {
+                return Ok(Some(fresh));
+            }
+        }
+    };
+    let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
+        .saturating_sub(started.elapsed())
+        .min(SUSPEND_FINALIZE_BUDGET);
+    match tokio::time::timeout(left, wait).await {
+        Ok(settled) => settled,
+        Err(_) => {
+            crate::controllers::sandbox::record_reconnect_attempt(
+                identity,
+                &sandbox.lifecycle,
+                crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
+                crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
+                crate::metrics::sandbox::api::ReconnectReason::Unavailable,
+                started,
+            );
+            Err(controller_error(
+                crate::controllers::sandbox::lifecycle::suspend_finalizing(),
+            ))
+        }
     }
-    tokio::time::timeout(LOOKUP_BUDGET, suspend_upload_pending(state, sandbox))
-        .await
-        .unwrap_or(true)
 }
 
+/// Whether a `suspending` row's upload is pending with no suspend open; an
+/// unreadable answer counts as pending, as the fence waited then.
 async fn suspend_upload_pending(state: &AppState, sandbox: &Sandbox) -> bool {
     if matches!(
         pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(&state.pool, sandbox.id)
@@ -331,6 +376,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     let (sandbox, native, in_place, settled) = if needs_wake {
         settle_for_wake(
             &state,
+            (&scope, &sandbox_id),
             sandbox,
             native,
             (reconnect_identity, reconnect_started_at),
@@ -347,33 +393,27 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             || in_place.is_some()
             || matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
             || should_wake_on_connect(&sandbox, &native));
-    // Renewed only once the lifecycle checks pass, so a renewal error cannot
-    // preempt their answer and a refused sandbox gets no newer grant: that
-    // of a `suspending` row still finalizing its upload only once its wake
-    // has answered, as the fence renewed it only after the upload settled.
+    // Renewed only once the lifecycle checks pass (and a finalizing suspend
+    // settled), so a renewal error cannot preempt their answer and a refused
+    // sandbox gets no newer grant, yet before the wake, whose restore may
+    // need it to unwrap the rootfs key.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
     // (the headers are optional here during the ramp) and a transient store
     // failure must not kill a reconnect that would otherwise succeed. Refresh
     // remains the enforced renewal path and still propagates.
-    let renew_grant = |sandbox: Sandbox| {
-        let state = &state;
-        let federated_service_grant = federated_service_grant.as_ref();
-        async move {
-            if let Err(error) =
-                persist_request_grant(state, &sandbox, federated_owner, federated_service_grant)
-                    .await
-            {
-                tracing::warn!(
-                    sandbox_id = %sandbox.id,
-                    %error,
-                    "failed to renew the federated service grant on connect; refresh remains the enforced path"
-                );
-            }
-        }
-    };
-    let renew_after_wake = needs_wake && suspend_finalizing(&state, &sandbox).await;
-    if !renew_after_wake {
-        renew_grant(sandbox.clone()).await;
+    if let Err(error) = persist_request_grant(
+        &state,
+        &sandbox,
+        federated_owner,
+        federated_service_grant.as_ref(),
+    )
+    .await
+    {
+        tracing::warn!(
+            sandbox_id = %sandbox.id,
+            %error,
+            "failed to renew the federated service grant on connect; refresh remains the enforced path"
+        );
     }
 
     let mut touched_by_wake = false;
@@ -401,9 +441,6 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             }
         };
         wake_trace.wake_completed();
-        if renew_after_wake {
-            renew_grant(sandbox.clone()).await;
-        }
         // A wake that found the sandbox already running didn't reach the
         // runtime, so the connect still owes it its keepalive.
         touched_by_wake = dispatched;
@@ -465,6 +502,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                     // touched again, within the same retries.
                     let (sandbox, native, in_place, settled) = settle_for_wake(
                         &state,
+                        (&scope, &sandbox_id),
                         sandbox,
                         native,
                         (reconnect_identity, reconnect_started_at),

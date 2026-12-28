@@ -14,7 +14,7 @@ const SUSPEND_FINALIZING: &str = "Suspend is still finalizing; retry connect";
 
 /// A connect's wake that met a suspend still finalizing, typed so a retry
 /// keys off its cause rather than its wording.
-pub(super) fn suspend_finalizing() -> ControllerError {
+pub(crate) fn suspend_finalizing() -> ControllerError {
     ControllerError::service_unavailable(SUSPEND_FINALIZING)
         .with_retry_after_header(std::time::Duration::from_secs(1))
         .with_retry_after_cause(ControllerRetryAfterCause::SuspendFinalizing)

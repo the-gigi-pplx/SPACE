@@ -5254,8 +5254,8 @@ async fn runtime_client_recovers_missing_suspending_pod(
     Ok(())
 }
 
-/// A connect into a suspend whose upload isn't durable yet waits on it in
-/// the wake's retry: it restores once the upload lands, and otherwise is
+/// A connect into a suspend whose upload isn't durable yet waits on it
+/// before its wake: it restores once the upload lands, and otherwise is
 /// answered retryable at the budget, leaving the missing pod's suspend as it
 /// was.
 #[cfg(feature = "kubernetes")]
@@ -5278,11 +5278,13 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
 
     // Act.
     let request = connect_route_request(fixture.sandbox_id, EMPTY_CONNECT)?;
+    use crate::controllers::sandbox::test_signals;
+    let entered = test_signals::suspend_settle_entries(fixture.sandbox_id);
     let pending = tokio::spawn(fixture.app.clone().oneshot(request));
-    // Let the connect's wake meet the suspend and start retrying.
-    use crate::controllers::sandbox::test_signals::await_suspend_finalizing_retry;
-    if !await_suspend_finalizing_retry(fixture.sandbox_id, Duration::from_secs(10)).await {
-        return Err("the connect's wake never met the finalizing suspend".into());
+    // Let the connect meet the finalizing suspend and start waiting on it.
+    let within = Duration::from_secs(10);
+    if !test_signals::await_suspend_settle_entry(fixture.sandbox_id, entered, within).await {
+        return Err("the connect never waited on the finalizing suspend".into());
     }
     if completes {
         use pplx_space_snapshot_model::SnapshotState::Ready;
