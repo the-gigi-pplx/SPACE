@@ -154,8 +154,9 @@ fn fence_error(err: crate::controllers::ControllerError) -> E2bApiError {
 const SUSPEND_FINALIZE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A `suspending` row finalizing a suspend no longer open is settled first,
-/// as the fence settled it: its upload is waited on (an open suspend isn't;
-/// the wake supersedes it) until the row moves on or the upload is gone.
+/// as the fence settled it: its upload is waited on (an open suspend isn't
+/// while the supersede is on; the wake supersedes it) until the row moves
+/// on or the upload is gone.
 /// Returns the re-read row once it changed, `None` if nothing was pending.
 async fn settle_finalizing(
     state: &AppState,
@@ -214,13 +215,25 @@ async fn settle_finalizing(
 }
 
 /// Whether a `suspending` row's upload is pending with no suspend open; an
-/// unreadable answer counts as pending, as the fence waited then.
+/// unreadable answer counts as pending, as the fence waited then. With the
+/// supersede off
+/// ([`crate::golden_lifecycle::Gate::supersedes_captured_suspends`]), an
+/// open suspend doesn't release the wait either: the connect waits on its
+/// upload, as before the supersede.
 async fn suspend_upload_pending(state: &AppState, sandbox: &Sandbox) -> bool {
-    if matches!(
-        pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(&state.pool, sandbox.id)
+    if state
+        .sandbox_controller
+        .golden_lifecycle()
+        .supersedes_captured_suspends()
+        && matches!(
+            pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(
+                &state.pool,
+                sandbox.id
+            )
             .await,
-        Ok(Some(_))
-    ) {
+            Ok(Some(_))
+        )
+    {
         return false;
     }
     !matches!(
@@ -432,9 +445,10 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         return Err(err);
     }
     // A connect into a suspending sandbox is a wake too, rather than a touch
-    // of a runtime being suspended: the golden gate supersedes a suspend
-    // whose capture landed and answers busy to one still capturing, and a
-    // wake that meets one still finalizing settles it and retries.
+    // of a runtime being suspended: with the supersede on, the golden gate
+    // supersedes a suspend whose capture landed and answers busy to one
+    // still capturing; with it off, the connect first waits on the suspend's
+    // upload. A wake that meets one still finalizing settles it and retries.
     let needs_wake = matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
         || should_wake_on_connect(&sandbox, &native);
     // A `started` or `paused` row's suspend upload settles before the grant
@@ -585,7 +599,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                         refuse_overtaken(&sandbox, &native)?;
                     }
                     // One the settlement found newly suspending goes through
-                    // the wake gate, which supersedes or answers busy.
+                    // the wake gate, which supersedes or answers busy (or,
+                    // with the supersede off, refuses it for the open
+                    // suspend).
                     // Only a row the settlement found moved on (another
                     // execution, or a lifecycle that changed) skips the
                     // repair wake; an unchanged one still gets it.
@@ -907,3 +923,6 @@ async fn connect_wake_once(
         .map(|()| shared_core::Ran::Dispatched)
         .map_err(controller_error)
 }
+
+#[cfg(test)]
+mod tests;

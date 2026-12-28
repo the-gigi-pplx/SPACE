@@ -532,6 +532,7 @@ space_rust_test(
         "src/routes/e2b/hosts.rs",
         "src/routes/e2b/lifecycle.rs",
         "src/routes/e2b/lifecycle/connect.rs",
+        "src/routes/e2b/lifecycle/connect/tests.rs",
         "src/routes/e2b/lifecycle/connect_routing.rs",
         "src/routes/e2b/lifecycle/shared_core.rs",
         "src/routes/e2b/lifecycle/shared_core/tests.rs",
