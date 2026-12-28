@@ -150,7 +150,10 @@ impl SandboxController {
     ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, ()> {
         use pplx_space_sandbox_model::SandboxLifecycle;
         let paused = paused_too && sandbox.lifecycle == "paused";
-        if !paused && (sandbox.lifecycle != "started" || sandbox.active_pod_uid.is_none()) {
+        // A podless started row (a direct execution keeps its live
+        // lifecycle until the upload is durable) waits on its upload too;
+        // only a pod-backed one can be proven a resident.
+        if !paused && sandbox.lifecycle != "started" {
             return Ok(None);
         }
         let generation = sandbox.active_execution_generation;
@@ -190,7 +193,7 @@ impl SandboxController {
                     // Only the substrate can confirm absence and retire the
                     // exact pod under lock. A failed dial never releases it.
                     // A paused row waits for its lifecycle to move on.
-                    if !paused {
+                    if !paused && current.active_pod_uid.is_some() {
                         let probe = self
                             .lifecycle
                             .substrate
