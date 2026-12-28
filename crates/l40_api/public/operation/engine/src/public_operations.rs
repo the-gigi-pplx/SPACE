@@ -2937,14 +2937,26 @@ async fn release_claimed_operation(
     .await?;
 
     if updated {
+        let mut event = serde_json::json!({
+            "state": OperationState::Queued.as_str(),
+            "retry_after_secs": duration_secs_i64(input.retry_after),
+        });
+        // The cause the executor recorded, so a waiter that didn't run the
+        // attempt learns why it was requeued.
+        if let Some(cause) = input
+            .carried_error
+            .as_ref()
+            .and_then(|error| error.get("cause"))
+            .filter(|cause| cause.is_string())
+            && let Some(fields) = event.as_object_mut()
+        {
+            fields.insert("cause".to_owned(), cause.clone());
+        }
         operation_store::events::append(
             &mut tx,
             input.operation_id,
             PublicOperationEventType::Requeued,
-            serde_json::json!({
-                "state": OperationState::Queued.as_str(),
-                "retry_after_secs": duration_secs_i64(input.retry_after),
-            }),
+            event,
         )
         .await?;
     }

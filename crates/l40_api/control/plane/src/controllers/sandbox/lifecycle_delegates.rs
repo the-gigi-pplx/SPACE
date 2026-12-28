@@ -312,15 +312,19 @@ impl SandboxController {
                     // paused in place: only the node's proof, asked again of
                     // the fresh row within what is left of the budget,
                     // resumes it rather than a generic wake. A successor
-                    // execution is another wake's, which this one joins.
+                    // execution, or a wake already open on the sandbox, is
+                    // another wake's, which this one joins.
+                    // A proof the budget cuts short stays the retryable
+                    // finalizing answer: an unproven row never takes it.
                     if in_place.is_none()
                         && rolled_back_in_place(sandbox, &fresh)
-                        && let Ok(settled) = tokio::time::timeout_at(
+                        && no_lifecycle_operation_open(db, &fresh).await?
+                        && let Some((settled, proof)) = tokio::time::timeout_at(
                             deadline,
                             self.settle_started_suspend(db, &fresh),
                         )
                         .await
-                        && let Some((settled, proof)) = settled?
+                        .map_err(|_| super::lifecycle::suspend_finalizing())??
                     {
                         in_place = proof;
                         fresh = settled;
@@ -795,4 +799,17 @@ fn rolled_back_in_place(original: &Sandbox, fresh: &Sandbox) -> bool {
         && fresh.active_execution_generation == original.active_execution_generation
         && fresh.active_pod_uid.is_some()
         && fresh.active_pod_uid == original.active_pod_uid
+}
+
+/// Whether no lifecycle operation is open on `sandbox`'s lease: one that is
+/// open is another caller's wake, which a generic wake joins.
+async fn no_lifecycle_operation_open(db: &Db, sandbox: &Sandbox) -> Result<bool, ControllerError> {
+    use pplx_space_sandbox_store::lifecycle_lease::{Peeked, peek};
+    match peek(db, sandbox.id).await {
+        Ok(peeked) => Ok(peeked == Peeked::Free),
+        Err(error) => {
+            tracing::warn!(sandbox_id = %sandbox.id, %error, "failed to read lifecycle lease");
+            Err(super::lifecycle::suspend_finalizing())
+        }
+    }
 }

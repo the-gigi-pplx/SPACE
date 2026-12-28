@@ -1077,7 +1077,21 @@ impl SandboxLifecycleOperationExecutor {
         if timestamp == Some(ExternalLifecycleTimestamp::Activated) {
             // Record activation intent before dispatching Start/Wake/Restore so
             // a transient DB failure aborts before transitioning the sandbox.
-            record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp).await?;
+            // A wake that joins a restore already in flight transitions
+            // nothing, so a failed stamp only warns there.
+            let stamped =
+                record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp)
+                    .await;
+            match stamped {
+                Err(error) if sandbox.lifecycle == SandboxLifecycle::Restoring.as_str() => {
+                    tracing::warn!(
+                        sandbox_id = %sandbox_uuid,
+                        %error,
+                        "failed to record external sandbox activation timestamp while joining in-flight restore"
+                    );
+                }
+                stamped => stamped?,
+            }
         }
         let body = if paused_in_place {
             // The resident resume a connect runs, fenced to the row's
@@ -1902,6 +1916,11 @@ pub(crate) const TEMPLATE_RELEASE_NOT_FOUND_REASON: &str = "template_release_not
 /// timeout) translates it from the stored result, whoever ran the operation.
 pub(crate) const NODE_RPC_TIMEOUT_CAUSE: &str = "node_rpc_timeout";
 
+/// The cause a result records when the controller refused with a 429 (a
+/// client's live cap, cluster activation admission): the same reader answers
+/// it as its 429, with the requeue's `Retry-After`.
+pub(crate) const RATE_LIMITED_CAUSE: &str = "rate_limited";
+
 fn controller_error_result(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
@@ -1912,8 +1931,16 @@ fn controller_error_result(
                 error.status(),
                 StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
             ));
+    let rate_limited = error.status() == StatusCode::TOO_MANY_REQUESTS;
     let mut result = controller_error_outcome(operation, error);
-    if timed_out {
+    let cause = if timed_out {
+        Some(NODE_RPC_TIMEOUT_CAUSE)
+    } else if rate_limited {
+        Some(RATE_LIMITED_CAUSE)
+    } else {
+        None
+    };
+    if let Some(cause) = cause {
         let terminal_error = result.terminal_error_json.get_or_insert_with(|| {
             serde_json::json!({
                 "operation_id": operation.id.to_string(),
@@ -1922,9 +1949,7 @@ fn controller_error_result(
             })
         });
         if let Some(fields) = terminal_error.as_object_mut() {
-            fields
-                .entry("cause")
-                .or_insert_with(|| NODE_RPC_TIMEOUT_CAUSE.into());
+            fields.entry("cause").or_insert_with(|| cause.into());
         }
     }
     result

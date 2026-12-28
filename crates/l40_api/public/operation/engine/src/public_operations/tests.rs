@@ -654,6 +654,58 @@ async fn inserts_for_one_sandbox_commit_in_request_order() -> TestResult {
     Ok(())
 }
 
+/// A requeue's event names the cause the executor recorded, so a waiter
+/// that didn't run the attempt can answer it; a requeue without one stays
+/// as it was.
+#[tokio::test]
+async fn a_requeue_event_names_its_cause() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let target_id = PublicSandboxId::new().to_string();
+    let id =
+        create_test_operation_for_target(&store, org_id, OperationKind::CreateSandbox, &target_id)
+            .await?
+            .expect_created();
+    for carried in [Some(serde_json::json!({ "cause": "rate_limited" })), None] {
+        let claim = store
+            .claim_operations(ClaimPublicOperations {
+                limits: ClaimLimits::any(4),
+                claim_stale_after: Duration::from_secs(60),
+                claimable_kinds: &[OperationKind::CreateSandbox],
+            })
+            .await?;
+        assert_eq!(claim.operations.len(), 1);
+        let released = store
+            .release_claimed_operation(ReleaseClaimedPublicOperation {
+                claim_token: claim.claim_token,
+                operation_id: id,
+                progress_message: "live sandbox cap reached".to_string(),
+                retry_after: Duration::ZERO,
+                count_attempt: true,
+                undo_first_start: false,
+                cancel_if_superseded: true,
+                carried_error: carried.clone(),
+            })
+            .await?;
+        assert_eq!(released, ReleasedClaim::Requeued);
+        let events = store
+            .fetch_operation_events(org_id, id, None, 100)
+            .await?
+            .expect("the operation exists");
+        let requeued = events
+            .iter()
+            .rev()
+            .find(|event| event.event_type == PublicOperationEventType::Requeued)
+            .expect("a requeue event");
+        let expected = carried.as_ref().map(|_| serde_json::json!("rate_limited"));
+        assert_eq!(requeued.event.get("cause").cloned(), expected);
+    }
+    Ok(())
+}
+
 /// The sandbox queue lock comes before row locks: a delete holds it while it
 /// waits for a create's row, so a later insert for the sandbox waits behind
 /// the delete. Claims and releases, which lock rows, never wait for it, so a

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use pplx_space_accounts::OrgId;
 use pplx_space_public_api::{
-    OperationState, PublicErrorCode, PublicSandboxId,
+    OperationId, OperationState, PublicErrorCode, PublicSandboxId,
     SandboxLifecycleAction as PublicSandboxLifecycleAction,
 };
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
@@ -180,6 +180,10 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         let mut inline = answer
             .and_then(|mut answer| answer.try_recv().ok())
             .and_then(|answer| inline_answer(&answer).map(|error| (answer.result.state, error)));
+        // Whoever ran the last attempt, its requeue's cause answers as the
+        // inline answer would: each requeue moves `updated_at`.
+        let mut requeue_seen = None;
+        let mut events_after = None;
         loop {
             let operation = store
                 .fetch_operation(sandbox_org, operation_id)
@@ -202,6 +206,21 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                         operation.terminal_error.as_ref(),
                         &operation.progress_message,
                     ));
+                }
+                OperationState::Queued if requeue_seen != Some(operation.updated_at) => {
+                    requeue_seen = Some(operation.updated_at);
+                    if let Some(answered) = requeued_answer(
+                        &store,
+                        sandbox_org,
+                        operation_id,
+                        &operation.progress_message,
+                        &mut events_after,
+                    )
+                    .await
+                    {
+                        return Err(answered);
+                    }
+                    tokio::time::sleep(OPERATION_POLL).await;
                 }
                 OperationState::Queued | OperationState::Running => {
                     tokio::time::sleep(OPERATION_POLL).await;
@@ -252,6 +271,62 @@ impl Ran {
             Self::Dispatched
         }
     }
+}
+
+/// The E2B answer to the latest requeue of `operation_id` since
+/// `events_after`, if its cause has one: a rate limit's 429 with the
+/// requeue's `Retry-After` (its stored progress is the controller's message,
+/// as the request answered it), and a node RPC timeout the SDK's retryable
+/// timeout. Any other requeue, or one whose events can't be read, is waited
+/// out.
+async fn requeued_answer(
+    store: &PublicOperationStore,
+    org_id: OrgId,
+    operation_id: OperationId,
+    progress_message: &str,
+    events_after: &mut Option<i64>,
+) -> Option<E2bApiError> {
+    use pplx_space_public_api::PublicOperationEventType;
+    let events = store
+        .fetch_operation_events(org_id, operation_id, *events_after, REQUEUE_EVENTS_PAGE)
+        .await
+        .map_err(
+            |error| tracing::warn!(%operation_id, %error, "failed to read ecw operation events"),
+        )
+        .ok()??;
+    *events_after = events.last().map(|event| event.sequence).or(*events_after);
+    let requeued = events
+        .iter()
+        .rev()
+        .find(|event| event.event_type == PublicOperationEventType::Requeued)?;
+    requeue_answer(&requeued.event, progress_message)
+}
+
+/// How many events one look for a requeue reads; an operation records a
+/// handful per attempt.
+const REQUEUE_EVENTS_PAGE: i64 = 100;
+
+fn requeue_answer(event: &serde_json::Value, progress_message: &str) -> Option<E2bApiError> {
+    let cause = event.get("cause").and_then(serde_json::Value::as_str)?;
+    if cause == crate::public_sandbox_operations::NODE_RPC_TIMEOUT_CAUSE {
+        return Some(
+            E2bApiError::sandbox_timeout()
+                .with_classification(ResponseOrigin::Cluster, ResponseKind::Timeout),
+        );
+    }
+    if cause != crate::public_sandbox_operations::RATE_LIMITED_CAUSE {
+        return None;
+    }
+    let retry_after = event
+        .get("retry_after_secs")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1)
+        .max(1);
+    Some(
+        E2bApiError::new(StatusCode::TOO_MANY_REQUESTS, progress_message)
+            .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission)
+            .with_retry_after(Duration::from_secs(retry_after)),
+    )
 }
 
 /// The E2B answer to an inline execution that didn't succeed, if it has
@@ -429,6 +504,32 @@ mod tests {
         );
     }
 
+    /// A requeue another process recorded answers as the inline answer
+    /// would: a rate limit is its 429 with the requeue's `Retry-After` and
+    /// the controller's message, and a node RPC timeout the SDK's retryable
+    /// timeout. Any other requeue is waited out.
+    #[test]
+    fn a_requeue_cause_answers_as_the_inline_answer() {
+        use crate::public_sandbox_operations::{NODE_RPC_TIMEOUT_CAUSE, RATE_LIMITED_CAUSE};
+        let event = |cause: Option<&str>| {
+            let mut event = serde_json::json!({ "state": "queued", "retry_after_secs": 4 });
+            if let (Some(cause), Some(fields)) = (cause, event.as_object_mut()) {
+                fields.insert("cause".to_owned(), cause.into());
+            }
+            event
+        };
+        let limited = requeue_answer(&event(Some(RATE_LIMITED_CAUSE)), "live sandbox cap reached")
+            .expect("a rate limit answers");
+        assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.message, "live sandbox cap reached");
+        assert_eq!(limited.retry_after(), Some(Duration::from_secs(4)));
+        let timed_out = requeue_answer(&event(Some(NODE_RPC_TIMEOUT_CAUSE)), "deadline exceeded")
+            .expect("a timeout answers");
+        assert_eq!(timed_out.status, E2bApiError::sandbox_timeout().status);
+        assert!(requeue_answer(&event(None), "sandbox lifecycle lock is held").is_none());
+        assert!(requeue_answer(&event(Some("node_draining_v2")), "draining").is_none());
+    }
+
     /// Through the executor's own conversion, a controller error answers an
     /// inline ECW wake as the in-request path did: node RPC timeouts, bare or
     /// budget-exhausted, and convergence waits are the SDK's retryable
@@ -525,6 +626,21 @@ mod tests {
                 "{status}"
             );
         }
+        let stored = crate::public_sandbox_operations::ecw_wake_answer_for_test(
+            ControllerError::rate_limited("live sandbox cap reached")
+                .with_retry_after_header(backoff),
+        )
+        .await
+        .result;
+        let cause = stored
+            .terminal_error_json
+            .as_ref()
+            .and_then(|json| json.get("cause"))
+            .and_then(serde_json::Value::as_str);
+        assert_eq!(
+            cause,
+            Some(crate::public_sandbox_operations::RATE_LIMITED_CAUSE)
+        );
         let terminal = serde_json::json!({ "message": secret });
         let failed = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), secret);
         assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
