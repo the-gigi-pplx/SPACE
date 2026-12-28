@@ -868,7 +868,7 @@ mod queries;
 mod reconnect_hold;
 mod responses;
 pub mod spaced;
-#[cfg(test)]
+#[cfg(all(test, feature = "kubernetes"))]
 pub(crate) mod test_signals;
 mod upload_priority;
 pub(crate) use ingress::ingress_activation;

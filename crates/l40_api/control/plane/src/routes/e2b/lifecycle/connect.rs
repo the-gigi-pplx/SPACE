@@ -91,11 +91,19 @@ async fn settle_for_wake(
 
 /// Whether a `suspending` row is finalizing a suspend no longer open: its
 /// upload is still pending, so the wake waits on it rather than superseding
-/// it. An unreadable answer counts as finalizing, as the fence waited then.
+/// it. An unreadable or slow answer counts as finalizing, so the grant
+/// waits on the wake rather than the wake on the catalog.
 async fn suspend_finalizing(state: &AppState, sandbox: &Sandbox) -> bool {
+    const LOOKUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
     if !matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending)) {
         return false;
     }
+    tokio::time::timeout(LOOKUP_BUDGET, suspend_upload_pending(state, sandbox))
+        .await
+        .unwrap_or(true)
+}
+
+async fn suspend_upload_pending(state: &AppState, sandbox: &Sandbox) -> bool {
     if matches!(
         pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(&state.pool, sandbox.id)
             .await,

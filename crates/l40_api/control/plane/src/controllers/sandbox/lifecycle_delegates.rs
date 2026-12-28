@@ -350,7 +350,7 @@ impl SandboxController {
                         && tokio::time::Instant::now() + delay < deadline =>
                 {
                     retried = Some(held);
-                    #[cfg(test)]
+                    #[cfg(all(test, feature = "kubernetes"))]
                     super::test_signals::suspend_finalizing_retried(sandbox.id);
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(std::time::Duration::from_secs(1));
