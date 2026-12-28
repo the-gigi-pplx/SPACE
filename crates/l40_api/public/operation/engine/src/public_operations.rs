@@ -736,7 +736,11 @@ impl PublicOperationStore {
         } else {
             // It records no actor, so it joins only its own product's
             // operation: a system wake keeps its policy check and an ECW
-            // connect its explicit caller.
+            // connect its explicit caller. An activation joins only one for
+            // the same activation client, whose admission it shares.
+            let client = payload_json
+                .get("client_id")
+                .and_then(serde_json::Value::as_str);
             joinable_active_sandbox_operation(
                 &mut tx,
                 org_id,
@@ -744,6 +748,7 @@ impl PublicOperationStore {
                 target_id,
                 None,
                 Some(api_product),
+                activates(kind).then_some(client),
             )
             .await?
             .map(|joinable| joinable.operation_id)
@@ -1728,6 +1733,7 @@ impl PublicOperationAdmission {
             target_id,
             Some(actor_user_id),
             None,
+            None,
         )
         .await?
         else {
@@ -2572,6 +2578,7 @@ async fn joinable_active_sandbox_operation(
     target_id: &str,
     joiner: Option<UserId>,
     api_product: Option<ApiProduct>,
+    activating_client: Option<Option<&str>>,
 ) -> Result<Option<JoinableOperation>, DbError> {
     operation_store::operations::joinable_on_sandbox(
         &mut *tx,
@@ -2580,9 +2587,22 @@ async fn joinable_active_sandbox_operation(
         target_id,
         joiner,
         api_product.map(ApiProduct::as_str),
+        activating_client,
         OUTSIDE_SANDBOX_QUEUE_KINDS,
     )
     .await
+}
+
+/// The kinds that activate a sandbox, which admission counts against the
+/// activation client their payload names.
+fn activates(kind: OperationKind) -> bool {
+    matches!(
+        kind,
+        OperationKind::WakeSandbox
+            | OperationKind::StartSandbox
+            | OperationKind::ResumeSandbox
+            | OperationKind::RestoreSandbox
+    )
 }
 
 fn new_claim_token() -> String {

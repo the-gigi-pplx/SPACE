@@ -3415,3 +3415,83 @@ async fn an_actorless_wake_joins_only_its_own_products_wake() -> TestResult {
     }
     Ok(())
 }
+
+/// An actorless wake joins only one recorded for the same activation client:
+/// admission counts a wake against the client its payload names, so a
+/// connect of another client runs its own instead of sharing the first's
+/// answer (a live cap's `429`, say). A payload with no client and one with a
+/// `null` client are the same client. A suspend has no activation client, so
+/// two pauses share one whichever clients sent them.
+#[tokio::test]
+async fn an_actorless_wake_joins_only_its_own_clients_wake() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let record = |kind: OperationKind, target_id: String, payload: serde_json::Value| {
+        let store = store.clone();
+        async move {
+            match store
+                .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+                    ApiProduct::Ecw,
+                    org_id,
+                    kind,
+                    &target_id,
+                    payload,
+                    None,
+                    offer(None),
+                )
+                .await?
+            {
+                CreateInlinePublicOperationResult::NotCreated(
+                    CreatePublicOperationResult::Existing(id),
+                ) => Ok::<_, PublicOperationStoreError>((id, true)),
+                CreateInlinePublicOperationResult::Queued(id, _) => Ok((id, false)),
+                CreateInlinePublicOperationResult::Claimed(claim) => {
+                    Ok((claim.commit().await?.operation.id, false))
+                }
+                other => panic!("the operation is recorded or joined: {other:?}"),
+            }
+        }
+    };
+    let wake = |client: Option<&str>| match client {
+        Some(client) => serde_json::json!({"action": "wake", "client_id": client}),
+        None => serde_json::json!({"action": "wake"}),
+    };
+
+    let target_id = PublicSandboxId::new().to_string();
+    let kind = OperationKind::WakeSandbox;
+    let (first, joined) = record(kind, target_id.clone(), wake(Some("a"))).await?;
+    assert!(!joined);
+    let (again, joined) = record(kind, target_id.clone(), wake(Some("a"))).await?;
+    assert!(joined && again == first, "the same client joins its wake");
+    let (other, joined) = record(kind, target_id.clone(), wake(Some("b"))).await?;
+    assert!(
+        !joined && other != first,
+        "another client records its own wake"
+    );
+
+    let target_id = PublicSandboxId::new().to_string();
+    let (unnamed, joined) = record(kind, target_id.clone(), wake(None)).await?;
+    assert!(!joined);
+    let null = serde_json::json!({"action": "wake", "client_id": null});
+    let (nulled, joined) = record(kind, target_id.clone(), null).await?;
+    assert!(
+        joined && nulled == unnamed,
+        "no client and a null one are one client"
+    );
+    let (named, joined) = record(kind, target_id.clone(), wake(Some("a"))).await?;
+    assert!(
+        !joined && named != unnamed,
+        "a named client doesn't join no client's"
+    );
+
+    let target_id = PublicSandboxId::new().to_string();
+    let kind = OperationKind::SuspendSandbox;
+    let pause = |client: &str| serde_json::json!({"action": "suspend", "client_id": client});
+    let (first, _) = record(kind, target_id.clone(), pause("a")).await?;
+    let (second, joined) = record(kind, target_id.clone(), pause("b")).await?;
+    assert!(joined && second == first, "two pauses share one suspend");
+    Ok(())
+}

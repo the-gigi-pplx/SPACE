@@ -1931,12 +1931,15 @@ fn controller_error_result(
                 error.status(),
                 StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
             ));
+    // A 429 is a rate limit whatever hint it carries; its `Retry-After` is
+    // the limit's, so it doesn't make it a timeout.
     let rate_limited = error.status() == StatusCode::TOO_MANY_REQUESTS;
+    let retry_after = error.retry_after_header();
     let mut result = controller_error_outcome(operation, error);
-    let cause = if timed_out {
-        Some(NODE_RPC_TIMEOUT_CAUSE)
-    } else if rate_limited {
+    let cause = if rate_limited {
         Some(RATE_LIMITED_CAUSE)
+    } else if timed_out {
+        Some(NODE_RPC_TIMEOUT_CAUSE)
     } else {
         None
     };
@@ -1950,6 +1953,13 @@ fn controller_error_result(
         });
         if let Some(fields) = terminal_error.as_object_mut() {
             fields.entry("cause").or_insert_with(|| cause.into());
+            // A retry the budget ends terminalizes with this record, so a
+            // rate limit keeps its hint for the reader that answers it.
+            if rate_limited && let Some(retry_after) = retry_after {
+                fields
+                    .entry("retry_after_secs")
+                    .or_insert_with(|| retry_after.as_secs().max(1).into());
+            }
         }
     }
     result

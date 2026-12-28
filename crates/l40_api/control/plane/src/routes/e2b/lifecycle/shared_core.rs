@@ -287,26 +287,46 @@ async fn requeued_answer(
     events_after: &mut Option<i64>,
 ) -> Option<E2bApiError> {
     use pplx_space_public_api::PublicOperationEventType;
-    let events = store
-        .fetch_operation_events(org_id, operation_id, *events_after, REQUEUE_EVENTS_PAGE)
-        .await
-        .map_err(
-            |error| tracing::warn!(%operation_id, %error, "failed to read ecw operation events"),
-        )
-        .ok()??;
-    *events_after = events.last().map(|event| event.sequence).or(*events_after);
-    let requeued = events
-        .iter()
-        .rev()
-        .find(|event| event.event_type == PublicOperationEventType::Requeued)?;
-    requeue_answer(&requeued.event, progress_message)
+    // Every page since the last look, so the latest requeue is the one
+    // answered, however many an operation deferred without an attempt
+    // recorded meanwhile.
+    let mut latest = None;
+    loop {
+        let events = store
+            .fetch_operation_events(org_id, operation_id, *events_after, REQUEUE_EVENTS_PAGE)
+            .await
+            .map_err(
+                |error| tracing::warn!(%operation_id, %error, "failed to read ecw operation events"),
+            )
+            .ok()??;
+        let Some(last) = events.last() else {
+            break;
+        };
+        *events_after = Some(last.sequence);
+        if let Some(requeued) = events
+            .iter()
+            .rev()
+            .find(|event| event.event_type == PublicOperationEventType::Requeued)
+        {
+            latest = Some(requeued.event.clone());
+        }
+        if events.len() < REQUEUE_EVENTS_PAGE_LEN {
+            break;
+        }
+    }
+    caused_answer(&latest?, progress_message)
 }
 
-/// How many events one look for a requeue reads; an operation records a
+/// How many events one read for a requeue takes; an operation records a
 /// handful per attempt.
 const REQUEUE_EVENTS_PAGE: i64 = 100;
+const REQUEUE_EVENTS_PAGE_LEN: usize = 100;
 
-fn requeue_answer(event: &serde_json::Value, progress_message: &str) -> Option<E2bApiError> {
+/// The E2B answer a stored `cause` has (a requeue event's, or a terminal
+/// error's once the retries ran out): a node RPC timeout is the SDK's
+/// retryable timeout, and a rate limit its 429 with the recorded
+/// `retry_after_secs` (at least a second). Any other cause has none.
+fn caused_answer(event: &serde_json::Value, progress_message: &str) -> Option<E2bApiError> {
     let cause = event.get("cause").and_then(serde_json::Value::as_str)?;
     if cause == crate::public_sandbox_operations::NODE_RPC_TIMEOUT_CAUSE {
         return Some(
@@ -381,15 +401,15 @@ fn lifecycle_failure(
     terminal_error: Option<&serde_json::Value>,
     progress_message: &str,
 ) -> E2bApiError {
-    let timed_out = terminal_error
-        .and_then(|json| json.get("cause"))
+    // Whoever ran it, a node RPC or convergence timeout answers the SDK's
+    // retryable timeout and a rate limit its 429, as the in-request path
+    // did, also once the retries the operation took for them ran out.
+    let message = terminal_error
+        .and_then(|json| json.get("message"))
         .and_then(serde_json::Value::as_str)
-        == Some(crate::public_sandbox_operations::NODE_RPC_TIMEOUT_CAUSE);
-    if timed_out {
-        // Whoever ran it, a node RPC or convergence timeout answers the SDK's
-        // retryable timeout, as the in-request path did.
-        return E2bApiError::sandbox_timeout()
-            .with_classification(ResponseOrigin::Cluster, ResponseKind::Timeout);
+        .unwrap_or(progress_message);
+    if let Some(answer) = terminal_error.and_then(|json| caused_answer(json, message)) {
+        return answer;
     }
     let mut failure = e2b_operation_failure(code, terminal_error, progress_message);
     if failure.status == StatusCode::INTERNAL_SERVER_ERROR {
@@ -398,10 +418,6 @@ fn lifecycle_failure(
         tracing::warn!(message = %failure.message, "ecw lifecycle operation failed");
         failure.message = "Internal server error".to_string();
     }
-    let message = terminal_error
-        .and_then(|json| json.get("message"))
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or(progress_message);
     if super::super::translate::is_sdk_recoverable_lifecycle_failure(failure.status, message) {
         return E2bApiError::sandbox_timeout()
             .with_classification(ResponseOrigin::Cluster, ResponseKind::RouteNotReady);
@@ -518,16 +534,45 @@ mod tests {
             }
             event
         };
-        let limited = requeue_answer(&event(Some(RATE_LIMITED_CAUSE)), "live sandbox cap reached")
+        let limited = caused_answer(&event(Some(RATE_LIMITED_CAUSE)), "live sandbox cap reached")
             .expect("a rate limit answers");
         assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(limited.message, "live sandbox cap reached");
         assert_eq!(limited.retry_after(), Some(Duration::from_secs(4)));
-        let timed_out = requeue_answer(&event(Some(NODE_RPC_TIMEOUT_CAUSE)), "deadline exceeded")
+        let timed_out = caused_answer(&event(Some(NODE_RPC_TIMEOUT_CAUSE)), "deadline exceeded")
             .expect("a timeout answers");
         assert_eq!(timed_out.status, E2bApiError::sandbox_timeout().status);
-        assert!(requeue_answer(&event(None), "sandbox lifecycle lock is held").is_none());
-        assert!(requeue_answer(&event(Some("node_draining_v2")), "draining").is_none());
+        assert!(caused_answer(&event(None), "sandbox lifecycle lock is held").is_none());
+        assert!(caused_answer(&event(Some("node_draining_v2")), "draining").is_none());
+    }
+
+    /// A rate limit whose retries ran out terminalizes as an internal
+    /// failure that keeps its cause and hint: its waiter answers the 429
+    /// with the recorded `Retry-After` and the controller's message, not a
+    /// generic 500. A timeout's does the same with the SDK's timeout.
+    #[test]
+    fn a_terminalized_retry_answers_as_its_cause() {
+        use crate::public_sandbox_operations::{NODE_RPC_TIMEOUT_CAUSE, RATE_LIMITED_CAUSE};
+        let terminal = serde_json::json!({
+            "cause": RATE_LIMITED_CAUSE,
+            "retry_after_secs": 7,
+            "message": "live sandbox cap reached",
+        });
+        let limited = lifecycle_failure(
+            Some(PublicErrorCode::Internal),
+            Some(&terminal),
+            "retry budget exhausted",
+        );
+        assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.message, "live sandbox cap reached");
+        assert_eq!(limited.retry_after(), Some(Duration::from_secs(7)));
+        let terminal = serde_json::json!({ "cause": NODE_RPC_TIMEOUT_CAUSE, "message": "x" });
+        let timed_out = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
+        assert_eq!(timed_out.status, E2bApiError::sandbox_timeout().status);
+        let terminal = serde_json::json!({ "message": "boom at 10.0.0.1" });
+        let internal = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
+        assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(internal.message, "Internal server error");
     }
 
     /// Through the executor's own conversion, a controller error answers an
@@ -641,6 +686,23 @@ mod tests {
             cause,
             Some(crate::public_sandbox_operations::RATE_LIMITED_CAUSE)
         );
+        // A 429 with a retry hint is still a rate limit, and its record
+        // keeps the hint for the retry that terminalizes it.
+        let stored = crate::public_sandbox_operations::ecw_wake_answer_for_test(
+            ControllerError::rate_limited("live sandbox cap reached").with_retry_after(backoff),
+        )
+        .await
+        .result;
+        let terminal = stored.terminal_error_json.as_ref();
+        assert_eq!(
+            terminal
+                .and_then(|json| json.get("cause"))
+                .and_then(serde_json::Value::as_str),
+            Some(crate::public_sandbox_operations::RATE_LIMITED_CAUSE)
+        );
+        let failed = lifecycle_failure(Some(PublicErrorCode::Internal), terminal, "exhausted");
+        assert_eq!(failed.status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(failed.retry_after(), Some(backoff));
         let terminal = serde_json::json!({ "message": secret });
         let failed = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), secret);
         assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);

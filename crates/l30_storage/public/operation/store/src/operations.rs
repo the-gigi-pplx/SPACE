@@ -697,7 +697,15 @@ pub struct JoinableOperation {
 /// behind. With `joiner`, only a native one that `joiner` requested, or the
 /// system's while it is still queued. With `api_product`, only one that
 /// product recorded: an operation recorded with no actor joins only its own
-/// product's, whose payload carries the same caller semantics.
+/// product's, whose payload carries the same caller semantics. With
+/// `activating_client`, only one whose payload names the same activation
+/// client (`client_id`, absent and `null` alike when it's `None`): admission
+/// counts a wake against the client that recorded it, so a caller of another
+/// client runs its own.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each filter is a separate join rule"
+)]
 pub async fn joinable_on_sandbox(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -705,6 +713,7 @@ pub async fn joinable_on_sandbox(
     target_id: &str,
     joiner: Option<UserId>,
     api_product: Option<&str>,
+    activating_client: Option<Option<&str>>,
     outside_queue_kinds: &[OperationKind],
 ) -> Result<Option<JoinableOperation>, DbError> {
     let joinable = sqlx::query_as::<_, (Uuid, bool)>(sql!(
@@ -720,6 +729,8 @@ pub async fn joinable_on_sandbox(
                      AND (active.actor_user_id = $4
                           OR (active.actor_user_id IS NULL AND active.state = 'queued'))))
             AND ($6::TEXT IS NULL OR active.api_product = $6)
+            AND (NOT $7::BOOLEAN
+                 OR active.payload_json->>'client_id' IS NOT DISTINCT FROM $8::TEXT)
             AND NOT EXISTS (
                 SELECT 1
                   FROM public_operations later
@@ -741,6 +752,8 @@ pub async fn joinable_on_sandbox(
     .bind(joiner)
     .bind(kind_labels(outside_queue_kinds))
     .bind(api_product)
+    .bind(activating_client.is_some())
+    .bind(activating_client.flatten())
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(joinable.map(|(operation_id, system)| JoinableOperation {
