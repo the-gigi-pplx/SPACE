@@ -34,6 +34,26 @@ async fn reread_woken(
         .map_err(controller_error)?;
     Ok((sandbox, native))
 }
+
+/// The timeout a connect answers once its keepalive retries are spent
+/// without reaching the runtime, reported as a rejected reconnect.
+fn touch_unavailable(
+    identity: SandboxApiMetricIdentity,
+    sandbox: &Sandbox,
+    started: std::time::Instant,
+) -> E2bApiError {
+    crate::controllers::sandbox::record_reconnect_attempt(
+        identity,
+        &sandbox.lifecycle,
+        crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
+        crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
+        crate::metrics::sandbox::api::ReconnectReason::Unavailable,
+        started,
+    );
+    E2bApiError::sandbox_timeout()
+        .with_classification(ResponseOrigin::Cluster, ResponseKind::RouteNotReady)
+}
+
 const CONNECT_UNREACHABLE_TOUCH_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(50);
 const CONNECT_V2_DEFAULT_TIMEOUT_SECS: u32 = 300;
@@ -242,6 +262,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     let mut touched_by_wake = false;
     let mut found_woken = false;
     let mut wake_attempted = false;
+    // Whether a wake of this connect's reached the controller, which then
+    // reported the reconnect: one a peer's wake answered didn't.
+    let mut wake_reported = false;
     if needs_wake {
         wake_attempted = true;
         wake_trace.wake_required();
@@ -263,6 +286,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         // A wake that found the sandbox already running didn't reach the
         // runtime, so the connect still owes it its keepalive.
         touched_by_wake = ran == shared_core::Ran::Dispatched;
+        wake_reported = touched_by_wake;
         found_woken = ran == shared_core::Ran::AlreadyCompleted;
     }
     // Another operation woke it: the keepalive and the answer go to the
@@ -284,7 +308,10 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             reconnect_started_at,
         );
         match woken.await {
-            Ok(ran) => touched_by_wake = ran == shared_core::Ran::Dispatched,
+            Ok(ran) => {
+                touched_by_wake = ran == shared_core::Ran::Dispatched;
+                wake_reported |= touched_by_wake;
+            }
             Err(err) => {
                 wake_trace.failed();
                 return Err(err);
@@ -352,26 +379,27 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                     };
                     wake_trace.wake_completed();
                     if ran == shared_core::Ran::Dispatched {
+                        wake_reported = true;
                         break;
                     }
                     // A peer's wake restored it without reaching the
                     // runtime for this connect: touch the sandbox it left,
-                    // within the same retries.
+                    // within the same retries, which bound these too.
+                    if retries_remaining == 0 {
+                        return Err(touch_unavailable(
+                            reconnect_identity,
+                            &sandbox,
+                            reconnect_started_at,
+                        ));
+                    }
                     retried = Some(reread_woken(&state, &scope, &sandbox_id).await?);
-                    retries_remaining = retries_remaining.saturating_sub(1);
+                    retries_remaining -= 1;
                 }
                 ConnectTouchRecovery::Timeout => {
-                    crate::controllers::sandbox::record_reconnect_attempt(
+                    return Err(touch_unavailable(
                         reconnect_identity,
-                        &sandbox.lifecycle,
-                        crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
-                        crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
-                        crate::metrics::sandbox::api::ReconnectReason::Unavailable,
+                        &sandbox,
                         reconnect_started_at,
-                    );
-                    return Err(E2bApiError::sandbox_timeout().with_classification(
-                        ResponseOrigin::Cluster,
-                        ResponseKind::RouteNotReady,
                     ));
                 }
                 ConnectTouchRecovery::Continue => {
@@ -429,7 +457,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         .or_else(|| sandbox.template_id.clone())
         .unwrap_or_else(|| ECW_DEFAULT_TEMPLATE_ID.to_string());
 
-    if !wake_attempted {
+    if !wake_reported {
         crate::controllers::sandbox::record_reconnect_attempt(
             reconnect_identity,
             &sandbox.lifecycle,
