@@ -217,7 +217,11 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     // behind it can't have finished, so the stamp never lands after one.
     if !owned && matches!(action, PublicSandboxLifecycleAction::Wake) {
         let stamp = joined_activation(&state.pool, sandbox_id, operation_id, &target_id);
-        if tokio::time::timeout_at(deadline, stamp).await.is_err() {
+        let stamp_deadline = deadline.min(tokio::time::Instant::now() + JOINED_STAMP_BUDGET);
+        if tokio::time::timeout_at(stamp_deadline, stamp)
+            .await
+            .is_err()
+        {
             tracing::warn!(%sandbox_id, %operation_id, "joined wake activation stamp timed out");
         }
     }
@@ -683,6 +687,10 @@ fn not_accepted(
     .with_retry_after(IN_PROGRESS_RETRY_AFTER)
 }
 
+/// How long a joining connect spends on its best-effort activation stamp,
+/// its database calls included, before it goes on to observe the wake.
+const JOINED_STAMP_BUDGET: Duration = Duration::from_secs(2);
+
 /// A connect that joined another's wake still stamps its own activation
 /// intent, as joining an in-flight restore did in the request: the
 /// runtime-upgrade fence reads the latest one. Warn-only, like that join.
@@ -698,9 +706,8 @@ async fn joined_activation(
     // The sandbox row is skipped while another writer holds it, so the
     // stamp never waits on it holding the wake's lock: it retries briefly,
     // backing off, for its own short budget, then lets the wait go on.
-    const BUDGET: Duration = Duration::from_secs(2);
     const RETRY_MAX: Duration = Duration::from_millis(250);
-    let give_up = tokio::time::Instant::now() + BUDGET;
+    let give_up = tokio::time::Instant::now() + JOINED_STAMP_BUDGET;
     let mut retry = Duration::from_millis(25);
     loop {
         let stamped =
