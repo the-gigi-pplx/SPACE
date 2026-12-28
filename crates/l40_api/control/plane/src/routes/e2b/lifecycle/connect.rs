@@ -467,14 +467,44 @@ async fn wake_for_connect(
     client_id: Option<&str>,
 ) -> Result<(bool, Option<(Sandbox, SandboxResponse)>), E2bApiError> {
     let ran = connect_wake(state, sandbox, identity, client_id, started).await?;
-    if ran == shared_core::Ran::Dispatched {
+    if reached_runtime(ran, identity, sandbox, started) {
         return Ok((true, None));
     }
     let (sandbox, native) = reread_woken(state, scope, sandbox_id).await?;
     let dispatched = should_wake_on_connect(&sandbox, &native)
-        && connect_wake(state, &sandbox, identity, client_id, started).await?
-            == shared_core::Ran::Dispatched;
+        && reached_runtime(
+            connect_wake(state, &sandbox, identity, client_id, started).await?,
+            identity,
+            &sandbox,
+            started,
+        );
     Ok((dispatched, Some((sandbox, native))))
+}
+
+/// Whether a wake reached the runtime, which reported the reconnect: one
+/// this connect joined reported its owner's, so this one reports its own.
+fn reached_runtime(
+    ran: shared_core::Ran,
+    identity: SandboxApiMetricIdentity,
+    sandbox: &Sandbox,
+    started: std::time::Instant,
+) -> bool {
+    use crate::metrics::sandbox::api::{ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase};
+    match ran {
+        shared_core::Ran::Dispatched => true,
+        shared_core::Ran::Joined => {
+            crate::controllers::sandbox::record_reconnect_attempt(
+                identity,
+                &sandbox.lifecycle,
+                ReconnectOutcome::WakeSubmitted,
+                ReconnectTerminalPhase::Ready,
+                ReconnectReason::Ok,
+                started,
+            );
+            true
+        }
+        shared_core::Ran::AlreadyCompleted => false,
+    }
 }
 
 async fn connect_wake(

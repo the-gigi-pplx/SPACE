@@ -244,7 +244,9 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 return Err(error);
             }
             match operation.state {
-                OperationState::Succeeded => return Ok(Ran::of(operation.result.as_ref())),
+                OperationState::Succeeded => {
+                    return Ok(Ran::of(operation.result.as_ref(), owned));
+                }
                 OperationState::Failed | OperationState::Canceled | OperationState::Expired => {
                     return Err(lifecycle_failure(
                         operation.terminal_error_code,
@@ -313,16 +315,19 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     }
 }
 
-/// How a lifecycle operation succeeded: by reaching the runtime, or by
-/// finding its target state already reached, without a runtime call.
+/// How a lifecycle operation succeeded: by reaching the runtime, for this
+/// request's operation or for one it joined, or by finding its target state
+/// already reached, without a runtime call. The execution reports under its
+/// operation's identity, so a joiner reports its own request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::routes::e2b) enum Ran {
     Dispatched,
+    Joined,
     AlreadyCompleted,
 }
 
 impl Ran {
-    fn of(result: Option<&pplx_space_public_api::PublicOperationResult>) -> Self {
+    fn of(result: Option<&pplx_space_public_api::PublicOperationResult>, owned: bool) -> Self {
         let already = match result {
             Some(pplx_space_public_api::PublicOperationResult::Sandbox(result)) => result
                 .controller_response
@@ -334,8 +339,10 @@ impl Ran {
         };
         if already {
             Self::AlreadyCompleted
-        } else {
+        } else if owned {
             Self::Dispatched
+        } else {
+            Self::Joined
         }
     }
 }
@@ -416,8 +423,13 @@ async fn settle_rate_limited(
     let event = &requeue.event;
     let rate_limited = event.get("cause").and_then(serde_json::Value::as_str)
         == Some(crate::public_sandbox_operations::RATE_LIMITED_CAUSE);
-    if !owned || !rate_limited {
+    if !rate_limited {
         return Ok(true);
+    }
+    // A joiner can't end what its owner may still be waiting on: it waits
+    // for the operation's own disposition instead.
+    if !owned {
+        return Ok(false);
     }
     let message = event
         .get("message")

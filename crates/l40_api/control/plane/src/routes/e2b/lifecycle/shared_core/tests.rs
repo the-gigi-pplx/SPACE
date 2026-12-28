@@ -375,3 +375,11 @@ fn a_failed_lifecycle_operation_keeps_the_sdk_translations() {
         assert_eq!(error.status, expected, "{code:?} {message}");
     }
 }
+
+/// A wake another request's operation ran reaches the runtime for this one
+/// too, but under the owner's report, so it answers as joined.
+#[test]
+fn a_joined_operation_answers_joined() {
+    assert_eq!(Ran::of(None, true), Ran::Dispatched);
+    assert_eq!(Ran::of(None, false), Ran::Joined);
+}
