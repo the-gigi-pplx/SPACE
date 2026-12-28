@@ -42,6 +42,8 @@ pub const CONNECT_ENV: &str = "SPACE_ECW_SHARED_CORE_CONNECT";
 /// actorless native one.
 pub const DELETE_ENV: &str = "SPACE_ECW_SHARED_CORE_DELETE";
 
+/// The `reason` an operation expired past its age deadline records.
+const OPERATION_DEADLINE_EXCEEDED: &str = "operation_deadline_exceeded";
 /// How often a request waiting on an operation another process runs reads
 /// its state.
 const OPERATION_POLL: Duration = Duration::from_millis(50);
@@ -574,6 +576,15 @@ fn lifecycle_failure(
         .unwrap_or(progress_message);
     if let Some(answer) = terminal_error.and_then(|json| caused_answer(json, message)) {
         return answer;
+    }
+    // An operation that expired past its age deadline before it started (or
+    // between deferred retries) never finished: a retry submits it again.
+    if terminal_error
+        .and_then(|json| json.get("reason"))
+        .and_then(serde_json::Value::as_str)
+        == Some(OPERATION_DEADLINE_EXCEEDED)
+    {
+        return in_progress();
     }
     // Causes a requeue waited out, until the retries ran out, answered as
     // the in-request translation answered the controller's error: its

@@ -459,3 +459,22 @@ fn a_wake_executing_past_the_budget_answers_the_sdk_timeout() {
         in_progress
     );
 }
+
+/// A queued operation the dispatcher expired past its age deadline never
+/// ran, so its waiter answers the retryable in-progress 503, not a 500.
+#[test]
+fn an_expired_operation_answers_retryable() {
+    let terminal = serde_json::json!({
+        "reason": "operation_deadline_exceeded",
+        "max_age_seconds": 1800,
+        "kind": "wake_sandbox",
+        "attempts": 0,
+    });
+    let expired = lifecycle_failure(
+        Some(PublicErrorCode::OperationFailed),
+        Some(&terminal),
+        "Operation did not reach a terminal result within 30m; inspect the target state before retrying.",
+    );
+    assert_eq!(expired.status, in_progress().status);
+    assert!(expired.retry_after().is_some());
+}
