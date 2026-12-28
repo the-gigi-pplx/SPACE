@@ -2213,6 +2213,11 @@ upload before it acknowledges.
 
 ### A wake during a suspend
 
+This section is the behavior with the supersede switch on
+(`SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED=true`). It's off by default, and
+off, a wake behind an open suspend answers as it did before G12; see
+[Mixed versions](#mixed-versions).
+
 A wake that finds a suspend open is answered by where the suspend is:
 
 | Suspend | Wake |
@@ -2312,21 +2317,77 @@ durable under the row.
 
 ### Mixed versions
 
-The spec makes this the suspend contract, so G12 has no default-off switch,
-which AGENTS.md otherwise asks of customer-affecting automation. During a
-rolling upgrade, an older reconciler or sweeper doesn't know the captured
-step and can roll back a captured suspend or a superseding restore the way
-it rolls back any expired operation, and an older API answers a wake behind
-an open suspend with its old `503`. A Direct worker that predates
+The supersede is behind a deploy-time switch that's off by default (G12e),
+as AGENTS.md asks of customer-affecting automation, because a release from
+before G12 can't honor it: an older executor's open doesn't read
+`op_superseded_keys`, so it can redeliver a superseded suspend over the
+woken sandbox, and an older reconciler's takeover drops the suspend's key
+the supersede would record. The switch is the
+`SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` environment variable, read once
+when the API or the cluster controller builds its gate: `true` or `1` turns
+it on, and anything else leaves it off. A value that's neither on nor off
+logs a warning rather than failing the configuration, so a typo leaves the
+supersede off without resetting the gate's other settings to their defaults
+(the gate's other switches reset them all). Call sites read it through one
+accessor (`Gate::supersedes_captured_suspends`), so another store can back
+it later without touching them. The KinD charts set it in their
+`durableSuspendSupersede.enabled` values: off in `values.yaml`, on in
+`values-kind.yaml`. Builder nodes get no key, so nothing on the node is
+gated on it. The node-side takeover runs only for the restore a
+superseding wake sends.
+
+Off is the pre-G12 wire for everything an older replica reads:
+
+| Behavior | Off (default) | On |
+|---|---|---|
+| Wake, start or implicit wake of a `suspending` row | Opens a `start`, as before G12 | A wake or an implicit wake opens the `restore` that supersedes a captured suspend |
+| Wake behind an open suspend | `503`, marked as the open suspend's refusal so a queued wake waits without spending its retry budget, as before G12 | `409` with a `Retry-After` before the capture; the supersede after it |
+| Connect into a `suspending` row | Waits on the suspend's upload, as before G12 | A wake: supersedes a captured suspend, busy behind an uncaptured one |
+| Cancellation shield on a wake of a `suspending` row | Not armed, as before G12 | Armed only while the wake carries a pending supersede |
+| Durable suspend (G12a): the captured step, the upload wait and the quarantine of a failed upload | Unchanged | Unchanged |
+
+The captured step isn't gated. It's G12a's durable-suspend contract, which
+stays as it is, and it adds nothing an older replica misreads: an older
+reconciler ignores `op_captured_epoch` and rolls back an expired suspend
+the way it always has, and an older executor never reads it.
+
+New code honors what a supersede already wrote whatever the switch says:
+an open whose key is in `op_superseded_keys` is refused as `Superseded`,
+a takeover keeps a captured suspend's key, the reconciler quarantines an
+expired superseding restore instead of rolling it back, a failed one is
+quarantined with its capture pinned, a restore claim's revert never rolls a
+superseding restore back to `suspended`, and the shield and the Kubernetes
+handoff finish a supersede already open. The switch only decides whether
+a new supersede opens.
+
+Flipping it with suspends in flight:
+
+- Off to on: a suspend that recorded its capture while the switch was off
+  becomes supersedable at the next wake that reaches an on replica. Until
+  then it's still open, an off replica's wake still gets the `503`, and
+  the suspend keeps running toward `suspended` as it would have. Nothing
+  already written changes.
+- On to off: no new supersede opens. A superseding restore already open
+  runs to its end: an off replica's wake opens a `start` and is busy
+  behind it (`409` with a `Retry-After`) as behind any open restore, the superseded suspend's late writes stay stale,
+  and its redelivery is still refused for good (`409` without a
+  `Retry-After`) once the restore closes. A wake behind a suspend that
+  opens after the flip gets the `503` again.
+
+Residuals: turning the switch on while an older executor or reconciler
+still runs reopens the cross-version gap above, so it's turned on only
+once every API and cluster-controller replica runs a release that honors a
+supersede. An older reconciler or sweeper doesn't know the captured step
+either way, and can roll back an expired captured suspend the way it rolls
+back any expired operation, as before G12. A Direct worker that predates
 `SUSPEND_REQUIRES_UPLOAD` keeps the local-only contract until it's upgraded.
-A switch could gate the supersede and the captured-step fences if the
-rollout needs one. The node's `captured_artifact` and `capture_staged`
-answers both arrive with G12, so a control plane from before it reads
-neither and keeps its old contract. An sbx-mgr rolled back past the takeover reads a teardown
-it closed as an ordinary failure and refuses its polls without release
-proof; the row and its pinned capture are kept. A takeover whose
-finalization keeps failing past the node's failed-job retention loses its
-marker, and the next startup recovery finishes the row.
+The node's `captured_artifact` and `capture_staged` answers both arrive with
+G12, so a control plane from before it reads neither and keeps its old
+contract. An sbx-mgr rolled back past the takeover reads a teardown it
+closed as an ordinary failure and refuses its polls without release proof;
+the row and its pinned capture are kept. A takeover whose finalization
+keeps failing past the node's failed-job retention loses its marker, and
+the next startup recovery finishes the row.
 
 A suspend's durable operation can be redelivered after a wake superseded
 it: its executor dies, and the dispatcher hands the operation out again
@@ -2341,7 +2402,7 @@ suspend keeps the suspend's key, unbound from the new epoch so no retry
 matches it, for the supersede to record. The guard doesn't hold across
 versions: an older executor's open doesn't read the list, and an older
 reconciler's takeover drops the key, so either can still suspend the woken
-sandbox during a rolling upgrade. A redelivery that waits out 16 later
+sandbox if the switch is on during a rolling upgrade. A redelivery that waits out 16 later
 superseded suspends of the same sandbox isn't refused either. A suspend
 that completed but whose operation wasn't acknowledged, followed by a wake,
 is redelivered the way it is today; that hazard isn't the supersede's.
@@ -2392,6 +2453,19 @@ other. The Kubernetes adapter's tests pin that a staged capture the node
 never named fails the suspend as unrecorded, and a gate test that such a
 suspend, taken over by the reconciler first, fails for good.
 
+The switch's tests (G12e, `golden_lifecycle/supersede_switch_tests.rs`) pin
+that it's off unless set true and a malformed value leaves it off without
+resetting the other settings, that it decides only a wake of a `suspending`
+row, that off a wake behind a captured suspend gets the pre-G12 `503` and
+leaves the suspend as it was, and the two flips with rows in flight: on to
+off with a superseding restore open (the off replica is busy behind it, the
+superseded suspend's writes stay stale, and its redelivery is still refused
+for good), and off to on with a captured suspend open (an on replica then
+supersedes it). `a_wake_behind_an_uncaptured_suspend_is_refused` pins the
+`503` off and the `409` on, `a_suspending_wake_is_shielded_only_when_it_supersedes`
+the shield, and the pause and resume refusal tests run with the switch both
+ways.
+
 New KinD scenarios:
 
 | Scenario | What it shows |
@@ -2427,6 +2501,73 @@ generations, which the row no longer names, are found by the
 `execution_generation`.
 
 ## Results
+
+### G12e
+
+The raw output for every number here is in the same evidence tree as G12's,
+under `gates-g12e/`.
+
+Gates on the build devbox at the switch's tree, with the `kubernetes` and
+`test-support` features (`gates-g12e/g12ef-full.cmd`, output
+`gates-g12e/g12ef-full.log` and the `gates-g12e/g12ef-*.log` it names):
+
+| Gate | Result |
+|---|---|
+| `cargo fmt --check` | Clean (`g12ef-full.log`) |
+| `cargo clippy --all-targets -D warnings` | 0 warnings; the same 4 manifest notes as G12 (`g12ef-clippy.log`) |
+| `cargo arch` | 0 required findings (`g12ef-arch.log`) |
+| `cargo nextest run` | 11,940 run: 11,939 passed, 1 failed, 40 skipped; the failure is the `mkfs.ext4` one (`g12ef-nextest.log`) |
+| Bazel build of the touched crates and servers | Clean (`g12ef-bazel.log`) |
+| Bazel test `//space_smoke:all` | 1 of 1 passed (`g12ef-bazel-py.log`) |
+| Migration version check | Clean (`g12e-migcheck.log`) |
+
+The malformed-value fix (below) reran the control plane's gates
+(`gates-g12e/g12e-f2.cmd`, output `g12e-f2.log`): fmt clean, clippy clean
+(`g12ef2-clippy.log`), and 1,583 of 1,583 tests passed (`g12ef2-nextest.log`).
+
+Negative controls, each patching the box's copy of the tree and restoring it
+after:
+
+| Control | Result |
+|---|---|
+| The accessor always answers on (`g12e-r.cmd`) | 6 of 10 switch tests fail (`g12er-control1-nextest.log`) |
+| The shield arms on any `suspending` row (`g12e-r.cmd`) | The shield test fails (`g12er-control2-nextest.log`) |
+| A malformed value fails the configuration again (`g12e-f2.cmd`) | `the_switch_is_off_unless_set_true` fails (`g12ef2-control3-nextest.log`) |
+
+Codex reviewed the switch against the G13 head (`codex-g12e.log`), since
+G13 sits on `2ee23bc691` and its changes had their own rounds, then the
+whole range from `2ee23bc691` after the fix (`codex-g12e2.log`). The first
+round's one finding: a malformed value failed the gate's configuration,
+which falls back to every default, so a typo in this switch also reset the
+deadlines and the other switches. A malformed value now leaves the switch
+off and keeps the rest. The second round found nothing.
+
+KinD, one cluster, the switch's images (`gates-g12e/kind/runner-kind-g12e.log`,
+from `kind/c2k-g12e.sh`, logs in `kind/final-g12e/`):
+
+| Phase | Result |
+|---|---|
+| Switch off on the API and the cluster controller | `golden_lifecycle_suspend_completes_durable`, `golden_lifecycle_failed_upload_quarantines_pinned` and `golden_lifecycle_racing_operations_take_turns`: 3 of 3 passed |
+| Mixed versions, switch off | `local.g12e_mixed_version_off` passed (`scen-mixed.log`) |
+| Switch on | `golden_lifecycle_wake_before_capture_is_busy` and `golden_lifecycle_wake_mid_upload_resumes`: 2 of 2 passed |
+
+The mixed-version scenario is a box-only driver (`kind/g12e_mixed/`), not
+part of `space_smoke`. It runs one sandbox through the API at `f7a50f214e`,
+from before G12, built with the same incremental builder
+(`kind/final-g12e/old-build.log`) and swapped into the `space-api`
+Deployment mid-scenario; the cluster controller stays on the switch's
+image, off. The old binary doesn't contain the switch's name and the new
+one does (`runner-kind-g12e.log`), and the old API rolled out against the
+newer migrations. In `scen-mixed.log`: with the new API, a suspend recorded
+its capture with its upload blocked, and a connect behind it got the pre-G12
+`503` (`Suspend is still finalizing; retry connect`) and left the lease
+where it was, the suspend open at the same epoch. With the API swapped to
+the old image, uploads restored, the old API finished that suspend
+(`suspended`, backed, the operation closed, no hold), woke the sandbox with
+its payload, and ran a suspend and a wake of its own. Swapped back to the
+new image, still off, a suspend and a wake over the rows the old one wrote
+came back with the payload, and the census found no open, expired or held
+row. No row had a superseded key at either swap (`runner-kind-g12e.log`).
 
 ### G13
 
