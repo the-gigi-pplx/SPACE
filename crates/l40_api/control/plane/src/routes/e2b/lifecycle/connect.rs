@@ -16,8 +16,8 @@ use super::{
 
 const CONNECT_UNREACHABLE_TOUCH_RETRY_ATTEMPTS: usize = 2;
 
-/// The rows as a wake another operation completed left them, which the
-/// connect's keepalive and answer use instead of what it first read.
+/// The rows as a wake left them, which the connect's keepalive and answer
+/// use instead of what it first read, refused if a teardown landed since.
 async fn reread_woken(
     state: &AppState,
     scope: &super::SandboxAccessScope,
@@ -395,18 +395,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         // updates the runtime alone. Reconnects to running sandboxes are the
         // common case, so skip reading the same rows again.
         None if !wake_attempted => (sandbox, native),
-        None => {
-            let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-            let native = match state
-                .sandbox_controller
-                .tracked_response(&state.pool, sandbox.clone())
-                .await
-            {
-                Ok(native) => native,
-                Err(err) => return Err(controller_error(err)),
-            };
-            (sandbox, native)
-        }
+        // A stop or delete queued behind the wake answers as it would have
+        // up front, rather than a woken sandbox's credentials.
+        None => reread_woken(&state, &scope, &sandbox_id).await?,
     };
     if let Some(timeout) = requested_timeout_secs {
         let until = prost_types::Timestamp {

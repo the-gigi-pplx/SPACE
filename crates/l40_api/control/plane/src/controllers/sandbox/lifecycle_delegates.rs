@@ -307,14 +307,22 @@ impl SandboxController {
                     super::test_signals::suspend_finalizing_retried(sandbox.id);
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(std::time::Duration::from_secs(1));
-                    let Ok(Some(fresh)) = super::fetch_sandbox(db, sandbox.id).await else {
+                    // The retry's lookups are held to what is left of the
+                    // wait, as the wait itself is: past it, the finalizing
+                    // answer stands.
+                    let looked = tokio::time::timeout_at(deadline, async {
+                        let fresh = super::fetch_sandbox(db, sandbox.id).await.ok()??;
+                        let settling =
+                            super::lifecycle_controller::LifecycleController::suspend_still_settling(
+                                db, &fresh,
+                            )
+                            .await;
+                        Some((fresh, settling))
+                    })
+                    .await;
+                    let Ok(Some((fresh, settling))) = looked else {
                         return Err(err);
                     };
-                    let settling =
-                        super::lifecycle_controller::LifecycleController::suspend_still_settling(
-                            db, &fresh,
-                        )
-                        .await;
                     if !(settling || was_uploading) {
                         return Err(err);
                     }
@@ -338,7 +346,12 @@ impl SandboxController {
                     // finalizing answer: an unproven row never takes it.
                     if in_place.is_none()
                         && rolled_back_in_place(sandbox, &fresh)
-                        && no_lifecycle_operation_open(db, &fresh).await?
+                        && tokio::time::timeout_at(
+                            deadline,
+                            no_lifecycle_operation_open(db, &fresh),
+                        )
+                        .await
+                        .map_err(|_| super::lifecycle::suspend_finalizing())??
                         && let Some((settled, proof)) = tokio::time::timeout_at(
                             deadline,
                             self.settle_started_suspend(db, &fresh),
