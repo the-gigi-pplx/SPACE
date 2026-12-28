@@ -770,9 +770,7 @@ where
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
     let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
     let wait = async {
-        let mut current = sandbox;
         let mut poll = OPERATION_POLL;
-        let mut waited = false;
         loop {
             let (queued, running) =
                 pplx_space_public_operation_store::operations::active_kind_states_on_sandbox(
@@ -787,17 +785,21 @@ where
                     tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
                     in_progress()
                 })?;
-            // A suspend that ended or opened after the last read, or a
-            // teardown since, left a newer row: the connect goes on from it.
-            if !holds_for_pending_suspend(&current.lifecycle)
-                || (!queued && (!running || current.lifecycle == "suspending"))
-            {
-                return if waited { reread().await } else { Ok(current) };
+            // The row is read after the queue, so a suspend that ended or
+            // opened before the queue read shows in it: the connect goes on
+            // from a row no older than what the queue says. A row torn down
+            // is answered as it is.
+            if !queued && !running {
+                return reread().await;
             }
-            waited = true;
+            let current = reread().await?;
+            if !holds_for_pending_suspend(&current.lifecycle)
+                || (!queued && current.lifecycle == "suspending")
+            {
+                return Ok(current);
+            }
             tokio::time::sleep(poll).await;
             poll = (poll * 2).min(OPERATION_POLL_MAX);
-            current = reread().await?;
         }
     };
     tokio::time::timeout_at(deadline, wait)
