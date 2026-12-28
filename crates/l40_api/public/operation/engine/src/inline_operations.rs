@@ -686,8 +686,13 @@ impl InlineLifecycle {
                         wait_inline_test_hold(hold, release_file.as_deref()).await;
                     }
                     let (result, cause) = with_inline_cause(execution).await;
+                    let mut told = result.clone();
+                    crate::public_operation_driver::label_deferred_retry(
+                        &mut told,
+                        pplx_space_substrate::retry_deferral::current().as_ref(),
+                    );
                     let _ = tell.send(InlineAnswer {
-                        result: result.clone(),
+                        result: told,
                         cause,
                     });
                     result

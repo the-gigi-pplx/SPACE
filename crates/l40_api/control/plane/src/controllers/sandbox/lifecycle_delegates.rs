@@ -479,7 +479,10 @@ impl SandboxController {
     /// to finish and retired the pod, or a peer's wake moved the row on), a
     /// wake of the row as it now is, as `if_gone` allows: never for a
     /// resume, which only ever reaches a resident. The resident is gone only
-    /// on the row's or substrate's word, never on an error's text.
+    /// on the row's word: a suspend finalizes the row in the transaction
+    /// that retires its pod, so a pod it retired has always moved the row
+    /// on first. Neither an error's text nor a failed dial is proof; the
+    /// resume's error answers then, and a retry resumes the resident.
     async fn resume_or_wake(
         &self,
         db: &Db,
@@ -489,7 +492,6 @@ impl SandboxController {
         started: std::time::Instant,
         if_gone: IfResidentGone,
     ) -> Result<(), ControllerError> {
-        use crate::controllers::substrate::SubstrateAdapter;
         let resume = self.gated_wake(
             db,
             sandbox,
@@ -514,23 +516,14 @@ impl SandboxController {
             let moved_on = fresh.lifecycle != sandbox.lifecycle
                 || fresh.active_execution_generation != sandbox.active_execution_generation
                 || fresh.active_pod_uid != sandbox.active_pod_uid;
-            let gone = moved_on
-                || matches!(
-                    self.lifecycle
-                        .substrate
-                        .reachable_runtime_client(sandbox.id)
-                        .await,
-                    Ok(None)
-                );
-            gone.then_some((fresh, moved_on))
+            moved_on.then_some(fresh)
         };
-        let Ok(Some((fresh, moved_on))) = tokio::time::timeout(left, look).await else {
+        let Ok(Some(fresh)) = tokio::time::timeout(left, look).await else {
             return Err(err);
         };
         tracing::info!(
             sandbox_id = %sandbox.id,
             %err,
-            moved_on,
             "a resident proven paused was gone by its resume; waking the row as it now is"
         );
         if if_gone == IfResidentGone::WakeUnlessStopped {

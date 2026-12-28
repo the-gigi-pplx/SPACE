@@ -1083,13 +1083,17 @@ impl SandboxLifecycleOperationExecutor {
         if timestamp == Some(ExternalLifecycleTimestamp::Activated) {
             // Record activation intent before dispatching Start/Wake/Restore so
             // a transient DB failure aborts before transitioning the sandbox.
-            // A wake that joins a restore already in flight transitions
-            // nothing, so a failed stamp only warns there.
+            // An ECW connect that joins a restore already in flight only
+            // warns on a failed stamp, as its in-request path did; every
+            // other caller aborts.
             let stamped =
                 record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp)
                     .await;
             match stamped {
-                Err(error) if sandbox.lifecycle == SandboxLifecycle::Restoring.as_str() => {
+                Err(error)
+                    if matches!(caller, OperationCaller::Ecw { .. })
+                        && sandbox.lifecycle == SandboxLifecycle::Restoring.as_str() =>
+                {
                     tracing::warn!(
                         sandbox_id = %sandbox_uuid,
                         %error,
@@ -1940,10 +1944,12 @@ fn controller_error_result(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
 ) -> PublicOperationExecutionResult {
-    // A suspend still finalizing is waited out, not a timeout, whatever
+    // A suspend still finalizing, or a wait a step handed back to the
+    // dispatcher (`retry_deferral`), is waited out, not a timeout, whatever
     // disposition the substrate gave it: its retry wakes from the outcome.
     let timed_out = !error.is_lock_contention()
         && error.retry_after_cause() != Some(ControllerRetryAfterCause::SuspendFinalizing)
+        && !crate::retry_deferral::current().is_some_and(|deferral| deferral.deferred())
         && (error.retry_after().is_some()
             || matches!(
                 error.status(),

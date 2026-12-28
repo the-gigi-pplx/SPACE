@@ -401,7 +401,7 @@ fn caused_answer(event: &serde_json::Value, fallback: &str) -> Option<E2bApiErro
 /// timeout for a node RPC or convergence timeout, and the 429 of a rate
 /// limit or admission refusal (cluster activation admission, a client's
 /// live cap). The operation stays queued for a retry to join. Any other
-/// retry is waited out.
+/// retry, a deferred wait included, is waited out.
 fn inline_answer(answer: &InlineAnswer) -> Option<E2bApiError> {
     let cause = answer
         .cause
@@ -414,6 +414,13 @@ fn inline_answer(answer: &InlineAnswer) -> Option<E2bApiError> {
             super::super::translate::rate_limited_e2b_error(error)
                 .unwrap_or_else(|| super::super::translate::controller_error(error.clone())),
         ),
+        // A wait a step handed back to the dispatcher is waited out: the
+        // request's budget, not the step's grace, bounds it.
+        (OperationState::Queued, Some(_))
+            if answer.result.requeue_reason == PublicOperationRequeueReason::RetryDeferred =>
+        {
+            None
+        }
         (OperationState::Queued, Some(error)) => {
             super::super::translate::queued_controller_answer(error)
         }
@@ -644,6 +651,42 @@ mod tests {
         let internal = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
         assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(internal.message, "Internal server error");
+    }
+
+    /// A wait a step handed back to the dispatcher (a restore claim still
+    /// fenced past the deferral grace) is waited out inline, and its record
+    /// answers a joiner as no timeout either.
+    #[tokio::test]
+    async fn a_deferred_wait_is_waited_out() {
+        use crate::controllers::ControllerError;
+        let deferral = crate::retry_deferral::RetryDeferral::new();
+        let mut answer = crate::retry_deferral::scope(Some(deferral.clone()), async {
+            assert!(crate::retry_deferral::defer_retry_wait("test"));
+            crate::public_sandbox_operations::ecw_wake_answer_for_test(
+                ControllerError::service_unavailable(
+                    "restore claim is unavailable; deferring the retry to the caller",
+                )
+                .with_retry_after(Duration::from_secs(1)),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(answer.result.state, OperationState::Queued);
+        let recorded = answer
+            .result
+            .terminal_error_json
+            .as_ref()
+            .and_then(|json| json.get("cause"));
+        assert_eq!(recorded, None, "a deferred wait records no timeout cause");
+        crate::public_operation_driver::label_deferred_retry(&mut answer.result, Some(&deferral));
+        assert_eq!(
+            answer.result.requeue_reason,
+            PublicOperationRequeueReason::RetryDeferred
+        );
+        assert!(
+            inline_answer(&answer).is_none(),
+            "a deferred wait is waited out"
+        );
     }
 
     /// Through the executor's own conversion, a controller error answers an
