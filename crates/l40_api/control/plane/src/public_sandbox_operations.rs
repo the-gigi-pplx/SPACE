@@ -832,6 +832,17 @@ impl SandboxLifecycleOperationExecutor {
         let payload: SandboxLifecycleOperationPayload =
             serde_json::from_value(operation.payload.clone())
                 .map_err(SandboxLifecycleExecutionError::InvalidPayload)?;
+        // A detached execution restores its caller's metric client, as a
+        // create's does, so requested-size metrics keep the attribution.
+        let client_id = persisted_client_id_tag(payload.metric_client_id.as_deref());
+        scope_request_client_id(client_id, self.execute_payload(operation, payload)).await
+    }
+
+    async fn execute_payload(
+        &self,
+        operation: &ClaimedPublicOperation,
+        payload: SandboxLifecycleOperationPayload,
+    ) -> Result<PublicOperationExecutionResult, SandboxLifecycleExecutionError> {
         let target_id = operation
             .target_id
             .as_deref()
