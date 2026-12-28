@@ -710,9 +710,10 @@ async fn a_requeue_event_names_its_cause() -> TestResult {
     Ok(())
 }
 
-/// A waiter cancels an operation only while it is queued and unclaimed: a
-/// claimed one is left to its attempt, and the cancel records its terminal
-/// error and a `Canceled` event.
+/// A waiter cancels an operation only while it is queued, unclaimed and
+/// still at the event it observed: a claimed one, or one requeued since, is
+/// left to its attempt, and the cancel records its terminal error and a
+/// `Canceled` event.
 #[tokio::test]
 async fn a_waiter_cancels_only_an_unclaimed_queued_operation() -> TestResult {
     let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
@@ -734,17 +735,25 @@ async fn a_waiter_cancels_only_an_unclaimed_queued_operation() -> TestResult {
         })
         .await?;
     assert_eq!(claim.operations.len(), 1);
-    let cancel = || {
+    let latest = |events: Vec<PublicOperationEvent>| events.last().map(|event| event.sequence);
+    let cancel = |sequence: Option<i64>| {
         store.cancel_unclaimed_operation(
             org_id,
             id,
+            sequence.expect("an event"),
             "live sandbox cap reached",
             PublicErrorCode::OperationFailed,
             error.clone(),
         )
     };
+    let claimed = latest(
+        store
+            .fetch_operation_events(org_id, id, None, 100)
+            .await?
+            .expect("the operation exists"),
+    );
     assert!(
-        !cancel().await?,
+        !cancel(claimed).await?,
         "a claimed operation is left to its attempt"
     );
     let released = store
@@ -760,8 +769,21 @@ async fn a_waiter_cancels_only_an_unclaimed_queued_operation() -> TestResult {
         })
         .await?;
     assert_eq!(released, ReleasedClaim::Requeued);
-    assert!(cancel().await?);
-    assert!(!cancel().await?, "a canceled operation stays as it ended");
+    let requeued = latest(
+        store
+            .fetch_operation_events(org_id, id, None, 100)
+            .await?
+            .expect("the operation exists"),
+    );
+    assert!(
+        !cancel(claimed).await?,
+        "a requeue after the observed event is a later attempt's"
+    );
+    assert!(cancel(requeued).await?);
+    assert!(
+        !cancel(requeued).await?,
+        "a canceled operation stays as it ended"
+    );
     let operation = store
         .fetch_operation(org_id, id)
         .await?

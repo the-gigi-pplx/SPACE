@@ -998,14 +998,16 @@ impl PublicOperationStore {
     }
 
     /// Cancel `operation_id` of `org_id` with `code` and `error` if it is
-    /// still queued and unclaimed, for a waiter that answered its caller
-    /// with an outcome and owns the operation, so nothing runs it after the
-    /// caller was told it didn't. `false` when a claim or an outcome got
-    /// there first: the operation's own record answers then.
+    /// still queued and unclaimed and `last_sequence` is still its latest
+    /// event, for a waiter that owns the operation and answers its caller
+    /// from that event, so nothing runs it after the caller was told it
+    /// didn't. `false` when a claim, a later attempt or an outcome got there
+    /// first: the operation's own record answers then.
     pub async fn cancel_unclaimed_operation(
         &self,
         org_id: OrgId,
         operation_id: OperationId,
+        last_sequence: i64,
         progress_message: &str,
         code: PublicErrorCode,
         error: serde_json::Value,
@@ -1015,6 +1017,7 @@ impl PublicOperationStore {
             &mut tx,
             org_id,
             operation_id,
+            last_sequence,
             progress_message,
             code.as_str(),
             error.clone(),

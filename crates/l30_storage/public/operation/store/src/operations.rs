@@ -1010,12 +1010,16 @@ where
 }
 
 /// Record `operation_id` of `org_id` `canceled` with `code` and `error` if
-/// it is still queued and unclaimed, returning its product, kind and duration; `None`
-/// when a claim or an outcome got there first.
+/// it is still queued and unclaimed and `last_sequence` is still its latest
+/// event, returning its product, kind and duration; `None` when a claim, a
+/// later attempt or an outcome got there first. The caller must pass its
+/// open transaction: the row is locked first, so the event check reads every
+/// claim and release that came before, and none can come between.
 pub async fn cancel_unclaimed<C>(
     tx: &mut C,
     org_id: OrgId,
     operation_id: OperationId,
+    last_sequence: i64,
     progress_message: &str,
     code: &str,
     error: serde_json::Value,
@@ -1023,6 +1027,13 @@ pub async fn cancel_unclaimed<C>(
 where
     for<'a> &'a mut C: Executor<'a>,
 {
+    sqlx::query(sql!(
+        "SELECT 1 FROM public_operations WHERE operation_id = $1 AND org_id = $2 FOR UPDATE"
+    ))
+    .bind(operation_id.as_uuid())
+    .bind(org_id)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
     let canceled = sqlx::query_as::<_, (String, String, f64)>(sql!(
         "UPDATE public_operations
          SET state = $3,
@@ -1035,6 +1046,10 @@ where
            AND org_id = $2
            AND state = $4
            AND claim_token = ''
+           AND NOT EXISTS (
+               SELECT 1 FROM public_operation_events
+               WHERE operation_id = $1 AND sequence > $8
+           )
          RETURNING api_product,
                    kind,
                    GREATEST(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000, 0)::DOUBLE PRECISION"
@@ -1046,6 +1061,7 @@ where
     .bind(progress_message)
     .bind(code)
     .bind(Json(error))
+    .bind(last_sequence)
     .fetch_optional(tx.into_sqlx())
     .await?;
     Ok(canceled)

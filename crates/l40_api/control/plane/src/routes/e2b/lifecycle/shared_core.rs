@@ -253,29 +253,40 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                     ));
                 }
                 OperationState::Queued if requeue_seen != Some(operation.updated_at) => {
-                    // Observed only once its events were read: a failed
-                    // read is retried at the next poll.
-                    match requeued_answer(&store, sandbox_org, operation_id, &mut events_after)
-                        .await
+                    // Observed, and its events read past, only once they
+                    // were read and settled: a failed read or cancel is
+                    // retried at the next poll, from the same cursor.
+                    let settled = match requeued_answer(
+                        &store,
+                        sandbox_org,
+                        operation_id,
+                        events_after,
+                    )
+                    .await
                     {
-                        Ok(Some((answered, event))) => {
+                        Ok((cursor, Some(requeue))) => {
                             match settle_rate_limited(
                                 &store,
                                 sandbox_org,
                                 operation_id,
                                 owned,
-                                event,
+                                &requeue,
                             )
                             .await
                             {
-                                Ok(true) => return Err(answered),
-                                // A claim got there first: its attempt answers.
-                                Ok(false) => requeue_seen = Some(operation.updated_at),
-                                Err(()) => {}
+                                Ok(true) => return Err(requeue.answer),
+                                // A claim or a later attempt got there
+                                // first: its record answers.
+                                Ok(false) => Some(cursor),
+                                Err(()) => None,
                             }
                         }
-                        Ok(None) => requeue_seen = Some(operation.updated_at),
-                        Err(()) => {}
+                        Ok((cursor, None)) => Some(cursor),
+                        Err(()) => None,
+                    };
+                    if let Some(cursor) = settled {
+                        events_after = cursor;
+                        requeue_seen = Some(operation.updated_at);
                     }
                     tokio::time::sleep(OPERATION_POLL).await;
                 }
@@ -339,8 +350,8 @@ async fn requeued_answer(
     store: &PublicOperationStore,
     org_id: OrgId,
     operation_id: OperationId,
-    events_after: &mut Option<i64>,
-) -> Result<Option<(E2bApiError, serde_json::Value)>, ()> {
+    mut events_after: Option<i64>,
+) -> Result<(Option<i64>, Option<Requeue>), ()> {
     use pplx_space_public_api::PublicOperationEventType;
     // Every page since the last look, so only a requeue that is still the
     // operation's latest disposition answers: a claim or completion
@@ -349,28 +360,42 @@ async fn requeued_answer(
     let mut latest = None;
     loop {
         let Some(events) = store
-            .fetch_operation_events(org_id, operation_id, *events_after, REQUEUE_EVENTS_PAGE)
+            .fetch_operation_events(org_id, operation_id, events_after, REQUEUE_EVENTS_PAGE)
             .await
             .map_err(
                 |error| tracing::warn!(%operation_id, %error, "failed to read ecw operation events"),
             )?
         else {
             // Gone: the operation's own read answers that.
-            return Ok(None);
+            return Ok((events_after, None));
         };
         let Some(last) = events.last() else {
             break;
         };
-        *events_after = Some(last.sequence);
-        latest =
-            (last.event_type == PublicOperationEventType::Requeued).then(|| last.event.clone());
+        events_after = Some(last.sequence);
+        latest = (last.event_type == PublicOperationEventType::Requeued)
+            .then(|| (last.event.clone(), last.sequence));
         if events.len() < REQUEUE_EVENTS_PAGE_LEN {
             break;
         }
     }
     // The requeue's own message, which the event carries with its cause:
     // the operation's progress message may already be a later attempt's.
-    Ok(latest.and_then(|event| Some((caused_answer(&event, REQUEUED_MESSAGE)?, event))))
+    let requeue = latest.and_then(|(event, sequence)| {
+        Some(Requeue {
+            answer: caused_answer(&event, REQUEUED_MESSAGE)?,
+            event,
+            sequence,
+        })
+    });
+    Ok((events_after, requeue))
+}
+
+/// A requeue that answers: its answer, its event and the event's sequence.
+struct Requeue {
+    answer: E2bApiError,
+    event: serde_json::Value,
+    sequence: i64,
 }
 
 /// Whether a requeue whose `event` answers may be answered: a rate limit
@@ -386,8 +411,9 @@ async fn settle_rate_limited(
     org_id: OrgId,
     operation_id: OperationId,
     owned: bool,
-    event: serde_json::Value,
+    requeue: &Requeue,
 ) -> Result<bool, ()> {
+    let event = &requeue.event;
     let rate_limited = event.get("cause").and_then(serde_json::Value::as_str)
         == Some(crate::public_sandbox_operations::RATE_LIMITED_CAUSE);
     if !owned || !rate_limited {
@@ -402,9 +428,10 @@ async fn settle_rate_limited(
         .cancel_unclaimed_operation(
             org_id,
             operation_id,
+            requeue.sequence,
             &message,
             PublicErrorCode::OperationFailed,
-            event,
+            event.clone(),
         )
         .await
         .map_err(|error| tracing::warn!(%operation_id, %error, "failed to end rate-limited ecw operation"))
