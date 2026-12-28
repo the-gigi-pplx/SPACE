@@ -257,9 +257,9 @@ impl SandboxController {
         &self,
         db: &Db,
         sandbox: &Sandbox,
-        identity: SandboxApiMetricIdentity,
-        started: std::time::Instant,
+        (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
         paused_too: bool,
+        pinned: Option<super::upload_priority::PinnedUpload>,
     ) -> Result<
         Option<(
             Sandbox,
@@ -269,22 +269,25 @@ impl SandboxController {
     > {
         let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
             .saturating_sub(started.elapsed());
-        tokio::time::timeout(left, self.settle_pending_suspend(db, sandbox, paused_too))
-            .await
-            .unwrap_or_else(|_| Err(super::lifecycle::suspend_finalizing()))
-            .inspect_err(|_| {
-                use crate::metrics::sandbox::api::{
-                    ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase,
-                };
-                super::record_reconnect_attempt(
-                    identity,
-                    &sandbox.lifecycle,
-                    ReconnectOutcome::Rejected,
-                    ReconnectTerminalPhase::Api,
-                    ReconnectReason::Unavailable,
-                    started,
-                );
-            })
+        tokio::time::timeout(
+            left,
+            self.settle_pending_suspend_pinned(db, sandbox, paused_too, pinned),
+        )
+        .await
+        .unwrap_or_else(|_| Err(super::lifecycle::suspend_finalizing()))
+        .inspect_err(|_| {
+            use crate::metrics::sandbox::api::{
+                ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase,
+            };
+            super::record_reconnect_attempt(
+                identity,
+                &sandbox.lifecycle,
+                ReconnectOutcome::Rejected,
+                ReconnectTerminalPhase::Api,
+                ReconnectReason::Unavailable,
+                started,
+            );
+        })
     }
 
     /// An ECW connect's wake, run in the request: through the golden gate,
@@ -308,7 +311,7 @@ impl SandboxController {
         let settled = if in_place.is_none() {
             // A paused row's upload the route settled before it renewed the
             // grant; a `started` row settles here unless its proof came in.
-            self.settle_connect_suspend(db, sandbox, identity, started, false)
+            self.settle_connect_suspend(db, sandbox, (identity, started), false, None)
                 .await?
         } else {
             None

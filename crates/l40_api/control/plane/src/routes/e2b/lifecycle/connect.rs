@@ -1,6 +1,7 @@
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
+use pplx_space_snapshot_store::upload::SuspendUpload;
 
 use super::shared_core::{self, EcwVerb};
 use super::{
@@ -88,26 +89,37 @@ async fn settle_for_wake(
             match settle_finalizing(state, target, &sandbox, (identity, started)).await? {
                 // A suspend that rolled back leaves a started (or paused)
                 // row whose upload is settled in turn, so a VM paused in
-                // place on its pod is resumed on the node's proof.
-                Some(fresh)
+                // place on its pod is resumed on the node's proof. The
+                // rollback moves the row's lifecycle stamp past the
+                // capture's registration, so the upload the wait saw is
+                // carried, for the same execution, rather than looked up
+                // again.
+                Some((fresh, pinned))
                     if matches!(
                         fresh.lifecycle.parse(),
                         Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
                     ) =>
                 {
+                    let pinned = pinned.map(|upload| (upload, sandbox.active_execution_generation));
                     let proven = state
                         .sandbox_controller
-                        .settle_connect_suspend(&state.pool, &fresh, identity, started, true)
+                        .settle_connect_suspend(
+                            &state.pool,
+                            &fresh,
+                            (identity, started),
+                            true,
+                            pinned,
+                        )
                         .await
                         .map_err(fence_error)?;
                     Some(proven.unwrap_or((fresh, None)))
                 }
-                other => other.map(|fresh| (fresh, None)),
+                other => other.map(|(fresh, _)| (fresh, None)),
             }
         }
         Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused) => state
             .sandbox_controller
-            .settle_connect_suspend(&state.pool, &sandbox, identity, started, true)
+            .settle_connect_suspend(&state.pool, &sandbox, (identity, started), true, None)
             .await
             .map_err(fence_error)?,
         Ok(SandboxLifecycle::Suspended | SandboxLifecycle::Restoring) => {
@@ -163,11 +175,11 @@ async fn settle_finalizing(
     (scope, sandbox_id): (&super::SandboxAccessScope, &str),
     sandbox: &Sandbox,
     (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
-) -> Result<Option<Sandbox>, E2bApiError> {
+) -> Result<Option<(Sandbox, Option<SuspendUpload>)>, E2bApiError> {
     let wait = async {
-        if !suspend_upload_pending(state, sandbox).await {
+        let UploadWait::Pending(mut pinned) = suspend_upload_wait(state, sandbox).await else {
             return Ok(None);
-        }
+        };
         #[cfg(all(test, feature = "kubernetes"))]
         crate::controllers::sandbox::test_signals::suspend_settle_entered(sandbox.id);
         let mut delay = std::time::Duration::from_millis(100);
@@ -187,9 +199,12 @@ async fn settle_finalizing(
             let fresh = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
             if fresh.lifecycle != sandbox.lifecycle
                 || fresh.active_execution_generation != sandbox.active_execution_generation
-                || !suspend_upload_pending(state, &fresh).await
             {
-                return Ok(Some(fresh));
+                return Ok(Some((fresh, pinned)));
+            }
+            match suspend_upload_wait(state, &fresh).await {
+                UploadWait::Pending(upload) => pinned = upload.or(pinned),
+                UploadWait::Settled => return Ok(Some((fresh, pinned))),
             }
         }
     };
@@ -214,13 +229,30 @@ async fn settle_finalizing(
     }
 }
 
-/// Whether a `suspending` row's upload is pending with no suspend open; an
-/// unreadable answer counts as pending, as the fence waited then. With the
-/// supersede off
+/// Whether a `suspending` row's upload is pending, as [`suspend_upload_wait`]
+/// reads it.
+#[cfg(test)]
+async fn suspend_upload_pending(state: &AppState, sandbox: &Sandbox) -> bool {
+    matches!(
+        suspend_upload_wait(state, sandbox).await,
+        UploadWait::Pending(_)
+    )
+}
+
+/// What a connect waits on for a `suspending` row: a pending upload (the
+/// one it read, unless the read failed), or nothing.
+enum UploadWait {
+    Pending(Option<SuspendUpload>),
+    Settled,
+}
+
+/// Whether a `suspending` row's upload is pending with no suspend open, and
+/// which; an unreadable answer counts as pending, as the fence waited then.
+/// With the supersede off
 /// ([`crate::golden_lifecycle::Gate::supersedes_captured_suspends`]), an
 /// open suspend doesn't release the wait either: the connect waits on its
 /// upload, as before the supersede.
-async fn suspend_upload_pending(state: &AppState, sandbox: &Sandbox) -> bool {
+async fn suspend_upload_wait(state: &AppState, sandbox: &Sandbox) -> UploadWait {
     if state
         .sandbox_controller
         .golden_lifecycle()
@@ -234,17 +266,19 @@ async fn suspend_upload_pending(state: &AppState, sandbox: &Sandbox) -> bool {
             Ok(Some(_))
         )
     {
-        return false;
+        return UploadWait::Settled;
     }
-    !matches!(
-        pplx_space_snapshot_store::upload::reconnect_upload(
-            &state.pool,
-            sandbox.id,
-            sandbox.active_execution_generation,
-        )
-        .await,
-        Ok(None)
+    match pplx_space_snapshot_store::upload::reconnect_upload(
+        &state.pool,
+        sandbox.id,
+        sandbox.active_execution_generation,
     )
+    .await
+    {
+        Ok(None) => UploadWait::Settled,
+        Ok(Some(upload)) => UploadWait::Pending(Some(upload)),
+        Err(_) => UploadWait::Pending(None),
+    }
 }
 
 /// The timeout a connect answers once its keepalive retries are spent

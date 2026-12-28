@@ -158,7 +158,23 @@ impl SandboxController {
         paused_too: bool,
     ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
     {
-        let proof = self.in_place_proof(db, sandbox, paused_too);
+        self.settle_pending_suspend_pinned(db, sandbox, paused_too, None)
+            .await
+    }
+
+    /// [`Self::settle_pending_suspend`], settling `pinned` when the lookup
+    /// no longer finds it: a suspend that rolled back moved the row's
+    /// lifecycle stamp past its capture's registration. It is used only
+    /// while the row is still on the execution it was read for.
+    pub(crate) async fn settle_pending_suspend_pinned(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        paused_too: bool,
+        pinned: Option<PinnedUpload>,
+    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
+    {
+        let proof = self.in_place_proof(db, sandbox, paused_too, pinned);
         match tokio::time::timeout(IN_PLACE_PROOF_WAIT, proof).await {
             Ok(settled) => settled,
             Err(_) => Err(super::lifecycle::suspend_finalizing()),
@@ -170,6 +186,7 @@ impl SandboxController {
         db: &Db,
         sandbox: &Sandbox,
         paused_too: bool,
+        pinned: Option<PinnedUpload>,
     ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
     {
         use super::lifecycle::suspend_finalizing as unavailable;
@@ -191,6 +208,18 @@ impl SandboxController {
                     tracing::warn!(%error, "failed to read pending suspend");
                     unavailable()
                 })?;
+        let carried = || async {
+            let (upload, _) = pinned.filter(|(_, read_for)| *read_for == generation)?;
+            // Only an upload still in flight or committed is waited on.
+            let status = pplx_space_snapshot_store::attempt::state(db, upload.id)
+                .await
+                .ok()??;
+            matches!(status.as_str(), "creating" | "ready").then_some(upload)
+        };
+        let upload = match upload {
+            Some(upload) => Some(upload),
+            None => carried().await,
+        };
         let Some(upload) = upload else {
             return Ok(None);
         };
@@ -211,7 +240,8 @@ impl SandboxController {
                 // pending suspend is settled the same way, within the same
                 // budget, and only a successor with none goes on as it is.
                 SandboxLifecycle::Started if current.active_execution_generation > generation => {
-                    let successor = Box::pin(self.in_place_proof(db, &current, paused_too)).await?;
+                    let successor =
+                        Box::pin(self.in_place_proof(db, &current, paused_too, None)).await?;
                     return Ok(successor.or(Some((current, None))));
                 }
                 // A paused carrier that turned started on the same
@@ -221,7 +251,7 @@ impl SandboxController {
                 // A carrier a drain paused meanwhile has its own upload to
                 // settle before a connect may wake it.
                 SandboxLifecycle::Paused if paused_too => {
-                    let settled = Box::pin(self.in_place_proof(db, &current, true)).await?;
+                    let settled = Box::pin(self.in_place_proof(db, &current, true, None)).await?;
                     return Ok(settled.or(Some((current, None))));
                 }
                 _ => return Ok(Some((current, None))),
@@ -316,6 +346,13 @@ impl SandboxController {
         }
     }
 }
+
+/// A suspend upload a connect read for a row's execution generation, kept
+/// across that suspend's rollback.
+pub(crate) type PinnedUpload = (
+    pplx_space_snapshot_store::upload::SuspendUpload,
+    Option<i64>,
+);
 
 /// How long a wake waits for a `started` row's suspend upload to prove, or
 /// release, a VM paused in place, as the connect fence once did.
