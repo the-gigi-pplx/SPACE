@@ -209,6 +209,12 @@ pub struct SandboxLifecycleOperationPayload {
     /// the same mixed-version rule as `wake_activity` holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    /// The `client_id` metric tag the ECW caller's route resolved against
+    /// the limiter's allowlist, so its detached execution reports the same
+    /// tag and never a caller-chosen ID: absent for an unlisted caller. Only
+    /// an ECW operation carries it, under the same rule as `client_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_client_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1505,8 +1511,12 @@ fn implicit_wake_activity(recorded: Option<ImplicitWakeActivity>) -> ExecutionAc
 enum OperationCaller {
     /// A caller's native operation, or an operator's.
     Native,
-    /// An ECW caller's, with the `X-Client-ID` it sent.
-    Ecw { client_id: Option<String> },
+    /// An ECW caller's, with the `X-Client-ID` it sent (its activation
+    /// client) and the metric tag its route resolved for it.
+    Ecw {
+        client_id: Option<String>,
+        metric_client_id: Option<String>,
+    },
     /// The system's wake for a session ([`is_implicit_wake`]), which acts
     /// for the sandbox's recorded client.
     System,
@@ -1517,6 +1527,7 @@ impl OperationCaller {
         match operation.api_product {
             ApiProduct::Ecw => Self::Ecw {
                 client_id: payload.client_id.clone(),
+                metric_client_id: payload.metric_client_id.clone(),
             },
             _ if is_implicit_wake(operation, payload.action) => Self::System,
             ApiProduct::Native | ApiProduct::Admin => Self::Native,
@@ -1527,7 +1538,7 @@ impl OperationCaller {
         match self {
             Self::Native => pplx_space_substrate::ActivationClient::Native,
             Self::System => pplx_space_substrate::ActivationClient::Inherit,
-            Self::Ecw { client_id } => pplx_space_substrate::ActivationClient::Client(
+            Self::Ecw { client_id, .. } => pplx_space_substrate::ActivationClient::Client(
                 pplx_space_accounts::ClientId::from_header(client_id.as_deref()),
             ),
         }
@@ -1544,16 +1555,20 @@ impl OperationCaller {
     ///
     /// An ECW caller's identity carries the client tags its route stamps on
     /// the same series: the class `SPACE_API_CLIENT_CLASSES` maps its
-    /// `X-Client-ID` to in this process, and the allowlisted, bounded ID.
+    /// `X-Client-ID` to in this process, and the allowlisted, bounded ID its
+    /// route resolved (`unknown` for any other caller).
     fn metric_identity(&self, action: SandboxLifecycleAction) -> SandboxApiMetricIdentity {
         match self {
-            Self::Ecw { client_id } => SandboxApiMetricIdentity::ecw(match action {
+            Self::Ecw {
+                client_id,
+                metric_client_id,
+            } => SandboxApiMetricIdentity::ecw(match action {
                 SandboxLifecycleAction::Suspend => "pause",
                 SandboxLifecycleAction::Wake => "connect",
                 action => action.as_str(),
             })
             .with_client_class(client_classes().classify(client_id.as_deref()))
-            .with_client_id(persisted_client_id_tag(client_id.as_deref())),
+            .with_client_id(persisted_client_id_tag(metric_client_id.as_deref())),
             Self::Native | Self::System => SandboxApiMetricIdentity::native(action.as_str()),
         }
     }
@@ -1925,7 +1940,10 @@ fn controller_error_result(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
 ) -> PublicOperationExecutionResult {
+    // A suspend still finalizing is waited out, not a timeout, whatever
+    // disposition the substrate gave it: its retry wakes from the outcome.
     let timed_out = !error.is_lock_contention()
+        && error.retry_after_cause() != Some(ControllerRetryAfterCause::SuspendFinalizing)
         && (error.retry_after().is_some()
             || matches!(
                 error.status(),
@@ -2147,6 +2165,7 @@ pub(crate) async fn ecw_wake_answer_for_test(
         wake_activity: None,
         delete_if_idle: None,
         client_id: None,
+        metric_client_id: None,
     };
     let operation = ClaimedPublicOperation {
         id: pplx_space_public_api::OperationId::new(),

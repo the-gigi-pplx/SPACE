@@ -1355,6 +1355,7 @@ fn wake_payload_without_an_activity_is_wire_compatible_with_old_shape() {
             wake_activity,
             delete_if_idle: None,
             client_id: None,
+            metric_client_id: None,
         }
         .into_json()
     };
@@ -1914,6 +1915,7 @@ fn claimed_delete_operation(
             wake_activity: None,
             delete_if_idle: None,
             client_id: None,
+            metric_client_id: None,
         })
         .expect("delete payload serializes"),
         attempts: 1,
@@ -1963,6 +1965,7 @@ async fn every_action_on_an_accepted_delete_is_not_found() -> TestResult {
                 wake_activity: None,
                 delete_if_idle: None,
                 client_id: None,
+                metric_client_id: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
         };
@@ -2023,6 +2026,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
                 wake_activity: None,
                 delete_if_idle: None,
                 client_id: None,
+                metric_client_id: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
         };
@@ -2080,6 +2084,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
             wake_activity: None,
             delete_if_idle: None,
             client_id: None,
+            metric_client_id: None,
         })?,
         ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
     };
@@ -2488,6 +2493,7 @@ async fn already_completed_external_lifecycle_actions_stamp_only_stop_and_activa
                 wake_activity: None,
                 delete_if_idle: None,
                 client_id: None,
+                metric_client_id: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), api_product)
         })
@@ -2714,6 +2720,7 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
                 wake_activity: None,
                 delete_if_idle: None,
                 client_id: None,
+                metric_client_id: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), api_product)
         })
@@ -3035,6 +3042,7 @@ fn claimed_lifecycle_operation(
         wake_activity: None,
         delete_if_idle: None,
         client_id: client_id.map(str::to_owned),
+        metric_client_id: client_id.map(str::to_owned),
     };
     let operation = ClaimedPublicOperation {
         id: OperationId::new(),
@@ -3071,7 +3079,8 @@ fn operation_caller_follows_the_recording_product() {
     assert_eq!(
         ecw,
         OperationCaller::Ecw {
-            client_id: Some("ci-runner".to_owned())
+            client_id: Some("ci-runner".to_owned()),
+            metric_client_id: Some("ci-runner".to_owned()),
         }
     );
     assert_eq!(
@@ -3094,6 +3103,18 @@ fn operation_caller_follows_the_recording_product() {
     assert_eq!(
         ecw.metric_identity(SandboxLifecycleAction::Suspend),
         tagged("pause")
+    );
+    // An unlisted caller activates as itself, but its route resolved no tag
+    // for it, so its execution reports `unknown`, never the raw header.
+    let unlisted = OperationCaller::Ecw {
+        client_id: Some("caller-chosen-value".to_owned()),
+        metric_client_id: None,
+    };
+    assert_eq!(
+        unlisted.metric_identity(SandboxLifecycleAction::Wake),
+        SandboxApiMetricIdentity::ecw("connect")
+            .with_client_class(pplx_space_substrate::metrics::sandbox::api::ClientClass::Other)
+            .with_client_id(crate::metrics::sandbox::api::ClientIdTag::UNKNOWN)
     );
     // An ECW wake is never the system's, actorless as it is.
     let native = caller(

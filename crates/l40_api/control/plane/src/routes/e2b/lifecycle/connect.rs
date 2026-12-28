@@ -482,8 +482,8 @@ async fn connect_wake_once(
             sandbox.id,
             pplx_space_public_api::SandboxLifecycleAction::Wake,
             client_id,
-            started,
-            pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT,
+            identity.client_id,
+            shared_core::wait_deadline(started),
         )
         .await;
     }

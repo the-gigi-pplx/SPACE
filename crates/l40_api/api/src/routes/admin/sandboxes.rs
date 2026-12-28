@@ -831,6 +831,7 @@ async fn enqueue_admin_lifecycle_operation(
         wake_activity: None,
         delete_if_idle: None,
         client_id: None,
+        metric_client_id: None,
     }
     .into_json();
     admit_user_lifecycle(target.public_id.into(), UserLifecycleRequest::from(action));

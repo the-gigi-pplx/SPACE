@@ -1208,6 +1208,7 @@ async fn enqueue_lifecycle_operation(
         wake_activity: None,
         delete_if_idle: None,
         client_id: None,
+        metric_client_id: None,
     }
     .into_json();
     let input = CreatePublicOperation {

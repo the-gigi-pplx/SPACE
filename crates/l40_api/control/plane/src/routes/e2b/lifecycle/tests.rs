@@ -273,6 +273,7 @@ mod delete {
             wake_activity: None,
             delete_if_idle: None,
             client_id: None,
+            metric_client_id: None,
         }
         .into_json();
         match store
@@ -373,6 +374,7 @@ mod delete {
             wake_activity: None,
             delete_if_idle: None,
             client_id: None,
+            metric_client_id: None,
         }
         .into_json();
         let native = match store

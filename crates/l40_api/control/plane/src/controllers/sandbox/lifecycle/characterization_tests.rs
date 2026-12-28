@@ -1358,6 +1358,7 @@ async fn native_start_overwrites_a_stopped_written_mid_flight_without_a_retry() 
             wake_activity: None,
             delete_if_idle: None,
             client_id: None,
+            metric_client_id: None,
         }
         .into_json(),
         attempts: 1,
@@ -1751,6 +1752,7 @@ async fn a_system_wake_operation_runs_only_while_the_policy_allows_its_activity(
         wake_activity: recorded,
         delete_if_idle: None,
         client_id: None,
+        metric_client_id: None,
     }
     .into_json();
     let case = format!("{actor:?} {wake_on:?} {recorded:?}");

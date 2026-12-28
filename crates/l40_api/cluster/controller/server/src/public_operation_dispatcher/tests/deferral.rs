@@ -499,6 +499,7 @@ async fn native_delete_behind_an_upload(
                     wake_activity: None,
                     delete_if_idle: None,
                     client_id: None,
+                    metric_client_id: None,
                 }
                 .into_json(),
             idempotency: None,

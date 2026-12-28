@@ -25,6 +25,7 @@ use pplx_space_sandbox_model::SandboxId;
 use super::{E2bApiError, StatusCode, e2b_operation_failure};
 use crate::inline_operations::{InlineAnswer, Settled};
 use crate::metrics::operations::InlineAdmissionPath;
+use crate::metrics::sandbox::api::ClientIdTag;
 use crate::public_operation_driver::OperationExecutionResult;
 use crate::public_operations::{
     ApiProduct, CreatePublicOperationResult, PublicOperationRequeueReason, PublicOperationStore,
@@ -103,8 +104,16 @@ impl EcwSharedCore {
     }
 }
 
+/// The end of an ECW request's wait budget for a request that began at
+/// `started`: admission and the wait both stop there.
+pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::Instant {
+    tokio::time::Instant::from_std(
+        started + pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT,
+    )
+}
+
 /// Run `action` on `sandbox` as an ECW lifecycle operation and wait for its
-/// outcome until `started` is `budget` old.
+/// outcome until `deadline`, the end of the request's wait budget.
 ///
 /// It joins the sandbox's active operation of the same kind (two connects
 /// share one wake, two pauses one suspend), and otherwise records a new one,
@@ -118,8 +127,8 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     sandbox_id: SandboxId,
     action: PublicSandboxLifecycleAction,
     client_id: Option<&str>,
-    started: Instant,
-    budget: Duration,
+    metric_client_id: ClientIdTag,
+    deadline: tokio::time::Instant,
 ) -> Result<Ran, E2bApiError> {
     let public_sandbox_id = PublicSandboxId::from(sandbox_id);
     let target_id = public_sandbox_id.to_string();
@@ -138,33 +147,51 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 .as_str()
                 .to_owned(),
         ),
+        // Its tag as the route resolved it, never the raw header: an
+        // unlisted caller's stays `unknown`.
+        metric_client_id: (metric_client_id != ClientIdTag::UNKNOWN)
+            .then(|| metric_client_id.as_str().to_owned()),
     }
     .into_json();
     let store = PublicOperationStore::new(state.pool.clone());
     let path = InlineAdmissionPath::EcwLifecycle;
-    let recorded = store
-        // The caller's scope check authorized it; the operation is anchored
-        // under the sandbox's owning organization, as an ECW delete is.
-        .create_or_join_active_sandbox_operation_claimed_if_sole_active(
-            ApiProduct::Ecw,
-            sandbox_org,
-            action.operation_kind(),
-            &target_id,
-            payload,
-            crate::public_operations::request_traceparent(),
-            state.inline_lifecycle.claim_offer(path),
-        )
-        .await
-        .map_err(|error| not_accepted(sandbox_id, &error))?;
+    // The request's budget bounds admission too: it may wait on the
+    // sandbox's operation lock. Admission cut short commits nothing, or
+    // only an operation left queued (its commit was in flight), which the
+    // dispatcher runs and a retry joins; a claim handed to the runner
+    // commits and runs in its own task either way.
+    let admitted = tokio::time::timeout_at(
+        deadline,
+        store
+            // The caller's scope check authorized it; the operation is
+            // anchored under the sandbox's owning organization, as an ECW
+            // delete is.
+            .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+                ApiProduct::Ecw,
+                sandbox_org,
+                action.operation_kind(),
+                &target_id,
+                payload,
+                crate::public_operations::request_traceparent(),
+                state.inline_lifecycle.claim_offer(path),
+            ),
+    )
+    .await
+    .map_err(|_| admission_past_budget(sandbox_id, action))?;
+    let recorded = admitted.map_err(|error| not_accepted(sandbox_id, &error))?;
     let Settled {
         recorded,
         execution,
         answer,
-    } = state
-        .inline_lifecycle
-        .settle_with_execution(path, &store, recorded)
-        .await
-        .map_err(|error| not_accepted(sandbox_id, &error))?;
+    } = tokio::time::timeout_at(
+        deadline,
+        state
+            .inline_lifecycle
+            .settle_with_execution(path, &store, recorded),
+    )
+    .await
+    .map_err(|_| admission_past_budget(sandbox_id, action))?
+    .map_err(|error| not_accepted(sandbox_id, &error))?;
     let operation_id = match recorded {
         CreatePublicOperationResult::Created(operation_id)
         | CreatePublicOperationResult::Existing(operation_id) => operation_id,
@@ -239,8 +266,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             }
         }
     };
-    let left = budget.saturating_sub(started.elapsed());
-    match tokio::time::timeout(left, wait).await {
+    match tokio::time::timeout_at(deadline, wait).await {
         Ok(result) => result,
         Err(_) => {
             tracing::warn!(
@@ -382,9 +408,12 @@ fn inline_answer(answer: &InlineAnswer) -> Option<E2bApiError> {
         .as_ref()
         .and_then(|cause| cause.downcast_ref::<crate::controllers::ControllerError>());
     match (answer.result.state.clone(), cause) {
-        (OperationState::Failed, Some(error)) => {
-            Some(super::super::translate::controller_error(error.clone()))
-        }
+        // A 429 first, as the operation records it, so a waiter in another
+        // process answers the same.
+        (OperationState::Failed, Some(error)) => Some(
+            super::super::translate::rate_limited_e2b_error(error)
+                .unwrap_or_else(|| super::super::translate::controller_error(error.clone())),
+        ),
         (OperationState::Queued, Some(error)) => {
             super::super::translate::queued_controller_answer(error)
         }
@@ -451,6 +480,20 @@ fn in_progress() -> E2bApiError {
     )
     .with_classification(ResponseOrigin::Api, ResponseKind::RouteNotReady)
     .with_retry_after(IN_PROGRESS_RETRY_AFTER)
+}
+
+/// Admission that outlasted the request's budget: nothing it recorded runs
+/// without the dispatcher, and a retry joins whatever it did record.
+fn admission_past_budget(
+    sandbox_id: SandboxId,
+    action: PublicSandboxLifecycleAction,
+) -> E2bApiError {
+    tracing::warn!(
+        %sandbox_id,
+        action = action.as_str(),
+        "ecw operation admission outlasted the request's wait budget"
+    );
+    in_progress()
 }
 
 /// Admission's failure: nothing durable was recorded, so a retry is safe.
@@ -657,6 +700,22 @@ mod tests {
                 ControllerError::service_unavailable("node busy").with_retry_after_header(backoff),
                 None,
             ),
+            (
+                // As the substrate answers it, typed by the controller: a
+                // connect waits the finalization out.
+                "suspend finalizing",
+                ControllerError::service_unavailable("suspend in flight")
+                    .with_retry_after(backoff)
+                    .with_retry_after_cause(ControllerRetryAfterCause::SuspendFinalizing),
+                None,
+            ),
+            (
+                // A 429 is a rate limit whatever hint it carries, as the
+                // operation records it for a waiter elsewhere.
+                "rate limit with a convergence hint",
+                ControllerError::rate_limited("live sandbox cap reached").with_retry_after(backoff),
+                rate_limited,
+            ),
         ];
         for (label, error, expected) in cases {
             let answer = crate::public_sandbox_operations::ecw_wake_answer_for_test(error).await;
@@ -671,6 +730,20 @@ mod tests {
                 assert_eq!(answered.retry_after(), Some(backoff), "{label}");
             }
         }
+        // Nor does its record answer a joiner as a timeout.
+        let finalizing = crate::public_sandbox_operations::ecw_wake_answer_for_test(
+            ControllerError::service_unavailable("suspend in flight")
+                .with_retry_after(backoff)
+                .with_retry_after_cause(ControllerRetryAfterCause::SuspendFinalizing),
+        )
+        .await
+        .result;
+        assert_eq!(finalizing.state, OperationState::Queued);
+        let recorded = finalizing
+            .terminal_error_json
+            .as_ref()
+            .and_then(|json| json.get("cause"));
+        assert_eq!(recorded, None, "a finalizing suspend records no cause");
         let secret = "substrate pod sandbox-abc on 10.0.0.7 refused";
         let answer = crate::public_sandbox_operations::ecw_wake_answer_for_test(
             ControllerError::internal(secret),

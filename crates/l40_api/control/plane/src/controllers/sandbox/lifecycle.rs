@@ -1685,10 +1685,21 @@ impl super::lifecycle_controller::LifecycleController {
                             if matches!(err, SubstrateError::SuspendInFlight { .. }) {
                                 Box::pin(self.settle_finalizing_suspend(db, id)).await;
                             }
-                            if connect_start.is_some()
-                                && matches!(err, SubstrateError::SuspendInFlight { .. })
-                            {
-                                return Err(suspend_finalizing());
+                            if matches!(err, SubstrateError::SuspendInFlight { .. }) {
+                                // A connect in the request retries it on its
+                                // own budget. Every other caller keeps the
+                                // substrate's answer, typed by its cause, so
+                                // a waiter on the operation that retries it
+                                // (an ECW connect on the shared executor)
+                                // waits the finalization out, as that connect
+                                // does, rather than answering at once.
+                                return Err(if connect_start.is_some() {
+                                    suspend_finalizing()
+                                } else {
+                                    ControllerError::from(err).with_retry_after_cause(
+                                        ControllerRetryAfterCause::SuspendFinalizing,
+                                    )
+                                });
                             }
                             return Err(ControllerError::from(err));
                         }

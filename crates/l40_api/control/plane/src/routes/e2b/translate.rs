@@ -1204,14 +1204,21 @@ fn is_failed_terminal_restore_conflict(status: StatusCode, message: &str) -> boo
 /// refusal its 429. Anything else (lock contention, a busy sandbox, a node
 /// drain) the operation waits out.
 pub(super) fn queued_controller_answer(err: &ControllerError) -> Option<E2bApiError> {
-    if err.is_lock_contention() {
+    // A suspend still finalizing is waited out, as a connect in the request
+    // retries it, whatever disposition the substrate gave it.
+    if err.is_lock_contention()
+        || err.retry_after_cause()
+            == Some(crate::controllers::ControllerRetryAfterCause::SuspendFinalizing)
+    {
         return None;
     }
-    let status = err.clone().into_response().status();
-    if sdk_recoverable_timeout(err).is_some() || is_node_rpc_timeout(status) {
-        return Some(controller_error(err.clone()));
+    // A 429 first, whatever hint it carries, as the operation records it.
+    if let Some(limited) = rate_limited_e2b_error(err) {
+        return Some(limited);
     }
-    rate_limited_e2b_error(err)
+    let status = err.clone().into_response().status();
+    (sdk_recoverable_timeout(err).is_some() || is_node_rpc_timeout(status))
+        .then(|| controller_error(err.clone()))
 }
 
 /// A controller failure the SDK recovers from as a sandbox timeout, kept
