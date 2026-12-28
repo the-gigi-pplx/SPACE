@@ -879,7 +879,11 @@ fn a_non_drain_503_with_retry_after_still_spends_an_attempt() {
         );
         assert!(!result.requeue_reason.preserves_retry_budget(), "{case}");
         assert_eq!(result.terminal_error_code, None, "{case}");
-        assert_eq!(result.terminal_error_json, None, "{case}");
+        // It carries its cause, so a waiter whose retries ran out answers
+        // the retryable 503 it was, with its hint.
+        let terminal = result.terminal_error_json.expect("a 503 carries its cause");
+        assert_eq!(terminal["cause"], UNAVAILABLE_CAUSE, "{case}");
+        assert!(terminal["retry_after_secs"].as_u64().is_some(), "{case}");
     }
 }
 

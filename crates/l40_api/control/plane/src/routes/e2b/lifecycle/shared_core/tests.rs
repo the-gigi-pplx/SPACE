@@ -182,6 +182,26 @@ fn a_terminalized_retry_answers_as_its_cause() {
     let contended = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
     assert_eq!(contended.status, E2bApiError::lock_contention().status);
     assert!(contended.retry_after().is_some());
+    let terminal = serde_json::json!({
+        "cause": crate::public_sandbox_operations::UNAVAILABLE_CAUSE,
+        "retry_after_secs": 3,
+        "message": "backend unavailable",
+    });
+    let unavailable = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
+    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavailable.message, "backend unavailable");
+    assert_eq!(unavailable.retry_after(), Some(Duration::from_secs(3)));
+    let terminal = serde_json::json!({
+        "cause": crate::public_sandbox_operations::INTERNAL_CAUSE,
+        "message": "load snapshot failed: failed to restore vcpus",
+    });
+    let internal = lifecycle_failure(
+        Some(PublicErrorCode::FailedPrecondition),
+        Some(&terminal),
+        "x",
+    );
+    assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(internal.message, "Internal server error");
     let terminal = serde_json::json!({ "message": "boom at 10.0.0.1" });
     let internal = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
     assert_eq!(internal.status, StatusCode::INTERNAL_SERVER_ERROR);

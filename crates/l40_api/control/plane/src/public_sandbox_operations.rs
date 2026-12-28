@@ -1962,6 +1962,18 @@ pub(crate) const LIFECYCLE_BUSY_CAUSE: &str = "lifecycle_busy";
 /// ended answers the retryable contention it was, not an internal error.
 pub(crate) const LOCK_CONTENDED_CAUSE: &str = "lock_contended";
 
+/// The cause a result records when the controller answered a plain 503 (an
+/// outage it expects to pass): retried as before, and one the retries ended
+/// still answers its retryable 503 on a wire that speaks it, not an
+/// internal error.
+pub(crate) const UNAVAILABLE_CAUSE: &str = "unavailable";
+
+/// The cause a result records when the controller's 500 was kept as a
+/// failed precondition (a snapshot that can't load): its stored message is
+/// the controller's own diagnostics, which a wire that answered the 500
+/// generically still redacts.
+pub(crate) const INTERNAL_CAUSE: &str = "internal";
+
 fn controller_error_result(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
@@ -1987,6 +1999,9 @@ fn controller_error_result(
     let contended = error.is_lock_contention();
     let busy = error.status() == StatusCode::CONFLICT
         && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen);
+    let unavailable = error.status() == StatusCode::SERVICE_UNAVAILABLE;
+    let internal =
+        error.status().is_server_error() && is_non_retryable_create_controller_error(&error);
     let retry_after = error.retry_after_header();
     let mut result = controller_error_outcome(operation, error);
     let cause = if rate_limited {
@@ -1999,6 +2014,10 @@ fn controller_error_result(
         Some(CONVERGENCE_TIMEOUT_CAUSE)
     } else if timed_out {
         Some(NODE_RPC_TIMEOUT_CAUSE)
+    } else if internal {
+        Some(INTERNAL_CAUSE)
+    } else if unavailable && waits {
+        Some(UNAVAILABLE_CAUSE)
     } else {
         None
     };
@@ -2014,7 +2033,9 @@ fn controller_error_result(
             fields.entry("cause").or_insert_with(|| cause.into());
             // A retry the budget ends terminalizes with this record, so a
             // rate limit keeps its hint for the reader that answers it.
-            if rate_limited && let Some(retry_after) = retry_after {
+            if (rate_limited || cause == UNAVAILABLE_CAUSE)
+                && let Some(retry_after) = retry_after
+            {
                 fields
                     .entry("retry_after_secs")
                     .or_insert_with(|| retry_after.as_secs().max(1).into());

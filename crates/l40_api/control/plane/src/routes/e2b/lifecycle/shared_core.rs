@@ -551,13 +551,35 @@ fn lifecycle_failure(
     if let Some(answer) = terminal_error.and_then(|json| caused_answer(json, message)) {
         return answer;
     }
-    // Contention a requeue waited out, until the retries ran out.
-    if terminal_error
+    // Causes a requeue waited out, until the retries ran out, answered as
+    // the in-request translation answered the controller's error: its
+    // contention, its 503 with any hint, and a 500 generically, wherever
+    // the operation ran.
+    use crate::public_sandbox_operations::{
+        INTERNAL_CAUSE, LOCK_CONTENDED_CAUSE, UNAVAILABLE_CAUSE,
+    };
+    let cause = terminal_error
         .and_then(|json| json.get("cause"))
-        .and_then(serde_json::Value::as_str)
-        == Some(crate::public_sandbox_operations::LOCK_CONTENDED_CAUSE)
-    {
-        return E2bApiError::lock_contention();
+        .and_then(serde_json::Value::as_str);
+    match cause {
+        Some(LOCK_CONTENDED_CAUSE) => return E2bApiError::lock_contention(),
+        Some(UNAVAILABLE_CAUSE) => {
+            let unavailable = E2bApiError::new(StatusCode::SERVICE_UNAVAILABLE, message)
+                .with_classification(ResponseOrigin::Cluster, ResponseKind::BackendStatus);
+            let retry_after = terminal_error
+                .and_then(|json| json.get("retry_after_secs"))
+                .and_then(serde_json::Value::as_u64);
+            return match retry_after {
+                Some(secs) => unavailable.with_retry_after(Duration::from_secs(secs.max(1))),
+                None => unavailable,
+            };
+        }
+        Some(INTERNAL_CAUSE) => {
+            tracing::warn!(%message, "ecw lifecycle operation failed");
+            return E2bApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+                .with_classification(ResponseOrigin::Cluster, ResponseKind::BackendStatus);
+        }
+        _ => {}
     }
     let mut failure = e2b_operation_failure(code, terminal_error, progress_message);
     if failure.status == StatusCode::INTERNAL_SERVER_ERROR {
