@@ -660,6 +660,32 @@ enum Answer {
     ),
     true
 )]
+#[case::resume_unmarked_resource_exhausted(
+    SandboxAction::Resume,
+    StalledCall::Resume,
+    "paused",
+    "paused",
+    "resume",
+    (
+        tonic::Code::ResourceExhausted,
+        "h2 protocol error: stream no longer needed",
+        Answer::Unmarked
+    ),
+    true
+)]
+#[case::pause_known_resource_exhausted(
+    SandboxAction::Pause,
+    StalledCall::Pause,
+    "started",
+    "running",
+    "pause",
+    (
+        tonic::Code::ResourceExhausted,
+        "sim: busy",
+        Answer::Known
+    ),
+    false
+)]
 #[case::pause_known_aborted(
     SandboxAction::Pause,
     StalledCall::Pause,
@@ -1192,9 +1218,21 @@ fn a_failure_made_by_the_transport_here_is_a_lost_answer_whatever_its_code() {
         "stream reset",
     )));
     assert!(crate::controllers::sandbox::lifecycle::node_call_outcome_unknown(&reset));
+    let mut made = tonic::Status::failed_precondition("transport refused the call");
+    made.set_source(std::sync::Arc::new(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "broken pipe",
+    )));
+    assert!(crate::controllers::sandbox::lifecycle::node_call_outcome_unknown(&made));
     assert!(
         !crate::controllers::sandbox::lifecycle::node_call_outcome_unknown(
-            &tonic::Status::resource_exhausted("node at capacity")
+            &tonic::Status::failed_precondition("sandbox is not running")
+        )
+    );
+    assert!(
+        !crate::controllers::sandbox::lifecycle::node_call_outcome_unknown(
+            &pplx_space_common_grpc::MutationOutcome::Known
+                .mark(tonic::Status::resource_exhausted("node at capacity"))
         )
     );
 }
