@@ -232,12 +232,17 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             client_id.as_deref(),
             reconnect_started_at,
         );
-        if let Err(err) = woken.await {
-            wake_trace.failed();
-            return Err(err);
-        }
+        let ran = match woken.await {
+            Ok(ran) => ran,
+            Err(err) => {
+                wake_trace.failed();
+                return Err(err);
+            }
+        };
         wake_trace.wake_completed();
-        touched_by_wake = true;
+        // A wake that found the sandbox already running didn't reach the
+        // runtime, so the connect still owes it its keepalive.
+        touched_by_wake = ran == shared_core::Ran::Dispatched;
     }
 
     let current_policy = native
@@ -403,7 +408,27 @@ async fn connect_wake(
     identity: SandboxApiMetricIdentity,
     client_id: Option<&str>,
     started: std::time::Instant,
-) -> Result<(), E2bApiError> {
+) -> Result<shared_core::Ran, E2bApiError> {
+    let woken = connect_wake_once(state, sandbox, identity, client_id, started).await;
+    let Err(err) = woken else {
+        return woken;
+    };
+    // A stop, delete or failure that landed while the wake waited or was
+    // queued answers as it would have up front.
+    match crate::controllers::sandbox::fetch_sandbox(&state.pool, sandbox.id).await {
+        Ok(Some(fresh)) => Err(teardown_lifecycle_connect_error(&fresh).unwrap_or(err)),
+        Ok(None) => Err(E2bApiError::not_found("Sandbox")),
+        Err(_) => Err(err),
+    }
+}
+
+async fn connect_wake_once(
+    state: &AppState,
+    sandbox: &Sandbox,
+    identity: SandboxApiMetricIdentity,
+    client_id: Option<&str>,
+    started: std::time::Instant,
+) -> Result<shared_core::Ran, E2bApiError> {
     let repair = sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Started.as_str();
     if state.ecw_shared_core.enabled(EcwVerb::Connect) && !repair {
         return shared_core::run_lifecycle(
@@ -429,5 +454,6 @@ async fn connect_wake(
             started,
         )
         .await
+        .map(|()| shared_core::Ran::Dispatched)
         .map_err(controller_error)
 }

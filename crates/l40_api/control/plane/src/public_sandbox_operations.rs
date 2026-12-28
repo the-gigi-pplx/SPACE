@@ -967,6 +967,14 @@ impl SandboxLifecycleOperationExecutor {
             *proof == Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused)
         });
         let sandbox = settled.as_ref().map_or(sandbox, |(fresh, _)| fresh);
+        // A caller whose wake never starts (a connect) refuses the row its
+        // queued operation finds stopped, as its route would have up front.
+        if payload.action == SandboxLifecycleAction::Wake
+            && !caller.wake_may_start()
+            && !crate::controllers::sandbox::connect_may_wake(&sandbox.lifecycle)
+        {
+            return Err(SandboxLifecycleExecutionError::SandboxNotFound);
+        }
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
         let completed = completed_lifecycle_target_state(payload.action, current_state.clone())
             .filter(|_| !paused_in_place);
@@ -1080,6 +1088,7 @@ impl SandboxLifecycleOperationExecutor {
                     sandbox,
                     caller.metric_identity(payload.action),
                     caller.activation_client(),
+                    caller.wake_may_start(),
                 )
                 .await?;
             serde_json::json!({
@@ -1505,6 +1514,12 @@ impl OperationCaller {
                 pplx_space_accounts::ClientId::from_header(client_id.as_deref()),
             ),
         }
+    }
+
+    /// Whether this caller's wake may start a stopped sandbox, as a native
+    /// or system wake does. An ECW wake is a connect, which only wakes.
+    fn wake_may_start(&self) -> bool {
+        !matches!(self, Self::Ecw { .. })
     }
 
     /// ECW names its verbs as the E2B wire does: a suspend is its `pause`

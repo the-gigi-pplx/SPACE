@@ -892,6 +892,27 @@ pub use org::{SandboxAccessScope, SandboxPageCursor};
 pub(crate) use org::{matches_federated_owner, sandbox_matches_federated_owner};
 use pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT;
 pub use pplx_space_substrate::fetch_sandbox;
+
+/// Whether a connect may wake a sandbox in `lifecycle`. A connect wakes but
+/// never starts: a stopped, stopping or deleting row, a failed one and a
+/// create that never finished all refuse it. The wake re-asks this of each
+/// row it reads, since a stop can land while it waits or is queued.
+pub(crate) fn connect_may_wake(lifecycle: &str) -> bool {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    let lifecycle = lifecycle.trim().to_ascii_lowercase();
+    match lifecycle.parse::<SandboxLifecycle>() {
+        Ok(
+            SandboxLifecycle::Failed
+            | SandboxLifecycle::Quarantined
+            | SandboxLifecycle::Stopped
+            | SandboxLifecycle::Deleting
+            | SandboxLifecycle::Stopping
+            | SandboxLifecycle::Created,
+        ) => false,
+        Ok(_) => true,
+        Err(_) => !pplx_space_sandbox_model::is_tombstone(&lifecycle),
+    }
+}
 pub(crate) use queries::org_byok_enabled;
 #[cfg(all(test, feature = "kubernetes"))]
 pub(crate) use queries::pooled_prepare_error_is_reclaimable;

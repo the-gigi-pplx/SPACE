@@ -272,10 +272,13 @@ impl SandboxController {
             in_place = proof;
             current = std::borrow::Cow::Owned(fresh);
         }
+        // The row a wait handed back may have stopped meanwhile.
+        refuse_unless_connect_may_wake(&current)?;
         let mut delay = std::time::Duration::from_millis(100);
         // An upload seen in flight earns one more try once it stops being
-        // so: it may just have committed, which the next wake settles.
-        let mut was_uploading = false;
+        // so: it may just have committed, which the next wake settles. The
+        // first finalizing answer is itself such a sighting.
+        let mut was_uploading = true;
         let deadline =
             tokio::time::Instant::now() + SUSPEND_FINALIZING_WAIT.saturating_sub(started.elapsed());
         loop {
@@ -303,6 +306,7 @@ impl SandboxController {
                         return Err(err);
                     }
                     was_uploading = settling;
+                    refuse_unless_connect_may_wake(&fresh)?;
                     current = std::borrow::Cow::Owned(fresh);
                 }
                 result => return result,
@@ -344,7 +348,10 @@ impl SandboxController {
             // until its deadline. It bounds the gate's reads (`within`
             // above), the open's wait for the row's lock and the node calls
             // (the resume's own arm), and the gate closes what opened.
-            Some(SandboxLifecycleState::Paused) => Box::pin(run(SandboxAction::Resume)).await,
+            Some(SandboxLifecycleState::Paused) => {
+                Box::pin(self.resume_or_wake(db, sandbox, identity, client.clone(), started, false))
+                    .await
+            }
             _ => return Box::pin(run(SandboxAction::Wake)).await,
         };
         let (outcome, phase, reason) = if result.is_err() {
@@ -430,17 +437,73 @@ impl SandboxController {
         sandbox: &Sandbox,
         identity: SandboxApiMetricIdentity,
         client: ActivationClient,
+        may_start: bool,
     ) -> Result<(), ControllerError> {
         let started = std::time::Instant::now();
-        Box::pin(self.gated_wake(
+        let resumed = self.resume_or_wake(db, sandbox, identity, client, started, may_start);
+        Box::pin(resumed).await
+    }
+
+    /// The resident resume of a VM proven paused in place, or, when the
+    /// proof went stale before the resume reached it (its suspend went on
+    /// to finish and retired the pod, or a peer's wake moved the row on), a
+    /// wake of the row as it now is, which only a caller that `may_start`
+    /// runs on a stopped row. The resident is gone only on the row's or
+    /// substrate's word, never on an error's text.
+    async fn resume_or_wake(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        identity: SandboxApiMetricIdentity,
+        client: ActivationClient,
+        started: std::time::Instant,
+        may_start: bool,
+    ) -> Result<(), ControllerError> {
+        use crate::controllers::substrate::SubstrateAdapter;
+        let resume = self.gated_wake(
             db,
             sandbox,
             identity,
             SandboxAction::Resume,
-            client,
+            client.clone(),
             started,
-        ))
-        .await
+        );
+        let Err(err) = Box::pin(resume).await else {
+            return Ok(());
+        };
+        // The look is held to what is left of the connect's budget, like
+        // the resume was: a pool that can't hand out a connection answers
+        // the resume's error, not the pool's longer acquire timeout.
+        let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
+            .saturating_sub(started.elapsed());
+        let look = async {
+            let fresh = super::fetch_sandbox(db, sandbox.id).await.ok().flatten()?;
+            let moved_on = fresh.lifecycle != sandbox.lifecycle
+                || fresh.active_execution_generation != sandbox.active_execution_generation
+                || fresh.active_pod_uid != sandbox.active_pod_uid;
+            let gone = moved_on
+                || matches!(
+                    self.lifecycle
+                        .substrate
+                        .reachable_runtime_client(sandbox.id)
+                        .await,
+                    Ok(None)
+                );
+            gone.then_some((fresh, moved_on))
+        };
+        let Ok(Some((fresh, moved_on))) = tokio::time::timeout(left, look).await else {
+            return Err(err);
+        };
+        tracing::info!(
+            sandbox_id = %sandbox.id,
+            %err,
+            moved_on,
+            "a resident proven paused was gone by its resume; waking the row as it now is"
+        );
+        if !may_start {
+            refuse_unless_connect_may_wake(&fresh)?;
+        }
+        Box::pin(self.gated_wake(db, &fresh, identity, SandboxAction::Wake, client, started)).await
     }
 
     /// Forwards to `LifecycleController::stats`.
@@ -653,4 +716,15 @@ fn within_left(
 
 fn joined_wake_body(id: SandboxId, action: SandboxAction) -> serde_json::Value {
     serde_json::json!({"ok": true, "action": action.as_str(), "sandbox_id": id.to_string()})
+}
+
+/// A connect's wake refuses a row a stop, delete or failure reached while
+/// it waited: waking it would start it. The route answers the refusal as it
+/// would have answered the row up front.
+fn refuse_unless_connect_may_wake(sandbox: &Sandbox) -> Result<(), ControllerError> {
+    if super::connect_may_wake(&sandbox.lifecycle) {
+        Ok(())
+    } else {
+        Err(ControllerError::not_found("sandbox"))
+    }
 }

@@ -116,7 +116,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     client_id: Option<&str>,
     started: Instant,
     budget: Duration,
-) -> Result<(), E2bApiError> {
+) -> Result<Ran, E2bApiError> {
     let public_sandbox_id = PublicSandboxId::from(sandbox_id);
     let target_id = public_sandbox_id.to_string();
     let payload = SandboxLifecycleOperationPayload {
@@ -178,7 +178,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 })?
                 .ok_or_else(|| E2bApiError::internal("Internal server error"))?;
             match operation.state {
-                OperationState::Succeeded => return Ok(()),
+                OperationState::Succeeded => return Ok(Ran::of(operation.result.as_ref())),
                 OperationState::Failed | OperationState::Canceled | OperationState::Expired => {
                     return Err(e2b_operation_failure(
                         operation.terminal_error_code,
@@ -206,6 +206,33 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 "ecw operation remains in progress after the request's wait budget"
             );
             Err(in_progress())
+        }
+    }
+}
+
+/// How a lifecycle operation succeeded: by reaching the runtime, or by
+/// finding its target state already reached, without a runtime call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::routes::e2b) enum Ran {
+    Dispatched,
+    AlreadyCompleted,
+}
+
+impl Ran {
+    fn of(result: Option<&pplx_space_public_api::PublicOperationResult>) -> Self {
+        let already = match result {
+            Some(pplx_space_public_api::PublicOperationResult::Sandbox(result)) => result
+                .controller_response
+                .as_ref()
+                .and_then(|response| response.get("already_completed"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            _ => false,
+        };
+        if already {
+            Self::AlreadyCompleted
+        } else {
+            Self::Dispatched
         }
     }
 }

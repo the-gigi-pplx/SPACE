@@ -432,6 +432,7 @@ space_rust_test(
         "src/controllers/sandbox/spaced.rs",
         "src/controllers/sandbox/spaced/runtime_grant.rs",
         "src/controllers/sandbox/spaced/tests.rs",
+        "src/controllers/sandbox/test_signals.rs",
         "src/controllers/sandbox/tests.rs",
         "src/controllers/sandbox/update_request.rs",
         "src/controllers/sandbox/update_request/postgres_tests.rs",

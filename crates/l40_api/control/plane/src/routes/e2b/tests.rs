@@ -22,7 +22,6 @@ use serde::Deserialize;
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use time::OffsetDateTime;
-#[cfg(feature = "kubernetes")]
 use tower::util::ServiceExt;
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
 use uuid::Uuid;
@@ -3847,6 +3846,27 @@ fn connect_teardown_check_answers_tombstones_not_found() {
         let error = teardown_lifecycle_connect_error(&sandbox)
             .unwrap_or_else(|| panic!("{lifecycle} must refuse connect"));
         assert_eq!(error.status, expected, "{lifecycle}");
+    }
+}
+
+/// The wake a connect runs, in the request or as a queued operation,
+/// refuses exactly the rows the route refuses up front, so a stop that lands
+/// while it waits is answered as one that landed before it.
+#[test]
+fn a_connects_wake_refuses_what_the_route_refuses() {
+    let lifecycles = SandboxLifecycle::all()
+        .iter()
+        .map(|lifecycle| lifecycle.as_str())
+        .chain(["deleted"]);
+    for lifecycle in lifecycles {
+        let mut sandbox = test_sandbox();
+        sandbox.lifecycle = lifecycle.to_string();
+
+        assert_eq!(
+            crate::controllers::sandbox::connect_may_wake(&sandbox.lifecycle),
+            teardown_lifecycle_connect_error(&sandbox).is_none(),
+            "{lifecycle}"
+        );
     }
 }
 
