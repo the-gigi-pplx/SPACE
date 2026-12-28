@@ -267,14 +267,8 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                     .await
                     {
                         Ok((cursor, Some(requeue))) => {
-                            match settle_rate_limited(
-                                &store,
-                                sandbox_org,
-                                operation_id,
-                                owned,
-                                &requeue,
-                            )
-                            .await
+                            match settle_refusal(&store, sandbox_org, operation_id, owned, &requeue)
+                                .await
                             {
                                 Ok(true) => return Err(requeue.answer),
                                 // A claim or a later attempt got there
@@ -405,15 +399,15 @@ struct Requeue {
     sequence: i64,
 }
 
-/// Whether a requeue whose `event` answers may be answered: a rate limit
-/// refused the attempt at admission, before any node call, so the operation
-/// is ended first if this request owns it, and the dispatcher never wakes or
-/// pauses the sandbox after its caller was told 429. Its terminal error is
-/// the requeue's, which answers any joiner the same 429. A claim that got
-/// there first leaves it running (`false`); a timeout's requeue stays queued
-/// for the dispatcher, whose retry or the reconciler settles what the node
-/// did.
-async fn settle_rate_limited(
+/// Whether a requeue whose `event` answers may be answered. A rate limit or
+/// the gate's busy refusal refused the attempt before anything opened or
+/// any node call, so the operation is ended first if this request owns it,
+/// and the dispatcher never wakes or pauses the sandbox after its caller
+/// was told 429 or 409. Its terminal error is the requeue's, which answers
+/// any joiner the same way. A claim that got there first leaves it running
+/// (`false`); a timeout's requeue stays queued for the dispatcher, whose
+/// retry or the reconciler settles what the node did.
+async fn settle_refusal(
     store: &PublicOperationStore,
     org_id: OrgId,
     operation_id: OperationId,
@@ -421,9 +415,9 @@ async fn settle_rate_limited(
     requeue: &Requeue,
 ) -> Result<bool, ()> {
     let event = &requeue.event;
-    let rate_limited = event.get("cause").and_then(serde_json::Value::as_str)
-        == Some(crate::public_sandbox_operations::RATE_LIMITED_CAUSE);
-    if !rate_limited {
+    use crate::public_sandbox_operations::{LIFECYCLE_BUSY_CAUSE, RATE_LIMITED_CAUSE};
+    let cause = event.get("cause").and_then(serde_json::Value::as_str);
+    if !matches!(cause, Some(RATE_LIMITED_CAUSE | LIFECYCLE_BUSY_CAUSE)) {
         return Ok(true);
     }
     // A joiner can't end what its owner may still be waiting on: it waits
@@ -446,7 +440,9 @@ async fn settle_rate_limited(
             event.clone(),
         )
         .await
-        .map_err(|error| tracing::warn!(%operation_id, %error, "failed to end rate-limited ecw operation"))
+        .map_err(
+            |error| tracing::warn!(%operation_id, %error, "failed to end refused ecw operation"),
+        )
 }
 
 /// What a requeue answers when its event carries no message of its own.
@@ -470,9 +466,16 @@ fn caused_answer(event: &serde_json::Value, fallback: &str) -> Option<E2bApiErro
                 .with_classification(ResponseOrigin::Cluster, ResponseKind::Timeout),
         );
     }
-    if cause != crate::public_sandbox_operations::RATE_LIMITED_CAUSE {
-        return None;
-    }
+    let (status, kind) = match cause {
+        crate::public_sandbox_operations::RATE_LIMITED_CAUSE => {
+            (StatusCode::TOO_MANY_REQUESTS, ResponseKind::Admission)
+        }
+        // The gate's typed busy refusal, as the in-request path answered it.
+        crate::public_sandbox_operations::LIFECYCLE_BUSY_CAUSE => {
+            (StatusCode::CONFLICT, ResponseKind::BackendStatus)
+        }
+        _ => return None,
+    };
     let retry_after = event
         .get("retry_after_secs")
         .and_then(serde_json::Value::as_u64)
@@ -480,13 +483,13 @@ fn caused_answer(event: &serde_json::Value, fallback: &str) -> Option<E2bApiErro
         .max(1);
     Some(
         E2bApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
+            status,
             event
                 .get("message")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or(fallback),
         )
-        .with_classification(ResponseOrigin::Cluster, ResponseKind::Admission)
+        .with_classification(ResponseOrigin::Cluster, kind)
         .with_retry_after(Duration::from_secs(retry_after)),
     )
 }

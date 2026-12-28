@@ -1825,6 +1825,31 @@ fn a_delete_behind_an_open_operation_polls_as_workflow_progress() {
     }
 }
 
+/// A busy refusal still polls as progress, and carries its cause, so a
+/// waiter answers the gate's `409`; a plain conflict carries none.
+#[test]
+fn a_busy_refusal_carries_its_cause() {
+    let op = claimed_delete_operation(SandboxId::new(), OrgId::new(), None, ApiProduct::Ecw);
+    let err = ControllerError::conflict("another operation is open")
+        .with_retry_after_header(std::time::Duration::from_secs(1))
+        .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen);
+    let result = controller_error_result(&op, err);
+    assert_eq!(result.state, OperationState::Queued);
+    assert_eq!(
+        result.requeue_reason,
+        PublicOperationRequeueReason::WorkflowProgress
+    );
+    let terminal = result.terminal_error_json.expect("a carried error");
+    assert_eq!(terminal["cause"], LIFECYCLE_BUSY_CAUSE);
+    let held = controller_error_result(&op, ControllerError::conflict("held"));
+    assert!(
+        held.terminal_error_json
+            .as_ref()
+            .and_then(|error| error.get("cause"))
+            .is_none_or(|cause| cause != LIFECYCLE_BUSY_CAUSE)
+    );
+}
+
 #[test]
 fn a_busy_kind_without_a_native_deadline_is_deferred_instead() {
     // A stop or a start has no Native deadline of its own, so the deferral

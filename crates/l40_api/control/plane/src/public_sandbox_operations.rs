@@ -1945,6 +1945,12 @@ pub(crate) const NODE_RPC_TIMEOUT_CAUSE: &str = "node_rpc_timeout";
 /// it as its 429, with the requeue's `Retry-After`.
 pub(crate) const RATE_LIMITED_CAUSE: &str = "rate_limited";
 
+/// The cause a result records when the golden gate refused it as busy
+/// behind an open lifecycle operation: the dispatcher polls it as progress,
+/// and an ECW waiter answers the gate's typed `409` as the in-request path
+/// did.
+pub(crate) const LIFECYCLE_BUSY_CAUSE: &str = "lifecycle_busy";
+
 /// The cause a result records when the controller's error was contention
 /// on its own database rows: a retry is waited out, and one the retries
 /// ended answers the retryable contention it was, not an internal error.
@@ -1969,10 +1975,14 @@ fn controller_error_result(
     // the limit's, so it doesn't make it a timeout.
     let rate_limited = error.status() == StatusCode::TOO_MANY_REQUESTS;
     let contended = error.is_lock_contention();
+    let busy = error.status() == StatusCode::CONFLICT
+        && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen);
     let retry_after = error.retry_after_header();
     let mut result = controller_error_outcome(operation, error);
     let cause = if rate_limited {
         Some(RATE_LIMITED_CAUSE)
+    } else if busy {
+        Some(LIFECYCLE_BUSY_CAUSE)
     } else if contended {
         Some(LOCK_CONTENDED_CAUSE)
     } else if timed_out {

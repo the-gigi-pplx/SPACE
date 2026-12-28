@@ -122,6 +122,24 @@ fn a_requeue_cause_answers_as_the_request_did() {
     );
     assert!(caused_answer(&event(None), "sandbox lifecycle lock is held").is_none());
     assert!(caused_answer(&event(Some("node_draining_v2")), "draining").is_none());
+    let lock = crate::public_sandbox_operations::LOCK_CONTENDED_CAUSE;
+    assert!(caused_answer(&event(Some(lock)), "contended").is_none());
+}
+
+/// The gate's busy refusal answers as the in-request path translated it:
+/// its `409` with the refusal's message and `Retry-After`.
+#[test]
+fn a_busy_refusal_answers_the_gates_409() {
+    let event = serde_json::json!({
+        "state": "queued",
+        "retry_after_secs": 1,
+        "cause": crate::public_sandbox_operations::LIFECYCLE_BUSY_CAUSE,
+        "message": "another lifecycle operation is open",
+    });
+    let busy = caused_answer(&event, REQUEUED_MESSAGE).expect("a busy refusal answers");
+    assert_eq!(busy.status, StatusCode::CONFLICT);
+    assert_eq!(busy.message, "another lifecycle operation is open");
+    assert_eq!(busy.retry_after(), Some(Duration::from_secs(1)));
 }
 
 /// A rate limit whose retries ran out terminalizes as an internal

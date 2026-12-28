@@ -451,7 +451,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 /// A `started` row this connect found unreachable or not started is a repair,
 /// not a lifecycle change: the operation would read the row as running and
 /// answer it done, so that one always runs the in-request wake, which
-/// re-establishes the runtime.
+/// re-establishes the runtime. A `suspending` row's wake runs there too:
+/// only that wake reaches the gate's supersede of a captured suspend, or
+/// its typed busy answer before the capture.
 /// A connect's wake, and whether it reached the runtime. One another
 /// operation's wake answered leaves the rows as that wake left them, which
 /// are re-read and returned. The operation reads a `started` row as woken
@@ -541,8 +543,14 @@ async fn connect_wake_once(
     client_id: Option<&str>,
     started: std::time::Instant,
 ) -> Result<shared_core::Ran, E2bApiError> {
-    let repair = sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Started.as_str();
-    if state.ecw_shared_core.enabled(EcwVerb::Connect) && !repair {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    // A `started` row's repair, and a wake into an open suspend: the gate
+    // supersedes a suspend that recorded its capture only for the wake it
+    // runs in the request, while an operation would queue behind the
+    // suspend's own and wait out its upload.
+    let in_request = sandbox.lifecycle == SandboxLifecycle::Started.as_str()
+        || sandbox.lifecycle == SandboxLifecycle::Suspending.as_str();
+    if state.ecw_shared_core.enabled(EcwVerb::Connect) && !in_request {
         return shared_core::run_lifecycle(
             state,
             sandbox.org_id,
