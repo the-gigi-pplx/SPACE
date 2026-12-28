@@ -725,17 +725,18 @@ fn lifecycle_failure(
     failure
 }
 
-/// Wait, until `deadline`, for the sandbox's queued or running suspend to
-/// end or open, so a connect lands after a pause recorded before it, even
-/// one whose waiter already answered: until the suspend opens, the row
-/// reads as it did before the pause (or as an earlier restore leaves it),
-/// and a keepalive or a joined restore would be undone by it. `reread`
-/// reads the row again; the wait ends with the row once no suspend is
-/// pending or the row reads `suspending`, which the connect settles as any
-/// other suspend, the supersede included. Only the suspend opening ends it
-/// early: another operation's move of the row doesn't. A wait that
-/// outlasts the budget, its reads included, answers in progress, and a
-/// retry waits again.
+/// Wait, until `deadline`, for every suspend recorded on the sandbox before
+/// the connect, so a connect lands after a pause recorded before it, even
+/// one whose waiter already answered: until a suspend opens, the row reads
+/// as it did before (or as an earlier operation leaves it), and a
+/// keepalive or a joined restore would be undone by it. `reread` reads the
+/// row again. The wait holds while any suspend is queued, and while one
+/// runs that hasn't moved the row to `suspending`; it ends with the row
+/// once none is queued and any running one is open, which the connect
+/// settles as any other suspend, the supersede included. Another
+/// operation's move of the row doesn't end it. A wait that outlasts the
+/// budget, its reads included, answers in progress, and a retry waits
+/// again.
 pub(in crate::routes::e2b) async fn await_pending_suspend<F, Fut>(
     db: &pplx_space_postgres_pool::Db,
     sandbox: Sandbox,
@@ -753,11 +754,8 @@ where
         let mut poll = OPERATION_POLL;
         let mut waited = false;
         loop {
-            if current.lifecycle == "suspending" {
-                return Ok(current);
-            }
-            let pending =
-                pplx_space_public_operation_store::operations::earliest_active_on_sandbox(
+            let (queued, running) =
+                pplx_space_public_operation_store::operations::active_kind_states_on_sandbox(
                     db,
                     org_id,
                     pplx_space_public_api::OperationKind::SuspendSandbox,
@@ -768,9 +766,9 @@ where
                     tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
                     in_progress()
                 })?;
-            // A suspend that ended after the last read left a newer row:
-            // the connect goes on from it.
-            if pending.is_none() {
+            // A suspend that ended or opened after the last read left a
+            // newer row: the connect goes on from it.
+            if !queued && (!running || current.lifecycle == "suspending") {
                 return if waited { reread().await } else { Ok(current) };
             }
             waited = true;

@@ -464,12 +464,12 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     // joined restore now would be undone by it. The connect goes on from
     // the row the suspend leaves.
     // Every lifecycle the wire can still connect to is held, the transient
-    // ones included; a suspend already open (`suspending`) is settled as
-    // the wake settles it, and a row being torn down is refused below.
+    // ones and `suspending` included (its open suspend is settled as the
+    // wake settles it, but one queued behind it is waited out); a row
+    // being torn down is refused below.
     if !matches!(
         sandbox.lifecycle.parse(),
-        Ok(SandboxLifecycle::Suspending
-            | SandboxLifecycle::Stopping
+        Ok(SandboxLifecycle::Stopping
             | SandboxLifecycle::Stopped
             | SandboxLifecycle::Deleting
             | SandboxLifecycle::Quarantined

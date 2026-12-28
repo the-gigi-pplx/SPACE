@@ -589,6 +589,33 @@ pub async fn earliest_active_on_sandbox(
     .await?)
 }
 
+/// Whether a `kind` operation on the sandbox `target_id` of `org_id` is
+/// queued, and whether one is running: a caller that must land behind every
+/// one recorded before it waits while any is queued, and while one runs
+/// that hasn't yet moved the row.
+pub async fn active_kind_states_on_sandbox(
+    executor: impl Executor<'_>,
+    org_id: OrgId,
+    kind: OperationKind,
+    target_id: &str,
+) -> Result<(bool, bool), DbError> {
+    Ok(sqlx::query_as::<_, (bool, bool)>(sql!(
+        "SELECT COALESCE(BOOL_OR(state = 'queued'), FALSE),
+                COALESCE(BOOL_OR(state = 'running'), FALSE)
+           FROM public_operations
+          WHERE org_id = $1
+            AND kind = $3
+            AND target_type = 'sandbox'
+            AND target_id = $2
+            AND state IN ('queued', 'running')"
+    ))
+    .bind(org_id)
+    .bind(target_id)
+    .bind(kind.as_str())
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// `kinds` as the labels a statement binds.
 pub(crate) fn kind_labels(kinds: &[OperationKind]) -> Vec<&'static str> {
     kinds.iter().map(|kind| kind.as_str()).collect()

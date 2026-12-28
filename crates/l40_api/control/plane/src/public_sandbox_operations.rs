@@ -996,6 +996,10 @@ impl SandboxLifecycleOperationExecutor {
             *proof == Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused)
         });
         let sandbox = settled.as_ref().map_or(sandbox, |(fresh, _)| fresh);
+        // A delete accepted while the settle waited is not found to it too.
+        if sandbox.lifecycle.trim() == SandboxLifecycle::Deleting.as_str() {
+            return Err(SandboxLifecycleExecutionError::SandboxNotFound);
+        }
         // A caller whose wake never starts (a connect) refuses the row its
         // queued operation finds stopped, as its route would have up front.
         if payload.action == SandboxLifecycleAction::Wake

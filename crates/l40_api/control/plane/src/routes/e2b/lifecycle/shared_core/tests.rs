@@ -668,9 +668,9 @@ async fn a_persisted_refusal_is_ended_only_by_its_owner_and_only_when_unambiguou
 }
 
 /// A connect waits out a suspend recorded before it: while the suspend is
-/// queued it waits, to the budget's in-progress answer, even once an
-/// earlier restore moved the row; it goes on from the row once the suspend
-/// opened, and at once with no suspend pending.
+/// queued it waits, to the budget's in-progress answer, even on a
+/// suspending row or once an earlier restore moved the row; it goes on
+/// once the running suspend opened, and at once with no suspend pending.
 #[tokio::test]
 async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env::TestResult {
     use crate::public_operations::CreatePublicOperation;
@@ -755,6 +755,34 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
 
     let mut suspending = sandbox.clone();
     suspending.lifecycle = "suspending".to_owned();
+    let behind_open = await_pending_suspend(&db, suspending.clone(), soon(), || {
+        let row = suspending.clone();
+        async move { Ok(row) }
+    })
+    .await;
+    assert_eq!(
+        behind_open
+            .map(|row| row.lifecycle)
+            .map_err(|error| error.status),
+        Err(StatusCode::SERVICE_UNAVAILABLE),
+        "a suspend still queued is waited out on a suspending row too"
+    );
+
+    store
+        .claim_operations(crate::public_operations::ClaimPublicOperations {
+            limits: crate::public_operations::ClaimLimits::any(1),
+            claim_stale_after: Duration::from_secs(60),
+            claimable_kinds: &[OperationKind::SuspendSandbox],
+        })
+        .await?;
+    let unopened = await_pending_suspend(&db, sandbox.clone(), soon(), same).await;
+    assert_eq!(
+        unopened
+            .map(|row| row.lifecycle)
+            .map_err(|error| error.status),
+        Err(StatusCode::SERVICE_UNAVAILABLE),
+        "a running suspend that hasn't moved the row is waited out"
+    );
     let moved = await_pending_suspend(&db, sandbox, soon(), || {
         let row = suspending.clone();
         async move { Ok(row) }
