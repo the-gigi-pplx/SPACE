@@ -358,3 +358,56 @@ async fn queued_work_past_its_deadline_expires_though_nothing_claims_it() -> Tes
     assert!(executor.ran().is_empty());
     Ok(())
 }
+
+/// A Native backlog larger than the sweep's limit doesn't starve overdue
+/// ECW work: each tenant product gets its share of the limit.
+#[tokio::test]
+async fn a_native_expiry_backlog_leaves_ecw_its_share_of_the_sweep() -> TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let mut native = Vec::new();
+    for target_id in ["sbx_native_a", "sbx_native_b", "sbx_native_c"] {
+        native.push(
+            create_backed_off_operation(
+                &store,
+                org_id,
+                ApiProduct::Native,
+                OperationKind::PauseSandbox,
+                target_id,
+                Duration::from_secs(3600),
+                false,
+            )
+            .await?,
+        );
+    }
+    let ecw = create_backed_off_operation(
+        &store,
+        org_id,
+        ApiProduct::Ecw,
+        OperationKind::PauseSandbox,
+        "sbx_ecw",
+        Duration::from_secs(3600),
+        false,
+    )
+    .await?;
+    let mut all = native.clone();
+    all.push(ecw);
+    backdate_operations(&db.pool, &all).await?;
+
+    let expired =
+        expire_overdue_queued_operations(&store, OperationExecutionConfig::default(), 2).await?;
+
+    assert_eq!(expired, 2);
+    assert_expired(&store, &db.pool, org_id, ecw).await?;
+    let mut native_expired = 0;
+    for operation_id in native {
+        if operation_state(&db.pool, operation_id).await? == OperationState::Expired.as_str() {
+            native_expired += 1;
+        }
+    }
+    assert_eq!(native_expired, 1);
+    Ok(())
+}

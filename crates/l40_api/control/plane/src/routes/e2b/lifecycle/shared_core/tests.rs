@@ -438,3 +438,24 @@ fn a_joined_operation_answers_joined() {
     assert_eq!(Ran::of(None, true), Ran::Dispatched);
     assert_eq!(Ran::of(None, false), Ran::Joined);
 }
+
+/// A wake still executing when the request's budget ends answers the SDK's
+/// recoverable timeout, as the in-request connect's bounded readiness wait
+/// did; a queued wake, or a pause, is still in progress.
+#[test]
+fn a_wake_executing_past_the_budget_answers_the_sdk_timeout() {
+    let timeout = E2bApiError::sandbox_timeout().status;
+    let in_progress = in_progress().status;
+    assert_eq!(
+        past_budget(PublicSandboxLifecycleAction::Wake, true).status,
+        timeout
+    );
+    assert_eq!(
+        past_budget(PublicSandboxLifecycleAction::Wake, false).status,
+        in_progress
+    );
+    assert_eq!(
+        past_budget(PublicSandboxLifecycleAction::Suspend, true).status,
+        in_progress
+    );
+}

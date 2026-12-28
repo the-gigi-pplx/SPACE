@@ -216,9 +216,13 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             tracing::warn!(%sandbox_id, %operation_id, "joined wake activation stamp timed out");
         }
     }
+    // Whether the operation was last seen executing: a wake still converging
+    // when the budget ends answers as one whose readiness wait ran out.
+    let executing = std::sync::atomic::AtomicBool::new(false);
     let wait = async {
         // This process runs it: its task ends with the execution, which has
         // recorded the outcome, or handed the operation to the dispatcher.
+        executing.store(execution.is_some(), std::sync::atomic::Ordering::Relaxed);
         let recorded = match execution {
             Some(execution) => execution.await.unwrap_or_else(|error| {
                 tracing::warn!(%operation_id, %sandbox_id, %error, "inline ecw operation task ended abnormally");
@@ -251,6 +255,10 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                     in_progress()
                 })?
                 .ok_or_else(|| E2bApiError::internal("Internal server error"))?;
+            executing.store(
+                operation.state == OperationState::Running,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if let Some(error) = inline.take()
                 && operation.state == OperationState::Failed
             {
@@ -317,8 +325,24 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 action = action.as_str(),
                 "ecw operation remains in progress after the request's wait budget"
             );
-            Err(in_progress())
+            Err(past_budget(
+                action,
+                executing.load(std::sync::atomic::Ordering::Relaxed),
+            ))
         }
+    }
+}
+
+/// The answer to a request whose budget ended before its operation did. A
+/// wake still executing answers as the in-request connect did when its
+/// readiness wait, bounded by the same budget, ran out: the SDK's
+/// recoverable sandbox timeout. Anything else is still in progress.
+fn past_budget(action: PublicSandboxLifecycleAction, executing: bool) -> E2bApiError {
+    if executing && matches!(action, PublicSandboxLifecycleAction::Wake) {
+        E2bApiError::sandbox_timeout()
+            .with_classification(ResponseOrigin::Cluster, ResponseKind::Timeout)
+    } else {
+        in_progress()
     }
 }
 
