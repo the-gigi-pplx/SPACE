@@ -779,6 +779,31 @@ fn generic_429_is_not_marked_admission_backpressure() {
     );
 }
 
+/// A suspend still finalizing defers a wake's retry: it spends no attempt,
+/// so a long finalization never exhausts the budget into an internal
+/// failure, and whichever bound ends the wait records a retryable 503 with
+/// no timeout cause.
+#[test]
+fn a_finalizing_suspend_defers_without_spending_an_attempt() {
+    let op = claimed_create_operation();
+    let error = ControllerError::service_unavailable("suspend in flight")
+        .with_retry_after(std::time::Duration::from_secs(5))
+        .with_retry_after_cause(ControllerRetryAfterCause::SuspendFinalizing);
+    let result = controller_error_result(&op, error);
+    assert_eq!(result.state, OperationState::Queued);
+    assert_eq!(
+        result.requeue_reason,
+        PublicOperationRequeueReason::RetryDeferred
+    );
+    assert!(result.requeue_reason.preserves_retry_budget());
+    assert_eq!(
+        result.terminal_error_code,
+        Some(PublicErrorCode::ServiceUnavailable)
+    );
+    let terminal = result.terminal_error_json.expect("a carried error");
+    assert_eq!(terminal.get("cause"), None);
+}
+
 /// A node drain's refusal, from each place that builds it, defers the retry:
 /// it spends no attempt, and carries the drain's error for the driver to
 /// record if the deferral window or the age deadline ends the wait.
@@ -1356,6 +1381,7 @@ fn wake_payload_without_an_activity_is_wire_compatible_with_old_shape() {
             delete_if_idle: None,
             client_id: None,
             metric_client_id: None,
+            metric_client_class: None,
         }
         .into_json()
     };
@@ -1916,6 +1942,7 @@ fn claimed_delete_operation(
             delete_if_idle: None,
             client_id: None,
             metric_client_id: None,
+            metric_client_class: None,
         })
         .expect("delete payload serializes"),
         attempts: 1,
@@ -1966,6 +1993,7 @@ async fn every_action_on_an_accepted_delete_is_not_found() -> TestResult {
                 delete_if_idle: None,
                 client_id: None,
                 metric_client_id: None,
+                metric_client_class: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
         };
@@ -2027,6 +2055,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
                 delete_if_idle: None,
                 client_id: None,
                 metric_client_id: None,
+                metric_client_class: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
         };
@@ -2085,6 +2114,7 @@ async fn pause_of_a_sandbox_without_a_runtime_fails_as_a_conflict() -> TestResul
             delete_if_idle: None,
             client_id: None,
             metric_client_id: None,
+            metric_client_class: None,
         })?,
         ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Native)
     };
@@ -2494,6 +2524,7 @@ async fn already_completed_external_lifecycle_actions_stamp_only_stop_and_activa
                 delete_if_idle: None,
                 client_id: None,
                 metric_client_id: None,
+                metric_client_class: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), api_product)
         })
@@ -2721,6 +2752,7 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
                 delete_if_idle: None,
                 client_id: None,
                 metric_client_id: None,
+                metric_client_class: None,
             })?,
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), api_product)
         })
@@ -3043,6 +3075,7 @@ fn claimed_lifecycle_operation(
         delete_if_idle: None,
         client_id: client_id.map(str::to_owned),
         metric_client_id: client_id.map(str::to_owned),
+        metric_client_class: client_id.map(|_| "cron".to_owned()),
     };
     let operation = ClaimedPublicOperation {
         id: OperationId::new(),
@@ -3081,6 +3114,7 @@ fn operation_caller_follows_the_recording_product() {
         OperationCaller::Ecw {
             client_id: Some("ci-runner".to_owned()),
             metric_client_id: Some("ci-runner".to_owned()),
+            metric_client_class: Some("cron".to_owned()),
         }
     );
     assert_eq!(
@@ -3089,11 +3123,12 @@ fn operation_caller_follows_the_recording_product() {
             "ci-runner"
         )))
     );
-    // The tags the connect route stamps: the class the deployment maps the
-    // client to (none here), and the bounded ID its allowlist gives it.
+    // The tags the connect route stamped, as it recorded them: the class
+    // its deployment mapped the client to, and the bounded ID its allowlist
+    // gave it. The executing process reads no map of its own.
     let tagged = |op| {
         SandboxApiMetricIdentity::ecw(op)
-            .with_client_class(pplx_space_substrate::metrics::sandbox::api::ClientClass::Other)
+            .with_client_class(pplx_space_substrate::metrics::sandbox::api::ClientClass::Cron)
             .with_client_id(persisted_client_id_tag(Some("ci-runner")))
     };
     assert_eq!(
@@ -3105,10 +3140,12 @@ fn operation_caller_follows_the_recording_product() {
         tagged("pause")
     );
     // An unlisted caller activates as itself, but its route resolved no tag
-    // for it, so its execution reports `unknown`, never the raw header.
+    // for it, so its execution reports `unknown`, never the raw header, and
+    // a row with no class (or one this build can't read) reports `other`.
     let unlisted = OperationCaller::Ecw {
         client_id: Some("caller-chosen-value".to_owned()),
         metric_client_id: None,
+        metric_client_class: Some("not-a-class".to_owned()),
     };
     assert_eq!(
         unlisted.metric_identity(SandboxLifecycleAction::Wake),

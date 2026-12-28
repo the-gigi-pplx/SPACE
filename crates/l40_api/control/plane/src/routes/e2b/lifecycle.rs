@@ -533,6 +533,7 @@ pub(super) async fn delete_sandbox(
         delete_if_idle: None,
         client_id: None,
         metric_client_id: None,
+        metric_client_class: None,
     }
     .into_json();
     let target_id = public_sandbox_id.to_string();
@@ -753,7 +754,9 @@ pub(super) async fn pause_sandbox_e2b(
             sandbox.id,
             PublicSandboxLifecycleAction::Suspend,
             client_id.as_deref(),
-            state.client_concurrency.client_id_tag(client_id.as_deref()),
+            crate::metrics::sandbox::api::SandboxApiMetricIdentity::ecw("pause")
+                .with_client_class(state.client_classification.classify(client_id.as_deref()))
+                .with_client_id(state.client_concurrency.client_id_tag(client_id.as_deref())),
             shared_core::wait_deadline(started),
         )
         .await?;

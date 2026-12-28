@@ -215,6 +215,12 @@ pub struct SandboxLifecycleOperationPayload {
     /// an ECW operation carries it, under the same rule as `client_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric_client_id: Option<String>,
+    /// The `client_class` its route resolved from `SPACE_API_CLIENT_CLASSES`
+    /// in its own process, so a detached execution reports the class the
+    /// route did without the map: absent reads as `other`. Only an ECW
+    /// operation carries it, under the same rule as `client_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric_client_class: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1516,10 +1522,11 @@ enum OperationCaller {
     /// A caller's native operation, or an operator's.
     Native,
     /// An ECW caller's, with the `X-Client-ID` it sent (its activation
-    /// client) and the metric tag its route resolved for it.
+    /// client) and the metric tags its route resolved for it.
     Ecw {
         client_id: Option<String>,
         metric_client_id: Option<String>,
+        metric_client_class: Option<String>,
     },
     /// The system's wake for a session ([`is_implicit_wake`]), which acts
     /// for the sandbox's recorded client.
@@ -1532,6 +1539,7 @@ impl OperationCaller {
             ApiProduct::Ecw => Self::Ecw {
                 client_id: payload.client_id.clone(),
                 metric_client_id: payload.metric_client_id.clone(),
+                metric_client_class: payload.metric_client_class.clone(),
             },
             _ if is_implicit_wake(operation, payload.action) => Self::System,
             ApiProduct::Native | ApiProduct::Admin => Self::Native,
@@ -1557,39 +1565,32 @@ impl OperationCaller {
     /// ECW names its verbs as the E2B wire does: a suspend is its `pause`
     /// and a wake its `connect`.
     ///
-    /// An ECW caller's identity carries the client tags its route stamps on
-    /// the same series: the class `SPACE_API_CLIENT_CLASSES` maps its
-    /// `X-Client-ID` to in this process, and the allowlisted, bounded ID its
-    /// route resolved (`unknown` for any other caller).
+    /// An ECW caller's identity carries the client tags its route stamped
+    /// on the same series, as the route resolved them: the class
+    /// `SPACE_API_CLIENT_CLASSES` maps its `X-Client-ID` to (`other` when
+    /// absent), and the allowlisted, bounded ID (`unknown` for any other
+    /// caller).
     fn metric_identity(&self, action: SandboxLifecycleAction) -> SandboxApiMetricIdentity {
         match self {
             Self::Ecw {
-                client_id,
                 metric_client_id,
+                metric_client_class,
+                ..
             } => SandboxApiMetricIdentity::ecw(match action {
                 SandboxLifecycleAction::Suspend => "pause",
                 SandboxLifecycleAction::Wake => "connect",
                 action => action.as_str(),
             })
-            .with_client_class(client_classes().classify(client_id.as_deref()))
+            .with_client_class(
+                metric_client_class
+                    .as_deref()
+                    .and_then(|class| class.parse().ok())
+                    .unwrap_or(crate::metrics::sandbox::api::ClientClass::Other),
+            )
             .with_client_id(persisted_client_id_tag(metric_client_id.as_deref())),
             Self::Native | Self::System => SandboxApiMetricIdentity::native(action.as_str()),
         }
     }
-}
-
-/// The deployment's client classes, read once per process; a map that
-/// fails to parse here already failed the API's startup, so it classifies
-/// nothing rather than fail the operation.
-fn client_classes() -> &'static crate::client_classification::ClientClassification {
-    static CLASSES: std::sync::OnceLock<crate::client_classification::ClientClassification> =
-        std::sync::OnceLock::new();
-    CLASSES.get_or_init(|| {
-        crate::client_classification::ClientClassification::from_env().unwrap_or_else(|error| {
-            tracing::warn!(%error, "client classes unreadable; classifying none");
-            Default::default()
-        })
-    })
 }
 
 fn sandbox_action(
@@ -2028,24 +2029,34 @@ fn controller_error_outcome(
     // A wait for the drain to make the sandbox durable routinely outlasts the
     // attempt budget, so it is deferred: it spends no attempt and is bounded
     // instead by the driver's deferral window, and by the kind's age deadline
-    // where it has one. A wait for the node's undrain spends the budget.
-    let node_drain_requeue = match error.retry_after_cause() {
-        Some(ControllerRetryAfterCause::NodeDrain) => {
-            Some(PublicOperationRequeueReason::RetryDeferred)
-        }
-        Some(ControllerRetryAfterCause::NodeDrainUntilUndrained) => {
-            Some(PublicOperationRequeueReason::TransientFailure)
+    // where it has one. A wait for the node's undrain spends the budget. A
+    // wait for a suspend to finalize is deferred the same way: its commit or
+    // rollback bounds it, and the in-request connect it stands for waited it
+    // out on its budget, never on a count of tries.
+    let deferred_wait = match error.retry_after_cause() {
+        Some(ControllerRetryAfterCause::NodeDrain) => Some((
+            PublicOperationRequeueReason::RetryDeferred,
+            Some(NODE_DRAINING_V2_CAUSE),
+        )),
+        Some(ControllerRetryAfterCause::NodeDrainUntilUndrained) => Some((
+            PublicOperationRequeueReason::TransientFailure,
+            Some(NODE_DRAINING_V2_CAUSE),
+        )),
+        Some(ControllerRetryAfterCause::SuspendFinalizing) => {
+            Some((PublicOperationRequeueReason::RetryDeferred, None))
         }
         _ => None,
     };
     if let Some(retry_after) = error.retry_after_header()
-        && let Some(requeue_reason) = node_drain_requeue
+        && let Some((requeue_reason, cause)) = deferred_wait
     {
-        // Whichever bound ends the wait records the drain's error rather
-        // than `internal`.
+        // Whichever bound ends the wait records the wait's error, a
+        // retryable 503, rather than `internal`.
         let mut terminal_error = terminal_error_json(operation, error.to_string());
-        if let Some(fields) = terminal_error.as_object_mut() {
-            fields.insert("cause".into(), NODE_DRAINING_V2_CAUSE.into());
+        if let Some(cause) = cause
+            && let Some(fields) = terminal_error.as_object_mut()
+        {
+            fields.insert("cause".into(), cause.into());
         }
         return PublicOperationExecutionResult {
             terminal_error_code: Some(PublicErrorCode::ServiceUnavailable),
@@ -2172,6 +2183,7 @@ pub(crate) async fn ecw_wake_answer_for_test(
         delete_if_idle: None,
         client_id: None,
         metric_client_id: None,
+        metric_client_class: None,
     };
     let operation = ClaimedPublicOperation {
         id: pplx_space_public_api::OperationId::new(),

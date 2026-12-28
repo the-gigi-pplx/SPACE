@@ -274,6 +274,7 @@ mod delete {
             delete_if_idle: None,
             client_id: None,
             metric_client_id: None,
+            metric_client_class: None,
         }
         .into_json();
         match store
@@ -375,6 +376,7 @@ mod delete {
             delete_if_idle: None,
             client_id: None,
             metric_client_id: None,
+            metric_client_class: None,
         }
         .into_json();
         let native = match store

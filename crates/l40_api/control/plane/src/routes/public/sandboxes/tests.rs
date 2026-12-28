@@ -1249,6 +1249,7 @@ async fn delete_replay_survives_target_removal_without_crossing_tenant_or_reques
                 delete_if_idle: None,
                 client_id: None,
                 metric_client_id: None,
+                metric_client_class: None,
             }
             .into_json(),
             idempotency: Some(CreatePublicOperationIdempotency {

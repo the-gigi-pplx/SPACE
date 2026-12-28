@@ -482,7 +482,7 @@ async fn connect_wake_once(
             sandbox.id,
             pplx_space_public_api::SandboxLifecycleAction::Wake,
             client_id,
-            identity.client_id,
+            identity,
             shared_core::wait_deadline(started),
         )
         .await;

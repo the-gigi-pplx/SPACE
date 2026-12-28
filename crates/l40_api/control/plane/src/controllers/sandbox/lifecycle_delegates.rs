@@ -307,6 +307,13 @@ impl SandboxController {
                     }
                     was_uploading = settling;
                     let mut fresh = fresh;
+                    // A proof is of the row it was asked of: once that row
+                    // moved on (its suspend committed, or another execution
+                    // took over), the next try wakes the row as it now is,
+                    // or proves it afresh below.
+                    if in_place.is_some() && row_moved_on(&current, &fresh) {
+                        in_place = None;
+                    }
                     // A suspend that rolled back meanwhile leaves a `started`
                     // row, on the same execution and pod, whose VM may be
                     // paused in place: only the node's proof, asked again of
@@ -513,10 +520,7 @@ impl SandboxController {
             .saturating_sub(started.elapsed());
         let look = async {
             let fresh = super::fetch_sandbox(db, sandbox.id).await.ok().flatten()?;
-            let moved_on = fresh.lifecycle != sandbox.lifecycle
-                || fresh.active_execution_generation != sandbox.active_execution_generation
-                || fresh.active_pod_uid != sandbox.active_pod_uid;
-            moved_on.then_some(fresh)
+            row_moved_on(sandbox, &fresh).then_some(fresh)
         };
         let Ok(Some(fresh)) = tokio::time::timeout(left, look).await else {
             return Err(err);
@@ -742,6 +746,15 @@ fn within_left(
 
 fn joined_wake_body(id: SandboxId, action: SandboxAction) -> serde_json::Value {
     serde_json::json!({"ok": true, "action": action.as_str(), "sandbox_id": id.to_string()})
+}
+
+/// Whether `fresh` is no longer the row `proven` was: its lifecycle or its
+/// execution (generation, pod) changed, so evidence about `proven`'s
+/// resident no longer speaks for it.
+pub(super) fn row_moved_on(proven: &Sandbox, fresh: &Sandbox) -> bool {
+    fresh.lifecycle != proven.lifecycle
+        || fresh.active_execution_generation != proven.active_execution_generation
+        || fresh.active_pod_uid != proven.active_pod_uid
 }
 
 /// A connect's wake refuses a row a stop, delete or failure reached while

@@ -1793,6 +1793,7 @@ async fn a_same_key_retry_racing_an_early_delete_replays_it() -> TestDbResult<()
                 delete_if_idle: None,
                 client_id: None,
                 metric_client_id: None,
+                metric_client_class: None,
             }
             .into_json(),
             idempotency: Some(idempotency),

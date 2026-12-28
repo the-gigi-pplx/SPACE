@@ -25,7 +25,7 @@ use pplx_space_sandbox_model::SandboxId;
 use super::{E2bApiError, StatusCode, e2b_operation_failure};
 use crate::inline_operations::{InlineAnswer, Settled};
 use crate::metrics::operations::InlineAdmissionPath;
-use crate::metrics::sandbox::api::ClientIdTag;
+use crate::metrics::sandbox::api::{ClientIdTag, SandboxApiMetricIdentity};
 use crate::public_operation_driver::OperationExecutionResult;
 use crate::public_operations::{
     ApiProduct, CreatePublicOperationResult, PublicOperationRequeueReason, PublicOperationStore,
@@ -113,7 +113,9 @@ pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::In
 }
 
 /// Run `action` on `sandbox` as an ECW lifecycle operation and wait for its
-/// outcome until `deadline`, the end of the request's wait budget.
+/// outcome until `deadline`, the end of the request's wait budget. `tags`
+/// carries the client class and ID the route resolved, which the operation
+/// records so whichever process runs it reports the same.
 ///
 /// It joins the sandbox's active operation of the same kind (two connects
 /// share one wake, two pauses one suspend), and otherwise records a new one,
@@ -127,7 +129,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     sandbox_id: SandboxId,
     action: PublicSandboxLifecycleAction,
     client_id: Option<&str>,
-    metric_client_id: ClientIdTag,
+    tags: SandboxApiMetricIdentity,
     deadline: tokio::time::Instant,
 ) -> Result<Ran, E2bApiError> {
     let public_sandbox_id = PublicSandboxId::from(sandbox_id);
@@ -149,8 +151,9 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         ),
         // Its tag as the route resolved it, never the raw header: an
         // unlisted caller's stays `unknown`.
-        metric_client_id: (metric_client_id != ClientIdTag::UNKNOWN)
-            .then(|| metric_client_id.as_str().to_owned()),
+        metric_client_id: (tags.client_id != ClientIdTag::UNKNOWN)
+            .then(|| tags.client_id.as_str().to_owned()),
+        metric_client_class: Some(tags.client_class.as_str().to_owned()),
     }
     .into_json();
     let store = PublicOperationStore::new(state.pool.clone());

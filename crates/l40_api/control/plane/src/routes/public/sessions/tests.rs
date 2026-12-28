@@ -1193,6 +1193,7 @@ mod not_running {
                     delete_if_idle: None,
                     client_id: None,
                     metric_client_id: None,
+                    metric_client_class: None,
                 }
                 .into_json(),
                 idempotency: None,
@@ -2100,6 +2101,7 @@ mod not_running {
                     delete_if_idle: None,
                     client_id: None,
                     metric_client_id: None,
+                    metric_client_class: None,
                 }
                 .into_json(),
                 None,
