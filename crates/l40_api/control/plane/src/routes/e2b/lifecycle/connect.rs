@@ -1,5 +1,6 @@
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
 
 use super::shared_core::{self, EcwVerb};
 use super::{
@@ -239,20 +240,42 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     let needs_wake = matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
         || should_wake_on_connect(&sandbox, &native);
     // A `started` row's suspend upload settles before the grant is renewed,
-    // as the fence once did, so a connect its settlement refuses renews
-    // nothing. The wake settles again, then quickly: the upload has ended.
-    if needs_wake && matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Started)) {
-        state
-            .sandbox_controller
-            .settle_connect_suspend(
-                &state.pool,
-                &sandbox,
-                reconnect_identity,
-                reconnect_started_at,
-            )
-            .await
-            .map_err(controller_error)?;
-    }
+    // as the fence once did, so a connect its settlement refuses, or whose
+    // row a teardown took meanwhile, renews nothing. The wake goes on from
+    // the settled row with the resident state the node proved, rather than
+    // settling again.
+    let (sandbox, native, in_place) =
+        if needs_wake && matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Started)) {
+            let settled = state
+                .sandbox_controller
+                .settle_connect_suspend(
+                    &state.pool,
+                    &sandbox,
+                    reconnect_identity,
+                    reconnect_started_at,
+                )
+                .await
+                .map_err(controller_error)?;
+            match settled {
+                Some((fresh, proof)) => {
+                    if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
+                        return Err(err);
+                    }
+                    let native = state
+                        .sandbox_controller
+                        .tracked_response(&state.pool, fresh.clone())
+                        .await
+                        .map_err(controller_error)?;
+                    if translate_sandbox_state(&native).is_none() {
+                        return Err(terminal_sandbox_error(&native));
+                    }
+                    (fresh, native, proof)
+                }
+                None => (sandbox, native, None),
+            }
+        } else {
+            (sandbox, native, None)
+        };
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
     // preempt their answer and a refused sandbox gets no newer grant.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
@@ -289,6 +312,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             &sandbox,
             (reconnect_identity, reconnect_started_at),
             client_id.as_deref(),
+            in_place,
         );
         let (dispatched, reread) = match woken.await {
             Ok(woken) => woken,
@@ -363,6 +387,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                         &sandbox,
                         (reconnect_identity, reconnect_started_at),
                         client_id.as_deref(),
+                        None,
                     );
                     let (dispatched, reread) = match woken.await {
                         Ok(woken) => woken,
@@ -483,7 +508,8 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 /// are re-read and returned. The operation reads a `started` row as woken
 /// even when its node still reports the VM paused (a suspend that rolled
 /// back leaves one): such a row gets the repair a connect that first found
-/// it so runs, once.
+/// it so runs, once. `in_place` is the resident state the connect's
+/// settlement of `sandbox` proved, which its first wake uses as proven.
 async fn wake_for_connect(
     state: &AppState,
     scope: &super::SandboxAccessScope,
@@ -491,8 +517,9 @@ async fn wake_for_connect(
     sandbox: &Sandbox,
     (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
     client_id: Option<&str>,
+    in_place: Option<SandboxLifecycleState>,
 ) -> Result<(bool, Option<(Sandbox, SandboxResponse)>), E2bApiError> {
-    let ran = connect_wake(state, sandbox, identity, client_id, started).await?;
+    let ran = connect_wake(state, sandbox, identity, client_id, started, in_place).await?;
     if reached_runtime(ran, identity, sandbox, started) {
         return Ok((true, None));
     }
@@ -500,7 +527,7 @@ async fn wake_for_connect(
     refuse_overtaken(&sandbox, &native)?;
     let dispatched = should_wake_on_connect(&sandbox, &native)
         && reached_runtime(
-            connect_wake(state, &sandbox, identity, client_id, started).await?,
+            connect_wake(state, &sandbox, identity, client_id, started, None).await?,
             identity,
             &sandbox,
             started,
@@ -558,8 +585,9 @@ async fn connect_wake(
     identity: SandboxApiMetricIdentity,
     client_id: Option<&str>,
     started: std::time::Instant,
+    in_place: Option<SandboxLifecycleState>,
 ) -> Result<shared_core::Ran, E2bApiError> {
-    let woken = connect_wake_once(state, sandbox, identity, client_id, started).await;
+    let woken = connect_wake_once(state, sandbox, identity, client_id, started, in_place).await;
     let Err(err) = woken else {
         return woken;
     };
@@ -585,6 +613,7 @@ async fn connect_wake_once(
     identity: SandboxApiMetricIdentity,
     client_id: Option<&str>,
     started: std::time::Instant,
+    in_place: Option<SandboxLifecycleState>,
 ) -> Result<shared_core::Ran, E2bApiError> {
     use pplx_space_sandbox_model::SandboxLifecycle;
     // A `started` row's repair, and a wake into an open suspend: the gate
@@ -612,7 +641,7 @@ async fn connect_wake_once(
             &state.pool,
             sandbox,
             identity,
-            None,
+            in_place,
             request_activation_client(client_id),
             started,
         )
