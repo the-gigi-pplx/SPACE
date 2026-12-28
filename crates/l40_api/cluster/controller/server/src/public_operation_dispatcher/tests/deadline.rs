@@ -449,10 +449,16 @@ async fn a_sweep_limit_of_one_still_reaches_ecw_behind_a_native_backlog() -> Tes
     all.push(ecw);
     backdate_operations(&db.pool, &all).await?;
 
-    for _ in 0..2 {
-        let expired =
-            expire_overdue_queued_operations(&store, OperationExecutionConfig::default(), 1)
-                .await?;
+    // Two consecutive turns, given explicitly so concurrent sweeps elsewhere
+    // in the process can't advance the shared rotation between them.
+    for turn in 0..2 {
+        let expired = pplx_space_public_operation_engine::public_operation_driver::expire_overdue_queued_operations_from(
+            &store,
+            OperationExecutionConfig::default(),
+            1,
+            turn,
+        )
+        .await?;
         assert_eq!(expired, 1);
     }
 

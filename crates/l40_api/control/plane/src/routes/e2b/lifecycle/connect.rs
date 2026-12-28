@@ -467,7 +467,13 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                     if settled && wake_attempted {
                         refuse_overtaken(&sandbox, &native)?;
                     }
-                    if settled && in_place.is_none() && !should_wake_on_connect(&sandbox, &native) {
+                    // One the settlement found newly suspending goes through
+                    // the wake gate, which supersedes or answers busy.
+                    if settled
+                        && in_place.is_none()
+                        && !matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+                        && !should_wake_on_connect(&sandbox, &native)
+                    {
                         if retries_remaining == 0 {
                             return Err(touch_unavailable(
                                 reconnect_identity,
