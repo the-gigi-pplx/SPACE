@@ -238,6 +238,21 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     // wake that meets one still finalizing settles it and retries.
     let needs_wake = matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
         || should_wake_on_connect(&sandbox, &native);
+    // A `started` row's suspend upload settles before the grant is renewed,
+    // as the fence once did, so a connect its settlement refuses renews
+    // nothing. The wake settles again, then quickly: the upload has ended.
+    if needs_wake && matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Started)) {
+        state
+            .sandbox_controller
+            .settle_connect_suspend(
+                &state.pool,
+                &sandbox,
+                reconnect_identity,
+                reconnect_started_at,
+            )
+            .await
+            .map_err(controller_error)?;
+    }
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
     // preempt their answer and a refused sandbox gets no newer grant.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic

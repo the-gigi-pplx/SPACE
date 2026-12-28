@@ -248,6 +248,44 @@ impl SandboxController {
             .await
     }
 
+    /// A connect's settlement of a `started` row's suspend upload
+    /// ([`Self::settle_started_suspend`]), held to what is left of the
+    /// connect's budget, which a wake this connect answered from first may
+    /// have mostly spent. A settlement that fails refuses the reconnect,
+    /// recorded here, before any attempt reports it.
+    pub(crate) async fn settle_connect_suspend(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        identity: SandboxApiMetricIdentity,
+        started: std::time::Instant,
+    ) -> Result<
+        Option<(
+            Sandbox,
+            Option<pplx_space_sbx_mgr_client::proto::SandboxLifecycleState>,
+        )>,
+        ControllerError,
+    > {
+        let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
+            .saturating_sub(started.elapsed());
+        tokio::time::timeout(left, self.settle_started_suspend(db, sandbox))
+            .await
+            .unwrap_or_else(|_| Err(super::lifecycle::suspend_finalizing()))
+            .inspect_err(|_| {
+                use crate::metrics::sandbox::api::{
+                    ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase,
+                };
+                super::record_reconnect_attempt(
+                    identity,
+                    &sandbox.lifecycle,
+                    ReconnectOutcome::Rejected,
+                    ReconnectTerminalPhase::Api,
+                    ReconnectReason::Unavailable,
+                    started,
+                );
+            })
+    }
+
     /// An ECW connect's wake, run in the request: through the golden gate,
     /// which supersedes a suspend whose capture landed and answers busy to
     /// one still capturing, on the connect's own budget. A suspend still
@@ -267,26 +305,8 @@ impl SandboxController {
         // A suspend proof that fails refuses the reconnect here, before any
         // attempt reports it.
         let settled = if in_place.is_none() {
-            // Held to what is left of the connect's budget, which a wake
-            // this connect answered from first may have mostly spent.
-            let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
-                .saturating_sub(started.elapsed());
-            tokio::time::timeout(left, self.settle_started_suspend(db, sandbox))
-                .await
-                .unwrap_or_else(|_| Err(super::lifecycle::suspend_finalizing()))
-                .inspect_err(|_| {
-                    use crate::metrics::sandbox::api::{
-                        ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase,
-                    };
-                    super::record_reconnect_attempt(
-                        identity,
-                        &sandbox.lifecycle,
-                        ReconnectOutcome::Rejected,
-                        ReconnectTerminalPhase::Api,
-                        ReconnectReason::Unavailable,
-                        started,
-                    );
-                })?
+            self.settle_connect_suspend(db, sandbox, identity, started)
+                .await?
         } else {
             None
         };

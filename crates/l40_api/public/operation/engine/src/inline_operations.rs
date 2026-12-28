@@ -81,9 +81,18 @@ pub const INLINE_TEST_HOLD_SECS_ENV: &str = "SPACE_NATIVE_INLINE_TEST_HOLD_SECS"
 pub const INLINE_TEST_RELEASE_FILE_ENV: &str = "SPACE_NATIVE_INLINE_TEST_RELEASE_FILE";
 const MAX_INLINE_TEST_HOLD: Duration = Duration::from_secs(600);
 
-/// The kinds that can run inline, which `SPACE_NATIVE_INLINE_KINDS` may
-/// name: creates, and the lifecycle actions callers wait on (wakes, and the
-/// suspend an ECW pause waits for). Everything else stays on the dispatcher.
+/// The kinds `SPACE_NATIVE_INLINE_KINDS` may name: creates, and the
+/// lifecycle actions native callers wait on.
+pub const NATIVE_INLINE_KINDS: &[OperationKind] = &[
+    OperationKind::CreateSandbox,
+    OperationKind::WakeSandbox,
+    OperationKind::ResumeSandbox,
+    OperationKind::StartSandbox,
+];
+
+/// The kinds that can run inline: the native ones, and the suspend an ECW
+/// pause waits for, which only its own switch offers. Everything else stays
+/// on the dispatcher.
 pub const INLINE_CAPABLE_KINDS: &[OperationKind] = &[
     OperationKind::CreateSandbox,
     OperationKind::WakeSandbox,
@@ -127,7 +136,7 @@ impl InlineOperationsConfig {
         Self::from_environment(&pplx_space_env_vars::ProcessEnvironment)
     }
 
-    /// A kind outside [`INLINE_CAPABLE_KINDS`], or not a kind at all, is
+    /// A kind outside [`NATIVE_INLINE_KINDS`], or not a kind at all, is
     /// left out with a warning. A malformed limit keeps the default, and one
     /// above 1024 is capped. A malformed organization limit sets none, with
     /// a warning. The test hold is capped at 600 s; `0` or a malformed value
@@ -143,7 +152,7 @@ impl InlineOperationsConfig {
             .filter(|name| !name.is_empty())
         {
             match name.parse::<OperationKind>() {
-                Ok(kind) if INLINE_CAPABLE_KINDS.contains(&kind) => {
+                Ok(kind) if NATIVE_INLINE_KINDS.contains(&kind) => {
                     if !kinds.contains(&kind) {
                         kinds.push(kind);
                     }
@@ -794,8 +803,7 @@ pub fn count_not_offered(
 }
 
 fn counts_as_not_offered(kind: OperationKind, result: &CreatePublicOperationResult) -> bool {
-    INLINE_CAPABLE_KINDS.contains(&kind)
-        && matches!(result, CreatePublicOperationResult::Created(_))
+    NATIVE_INLINE_KINDS.contains(&kind) && matches!(result, CreatePublicOperationResult::Created(_))
 }
 
 /// The execution driver renews the claim while this future is pending. A

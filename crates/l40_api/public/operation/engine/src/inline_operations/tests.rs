@@ -53,11 +53,12 @@ fn inline_switches_default_off_and_read_from_the_environment() {
     );
 
     env.set(INLINE_OPERATIONS_ENABLED_ENV, "true");
-    // Kinds that cannot run inline, and names that are not kinds, are left
-    // out; a repeat counts once.
+    // Kinds that cannot run inline natively, the suspend only an ECW pause
+    // runs inline included, and names that are not kinds, are left out; a
+    // repeat counts once.
     env.set(
         INLINE_KINDS_ENV,
-        " wake_sandbox,create_sandbox, delete_sandbox,,not_a_kind,wake_sandbox",
+        " wake_sandbox,create_sandbox, delete_sandbox,suspend_sandbox,,not_a_kind,wake_sandbox",
     );
     env.set(INLINE_MAX_CONCURRENT_ENV, "8");
     assert_eq!(
@@ -282,7 +283,7 @@ fn the_flag_holds_an_organization_back_under_the_env_master() {
 fn only_a_new_inline_capable_operation_counts_as_not_offered() {
     let created = CreatePublicOperationResult::Created(OperationId::new());
     let existing = CreatePublicOperationResult::Existing(OperationId::new());
-    for kind in INLINE_CAPABLE_KINDS {
+    for kind in NATIVE_INLINE_KINDS {
         assert!(counts_as_not_offered(*kind, &created), "{kind}");
         assert!(!counts_as_not_offered(*kind, &existing), "{kind}");
     }
