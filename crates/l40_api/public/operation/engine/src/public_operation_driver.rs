@@ -940,11 +940,18 @@ pub async fn expire_overdue_queued_operations(
     };
     // Each tenant product gets its share of the limit first, so a backlog in
     // one never starves another's sweep; a share one left unused goes, in a
-    // second pass, to whichever products still have overdue work.
-    let products = ApiProduct::ALL
+    // second pass, to whichever products still have overdue work. The first
+    // product turns with each sweep, so a limit smaller than the product
+    // count still reaches every product in turn.
+    static NEXT_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let mut products = ApiProduct::ALL
         .into_iter()
         .filter(|p| p.is_tenant())
         .collect::<Vec<_>>();
+    if !products.is_empty() {
+        let first = NEXT_FIRST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % products.len();
+        products.rotate_left(first);
+    }
     let share = (limit / u32::try_from(products.len()).unwrap_or(u32::MAX).max(1)).max(1);
     let (mut total, mut left) = (0, limit);
     let mut full = Vec::with_capacity(products.len());
