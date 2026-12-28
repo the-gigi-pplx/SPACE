@@ -6194,12 +6194,9 @@ async fn suspend_promotes_on_delete_and_connect_without_waiting_for_replication(
     let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(request)).await??;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(worker.state().wakes(&key).await.len(), 1);
-    // A paused row's pending upload settles before the connect renews its
-    // grant, which re-sends the promotion once, without waiting on it; a
-    // suspended row's wake neither waits on nor re-sends it.
     assert_eq!(
         worker.state().take_suspend_promotion(&key).await,
-        (lifecycle == "paused").then_some(expected)
+        Some(expected)
     );
     Ok(())
 }

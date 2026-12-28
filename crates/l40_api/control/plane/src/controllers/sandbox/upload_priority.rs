@@ -116,6 +116,29 @@ impl SandboxController {
         self.settle_pending_suspend(db, sandbox, false).await
     }
 
+    /// A connect that wakes a `suspended` or `restoring` row raises its
+    /// committed suspend's upload priority without waiting on it, as the
+    /// connect fence did, so the restore isn't left behind background
+    /// uploads. A stalled lookup only costs the hint budget.
+    pub(crate) async fn promote_committed_suspend(&self, db: &Db, id: SandboxId) {
+        let promote = async {
+            use pplx_space_snapshot_store::upload::reconnect_upload;
+            stream::iter(reconnect_upload(db, id, None).await?)
+                .for_each_concurrent(4, |upload| async move {
+                    self.lifecycle
+                        .promote_suspend_upload(db, id, upload, None)
+                        .await;
+                })
+                .await;
+            Ok::<_, pplx_space_postgres_pool::DbError>(())
+        };
+        match tokio::time::timeout(HINT_BUDGET, promote).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(%id, %error, "failed to look up suspend uploads"),
+            Err(_) => tracing::debug!(%id, "suspend promotion budget exhausted"),
+        }
+    }
+
     /// A connect waiting on a `suspending` row's upload helps it along, as
     /// a wake that met the finalizing suspend would: a gone pod is retired
     /// and the upload's priority raised.
@@ -232,7 +255,14 @@ impl SandboxController {
                     // Only a started row with its pod is a proven resident;
                     // the connect wakes a paused one.
                     let resident = fresh.lifecycle == "started" && fresh.active_pod_uid.is_some();
-                    return Ok(Some((fresh, resident.then_some(proof))));
+                    // A podless started row whose VM is proven paused isn't
+                    // running yet: it waits for its upload to move the row on.
+                    let podless_paused = fresh.lifecycle == "started"
+                        && !resident
+                        && proof == SandboxLifecycleState::Paused;
+                    if !podless_paused {
+                        return Ok(Some((fresh, resident.then_some(proof))));
+                    }
                 }
                 next_hint = tokio::time::Instant::now() + Duration::from_secs(3);
             }

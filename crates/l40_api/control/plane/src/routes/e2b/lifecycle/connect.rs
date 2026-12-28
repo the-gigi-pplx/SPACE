@@ -74,7 +74,8 @@ type SettledForWake = (
 /// its pending suspend upload first, as the connect fence did: the wake goes on from the settled row,
 /// refused if a teardown or terminal state landed meanwhile, with the
 /// resident state the node proved, so it isn't probed again, and whether
-/// there was an upload to settle. Other rows go on as they are.
+/// there was an upload to settle. A `suspended` or `restoring` row has its
+/// committed upload promoted, unwaited; other rows go on as they are.
 async fn settle_for_wake(
     state: &AppState,
     target: (&super::SandboxAccessScope, &str),
@@ -93,6 +94,13 @@ async fn settle_for_wake(
             .settle_connect_suspend(&state.pool, &sandbox, identity, started, true)
             .await
             .map_err(controller_error)?,
+        Ok(SandboxLifecycle::Suspended | SandboxLifecycle::Restoring) => {
+            state
+                .sandbox_controller
+                .promote_committed_suspend(&state.pool, sandbox.id)
+                .await;
+            return Ok((sandbox, native, None, false));
+        }
         _ => return Ok((sandbox, native, None, false)),
     };
     let Some((fresh, proof)) = settled else {
