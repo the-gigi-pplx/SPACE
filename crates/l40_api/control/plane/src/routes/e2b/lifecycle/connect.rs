@@ -451,7 +451,23 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         federated_grant_required(),
     )?;
     let scope = ecw_access_scope(&org, &federated);
-    let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+    let mut sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+    // A pause recorded before this connect lands first, whether or not its
+    // waiter is still there: until its suspend opens, the row reads as it
+    // did before, and a keepalive now would be undone by it. The connect
+    // goes on from the row the suspend moved.
+    if matches!(
+        sandbox.lifecycle.parse(),
+        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
+    ) {
+        sandbox = shared_core::await_pending_suspend(
+            &state.pool,
+            sandbox,
+            shared_core::wait_deadline(reconnect_started_at),
+            || fetch_scoped_sandbox(&state, &scope, &sandbox_id),
+        )
+        .await?;
+    }
     // Informational only: log the connecting client so it shows in Datadog.
     // Never gates control-plane behavior. Metadata persistence is intentionally
     // deferred for now.

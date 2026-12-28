@@ -674,7 +674,7 @@ fn native_sandbox_response(id: SandboxId) -> SandboxResponse {
     response
 }
 
-fn test_sandbox() -> Sandbox {
+pub(super) fn test_sandbox() -> Sandbox {
     Sandbox {
         id: SandboxId::new(),
         name: Some("session-123".to_string()),

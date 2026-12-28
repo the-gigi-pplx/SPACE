@@ -666,3 +666,88 @@ async fn a_persisted_refusal_is_ended_only_by_its_owner_and_only_when_unambiguou
     );
     Ok(())
 }
+
+/// A connect waits out a suspend recorded before it: while the suspend is
+/// queued and the row unmoved it waits, to the budget's in-progress answer;
+/// it goes on from the row once the suspend moved it, and at once with no
+/// suspend pending.
+#[tokio::test]
+async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env::TestResult {
+    use crate::public_operations::CreatePublicOperation;
+    use pplx_space_public_api::{OperationKind, OperationTargetType};
+    let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let store = PublicOperationStore::new(test_db.pool.clone());
+    let db = pplx_space_postgres_pool::Db::from(test_db.pool.clone());
+    let mut sandbox = crate::routes::e2b::tests::test_sandbox();
+    sandbox.org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
+    sandbox.lifecycle = "started".to_owned();
+    let soon = || tokio::time::Instant::now() + Duration::from_millis(400);
+    let unmoved = sandbox.clone();
+    let same = || {
+        let row = unmoved.clone();
+        async move { Ok(row) }
+    };
+
+    let free = await_pending_suspend(&db, sandbox.clone(), soon(), same)
+        .await
+        .map_err(|error| format!("{}", error.status))?;
+    assert_eq!(
+        free.lifecycle, "started",
+        "no suspend pending goes on at once"
+    );
+
+    let sandbox_id = PublicSandboxId::from(sandbox.id);
+    let target_id = sandbox_id.to_string();
+    let payload = SandboxLifecycleOperationPayload {
+        sandbox_id,
+        action: PublicSandboxLifecycleAction::Pause,
+        rollback: None,
+        wake_activity: None,
+        delete_if_idle: None,
+        client_id: None,
+        metric_client_id: None,
+        metric_client_class: None,
+    }
+    .into_json();
+    let CreatePublicOperationResult::Created(_) = store
+        .create_operation(CreatePublicOperation {
+            org_id: sandbox.org_id,
+            actor_user_id: None,
+            api_product: ApiProduct::Ecw,
+            kind: OperationKind::SuspendSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&target_id),
+            payload_json: payload,
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    else {
+        return Err("the suspend was not created".into());
+    };
+
+    let waited = await_pending_suspend(&db, sandbox.clone(), soon(), same).await;
+    assert_eq!(
+        waited
+            .map(|row| row.lifecycle)
+            .map_err(|error| error.status),
+        Err(StatusCode::SERVICE_UNAVAILABLE),
+        "a queued suspend on an unmoved row is waited out to the budget"
+    );
+
+    let mut suspending = sandbox.clone();
+    suspending.lifecycle = "suspending".to_owned();
+    let moved = await_pending_suspend(&db, sandbox, soon(), || {
+        let row = suspending.clone();
+        async move { Ok(row) }
+    })
+    .await
+    .map_err(|error| format!("{}", error.status))?;
+    assert_eq!(
+        moved.lifecycle, "suspending",
+        "the connect goes on from the row the suspend moved"
+    );
+    Ok(())
+}
