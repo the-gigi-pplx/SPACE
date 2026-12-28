@@ -7,6 +7,10 @@ use super::SandboxController;
 #[cfg(test)]
 use super::responses::update_and_fetch_post_wake_sandbox;
 use super::{DEFAULT_BLOCKING_WAIT_TIMEOUT, sandbox_store_db_error, wake_completion};
+
+/// A connect's wake met a suspend still finalizing: retryable, and retried
+/// within the connect's own budget when it runs in the request.
+pub(super) const SUSPEND_FINALIZING: &str = "Suspend is still finalizing; retry connect";
 use crate::client_live_cap::{LiveHandoff, LiveReservation};
 #[cfg(test)]
 use crate::controllers::ControllerRetryAfterCause;
@@ -1667,11 +1671,14 @@ impl super::lifecycle_controller::LifecycleController {
                                     .reason("substrate")
                                     .error(err.to_string()),
                             );
+                            if matches!(err, SubstrateError::SuspendInFlight { .. }) {
+                                Box::pin(self.settle_finalizing_suspend(db, id)).await;
+                            }
                             if connect_start.is_some()
                                 && matches!(err, SubstrateError::SuspendInFlight { .. })
                             {
                                 return Err(ControllerError::service_unavailable(
-                                    "Suspend is still finalizing; retry connect",
+                                    SUSPEND_FINALIZING,
                                 )
                                 .with_retry_after_header(std::time::Duration::from_secs(1)));
                             }

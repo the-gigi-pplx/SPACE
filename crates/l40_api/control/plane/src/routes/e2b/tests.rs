@@ -5230,13 +5230,17 @@ async fn runtime_client_recovers_missing_suspending_pod(
     Ok(())
 }
 
-/// A connect into a suspend whose upload isn't durable yet is answered at
-/// once and retryable, and leaves the missing pod's suspend as it was: the
-/// wake's gate refuses it, rather than a route-level wait on the upload.
+/// A connect into a suspend whose upload isn't durable yet waits on it in
+/// the wake's retry: it restores once the upload lands, and otherwise is
+/// answered retryable at the budget, leaving the missing pod's suspend as it
+/// was.
 #[cfg(feature = "kubernetes")]
 #[rstest]
+#[case::ready_during_connect(true)]
+#[case::still_pending(false)]
 #[tokio::test(flavor = "current_thread")]
 async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready(
+    #[case] completes: bool,
     #[future]
     #[with("creating")]
     missing_pod_suspend_fixture: TestResult<MissingPodSuspendFixture>,
@@ -5250,11 +5254,24 @@ async fn connect_route_preserves_missing_pod_while_suspend_snapshot_is_not_ready
 
     // Act.
     let request = connect_route_request(fixture.sandbox_id, EMPTY_CONNECT)?;
-    let response = tokio::time::timeout(
-        Duration::from_secs(10),
-        fixture.app.clone().oneshot(request),
-    )
-    .await??;
+    let pending = tokio::spawn(fixture.app.clone().oneshot(request));
+    // Let the connect's wake meet the suspend and start retrying.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if completes {
+        use pplx_space_snapshot_model::SnapshotState::Ready;
+        use pplx_space_snapshot_store::upload::finalize_attempt;
+        let pool = &fixture.app_state.pool;
+        finalize_attempt(pool, fixture.current_snapshot_id, Ready, None, None)
+            .await?
+            .ok_or("the upload is open")?;
+        let response = tokio::time::timeout(Duration::from_secs(6), pending).await???;
+        assert_eq!(response.status(), StatusCode::OK);
+        return Ok(());
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let response = tokio::time::timeout(Duration::from_secs(6), pending).await???;
 
     // Assert.
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);

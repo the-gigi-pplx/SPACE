@@ -70,6 +70,10 @@ pub(crate) fn refuse_access_to_unfinished_create(sandbox: &Sandbox) -> Result<()
     refuse_unfinished_create(stored_lifecycle(Some(sandbox)), SandboxAction::Wake)
 }
 
+/// How long an in-request connect retries a wake that met a suspend still
+/// finalizing, from the connect's start: the hold the connect gave it before.
+const SUSPEND_FINALIZING_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl SandboxController {
     /// Forwards to `LifecycleController::admit_cluster_cold_create`.
     ///
@@ -246,8 +250,55 @@ impl SandboxController {
 
     /// An ECW connect's wake, run in the request: through the golden gate,
     /// which supersedes a suspend whose capture landed and answers busy to
-    /// one still capturing, on the connect's own budget.
+    /// one still capturing, on the connect's own budget. A suspend still
+    /// finalizing is retried, as a wake operation is redelivered, for up to
+    /// [`SUSPEND_FINALIZING_WAIT`] of that budget.
     pub(crate) async fn connect_wake(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        identity: SandboxApiMetricIdentity,
+        client: ActivationClient,
+        started: std::time::Instant,
+    ) -> Result<(), ControllerError> {
+        let mut current = std::borrow::Cow::Borrowed(sandbox);
+        let mut delay = std::time::Duration::from_millis(100);
+        // An upload seen in flight earns one more try once it stops being
+        // so: it may just have committed, which the next wake settles.
+        let mut was_uploading = false;
+        let deadline =
+            tokio::time::Instant::now() + SUSPEND_FINALIZING_WAIT.saturating_sub(started.elapsed());
+        loop {
+            let result = self
+                .connect_wake_once(db, &current, identity, client.clone(), started)
+                .await;
+            match result {
+                Err(err)
+                    if err.to_string() == super::lifecycle::SUSPEND_FINALIZING
+                        && tokio::time::Instant::now() + delay < deadline =>
+                {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(std::time::Duration::from_secs(1));
+                    let Ok(Some(fresh)) = super::fetch_sandbox(db, sandbox.id).await else {
+                        return Err(err);
+                    };
+                    let settling =
+                        super::lifecycle_controller::LifecycleController::suspend_still_settling(
+                            db, &fresh,
+                        )
+                        .await;
+                    if !(settling || was_uploading) {
+                        return Err(err);
+                    }
+                    was_uploading = settling;
+                    current = std::borrow::Cow::Owned(fresh);
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn connect_wake_once(
         &self,
         db: &Db,
         sandbox: &Sandbox,

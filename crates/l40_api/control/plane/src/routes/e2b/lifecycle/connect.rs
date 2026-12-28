@@ -193,22 +193,12 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
         return Err(err);
     }
-    // A connect into a suspend still open is a wake too: the golden gate
-    // supersedes a suspend whose capture landed and answers busy to one
-    // still capturing, rather than touching a runtime being suspended. A
-    // `suspending` row with no suspend open is touched first, as any other:
-    // the touch's pod lookup finalizes a suspend whose pod is gone, and its
-    // failure wakes the sandbox from there.
-    let needs_wake = should_wake_on_connect(&sandbox, &native)
-        || (matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
-            && matches!(
-                pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(
-                    &state.pool,
-                    sandbox.id,
-                )
-                .await,
-                Ok(Some(_))
-            ));
+    // A connect into a suspending sandbox is a wake too, rather than a touch
+    // of a runtime being suspended: the golden gate supersedes a suspend
+    // whose capture landed and answers busy to one still capturing, and a
+    // wake that meets one still finalizing settles it and retries.
+    let needs_wake = matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+        || should_wake_on_connect(&sandbox, &native);
     // Renewed only once the lifecycle checks pass, so a renewal error cannot
     // preempt their answer and a refused sandbox gets no newer grant.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic

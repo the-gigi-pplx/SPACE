@@ -34,7 +34,43 @@ fn promotion_request(
 #[cfg(test)]
 mod tests;
 
+/// How long a wake that met a suspend still finalizing spends confirming a
+/// gone pod, as the suspend's own completion would, before it answers.
+const FINALIZING_PROBE_BUDGET: Duration = Duration::from_secs(1);
+
 impl LifecycleController {
+    /// A wake met a suspend still finalizing: its capture landed, no
+    /// suspend holds the sandbox, and the row stays `suspending` until the
+    /// upload commits. Whoever wakes it, on whichever surface, helps it
+    /// along before retrying: resolving the pod retires one that is gone,
+    /// which finalizes the suspend when its snapshot is ready, and the
+    /// upload's priority is raised so the retry finds it committed sooner.
+    pub(super) async fn settle_finalizing_suspend(&self, db: &Db, id: SandboxId) {
+        use crate::controllers::substrate::SubstrateAdapter;
+        let probe = self.substrate.reachable_runtime_client(id);
+        let _ = tokio::time::timeout(FINALIZING_PROBE_BUDGET, probe).await;
+        self.promote_pending_suspends(db, id).await;
+    }
+
+    /// Whether a wake that met a suspend still finalizing is worth retrying:
+    /// settling it moved the row on, or its reconnect upload is still in
+    /// flight for the sandbox's execution and will commit. Otherwise a
+    /// retried wake would only meet the same answer.
+    pub(super) async fn suspend_still_settling(db: &Db, sandbox: &crate::models::Sandbox) -> bool {
+        if sandbox.lifecycle != "suspending" {
+            return true;
+        }
+        matches!(
+            pplx_space_snapshot_store::upload::reconnect_upload(
+                db,
+                sandbox.id,
+                sandbox.active_execution_generation,
+            )
+            .await,
+            Ok(Some(_))
+        )
+    }
+
     /// A delete raises the priority of the sandbox's pending suspend
     /// uploads before it tears them down. The locked delete gate remains
     /// authoritative, even if the node disappeared or doesn't implement
