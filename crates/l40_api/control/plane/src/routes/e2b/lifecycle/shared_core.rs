@@ -473,10 +473,16 @@ const REQUEUE_EVENTS_PAGE_LEN: usize = 100;
 /// else `fallback`. Any other cause has none.
 fn caused_answer(event: &serde_json::Value, fallback: &str) -> Option<E2bApiError> {
     let cause = event.get("cause").and_then(serde_json::Value::as_str)?;
-    if cause == crate::public_sandbox_operations::NODE_RPC_TIMEOUT_CAUSE {
+    let timeout_origin = match cause {
+        crate::public_sandbox_operations::NODE_RPC_TIMEOUT_CAUSE => Some(ResponseOrigin::Node),
+        crate::public_sandbox_operations::CONVERGENCE_TIMEOUT_CAUSE => {
+            Some(ResponseOrigin::Cluster)
+        }
+        _ => None,
+    };
+    if let Some(origin) = timeout_origin {
         return Some(
-            E2bApiError::sandbox_timeout()
-                .with_classification(ResponseOrigin::Cluster, ResponseKind::Timeout),
+            E2bApiError::sandbox_timeout().with_classification(origin, ResponseKind::Timeout),
         );
     }
     let (status, kind) = match cause {

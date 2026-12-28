@@ -1934,11 +1934,17 @@ pub(crate) const TEMPLATE_HAS_NO_RELEASE_REASON: &str = "template_has_no_release
 /// and runtime. `terminal_error.message` names what matched nothing.
 pub(crate) const TEMPLATE_RELEASE_NOT_FOUND_REASON: &str = "template_release_not_found";
 
-/// The cause a result records when the controller's error was a node RPC
-/// timeout, bare (408, 504) or budget-exhausted, or a convergence wait: a
-/// reader that speaks another wire (ECW answers these as the SDK's retryable
-/// timeout) translates it from the stored result, whoever ran the operation.
+/// The cause a result records when the controller's error was a bare node
+/// RPC timeout (408, 504): a reader that speaks another wire (ECW answers it
+/// as the SDK's retryable timeout, from the node) translates it from the
+/// stored result, whoever ran the operation.
 pub(crate) const NODE_RPC_TIMEOUT_CAUSE: &str = "node_rpc_timeout";
+
+/// The cause a result records when the controller's timeout carried a retry
+/// hint (a budget-exhausted node RPC, a convergence wait): the same reader
+/// answers the SDK's retryable timeout, from the cluster, as the in-request
+/// path classified it.
+pub(crate) const CONVERGENCE_TIMEOUT_CAUSE: &str = "convergence_timeout";
 
 /// The cause a result records when the controller refused with a 429 (a
 /// client's live cap, cluster activation admission): the same reader answers
@@ -1963,14 +1969,18 @@ fn controller_error_result(
     // A suspend still finalizing, or a wait a step handed back to the
     // dispatcher (`retry_deferral`), is waited out, not a timeout, whatever
     // disposition the substrate gave it: its retry wakes from the outcome.
-    let timed_out = !error.is_lock_contention()
+    let waits = !error.is_lock_contention()
         && error.retry_after_cause() != Some(ControllerRetryAfterCause::SuspendFinalizing)
-        && !crate::retry_deferral::current().is_some_and(|deferral| deferral.deferred())
-        && (error.retry_after().is_some()
-            || matches!(
-                error.status(),
-                StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
-            ));
+        && !crate::retry_deferral::current().is_some_and(|deferral| deferral.deferred());
+    // As the in-request translation tells them apart: a timeout with a
+    // retry hint is the cluster's, a bare 408 or 504 the node's.
+    let converging = waits && error.retry_after().is_some();
+    let timed_out = waits
+        && !converging
+        && matches!(
+            error.status(),
+            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
+        );
     // A 429 is a rate limit whatever hint it carries; its `Retry-After` is
     // the limit's, so it doesn't make it a timeout.
     let rate_limited = error.status() == StatusCode::TOO_MANY_REQUESTS;
@@ -1985,6 +1995,8 @@ fn controller_error_result(
         Some(LIFECYCLE_BUSY_CAUSE)
     } else if contended {
         Some(LOCK_CONTENDED_CAUSE)
+    } else if converging {
+        Some(CONVERGENCE_TIMEOUT_CAUSE)
     } else if timed_out {
         Some(NODE_RPC_TIMEOUT_CAUSE)
     } else {

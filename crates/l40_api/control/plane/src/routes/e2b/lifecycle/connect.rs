@@ -332,6 +332,11 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                 Ok(native) => native,
                 Err(err) => return Err(controller_error(err)),
             };
+            // A wake this connect already saw answered isn't followed by
+            // another behind a suspend that took the row since.
+            if wake_attempted {
+                refuse_overtaken(&sandbox, &native)?;
+            }
             match connect_touch_recovery(touch_outcome, &sandbox, &native, retries_remaining) {
                 ConnectTouchRecovery::Wake => {
                     wake_attempted = true;

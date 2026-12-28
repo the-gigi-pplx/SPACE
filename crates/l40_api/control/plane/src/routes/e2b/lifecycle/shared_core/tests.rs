@@ -111,6 +111,16 @@ fn a_requeue_cause_answers_as_the_request_did() {
     let timed_out = caused_answer(&event(Some(NODE_RPC_TIMEOUT_CAUSE)), "deadline exceeded")
         .expect("a timeout answers");
     assert_eq!(timed_out.status, E2bApiError::sandbox_timeout().status);
+    assert_eq!(
+        timed_out.origin,
+        ResponseOrigin::Node,
+        "a bare node timeout is the node's"
+    );
+    let converging = crate::public_sandbox_operations::CONVERGENCE_TIMEOUT_CAUSE;
+    let converging = caused_answer(&event(Some(converging)), "still converging")
+        .expect("a convergence timeout answers");
+    assert_eq!(converging.status, E2bApiError::sandbox_timeout().status);
+    assert_eq!(converging.origin, ResponseOrigin::Cluster);
     let mut own = event(Some(RATE_LIMITED_CAUSE));
     if let Some(fields) = own.as_object_mut() {
         fields.insert("message".to_owned(), "org activation limit reached".into());
