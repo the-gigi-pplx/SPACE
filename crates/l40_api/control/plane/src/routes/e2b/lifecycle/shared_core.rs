@@ -697,14 +697,27 @@ async fn joined_activation(
     };
     // The sandbox row is skipped while another writer holds it, so the
     // stamp never waits on it holding the wake's lock: it retries briefly,
-    // within the caller's deadline.
-    const RETRY: Duration = Duration::from_millis(25);
+    // backing off, for its own short budget, then lets the wait go on.
+    const BUDGET: Duration = Duration::from_secs(2);
+    const RETRY_MAX: Duration = Duration::from_millis(250);
+    let give_up = tokio::time::Instant::now() + BUDGET;
+    let mut retry = Duration::from_millis(25);
     loop {
         let stamped =
             record_external_activated_joining(db, sandbox_id, operation_id.as_uuid(), target_id);
         match stamped.await {
             Ok(JoiningStamp::Stamped | JoiningStamp::WakeEnded) => return,
-            Ok(JoiningStamp::RowBusy) => tokio::time::sleep(RETRY).await,
+            Ok(JoiningStamp::RowBusy) if tokio::time::Instant::now() + retry < give_up => {
+                tokio::time::sleep(retry).await;
+                retry = (retry * 2).min(RETRY_MAX);
+            }
+            Ok(JoiningStamp::RowBusy) => {
+                tracing::warn!(
+                    sandbox_id = %sandbox_id,
+                    "sandbox row stayed busy; skipped the joining activation timestamp"
+                );
+                return;
+            }
             Err(error) => {
                 tracing::warn!(
                     sandbox_id = %sandbox_id,

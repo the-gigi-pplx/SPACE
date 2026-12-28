@@ -675,17 +675,18 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         None => {
             let woken = reread_woken(&state, &scope, &sandbox_id, wake_reported).await?;
             refuse_overtaken(&woken.0, &woken.1)?;
-            // A newer restore that overtook the wake isn't ready to answer
-            // with credentials; the connect is retried to join it.
-            let restoring = SandboxLifecycle::Restoring.as_str();
-            if woken.0.lifecycle == restoring
-                || woken.1.state_input.stored_lifecycle() == Some(restoring)
-            {
-                return Err(shared_core::in_progress());
-            }
             woken
         }
     };
+    // A newer restore that overtook a wake isn't ready to answer with
+    // credentials, whichever rows answer; the connect is retried to join it.
+    let restoring = SandboxLifecycle::Restoring.as_str();
+    if wake_attempted
+        && (sandbox.lifecycle == restoring
+            || native.state_input.stored_lifecycle() == Some(restoring))
+    {
+        return Err(shared_core::in_progress());
+    }
     if let Some(timeout) = requested_timeout_secs {
         let until = prost_types::Timestamp {
             seconds: observed_at.seconds.saturating_add(i64::from(timeout)),
