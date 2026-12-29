@@ -138,7 +138,8 @@ async fn settle_for_wake(
     // operation recorded the outcome (its executor may have died in
     // between, to be reclaimed): the queue is read again, so the connect
     // lands after that pause rather than being undone by its retry. A row
-    // the hold moved on carries no proof the settle took.
+    // the hold moved on, or whose resident changed, carries no proof the
+    // settle took.
     let fresh = if teardown_lifecycle_connect_error(&settled_row).is_none() {
         let (scope, sandbox_id) = target;
         shared_core::await_pending_suspend(
@@ -154,6 +155,9 @@ async fn settle_for_wake(
     let proof = proof.filter(|_| {
         fresh.lifecycle == settled_row.lifecycle
             && fresh.active_execution_generation == settled_row.active_execution_generation
+            && fresh.active_node_id == settled_row.active_node_id
+            && fresh.active_pod_uid == settled_row.active_pod_uid
+            && fresh.active_activation_attempt_id == settled_row.active_activation_attempt_id
     });
     if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
         return Err(err);
