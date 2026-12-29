@@ -831,11 +831,11 @@ pub(super) async fn resume_sandbox_e2b(
         None
     };
     let scope = ecw_access_scope(&org, &federated);
-    // A resume lands after any ECW pause recorded before it, as a connect
-    // does, so a pause whose waiter gave up and that runs later can't undo
-    // the restore.
+    // A resume lands after any ECW pause recorded before it has ended, so a
+    // pause whose waiter gave up, or whose executor died after committing,
+    // can't run later and undo the restore.
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    shared_core::await_pending_suspend(
+    shared_core::await_ended_suspends(
         &state.pool,
         sandbox,
         shared_core::wait_deadline(started),

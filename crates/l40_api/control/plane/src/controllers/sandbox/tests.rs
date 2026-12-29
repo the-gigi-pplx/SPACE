@@ -2014,6 +2014,31 @@ mod response_tests {
             );
         };
     }
+
+    /// A gone resident's fallback wake is admitted afresh: a may-start wake as
+    /// a bring-up (a stopped row starts, a failed one is refused), a connect's
+    /// as a wake (a stopped row is refused too), and a resume not at all.
+    #[test]
+    fn a_gone_residents_fallback_is_admitted_as_its_wake() {
+        use crate::controllers::sandbox::IfResidentGone;
+        assert_eq!(IfResidentGone::Fail.admitted_as(), None);
+        for (if_gone, lifecycle, admitted) in [
+            (IfResidentGone::Wake, "stopped", true),
+            (IfResidentGone::Wake, "failed", false),
+            (IfResidentGone::WakeUnlessStopped, "stopped", false),
+            (IfResidentGone::WakeUnlessStopped, "suspended", true),
+        ] {
+            let mut sandbox = sandbox_with_network_policy(None, 0, None, None);
+            sandbox.lifecycle = lifecycle.to_string();
+            let action = if_gone.admitted_as().expect("a wake is admitted");
+            assert_eq!(
+                crate::golden_lifecycle::admission::admit_entry(sandbox.id, Some(&sandbox), action)
+                    .is_ok(),
+                admitted,
+                "{if_gone:?} {lifecycle}"
+            );
+        }
+    }
 }
 
 /// Opening a port that is not yet applied on a suspended sandbox's node

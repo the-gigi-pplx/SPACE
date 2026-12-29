@@ -623,8 +623,11 @@ impl SandboxController {
             %err,
             "a resident proven paused was gone by its resume; waking the row as it now is"
         );
-        if if_gone == IfResidentGone::WakeUnlessStopped
-            && let Err(refused) = refuse_unless_connect_may_wake(&fresh)
+        // The row as it now is is admitted again, as the wake it falls back
+        // to: a row stopped or torn down meanwhile is refused as such.
+        if let Some(action) = if_gone.admitted_as()
+            && let Err(refused) =
+                crate::golden_lifecycle::admission::admit_entry(fresh.id, Some(&fresh), action)
         {
             return (Err(refused), false);
         }
@@ -868,14 +871,24 @@ pub(crate) enum IfResidentGone {
     /// Answer the resume's error: an explicit resume never starts or
     /// restores.
     Fail,
-    /// Wake the row as it now is, whatever its state.
+    /// Wake the row as it now is, a stopped one included, as shared
+    /// admission admits a bring-up of it.
     Wake,
     /// Wake the row as it now is unless it was stopped or torn down, which
-    /// a connect refuses.
+    /// a connect refuses, as shared admission admits a wake of it.
     WakeUnlessStopped,
 }
 
 impl IfResidentGone {
+    /// The action a fallback wake of the row as it now is is admitted as.
+    pub(crate) fn admitted_as(self) -> Option<SandboxAction> {
+        match self {
+            Self::Fail => None,
+            Self::Wake => Some(SandboxAction::Start),
+            Self::WakeUnlessStopped => Some(SandboxAction::Wake),
+        }
+    }
+
     /// The fallback a lifecycle operation's resident resume takes: a wake
     /// keeps waking, under its caller's policy; a resume stays a resume.
     pub(crate) fn for_action(

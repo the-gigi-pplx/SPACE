@@ -771,7 +771,39 @@ pub(in crate::routes::e2b) async fn await_pending_suspend<F, Fut>(
     db: &pplx_space_postgres_pool::Db,
     sandbox: Sandbox,
     deadline: tokio::time::Instant,
+    reread: F,
+) -> Result<Sandbox, E2bApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Sandbox, E2bApiError>>,
+{
+    hold_for_suspends(db, sandbox, deadline, reread, false).await
+}
+
+/// [`await_pending_suspend`] for a resume, which doesn't settle a suspend
+/// the way a connect does but restores after it: it holds until every
+/// earlier suspend has ended or a restore superseded it, not only until
+/// it opens, so a suspend whose executor died after committing can't be
+/// reclaimed after the restore and undo it.
+pub(in crate::routes::e2b) async fn await_ended_suspends<F, Fut>(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox: Sandbox,
+    deadline: tokio::time::Instant,
+    reread: F,
+) -> Result<Sandbox, E2bApiError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Sandbox, E2bApiError>>,
+{
+    hold_for_suspends(db, sandbox, deadline, reread, true).await
+}
+
+async fn hold_for_suspends<F, Fut>(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox: Sandbox,
+    deadline: tokio::time::Instant,
     mut reread: F,
+    until_ended: bool,
 ) -> Result<Sandbox, E2bApiError>
 where
     F: FnMut() -> Fut,
@@ -788,7 +820,7 @@ where
             pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
         )
         .await
-        .map(|(queued, unopened)| queued || unopened)
+        .map(|(queued, unopened, unsettled)| queued || unopened || (until_ended && unsettled))
         .map_err(|error| {
             tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
             in_progress()
