@@ -130,6 +130,10 @@ pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::In
 const SLOT_HOLD_MAX: Duration = Duration::from_secs(600);
 /// How often a kept slot reads whether its wakes have ended.
 const SLOT_HOLD_POLL: Duration = Duration::from_secs(1);
+/// How long a kept slot waits to see a wake whose admission or claim
+/// commit was in flight when the request ended: one that never shows by
+/// then was rolled back.
+const SLOT_COMMIT_GRACE: Duration = Duration::from_secs(30);
 
 tokio::task_local! {
     static ACTIVATION_SLOT: ActivationSlot;
@@ -149,9 +153,102 @@ pub(in crate::routes::e2b) struct ActivationSlot {
 #[derive(Default)]
 struct SlotHeld {
     guard: Option<crate::client_concurrency::ClientConcurrencyGuard>,
-    /// The sandboxes whose ECW wake this request is admitting, started or
-    /// joined, and hasn't seen end.
-    outstanding: Vec<(pplx_space_postgres_pool::Db, OrgId, String)>,
+    /// The wakes this request is admitting, started or joined, and hasn't
+    /// seen end.
+    outstanding: Vec<Outstanding>,
+}
+
+/// A wake a kept slot covers.
+enum Outstanding {
+    /// Its admission hadn't answered: a wake of the sandbox shows if it
+    /// committed.
+    Admitting {
+        db: pplx_space_postgres_pool::Db,
+        org_id: OrgId,
+        target_id: String,
+    },
+    /// The operation it created or joined, which may still be committing.
+    Admitted {
+        store: PublicOperationStore,
+        org_id: OrgId,
+        target_id: String,
+        operation_id: OperationId,
+    },
+}
+
+impl Outstanding {
+    fn target_id(&self) -> &str {
+        match self {
+            Self::Admitting { target_id, .. } | Self::Admitted { target_id, .. } => target_id,
+        }
+    }
+
+    /// What a read shows of the wake.
+    async fn read(&self) -> WakeSeen {
+        match self {
+            Self::Admitting {
+                db,
+                org_id,
+                target_id,
+            } => match pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
+                db, *org_id, target_id,
+            )
+            .await
+            {
+                Ok(true) => WakeSeen::Active,
+                Ok(false) => WakeSeen::Missing,
+                Err(_) => WakeSeen::Unread,
+            },
+            Self::Admitted {
+                store,
+                org_id,
+                operation_id,
+                ..
+            } => match store.fetch_operation(*org_id, *operation_id).await {
+                Ok(Some(operation))
+                    if matches!(
+                        operation.state,
+                        OperationState::Queued | OperationState::Running
+                    ) =>
+                {
+                    WakeSeen::Active
+                }
+                Ok(Some(_)) => WakeSeen::Ended,
+                Ok(None) => WakeSeen::Missing,
+                Err(_) => WakeSeen::Unread,
+            },
+        }
+    }
+
+    /// Keep the slot until the wake ends, or `until`. A failed read keeps
+    /// it and reads again; a wake not yet visible (its commit in flight)
+    /// gets the commit grace to show.
+    async fn hold(&self, until: tokio::time::Instant) {
+        let mut seen = false;
+        let grace = tokio::time::Instant::now() + SLOT_COMMIT_GRACE;
+        while tokio::time::Instant::now() < until {
+            match self.read().await {
+                WakeSeen::Active => seen = true,
+                WakeSeen::Ended => return,
+                WakeSeen::Missing if seen || tokio::time::Instant::now() >= grace => return,
+                WakeSeen::Missing | WakeSeen::Unread => {}
+            }
+            tokio::time::sleep(SLOT_HOLD_POLL).await;
+        }
+    }
+}
+
+/// What a kept slot's read shows of a wake.
+enum WakeSeen {
+    /// Queued or running.
+    Active,
+    /// Terminal.
+    Ended,
+    /// No visible wake: not committed yet, rolled back, or (by sandbox)
+    /// ended.
+    Missing,
+    /// The read failed.
+    Unread,
 }
 
 impl ActivationSlot {
@@ -180,17 +277,17 @@ impl ActivationSlot {
         guard
     }
 
-    /// Mark the wake of `target_id` outstanding, before its admission
-    /// commits anything: an admission cut short may still leave a wake the
-    /// dispatcher runs.
-    fn track(db: &pplx_space_postgres_pool::Db, org_id: OrgId, target_id: &str) {
+    /// Record `wake` for its sandbox, replacing what the request held for
+    /// it: admitting before admission commits anything, then the
+    /// operation admission answered.
+    fn track(wake: Outstanding) {
         let _ = ACTIVATION_SLOT.try_with(|slot| {
             if let Ok(mut held) = slot.held.lock()
                 && held.guard.is_some()
-                && !held.outstanding.iter().any(|(_, _, id)| id == target_id)
             {
                 held.outstanding
-                    .push((db.clone(), org_id, target_id.to_owned()));
+                    .retain(|tracked| tracked.target_id() != wake.target_id());
+                held.outstanding.push(wake);
             }
         });
     }
@@ -199,7 +296,8 @@ impl ActivationSlot {
     fn ended(target_id: &str) {
         let _ = ACTIVATION_SLOT.try_with(|slot| {
             if let Ok(mut held) = slot.held.lock() {
-                held.outstanding.retain(|(_, _, id)| id != target_id);
+                held.outstanding
+                    .retain(|tracked| tracked.target_id() != target_id);
             }
         });
     }
@@ -222,20 +320,8 @@ impl Drop for ActivationSlot {
         runtime.spawn(async move {
             let _guard = guard;
             let until = tokio::time::Instant::now() + SLOT_HOLD_MAX;
-            for (db, org_id, target_id) in outstanding {
-                while tokio::time::Instant::now() < until {
-                    // A failed read keeps the slot and reads again.
-                    let ended =
-                        pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
-                            &db, org_id, &target_id,
-                        )
-                        .await
-                        .is_ok_and(|pending| !pending);
-                    if ended {
-                        break;
-                    }
-                    tokio::time::sleep(SLOT_HOLD_POLL).await;
-                }
+            for wake in &outstanding {
+                wake.hold(until).await;
             }
         });
     }
@@ -313,8 +399,13 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     let path = InlineAdmissionPath::EcwLifecycle;
     // A wake keeps the connect's client slot until it ends, here or past
     // the request.
-    if matches!(action, PublicSandboxLifecycleAction::Wake) {
-        ActivationSlot::track(&state.pool, sandbox_org, &target_id);
+    let wake = matches!(action, PublicSandboxLifecycleAction::Wake);
+    if wake {
+        ActivationSlot::track(Outstanding::Admitting {
+            db: state.pool.clone(),
+            org_id: sandbox_org,
+            target_id: target_id.clone(),
+        });
     }
     // The request's budget bounds admission too: it may wait on the
     // sandbox's operation lock. Admission cut short commits nothing, or
@@ -344,6 +435,30 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         ActivationSlot::ended(&target_id);
         not_accepted(sandbox_id, &error)
     })?;
+    // Admission answered: the slot follows that operation, even while a
+    // claim handed to the runner is still committing it.
+    let admitted_id = {
+        use crate::public_operations::CreateInlinePublicOperationResult as Inline;
+        match &recorded {
+            Inline::Claimed(claim) => Some(claim.operation().id),
+            Inline::Queued(operation_id, _)
+            | Inline::NotCreated(CreatePublicOperationResult::Existing(operation_id)) => {
+                Some(*operation_id)
+            }
+            Inline::NotCreated(_) => None,
+        }
+    };
+    match admitted_id {
+        Some(operation_id) if wake => ActivationSlot::track(Outstanding::Admitted {
+            store: store.clone(),
+            org_id: sandbox_org,
+            target_id: target_id.clone(),
+            operation_id,
+        }),
+        Some(_) => {}
+        // Nothing was created.
+        None => ActivationSlot::ended(&target_id),
+    }
     let Settled {
         recorded,
         execution,
@@ -371,7 +486,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     // A wake this request joined stamps its own activation intent now,
     // before it waits, and only while that wake is active: a stop queued
     // behind it can't have finished, so the stamp never lands after one.
-    if !owned && matches!(action, PublicSandboxLifecycleAction::Wake) {
+    if !owned && wake {
         let stamp = joined_activation(&state.pool, sandbox_id, operation_id, &target_id);
         let stamp_deadline = deadline.min(tokio::time::Instant::now() + JOINED_STAMP_BUDGET);
         if tokio::time::timeout_at(stamp_deadline, stamp)
