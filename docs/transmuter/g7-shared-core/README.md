@@ -189,14 +189,16 @@ Evidence is kept outside this repository, grouped as follows:
   Bazel).
 - `codex/`: Codex review rounds against the base, each finding fixed or
   answered.
-- `perf/perf-run-12291318/`: the ECW A/B against `907b1f03d0`, and
-  `perf/create-run-12291458/`: the create-only rerun. `perf/perf-run-12281757/`
-  is the earlier A/B against `e499e261de`.
-- `kind/devbox/g14-final/`: the KinD matrix at the final head (`matrix-m2`:
-  the three ECW smokes, `test-ecw-sandbox.py` and the reconnect-restore loop
-  for every switch and supersede combination), `matrix-m1` one commit
-  earlier, and the mixed-version runs (`mixed2`, `mixed3`). `kind/devbox/`
-  keeps the earlier runs and k6 profile 06; `kind/` keeps the scripts.
+- `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
+  head, with native wake, and `perf/nw-run-12292256/`: the native-wake
+  rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
+- `gates/g7-full-run24.out`: the full gate at the final head.
+- `kind/devbox/c4a7-final/`: the KinD matrix at the final head
+  (`matrix-c4a7.out`: the three ECW smokes, the seven files/exec smokes,
+  `test-ecw-sandbox.py` and the reconnect-restore loop for every switch and
+  supersede combination) and the mixed-version run (`mixed-c4a7.out` with
+  its per-step logs). `kind/devbox/` keeps the earlier runs and k6 profile
+  06; `kind/` keeps the scripts.
 
 The ECW scenarios `ecw_pause_connect`, `ecw_pause_connect_race` and
 `ecw_pause_timeout_requires_connect`, the E2B SDK-facing tests and the wire
@@ -204,49 +206,63 @@ snapshots are unchanged.
 
 ### Perf A/B
 
-A is the base `907b1f03d0`, B is this branch with every switch on (and
+A is the base `907b1f03d0`, B is the final head with every switch on (and
 supersede on in both arms); ten interleaved ABAB pairs of 30 sandboxes on one
-KinD devbox, 4 workers (`perf/perf-run-12291318/`). Green means within
+KinD devbox, 4 workers (`perf/perf-run-12292031/`). Green means within
 max(x1.10, +50 ms) of A.
 
 | Verb | n A/B | p50 A → B (ms) | p95 A → B (ms) | p99 A → B (ms) | Errors A → B | 429 / >60 s (B) | Verdict |
 |---|---|---|---|---|---|---|---|
-| create | 300/300 | 1287 → 1304 | 1778 → 1792 | 2012 → 2300 | 0.0% → 0.0% | 0 / 0 | red at p99 |
-| create, dedicated rerun | 600/600 | 1567 → 1688 | 1845 → 1923 | 1908 → 1992 | 0.0% → 0.0% | 0 / 0 | green |
-| pause | 600/600 | 3238 → 3239 | 6293 → 6022 | 6785 → 6782 | 0.5% → 0.0% | 0 / 0 | green |
-| connect-wake, same node | 300/300 | 1028 → 1027 | 2057 → 2029 | 2544 → 2107 | 0.0% → 0.0% | 0 / 0 | green |
-| connect-wake, cross node | 300/300 | 1818 → 1811 | 2365 → 2362 | 2797 → 2416 | 0.0% → 0.0% | 0 / 0 | green |
-| connect pending-suspend hold | 300/300 | 3889 → 3886 | 5851 → 5574 | 5904 → 5873 | 0.0% → 0.0% | 0 / 0 | green |
-| pause under a held connect | 300/300 | 2042 → 2048 | 3182 → 2564 | 4108 → 3577 | 0.0% → 0.0% | 0 / 0 | green |
+| create | 300/300 | 1310 → 1260 | 1746 → 1748 | 1925 → 2038 | 0.0% → 0.0% | 0 / 0 | green |
+| pause | 598/600 | 3307 → 3277 | 5970 → 5625 | 6662 → 6027 | 0.0% → 0.0% | 0 / 0 | green |
+| connect-wake, same node | 300/300 | 1027 → 1025 | 2042 → 2023 | 2790 → 2098 | 0.0% → 0.0% | 0 / 0 | green |
+| connect-wake, cross node | 298/300 | 1791 → 1799 | 2254 → 2268 | 2285 → 2468 | 0.0% → 0.0% | 0 / 0 | green |
+| native wake | 298/300 | 1068 → 1064 | 1119 → 1123 | 1246 → 1835 | 0.0% → 0.0% | 0 / 0 | red at p99 |
+| native wake, dedicated rerun | 600/600 | 1094 → 1088 | 2107 → 2104 | 2672 → 2612 | 0.0% → 0.0% | 0 / 0 | green |
+| connect pending-suspend hold | 300/300 | 3905 → 3888 | 5808 → 5795 | 5885 → 5894 | 0.7% → 0.0% | 0 / 0 | green |
+| pause under a held connect | 300/300 | 2044 → 2050 | 2586 → 2557 | 3570 → 3318 | 0.0% → 0.0% | 0 / 0 | green |
 
-- The create p99 over the bar comes from three B samples between 2.3 and
-  2.7 s (A's worst was 2.66 s; both arms had 9 creates over 1.9 s). The ECW
-  create route is unchanged, and a dedicated create-only A/B (four pairs of
-  150, `perf/create-run-12291458/`) was green at every percentile.
+- Native wake is the native `:wake` of a sandbox ECW paused, timed to its
+  operation's success. Its samples fall in two modes, about 1.1 s and about
+  1.85 s, on both arms; in the main run A had 3 slow samples of 298 and B 6
+  of 300, which puts the p99 on the mode boundary. The slow mode is in the
+  wake's run on the node, not in admission: the wake is claimed 12 to 14 ms
+  after its request at p50 (25 ms at p99) on both arms, and the slow samples'
+  extra time is between the claim and the completion
+  (`perf/native-wake-queue-delay.txt`). A dedicated native-wake A/B (four
+  pairs of 150 sandboxes, each created, paused by ECW and woken natively,
+  4 at a time; `perf/nw-run-12292256/`) was green at every percentile, with
+  150 slow samples on A and 134 on B.
 - The held connect is sent 50 ms after a pause. On both arms the suspend has
-  opened its lease by then, so the first connect answers 409 ("has a suspend
-  operation open") as on the base (A 297/300, B 299/300); the client retries
-  every 250 ms, and the sample is the wall time to the connect that lands
-  (mean attempts: A 2.48, B 2.33). The pause it supersedes answers 409 on
-  both arms (G12e); that row times the 409.
-- A first run was discarded (`perf/perf-run-12291238-discarded-iam-throttled/`):
-  the KinD object store's IAM caps live STS sessions at 1000 and then
-  throttles every AssumeRole, which stalled suspend uploads. The rerun resets
+  usually opened its lease by then, so the first connect answers 409 ("has a
+  suspend operation open") as on the base (A 298/300, B 296/300); the client
+  retries every 250 ms, and the sample is the wall time to the connect that
+  lands (mean attempts: A 2.53, B 2.40). The pause it supersedes answers 409
+  on both arms (G12e); that row times the 409.
+- Earlier runs are kept: `perf/perf-run-12291318/` (one commit range
+  earlier, with its create-only rerun `perf/create-run-12291458/`) and
+  `perf/perf-run-12291238-discarded-iam-throttled/`, discarded because the
+  KinD object store's IAM caps live STS sessions at 1000 and then throttles
+  every AssumeRole, which stalled suspend uploads. Every run since resets
   the sessions before each arm.
 
 KinD numbers are relative, never capacity evidence.
 
 ### KinD runs at the final head
 
-Every switch combination ran the three ECW smokes, `test-ecw-sandbox.py`
-and the reconnect-restore loop (3 iterations, 20 concurrent connects):
+Every combination of the three G7 switches (all on or all off) and
+supersede ran the three ECW smokes, seven files/exec smokes (command round
+trip, filesystem mutations, timeout update, refresh keepalive, native file
+operations on the data plane, a command on a stopped sandbox, and access
+that wakes an idle suspended sandbox), `test-ecw-sandbox.py` and the
+reconnect-restore loop (3 iterations, 20 concurrent connects):
 
-| Switches / supersede | ECW smokes | SDK suite | Reconnect loop |
-|---|---|---|---|
-| on / on | 3/3 | pass | 3/3 |
-| on / off | 3/3 | pass | 3/3 |
-| off / on | 3/3 | pass | 3/3 |
-| off / off | 3/3 | pass | 3/3 |
+| Switches / supersede | ECW smokes | Files/exec smokes | SDK suite | Reconnect loop |
+|---|---|---|---|---|
+| on / on | 3/3 | 7/7 | pass | 3/3 |
+| on / off | 3/3 | 7/7 | pass | 3/3 |
+| off / on | 3/3 | 7/7 | pass | 3/3 |
+| off / off | 3/3 | 7/7 | pass | 3/3 |
 
 The SDK suite talks to the stack through a host-routing proxy. The stock
 SDK's `Sandbox.connect()` builds its envd client without the
@@ -267,22 +283,19 @@ measured rather than as an ECW regression.
 
 ### Mixed versions
 
-The base API image (`907b1f03d0`) ran over this release's controller and
-the rows it wrote (104 `ecw` operation rows), first with the switches on,
-then off. The SDK suite passed both times, and no API, admin API or
-controller logged a reader error. The reconnect loop passed with the
-switches on; with them off it answered one 503 ("sandbox runtime is not
-currently reachable") and then passed twice. That 503 is the base's: a
-full-base control plane answered it in one of three loops too, and this
-release didn't answer it in any of its 30 loop iterations. The typed ECW
-smokes refuse to run on a mixed stack (their image-provenance check), so
-they ran on the uniform stacks only.
+This release wrote rows with the switches on, then off. The base images
+(`907b1f03d0`) of the API, admin API and internal API then ran over this
+release's controller and those rows (84 `ecw` operation rows), once per
+switch setting. Both times the SDK suite, the reconnect loop and the three
+native files/exec smokes passed, and no API, admin API or controller logged
+a reader error. The typed ECW smokes refuse to run on a mixed stack (their
+image-provenance check), so they ran on the uniform stacks only.
 
 ## Size
 
-Against `907b1f03d0`: 68 files, +7820/−971. Production code is +4443/−544;
-tests, docs and build files are +3377/−427. `suspend_fence.rs` (−191) is
-deleted, and so are ECW's own refusal checks (`connect_may_wake`,
+Against `907b1f03d0`: 82 files, +8959/−1168. Production code (52 files) is
++4817/−667; tests, docs and snapshots are +4142/−501. `suspend_fence.rs`
+(−191) is deleted, and so are ECW's own refusal checks (`connect_may_wake`,
 `holds_for_pending_suspend`, the executor's connect-only stopped check).
 The net growth is real: the shared path carries typed refusals, joiner
 waits, the pending-suspend hold, the pinned-upload settle, the supersede
@@ -300,9 +313,10 @@ model.
 - A suspend that lands after the connect read the row can queue the wake.
 - The joined stamp is best-effort: `SKIP LOCKED` plus a teardown fence
   within 2 s.
-- The full gate's workspace nextest has 8 failures, all node-side tests
-  that need a host this devbox lacks (7 `cloud_hypervisor` socket tests and
-  `ext4_rootfs_grows_without_a_block_device`); no G7 crate is among them.
+- The full gate (fmt, clippy, the arch check and both Bazel targets pass;
+  12230 of 12238 nextest tests pass) has 8 nextest failures, all node-side
+  tests that need a host this devbox lacks (7 `cloud_hypervisor` socket
+  tests and `ext4_rootfs_grows_without_a_block_device`); no G7 crate is among them.
 - Requeues from older executors lack `refused_before_dispatch`, so they are
   never cancelled by the owner and are observed to the end. An ambiguous
   bare 429 waits to the budget.
@@ -338,6 +352,12 @@ model.
   admitting mark until the 30 s grace, rather than releasing it at once.
 - An ambiguous commit (the store's answer lost) is answered as not
   accepted, and a retry joins the wake if it was recorded.
+- The admitting mark is matched by client, sandbox and request time, not by
+  operation id. Two connects of one client to one sandbox within a second,
+  the later one canceled mid-admission, can both hold a slot for the same
+  wake until it finishes, so that client is throttled early. Allocating the
+  operation id before admission would bind the mark exactly; it isn't done
+  here.
 
 ## E2B answers
 
