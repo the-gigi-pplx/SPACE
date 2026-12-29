@@ -825,7 +825,9 @@ where
             pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
         )
         .await
-        .map(|(queued, unopened, unsettled)| queued || unopened || (until_ended && unsettled))
+        .map(|(queued, unopened, unsettled, epoch)| {
+            (queued || unopened || (until_ended && unsettled), epoch)
+        })
         .map_err(|error| {
             tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
             in_progress()
@@ -834,15 +836,18 @@ where
     let wait = async {
         let mut poll = OPERATION_POLL;
         loop {
-            let pending = ahead().await?;
+            let (pending, epoch) = ahead().await?;
             // The row is read after the queue, so a suspend that ended or
             // opened before the queue read shows in it: the connect goes on
             // from a row no older than what the queue says. The queue is
             // read again after the row, so a suspend whose open rolled back
             // in between, to retry, is waited for rather than missed. A row
             // torn down is answered as it is.
+            // The lease's epoch is compared across the two queue reads, so
+            // a suspend that rolled back and reopened between them, which
+            // the row read in between missed, is waited for again.
             let current = reread().await?;
-            if !pending && !ahead().await? {
+            if !pending && ahead().await? == (false, epoch) {
                 return Ok(current);
             }
             if super::teardown_lifecycle_connect_error(&current).is_some() {

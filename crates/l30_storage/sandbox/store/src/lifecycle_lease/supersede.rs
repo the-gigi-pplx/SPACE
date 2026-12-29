@@ -273,16 +273,19 @@ pub async fn superseded_keys(
 /// ([`supersede_captured_suspend`]). A suspend open under another key is
 /// someone else's, and the running one is still to open. The third answer
 /// is whether one runs at all that no restore superseded, for a caller
-/// that must land after the suspend ends rather than once it opens.
+/// that must land after the suspend ends rather than once it opens; the
+/// fourth the row's lifecycle epoch as read with them, so two reads that
+/// agree show no lease opened or closed between them.
 pub async fn ecw_suspends_ahead(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     org_id: pplx_space_accounts::OrgId,
     target_id: &str,
     key_prefix: &str,
-) -> Result<(bool, bool, bool), DbError> {
-    Ok(sqlx::query_as::<_, (bool, bool, bool)>(crate::lease_sql!(
-        "SELECT COALESCE(BOOL_OR(op.state = 'queued' AND NOT COALESCE(
+) -> Result<(bool, bool, bool, Option<i64>), DbError> {
+    Ok(
+        sqlx::query_as::<_, (bool, bool, bool, Option<i64>)>(crate::lease_sql!(
+            "SELECT COALESCE(BOOL_OR(op.state = 'queued' AND NOT COALESCE(
                     ($4 || op.operation_id::TEXT) = ANY(s.op_superseded_keys), FALSE)), FALSE),
                 COALESCE(BOOL_OR(op.state = 'running' AND NOT COALESCE(
                     (s.op_kind = 'suspend'
@@ -290,7 +293,8 @@ pub async fn ecw_suspends_ahead(
                      AND s.op_key = $4 || op.operation_id::TEXT)
                     OR ($4 || op.operation_id::TEXT) = ANY(s.op_superseded_keys), FALSE)), FALSE),
                 COALESCE(BOOL_OR(op.state = 'running' AND NOT COALESCE(
-                    ($4 || op.operation_id::TEXT) = ANY(s.op_superseded_keys), FALSE)), FALSE)
+                    ($4 || op.operation_id::TEXT) = ANY(s.op_superseded_keys), FALSE)), FALSE),
+                (SELECT lifecycle_epoch FROM sandboxes WHERE id = $1)
            FROM public_operations op
            LEFT JOIN sandboxes s ON s.id = $1
           WHERE op.org_id = $2
@@ -299,13 +303,14 @@ pub async fn ecw_suspends_ahead(
             AND op.target_id = $3
             AND op.api_product = 'ecw'
             AND op.state IN ('queued', 'running')"
-    ))
-    .bind(sandbox_id)
-    .bind(org_id)
-    .bind(target_id)
-    .bind(key_prefix)
-    .fetch_one(executor.into_sqlx())
-    .await?)
+        ))
+        .bind(sandbox_id)
+        .bind(org_id)
+        .bind(target_id)
+        .bind(key_prefix)
+        .fetch_one(executor.into_sqlx())
+        .await?,
+    )
 }
 
 /// Whether an ECW wake of target `target_id` of `org_id` is queued or

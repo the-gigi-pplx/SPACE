@@ -844,6 +844,9 @@ pub(super) async fn resume_sandbox_e2b(
         || fetch_scoped_sandbox(&state, &scope, &sandbox_id),
     )
     .await?;
+    // The budget the hold left is taken before the policy is written, so a
+    // resume answered in progress for want of it changes nothing.
+    let activation = shared_core::remaining_activation(started)?;
     if let Some(request) = request
         && (request.timeout.is_some() || request.auto_pause.is_some())
     {
@@ -857,10 +860,7 @@ pub(super) async fn resume_sandbox_e2b(
         e2b_native_resume_action(),
         SandboxApiMetricIdentity::ecw("resume"),
         Some(ecw_host_pair.host),
-        (
-            request_activation_client(client_id.as_deref()),
-            shared_core::remaining_activation(started)?,
-        ),
+        (request_activation_client(client_id.as_deref()), activation),
     )
     .await
 }
