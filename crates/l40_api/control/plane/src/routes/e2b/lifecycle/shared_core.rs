@@ -124,15 +124,11 @@ pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::In
     )
 }
 
-/// The longest a connect's client concurrency slot is kept past the
-/// request for a wake it left outstanding.
-const SLOT_HOLD_MAX: Duration = Duration::from_secs(600);
-/// The limiter lease a shared-core connect's slot takes: the request's
-/// budget and the hold past it, so the limiter doesn't expire a slot
-/// still kept.
-pub(in crate::routes::e2b) const SLOT_LEASE: Duration = Duration::from_secs(
-    pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT.as_secs() + SLOT_HOLD_MAX.as_secs(),
-);
+/// A backstop on how long a connect's client concurrency slot is kept past
+/// the request for a wake it left outstanding, well past the operation
+/// driver's age deadline: the hold otherwise lasts until the wake ends,
+/// renewing the slot's lease as it goes.
+const SLOT_HOLD_MAX: Duration = Duration::from_secs(4 * 60 * 60);
 /// How often a kept slot reads whether its wakes have ended.
 const SLOT_HOLD_POLL: Duration = Duration::from_secs(1);
 /// How long a kept slot waits to see a wake whose admission or claim
@@ -231,21 +227,40 @@ impl Outstanding {
         }
     }
 
-    /// Keep the slot until the wake ends, or `until`. A failed read keeps
-    /// it and reads again; a wake not yet visible (its commit in flight)
-    /// gets the commit grace to show.
-    async fn hold(&self, until: tokio::time::Instant) {
+    /// Keep `guard`'s slot until the wake ends, or `until`, renewing its
+    /// lease at once and a third of the way through each; `false` once the
+    /// limiter let the slot go. A failed read (or renewal) keeps it and
+    /// tries again; a wake not yet visible (its commit in flight) gets the
+    /// commit grace to show.
+    async fn hold(
+        &self,
+        guard: &crate::client_concurrency::ClientConcurrencyGuard,
+        until: tokio::time::Instant,
+    ) -> bool {
+        let renew_every = guard
+            .lease()
+            .map_or(SLOT_HOLD_POLL, |lease| (lease / 3).max(SLOT_HOLD_POLL));
+        // Renewed at once: the request may have used most of its lease.
+        let mut renew_at = tokio::time::Instant::now();
         let mut seen = false;
         let grace = tokio::time::Instant::now() + SLOT_COMMIT_GRACE;
         while tokio::time::Instant::now() < until {
             match self.read().await {
                 WakeSeen::Active => seen = true,
-                WakeSeen::Ended => return,
-                WakeSeen::Missing if seen || tokio::time::Instant::now() >= grace => return,
+                WakeSeen::Ended => return true,
+                WakeSeen::Missing if seen || tokio::time::Instant::now() >= grace => return true,
                 WakeSeen::Missing | WakeSeen::Unread => {}
+            }
+            if tokio::time::Instant::now() >= renew_at {
+                match guard.renew().await {
+                    Ok(true) => renew_at = tokio::time::Instant::now() + renew_every,
+                    Ok(false) => return false,
+                    Err(_) => {}
+                }
             }
             tokio::time::sleep(SLOT_HOLD_POLL).await;
         }
+        true
     }
 }
 
@@ -344,11 +359,13 @@ impl Drop for ActivationSlot {
         };
         let outstanding = held.outstanding;
         runtime.spawn(async move {
-            let _guard = guard;
             let until = tokio::time::Instant::now() + SLOT_HOLD_MAX;
             for wake in &outstanding {
-                wake.hold(until).await;
+                if !wake.hold(&guard, until).await {
+                    break;
+                }
             }
+            drop(guard);
         });
     }
 }

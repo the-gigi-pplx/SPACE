@@ -911,6 +911,7 @@ impl ClientConcurrencyLimiter {
                         store: store.clone(),
                         redis_key,
                         member,
+                        hold: max_hold,
                     }),
                     client_id: client_tag,
                 })
@@ -960,6 +961,8 @@ struct Slot {
     store: ConcurrencySlots,
     redis_key: SlotKey,
     member: String,
+    /// The lease it was taken for; a renewal extends it by as much.
+    hold: Duration,
 }
 
 /// RAII guard for one reserved concurrency slot. Dropping it releases the slot
@@ -984,6 +987,30 @@ impl ClientConcurrencyGuard {
     /// admitted untracked (limiter off or failing open) holds none.
     pub fn holds_slot(&self) -> bool {
         self.slot.is_some()
+    }
+
+    /// The lease the slot was taken for, if it holds one.
+    pub fn lease(&self) -> Option<Duration> {
+        self.slot.as_ref().map(|slot| slot.hold)
+    }
+
+    /// Extend the slot's lease by its original length from now, for a
+    /// holder that keeps it past a request. `Ok(false)` when the limiter
+    /// already let the slot go; a guard holding none renews trivially.
+    pub async fn renew(
+        &self,
+    ) -> Result<bool, pplx_space_sandbox_admission_store::AdmissionStoreError> {
+        let Some(slot) = self.slot.as_ref() else {
+            return Ok(true);
+        };
+        slot.store
+            .renew(
+                &slot.redis_key,
+                &slot.member,
+                slot.hold,
+                slot.hold + KEY_TTL_SLACK,
+            )
+            .await
     }
 }
 

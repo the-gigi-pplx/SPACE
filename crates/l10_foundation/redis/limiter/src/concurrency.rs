@@ -71,6 +71,26 @@ const ACQUIRE_LUA: &str = include_str!("concurrency.lua");
 /// Built once so `invoke_async` reuses the precomputed SHA1 for `EVALSHA`.
 static ACQUIRE_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(ACQUIRE_LUA));
 
+/// Move a held slot's deadline to `hold` from now and lengthen the key's
+/// expiry to at least `key_ttl`, if the slot is still there.
+/// KEYS[1] = bucket ZSET key. ARGV[1] = hold seconds. ARGV[2] = member.
+/// ARGV[3] = key TTL seconds. Returns 1 when renewed, 0 when the slot is gone.
+const RENEW_LUA: &str = r"
+local key = KEYS[1]
+if not redis.call('ZSCORE', key, ARGV[2]) then
+  return 0
+end
+local now_parts = redis.call('TIME')
+local now = tonumber(now_parts[1]) + tonumber(now_parts[2]) / 1000000.0
+redis.call('ZADD', key, 'XX', now + tonumber(ARGV[1]), ARGV[2])
+if redis.call('TTL', key) < tonumber(ARGV[3]) then
+  redis.call('EXPIRE', key, tonumber(ARGV[3]))
+end
+return 1
+";
+
+static RENEW_SCRIPT: LazyLock<Script> = LazyLock::new(|| Script::new(RENEW_LUA));
+
 impl RedisConcurrencyStore {
     /// Build a lazy connection pool from a `redis://` / `rediss://` URL.
     /// Connections are created on first use, so this never blocks on Redis
@@ -137,6 +157,39 @@ impl RedisConcurrencyStore {
             added: added == 1,
             count: u64::try_from(count).unwrap_or(0),
         })
+    }
+
+    /// Renew `member`'s slot in `key`: its deadline moves to `hold` from now,
+    /// and the key outlives it by `key_ttl`. `false` when the slot is gone
+    /// (released, or reclaimed past its deadline). Bounded like
+    /// [`Self::acquire`].
+    pub async fn renew(
+        &self,
+        key: &str,
+        member: &str,
+        hold: Duration,
+        key_ttl: Duration,
+    ) -> Result<bool, RedisConcurrencyError> {
+        let span = redis_client_span("EVALSHA", &self.endpoint);
+        async move {
+            let result = tokio::time::timeout(OP_TIMEOUT, async {
+                let mut conn = self.pool.get().await?;
+                let renewed: i64 = RENEW_SCRIPT
+                    .key(key)
+                    .arg(hold.as_secs_f64())
+                    .arg(member)
+                    .arg(key_ttl.as_secs().max(1))
+                    .invoke_async(&mut conn)
+                    .await?;
+                Ok(renewed == 1)
+            })
+            .await
+            .unwrap_or(Err(RedisConcurrencyError::Timeout(OP_TIMEOUT)));
+            record_redis_result(&tracing::Span::current(), result.as_ref().map(|_| ()));
+            result
+        }
+        .instrument(span)
+        .await
     }
 
     /// Release a previously-acquired slot. Best-effort: a failure just leaves the

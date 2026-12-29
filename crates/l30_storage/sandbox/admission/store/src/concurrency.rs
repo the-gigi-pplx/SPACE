@@ -112,6 +112,21 @@ impl ConcurrencySlots {
         })
     }
 
+    /// Renew `member`'s slot in `key` for `hold` from now, the key outliving
+    /// it by `key_ttl`; `false` when the slot is already gone.
+    pub async fn renew(
+        &self,
+        key: &SlotKey,
+        member: &str,
+        hold: Duration,
+        key_ttl: Duration,
+    ) -> Result<bool, AdmissionStoreError> {
+        self.store
+            .renew(key.as_str(), member, hold, key_ttl)
+            .await
+            .map_err(AdmissionStoreError::from_inner)
+    }
+
     /// Release `member`'s slot in `key`. Best-effort: a failure just leaves the
     /// slot to expire at its deadline.
     pub async fn release(&self, key: &SlotKey, member: &str) -> Result<(), AdmissionStoreError> {
