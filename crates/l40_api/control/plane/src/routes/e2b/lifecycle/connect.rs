@@ -581,6 +581,12 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             || in_place.is_some()
             || matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
             || should_wake_on_connect(&sandbox, &native));
+    // A connect let through the limiter only to join its client's wake
+    // joins it in the wake below; one with nothing left to wake answers
+    // the limiter's refusal, before it renews or touches anything.
+    if !needs_wake && let Some(refusal) = shared_core::ActivationSlot::refusal() {
+        return Err(rate_limited(refusal));
+    }
     // Renewed only once the lifecycle checks pass (and a finalizing suspend
     // settled), so a renewal error cannot preempt their answer and a refused
     // sandbox gets no newer grant, yet before the wake, whose restore may

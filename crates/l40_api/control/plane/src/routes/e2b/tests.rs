@@ -8869,13 +8869,18 @@ fn shared_core_inline_lifecycle(state: &AppState) -> crate::inline_operations::I
 /// operations on the shared executor, which then sets them once.
 /// On the shared core a connect the client limiter refuses still joins the
 /// wake its client left outstanding (whose kept slot fills the cap), and
-/// starts no wake of its own; with no such wake it answers the 429.
+/// starts no wake of its own: it answers once that wake's runner brought
+/// the sandbox up. With no such wake, or nothing left to wake, it answers
+/// the 429.
 #[rstest]
-#[case::joins_its_clients_wake(true)]
-#[case::refused_with_none(false)]
+#[case::joins_its_clients_wake("suspended", true, StatusCode::OK)]
+#[case::refused_with_none("suspended", false, StatusCode::TOO_MANY_REQUESTS)]
+#[case::refused_with_nothing_to_wake("started", true, StatusCode::TOO_MANY_REQUESTS)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_connect_joins_its_clients_outstanding_wake(
+    #[case] lifecycle: &str,
     #[case] outstanding: bool,
+    #[case] expected: StatusCode,
 ) -> TestResult {
     use crate::client_concurrency::ClientConcurrencyDecision;
     use crate::client_concurrency::test_support::{redis_limiter, tight_enforce};
@@ -8899,7 +8904,8 @@ async fn a_refused_connect_joins_its_clients_outstanding_wake(
     let worker = start_connect_route_sim_worker(node).await?;
     insert_connect_route_ready_worker(&db.pool, node, worker.endpoint()).await?;
     let sandbox = SandboxId::new();
-    insert_connect_route_sandbox(&db.pool, sandbox, "suspended", "on_node", Some(node)).await?;
+    let started_node = (lifecycle != "started").then_some(node);
+    insert_connect_route_sandbox(&db.pool, sandbox, lifecycle, "on_node", started_node).await?;
     let org = seed_organization(&db.pool).await?;
     let client = format!("joiner-{}", Uuid::now_v7());
     let mut state = AppState::from_pool(db.pool.clone()).await?;
@@ -8916,6 +8922,7 @@ async fn a_refused_connect_joins_its_clients_outstanding_wake(
         panic!("the client's first slot is free");
     };
     let target_id = PublicSandboxId::from(sandbox).to_string();
+    let mut runs = None;
     let store = PublicOperationStore::new(db.pool.clone());
     if outstanding {
         // That connect's wake, still queued: the retry joins it.
@@ -8950,18 +8957,52 @@ async fn a_refused_connect_joins_its_clients_outstanding_wake(
         else {
             return Err("the outstanding wake was not created".into());
         };
-        // Its runner ends it while the retry waits.
+        // Its runner wakes the sandbox once the retry joined it (and
+        // stamped its activation), then records it succeeded.
+        let mut runner_state = AppState::from_pool(db.pool.clone()).await?;
+        configure_test_ecw_credential_keyring(&mut runner_state);
+        let runner = e2b_api_routes()
+            .layer(Extension(AuthOrg(org.clone())))
+            .layer(Extension(test_ecw_host_config()))
+            .with_state(runner_state);
         let pool = db.pool.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            let _ = sqlx::query(sql!(
+        runs = Some(tokio::spawn(async move {
+            let joined = async {
+                loop {
+                    let row = pplx_space_sandbox_store::get(&pool, sandbox).await?;
+                    if row.is_some_and(|row| row.last_external_activated_at.is_some()) {
+                        return TestResult::Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), joined)
+                .await
+                .map_err(|_| "the retry never joined the wake")??;
+            let woken = runner
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/sandboxes/{sandbox}/connect"))
+                        .header(header::HOST, TEST_ECW_API_HOST)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"timeout":300}"#))?,
+                )
+                .await?;
+            assert_eq!(
+                woken.status(),
+                StatusCode::OK,
+                "the runner wakes the sandbox"
+            );
+            sqlx::query(sql!(
                 "UPDATE public_operations SET state = 'succeeded', completed_at = now()
                   WHERE operation_id = $1"
             ))
             .bind(wake_id.as_uuid())
             .execute(&pool)
-            .await;
-        });
+            .await?;
+            TestResult::Ok(())
+        }));
     }
     let app = e2b_api_routes()
         .layer(Extension(AuthOrg(org)))
@@ -8980,10 +9021,9 @@ async fn a_refused_connect_joins_its_clients_outstanding_wake(
         )
         .await?;
 
-    if outstanding {
-        assert_ne!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    } else {
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.status(), expected);
+    if let Some(runs) = runs.filter(|_| expected == StatusCode::OK) {
+        runs.await??;
     }
     let wakes: i64 = sqlx::query_scalar(sql!(
         "SELECT count(*) FROM public_operations

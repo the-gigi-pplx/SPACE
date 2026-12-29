@@ -112,8 +112,9 @@ Create has no row to admit. Removed: `connect_may_wake`,
   existing wake don't keep a slot past the request. A connect the limiter
   refuses (its client at the cap, say behind that kept slot) still joins
   its client's queued or running wake of the sandbox without a slot, and
-  starts no work: with no such wake, or one it would run in the request,
-  it answers the same 429 (`a_refused_connect_joins_its_clients_outstanding_wake`).
+  starts no work: with no such wake, nothing left to wake, or a wake it
+  would run in the request, it answers the same 429 before renewing or
+  touching anything (`a_refused_connect_joins_its_clients_outstanding_wake`).
   On main the slot is freed when the request ends, so the retry would be
   admitted; joining keeps that retry working.
 - The connect's wake budget is what's left of the request's
