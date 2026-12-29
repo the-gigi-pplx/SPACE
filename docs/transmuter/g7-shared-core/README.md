@@ -106,7 +106,9 @@ Create has no row to admit. Removed: `connect_may_wake`,
   the connect started.
 - A shared wake keeps the caller's client concurrency slot past the
   request (`ActivationSlot`): the slot is marked admitting while the wake is
-  being recorded and admitted once its operation exists, held for up to
+  being recorded (the mark counts only a wake requested after its
+  admission began, so a canceled admission doesn't hold a slot for another
+  request's wake) and admitted once its operation exists, held for up to
   30 s for a commit to land, renewed every lease/3 in Redis (the key's TTL
   only lengthens) and dropped at the latest after 4 h. Joiners of an
   existing wake don't keep a slot past the request. A connect the limiter
@@ -116,6 +118,8 @@ Create has no row to admit. Removed: `connect_may_wake`,
   starts no work: with no such wake, nothing left to wake, or a wake it
   would run in the request, it answers the same 429 before renewing or
   touching anything (`a_refused_connect_joins_its_clients_outstanding_wake`).
+  The wake it joins is bound before the renewal, so the join can't land on
+  a different operation.
   On main the slot is freed when the request ends, so the retry would be
   admitted; joining keeps that retry working.
 - The connect's wake budget is what's left of the request's

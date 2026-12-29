@@ -499,7 +499,10 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         .await
         .map_err(|err| refused.clone().map_or(err, rate_limited))?;
     if let Some(refusal) = refused {
-        if !shared_core::joinable_wake(&state, &sandbox, client_id.as_deref()).await {
+        if shared_core::joinable_wake(&state, &sandbox, client_id.as_deref())
+            .await
+            .is_none()
+        {
             return Err(rate_limited(refusal));
         }
         shared_core::ActivationSlot::join_only(refusal);
@@ -582,15 +585,19 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             || matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
             || should_wake_on_connect(&sandbox, &native));
     // A connect let through the limiter only to join its client's wake
-    // joins it in the wake below. One with nothing left to wake, a wake it
-    // would run in the request, or no wake left to join answers the
-    // limiter's refusal, before it renews or touches anything.
-    if let Some(refusal) = shared_core::ActivationSlot::refusal()
-        && (!needs_wake
-            || connect_wakes_in_request(&sandbox)
-            || !shared_core::joinable_wake(&state, &sandbox, client_id.as_deref()).await)
-    {
-        return Err(rate_limited(refusal));
+    // binds it here and joins it in the wake below. One with nothing left
+    // to wake, a wake it would run in the request, or no wake left to join
+    // answers the limiter's refusal, before it renews or touches anything.
+    if let Some(refusal) = shared_core::ActivationSlot::refusal() {
+        let joinable = if needs_wake && !connect_wakes_in_request(&sandbox) {
+            shared_core::joinable_wake(&state, &sandbox, client_id.as_deref()).await
+        } else {
+            None
+        };
+        let Some(operation_id) = joinable else {
+            return Err(rate_limited(refusal));
+        };
+        shared_core::ActivationSlot::bind_join(operation_id);
     }
     // Renewed only once the lifecycle checks pass (and a finalizing suspend
     // settled), so a renewal error cannot preempt their answer and a refused

@@ -234,18 +234,24 @@ impl PublicOperationStore {
     }
 
     /// The oldest ECW wake of `target_id` of `org_id` still queued or
-    /// running, narrowed to one activation client's when `client_id` is set.
+    /// running, narrowed to one activation client's when `client_id` is set
+    /// and to those requested at or after `requested_since` when that is.
     pub async fn active_ecw_wake(
         &self,
         org_id: OrgId,
         target_id: &str,
         client_id: Option<&str>,
+        requested_since: Option<OffsetDateTime>,
     ) -> Result<Option<OperationId>, PublicOperationStoreError> {
-        Ok(
-            operation_store::operations::active_ecw_wake(&self.db, org_id, target_id, client_id)
-                .await?
-                .map(OperationId::from_uuid),
+        Ok(operation_store::operations::active_ecw_wake(
+            &self.db,
+            org_id,
+            target_id,
+            client_id,
+            requested_since,
         )
+        .await?
+        .map(OperationId::from_uuid))
     }
 
     /// The ECW wake of `target_id` of `org_id` that a connect of activation

@@ -1117,3 +1117,70 @@ async fn a_native_pending_suspend_holds_a_connect() -> pplx_space_test_env::Test
     );
     Ok(())
 }
+
+/// A kept slot's admitting mark holds only for a wake requested once its
+/// admission began: an earlier wake of the same client and sandbox is
+/// another request's, which a canceled admission doesn't hold a slot for.
+#[tokio::test]
+async fn an_admitting_mark_ignores_a_wake_requested_before_it() -> pplx_space_test_env::TestResult {
+    use crate::public_operations::CreatePublicOperation;
+    use pplx_space_public_api::{OperationKind, OperationTargetType};
+    let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let store = PublicOperationStore::new(test_db.pool.clone());
+    let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
+    let sandbox_id = PublicSandboxId::from(SandboxId::new());
+    let target_id = sandbox_id.to_string();
+    let client_id = "admitting-client".to_owned();
+    let payload = SandboxLifecycleOperationPayload {
+        sandbox_id,
+        action: PublicSandboxLifecycleAction::Wake,
+        rollback: None,
+        wake_activity: None,
+        delete_if_idle: None,
+        client_id: Some(client_id.clone()),
+        metric_client_id: None,
+        metric_client_class: None,
+    }
+    .into_json();
+    let CreatePublicOperationResult::Created(_) = store
+        .create_operation(CreatePublicOperation {
+            org_id,
+            actor_user_id: None,
+            api_product: ApiProduct::Ecw,
+            kind: OperationKind::WakeSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&target_id),
+            payload_json: payload,
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    else {
+        return Err("the wake was not created".into());
+    };
+    let mark = |since| Outstanding::Admitting {
+        store: store.clone(),
+        org_id,
+        target_id: target_id.clone(),
+        client_id: client_id.clone(),
+        since,
+    };
+    let now = time::OffsetDateTime::now_utc();
+    assert!(
+        matches!(
+            mark(now - Duration::from_secs(5)).read().await,
+            WakeSeen::Active
+        ),
+        "a wake requested after the admission began is the mark's"
+    );
+    assert!(
+        matches!(
+            mark(now + Duration::from_secs(5)).read().await,
+            WakeSeen::Missing
+        ),
+        "a wake requested before it is another request's"
+    );
+    Ok(())
+}

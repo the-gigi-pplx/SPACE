@@ -153,6 +153,8 @@ struct SlotHeld {
     /// client's outstanding wake: it starts no work of its own, and answers
     /// this where it would.
     join_only: Option<E2bApiError>,
+    /// The wake such a connect joins, found before it renewed anything.
+    join_target: Option<OperationId>,
 }
 
 /// A wake a kept slot covers.
@@ -166,6 +168,10 @@ enum Outstanding {
         /// Its canonical activation client: a wake joins only that
         /// client's, so another client's wake isn't this one.
         client_id: String,
+        /// When its admission began, less a clock margin: a wake requested
+        /// before it is another request's, which a canceled admission
+        /// doesn't hold a slot for.
+        since: time::OffsetDateTime,
     },
     /// The operation it created, which may still be committing.
     Admitted {
@@ -191,8 +197,9 @@ impl Outstanding {
                 org_id,
                 target_id,
                 client_id,
+                since,
             } => match store
-                .active_ecw_wake(*org_id, target_id, Some(client_id))
+                .active_ecw_wake(*org_id, target_id, Some(client_id), Some(*since))
                 .await
             {
                 Ok(Some(_)) => WakeSeen::Active,
@@ -312,6 +319,23 @@ impl ActivationSlot {
         });
     }
 
+    /// Join `operation_id`, the wake a connect let through only to join
+    /// found before renewing anything.
+    pub(in crate::routes::e2b) fn bind_join(operation_id: OperationId) {
+        let _ = ACTIVATION_SLOT.try_with(|slot| {
+            if let Ok(mut held) = slot.held.lock() {
+                held.join_target = Some(operation_id);
+            }
+        });
+    }
+
+    fn join_target() -> Option<OperationId> {
+        ACTIVATION_SLOT
+            .try_with(|slot| slot.held.lock().ok().and_then(|held| held.join_target))
+            .ok()
+            .flatten()
+    }
+
     /// The refusal a request let through only to join answers in place of
     /// new work.
     pub(in crate::routes::e2b) fn refusal() -> Option<E2bApiError> {
@@ -393,23 +417,28 @@ impl Drop for ActivationSlot {
     }
 }
 
-/// Whether `client_id` has an ECW wake of `sandbox` a connect would join
-/// (in admission's queue order), for a connect the client limiter refused
-/// to join instead.
+/// The ECW wake of `sandbox` a connect of `client_id` would join (in
+/// admission's queue order), for a connect the client limiter refused to
+/// join instead.
 pub(in crate::routes::e2b) async fn joinable_wake(
     state: &AppState,
     sandbox: &Sandbox,
     client_id: Option<&str>,
-) -> bool {
+) -> Option<OperationId> {
     let client = pplx_space_accounts::ClientId::from_header(client_id);
     let store = PublicOperationStore::new(state.pool.clone());
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
     let lookup = store.joinable_ecw_wake(sandbox.org_id, &target_id, client.as_str());
-    matches!(
-        tokio::time::timeout(JOINABLE_WAKE_READ, lookup).await,
-        Ok(Ok(Some(_)))
-    )
+    tokio::time::timeout(JOINABLE_WAKE_READ, lookup)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
 }
+
+/// How far a kept slot's admitting mark looks back past its admission's
+/// start, for the clock between this process and the database.
+const ADMITTING_CLOCK_MARGIN: Duration = Duration::from_secs(1);
 
 /// How long a refused connect reads for a wake to join before answering
 /// the refusal.
@@ -488,14 +517,10 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     // the request.
     let wake = matches!(action, PublicSandboxLifecycleAction::Wake);
     let recorded = if wake && let Some(refusal) = ActivationSlot::refusal() {
-        // Let through the limiter only to join its client's wake: with
-        // none left to join, it answers the limiter's refusal.
-        let joined = tokio::time::timeout_at(
-            deadline,
-            store.joinable_ecw_wake(sandbox_org, &target_id, &activation_client),
-        )
-        .await;
-        let Ok(Ok(Some(operation_id))) = joined else {
+        // Let through the limiter only to join its client's wake, the one
+        // it found before renewing anything; with none bound, it answers
+        // the limiter's refusal.
+        let Some(operation_id) = ActivationSlot::join_target() else {
             return Err(refusal);
         };
         crate::public_operations::CreateInlinePublicOperationResult::NotCreated(
@@ -508,6 +533,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 org_id: sandbox_org,
                 target_id: target_id.clone(),
                 client_id: activation_client,
+                since: time::OffsetDateTime::now_utc() - ADMITTING_CLOCK_MARGIN,
             });
         }
         // The request's budget bounds admission too: it may wait on the
@@ -1240,7 +1266,7 @@ pub(in crate::routes::e2b) async fn await_pending_wake(
     let wait = async {
         let mut poll = OPERATION_POLL;
         loop {
-            match store.active_ecw_wake(org_id, &target_id, None).await {
+            match store.active_ecw_wake(org_id, &target_id, None, None).await {
                 Ok(None) => return Ok(()),
                 Ok(Some(_)) => {}
                 Err(error) => {
