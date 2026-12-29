@@ -208,6 +208,48 @@ fn a_terminalized_retry_answers_as_its_cause() {
     assert_eq!(internal.message, "Internal server error");
 }
 
+/// An operation that requeued past its age deadline answers the retryable
+/// in-progress `503` even when its last attempt carried a cause: a retry
+/// submits it again.
+#[test]
+fn an_expired_operation_answers_in_progress_whatever_it_carried() {
+    use crate::public_sandbox_operations::{
+        LIFECYCLE_BUSY_CAUSE, NODE_RPC_TIMEOUT_CAUSE, RATE_LIMITED_CAUSE,
+    };
+    for cause in [
+        RATE_LIMITED_CAUSE,
+        LIFECYCLE_BUSY_CAUSE,
+        NODE_RPC_TIMEOUT_CAUSE,
+    ] {
+        let terminal = serde_json::json!({
+            "reason": OPERATION_DEADLINE_EXCEEDED,
+            "cause": cause,
+            "retry_after_secs": 7,
+            "message": "x",
+        });
+        let failed = lifecycle_failure(Some(PublicErrorCode::Internal), Some(&terminal), "x");
+        assert_eq!(failed.status, in_progress().status, "{cause}");
+    }
+}
+
+/// A wake refused for an open suspend (the supersede off) waits it out:
+/// its result records no timeout cause a waiter would answer early.
+#[tokio::test]
+async fn a_wake_refused_for_an_open_suspend_records_no_timeout() {
+    let refused =
+        crate::golden_lifecycle::suspend_in_flight(pplx_space_sandbox_model::SandboxId::new());
+    assert!(refused.is_refused_by_open_suspend());
+    let stored = crate::public_sandbox_operations::ecw_wake_answer_for_test(refused)
+        .await
+        .result;
+    let cause = stored
+        .terminal_error_json
+        .as_ref()
+        .and_then(|json| json.get("cause"))
+        .and_then(serde_json::Value::as_str);
+    assert_eq!(cause, None);
+}
+
 /// A wait a step handed back to the dispatcher (a restore claim still
 /// fenced past the deferral grace) is waited out inline, and its record
 /// answers a joiner as no timeout either.

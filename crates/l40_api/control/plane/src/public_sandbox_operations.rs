@@ -1997,11 +1997,13 @@ fn controller_error_result(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
 ) -> PublicOperationExecutionResult {
-    // A suspend still finalizing, or a wait a step handed back to the
-    // dispatcher (`retry_deferral`), is waited out, not a timeout, whatever
-    // disposition the substrate gave it: its retry wakes from the outcome.
+    // A suspend still finalizing, a wake refused for an open suspend, or a
+    // wait a step handed back to the dispatcher (`retry_deferral`), is
+    // waited out, not a timeout, whatever disposition the substrate gave
+    // it: its retry wakes from the outcome.
     let waits = !error.is_lock_contention()
         && error.retry_after_cause() != Some(ControllerRetryAfterCause::SuspendFinalizing)
+        && !error.is_refused_by_open_suspend()
         && !crate::retry_deferral::current().is_some_and(|deferral| deferral.deferred());
     // As the in-request translation tells them apart: a timeout with a
     // retry hint is the cluster's, a bare 408 or 504 the node's.

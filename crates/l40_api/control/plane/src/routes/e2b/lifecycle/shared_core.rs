@@ -669,17 +669,18 @@ fn lifecycle_failure(
         .and_then(|json| json.get("message"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or(progress_message);
-    if let Some(answer) = terminal_error.and_then(|json| caused_answer(json, message)) {
-        return answer;
-    }
     // An operation that expired past its age deadline before it started (or
-    // between deferred retries) never finished: a retry submits it again.
+    // between deferred retries) never finished: a retry submits it again,
+    // whatever cause its last attempt carried.
     if terminal_error
         .and_then(|json| json.get("reason"))
         .and_then(serde_json::Value::as_str)
         == Some(OPERATION_DEADLINE_EXCEEDED)
     {
         return in_progress();
+    }
+    if let Some(answer) = terminal_error.and_then(|json| caused_answer(json, message)) {
+        return answer;
     }
     // Causes a requeue waited out, until the retries ran out, answered as
     // the in-request translation answered the controller's error: its
