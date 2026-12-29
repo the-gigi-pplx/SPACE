@@ -390,7 +390,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox(
     validate_connect_request(body.as_ref().map(|crate::e2b::E2bJson(request)| *request))?;
     let observed_at = touch_observed_at_now()?;
     let wake_trace = crate::wake_trace::WakeTrace::new();
-    crate::wake_trace::scope(
+    // The client's slot is kept past the request for a wake it leaves
+    // outstanding on the shared core.
+    shared_core::ActivationSlot::scope(crate::wake_trace::scope(
         Some(wake_trace),
         // Keep the large reconnect state machine out of the task-local wrapper's
         // stack frame (including on small integration-test thread stacks).
@@ -404,7 +406,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox(
             body,
             observed_at,
         )),
-    )
+    ))
     .await
 }
 
@@ -452,7 +454,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         .with_client_class(state.client_classification.classify(client_id.as_deref()))
         .with_client_id(client_slot.client_id());
     let _client_slot = match client_slot_result(client_slot) {
-        Ok(slot) => slot,
+        Ok(slot) => shared_core::ActivationSlot::keep(slot),
         Err(err) => {
             // In enforce mode the per-client limiter rejects here, before any
             // control-plane work — and that is exactly the retry-storm traffic.

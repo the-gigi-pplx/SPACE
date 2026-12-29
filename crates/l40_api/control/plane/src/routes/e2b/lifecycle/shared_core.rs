@@ -124,6 +124,117 @@ pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::In
     )
 }
 
+/// The longest a connect's client concurrency slot is kept past the
+/// request for a wake it left outstanding. The slot's own lease in the
+/// limiter ends it sooner if shorter.
+const SLOT_HOLD_MAX: Duration = Duration::from_secs(600);
+/// How often a kept slot reads whether its wakes have ended.
+const SLOT_HOLD_POLL: Duration = Duration::from_secs(1);
+
+tokio::task_local! {
+    static ACTIVATION_SLOT: ActivationSlot;
+}
+
+/// A connect's client concurrency slot, kept for as long as a wake it
+/// started on the shared core stays outstanding: in the request a wake
+/// ends with it, but an operation can outlive the request (its waiter's
+/// budget ran out, or the client went away), and the slot that admitted
+/// it is released only once it ends, so short-lived requests can't run
+/// more activations at once than the client's cap.
+#[derive(Default)]
+pub(in crate::routes::e2b) struct ActivationSlot {
+    held: std::sync::Mutex<SlotHeld>,
+}
+
+#[derive(Default)]
+struct SlotHeld {
+    guard: Option<crate::client_concurrency::ClientConcurrencyGuard>,
+    /// The wakes this request started or joined that it hasn't seen end.
+    outstanding: Vec<(PublicOperationStore, OrgId, OperationId)>,
+}
+
+impl ActivationSlot {
+    /// Run `request` with a slot it may keep for its wakes.
+    pub(in crate::routes::e2b) async fn scope<F: std::future::Future>(request: F) -> F::Output {
+        ACTIVATION_SLOT.scope(Self::default(), request).await
+    }
+
+    /// Keep `guard` for the request's wakes, when it runs in [`Self::scope`];
+    /// otherwise it is handed back for the caller to hold.
+    pub(in crate::routes::e2b) fn keep(
+        guard: crate::client_concurrency::ClientConcurrencyGuard,
+    ) -> Option<crate::client_concurrency::ClientConcurrencyGuard> {
+        let mut guard = Some(guard);
+        let _ = ACTIVATION_SLOT.try_with(|slot| {
+            if let Ok(mut held) = slot.held.lock() {
+                held.guard = guard.take();
+            }
+        });
+        guard
+    }
+
+    fn track(store: &PublicOperationStore, org_id: OrgId, operation_id: OperationId) {
+        let _ = ACTIVATION_SLOT.try_with(|slot| {
+            if let Ok(mut held) = slot.held.lock()
+                && !held
+                    .outstanding
+                    .iter()
+                    .any(|(_, _, id)| *id == operation_id)
+            {
+                held.outstanding.push((store.clone(), org_id, operation_id));
+            }
+        });
+    }
+
+    fn ended(operation_id: OperationId) {
+        let _ = ACTIVATION_SLOT.try_with(|slot| {
+            if let Ok(mut held) = slot.held.lock() {
+                held.outstanding.retain(|(_, _, id)| *id != operation_id);
+            }
+        });
+    }
+}
+
+impl Drop for ActivationSlot {
+    fn drop(&mut self) {
+        let held = std::mem::take(
+            self.held
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let (Some(guard), false) = (held.guard, held.outstanding.is_empty()) else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let outstanding = held.outstanding;
+        runtime.spawn(async move {
+            let _guard = guard;
+            let until = tokio::time::Instant::now() + SLOT_HOLD_MAX;
+            for (store, org_id, operation_id) in outstanding {
+                while tokio::time::Instant::now() < until {
+                    let active = store
+                        .fetch_operation(org_id, operation_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|operation| {
+                            matches!(
+                                operation.state,
+                                OperationState::Queued | OperationState::Running
+                            )
+                        });
+                    if !active {
+                        break;
+                    }
+                    tokio::time::sleep(SLOT_HOLD_POLL).await;
+                }
+            }
+        });
+    }
+}
+
 /// What is left of a request's wait budget from `started` for the action
 /// it runs after a hold: none to pass while the hold took under a second,
 /// so the action keeps its own default, else the whole seconds left; a
@@ -242,6 +353,11 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             return Err(E2bApiError::internal("Internal server error"));
         }
     };
+    // A wake keeps the connect's client slot until it ends, here or past
+    // the request.
+    if matches!(action, PublicSandboxLifecycleAction::Wake) {
+        ActivationSlot::track(&store, sandbox_org, operation_id);
+    }
     // A wake this request joined stamps its own activation intent now,
     // before it waits, and only while that wake is active: a stop queued
     // behind it can't have finished, so the stamp never lands after one.
@@ -316,6 +432,15 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 && operation.state == OperationState::Failed
             {
                 return Err(error);
+            }
+            if matches!(
+                operation.state,
+                OperationState::Succeeded
+                    | OperationState::Failed
+                    | OperationState::Canceled
+                    | OperationState::Expired
+            ) {
+                ActivationSlot::ended(operation_id);
             }
             match operation.state {
                 OperationState::Succeeded => {
