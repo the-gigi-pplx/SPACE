@@ -713,6 +713,8 @@ async fn a_persisted_refusal_is_ended_only_by_its_owner_and_only_when_unambiguou
 /// queued it waits, to the budget's in-progress answer, even on a
 /// suspending row or once an earlier restore moved the row; it goes on
 /// once the running suspend opened, and at once with no suspend pending.
+/// A stopped row ends a connect's wait but not a resume's, which restores
+/// it.
 #[tokio::test]
 async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env::TestResult {
     use crate::public_operations::CreatePublicOperation;
@@ -805,6 +807,27 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
     assert_eq!(
         torn_down.lifecycle, "deleting",
         "a row torn down meanwhile is answered as it is"
+    );
+
+    let stopped = || {
+        let mut row = sandbox.clone();
+        row.lifecycle = "stopped".to_owned();
+        async move { Ok(row) }
+    };
+    let connect_stopped = await_pending_suspend(&db, sandbox.clone(), soon(), stopped)
+        .await
+        .map_err(|error| format!("{}", error.status))?;
+    assert_eq!(
+        connect_stopped.lifecycle, "stopped",
+        "a stopped row, which a connect refuses, is answered at once"
+    );
+    let resume_stopped = await_ended_suspends(&db, sandbox.clone(), soon(), stopped).await;
+    assert_eq!(
+        resume_stopped
+            .map(|row| row.lifecycle)
+            .map_err(|error| error.status),
+        Err(StatusCode::SERVICE_UNAVAILABLE),
+        "a resume restores a stopped row, so it waits the earlier suspend out"
     );
 
     let mut suspending = sandbox.clone();

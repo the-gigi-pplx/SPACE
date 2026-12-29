@@ -70,6 +70,15 @@ pub(in crate::routes::e2b) fn bring_up_error(sandbox: &Sandbox) -> Option<E2bApi
         .then(E2bApiError::failed_to_place_sandbox)
 }
 
+/// Whether a resume of the row the caller read is refused before it
+/// restores: the sandbox is gone, or failed ([`bring_up_error`]). A stopped
+/// row, which a connect refuses, is one a resume restores.
+pub(in crate::routes::e2b) fn bring_up_refused(sandbox: &Sandbox) -> bool {
+    bring_up_error(sandbox).is_some()
+        || seen_facts(sandbox)
+            .is_some_and(|facts| admit_access(Access::Connect, &facts) == AccessAdmission::Gone)
+}
+
 /// A sandbox at rest that an access can't reach: a failed or quarantined
 /// one failed placement, and a stopped one is not found.
 fn at_rest_refusal(lifecycle: SandboxLifecycle) -> Option<E2bApiError> {
