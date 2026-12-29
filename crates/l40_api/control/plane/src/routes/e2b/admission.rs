@@ -49,14 +49,19 @@ pub(in crate::routes::e2b) fn observed_access_error(
     let state = &native.state_input;
     // An accepted delete and a tombstone decide the answer whatever the node
     // still reports; any other row is admitted where its view renders it.
-    let lifecycle = if state.is_deleting() || state.is_tombstone() {
+    let stored_delete = state.is_deleting() || state.is_tombstone();
+    let lifecycle = if stored_delete {
         state.stored_lifecycle().unwrap_or_default().to_string()
     } else {
         state.normalized_lifecycle()
     };
     let facts = view_facts(&lifecycle)?;
     match admit_access(Access::Connect, &facts) {
-        AccessAdmission::Gone => Some(not_found()),
+        // Only the row's own delete is: a node still reporting a delete
+        // (`deleting`, `deleted`) of a row that isn't one is admitted, as on
+        // main.
+        AccessAdmission::Gone if stored_delete => Some(not_found()),
+        AccessAdmission::Gone => None,
         AccessAdmission::AtRest(lifecycle) => at_rest_refusal(lifecycle),
         AccessAdmission::Allowed
         | AccessAdmission::Wake(_)
