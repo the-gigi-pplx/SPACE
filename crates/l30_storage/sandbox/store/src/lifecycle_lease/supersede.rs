@@ -263,7 +263,9 @@ pub async fn superseded_keys(
 }
 
 /// The ECW suspends of `sandbox_id` (target `target_id` of `org_id`) a
-/// connect must land behind: whether one is queued, and whether one runs
+/// connect must land behind: whether one is queued (a superseded one,
+/// requeued after its claim was reclaimed, won't suspend again and doesn't
+/// count), and whether one runs
 /// that hasn't opened its own suspend on the row. An operation opens its
 /// lease under its ID (`key_prefix` and the operation's UUID, the key
 /// [`acquire`](super::acquire) records), so a running suspend is open when
@@ -280,7 +282,8 @@ pub async fn ecw_suspends_ahead(
     key_prefix: &str,
 ) -> Result<(bool, bool, bool), DbError> {
     Ok(sqlx::query_as::<_, (bool, bool, bool)>(crate::lease_sql!(
-        "SELECT COALESCE(BOOL_OR(op.state = 'queued'), FALSE),
+        "SELECT COALESCE(BOOL_OR(op.state = 'queued' AND NOT COALESCE(
+                    ($4 || op.operation_id::TEXT) = ANY(s.op_superseded_keys), FALSE)), FALSE),
                 COALESCE(BOOL_OR(op.state = 'running' AND NOT COALESCE(
                     (s.op_kind = 'suspend'
                      AND LOWER(TRIM(s.lifecycle)) = 'suspending'

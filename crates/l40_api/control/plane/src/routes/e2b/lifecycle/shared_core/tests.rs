@@ -761,7 +761,7 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
             kind: OperationKind::SuspendSandbox,
             target_type: Some(OperationTargetType::Sandbox),
             target_id: Some(&target_id),
-            payload_json: payload,
+            payload_json: payload.clone(),
             idempotency: None,
             traceparent: None,
         })
@@ -869,7 +869,7 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
     .bind(suspend_id.to_string())
     .execute(&test_db.pool)
     .await?;
-    let moved = await_pending_suspend(&db, sandbox, soon(), || {
+    let moved = await_pending_suspend(&db, sandbox.clone(), soon(), || {
         let row = suspending.clone();
         async move { Ok(row) }
     })
@@ -878,6 +878,42 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
     assert_eq!(
         moved.lifecycle, "suspending",
         "the connect goes on from the row the suspend moved"
+    );
+
+    // A suspend a restore superseded, requeued after its claim was
+    // reclaimed, won't suspend again and isn't waited on.
+    let CreatePublicOperationResult::Created(requeued_id) = store
+        .create_operation(CreatePublicOperation {
+            org_id: sandbox.org_id,
+            actor_user_id: None,
+            api_product: ApiProduct::Ecw,
+            kind: OperationKind::SuspendSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&target_id),
+            payload_json: payload,
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    else {
+        return Err("the requeued suspend was not created".into());
+    };
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE sandboxes SET op_superseded_keys = ARRAY[$2] WHERE id = $1"
+    ))
+    .bind(sandbox.id)
+    .bind(requeued_id.to_string())
+    .execute(&test_db.pool)
+    .await?;
+    let superseded = await_pending_suspend(&db, suspending.clone(), soon(), || {
+        let row = suspending.clone();
+        async move { Ok(row) }
+    })
+    .await
+    .map_err(|error| format!("{}", error.status))?;
+    assert_eq!(
+        superseded.lifecycle, "suspending",
+        "a superseded queued suspend isn't waited on"
     );
     Ok(())
 }
