@@ -131,9 +131,30 @@ async fn settle_for_wake(
         }
         _ => return Ok((sandbox, native, None, false)),
     };
-    let Some((fresh, proof)) = settled else {
+    let Some((settled_row, proof)) = settled else {
         return Ok((sandbox, native, None, false));
     };
+    // The settle may have watched a pause's suspend commit before its
+    // operation recorded the outcome (its executor may have died in
+    // between, to be reclaimed): the queue is read again, so the connect
+    // lands after that pause rather than being undone by its retry. A row
+    // the hold moved on carries no proof the settle took.
+    let fresh = if teardown_lifecycle_connect_error(&settled_row).is_none() {
+        let (scope, sandbox_id) = target;
+        shared_core::await_pending_suspend(
+            &state.pool,
+            settled_row.clone(),
+            shared_core::wait_deadline(started),
+            || fetch_scoped_sandbox(state, scope, sandbox_id),
+        )
+        .await?
+    } else {
+        settled_row.clone()
+    };
+    let proof = proof.filter(|_| {
+        fresh.lifecycle == settled_row.lifecycle
+            && fresh.active_execution_generation == settled_row.active_execution_generation
+    });
     if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
         return Err(err);
     }

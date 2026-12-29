@@ -799,6 +799,44 @@ where
         })
 }
 
+/// Wait, until `deadline`, while an ECW wake of `sandbox` is queued or
+/// running, for a pause that runs in the request (its switch off) while
+/// another process's connect may run on the shared core: a wake that lost
+/// its claim would otherwise be reclaimed after the pause and undo it. A
+/// wait past the budget answers in progress, and a retry waits again.
+pub(in crate::routes::e2b) async fn await_pending_wake(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox: &Sandbox,
+    deadline: tokio::time::Instant,
+) -> Result<(), E2bApiError> {
+    let target_id = PublicSandboxId::from(sandbox.id).to_string();
+    let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
+    let wait = async {
+        let mut poll = OPERATION_POLL;
+        loop {
+            let pending = pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
+                db, org_id, &target_id,
+            )
+            .await
+            .map_err(|error| {
+                tracing::warn!(%sandbox_id, %error, "failed to read pending wake operation");
+                in_progress()
+            })?;
+            if !pending {
+                return Ok(());
+            }
+            tokio::time::sleep(poll).await;
+            poll = (poll * 2).min(OPERATION_POLL_MAX);
+        }
+    };
+    tokio::time::timeout_at(deadline, wait)
+        .await
+        .unwrap_or_else(|_| {
+            tracing::warn!(%sandbox_id, "pause outlasted a pending wake operation");
+            Err(in_progress())
+        })
+}
+
 pub(in crate::routes::e2b) fn in_progress() -> E2bApiError {
     E2bApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,

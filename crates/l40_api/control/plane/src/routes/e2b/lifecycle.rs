@@ -762,9 +762,20 @@ pub(super) async fn pause_sandbox_e2b(
         .await?;
         return render_sandbox_e2b(&state, &scope, &sandbox_id, Some(ecw_host_pair.host)).await;
     }
+    // Run in the request, it lands after any ECW wake another process
+    // recorded on the shared core, which would otherwise undo it if
+    // reclaimed after it.
+    let scope = ecw_access_scope(&org, &federated);
+    let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+    shared_core::await_pending_wake(
+        &state.pool,
+        &sandbox,
+        shared_core::wait_deadline(std::time::Instant::now()),
+    )
+    .await?;
     action_sandbox_e2b(
         state,
-        ecw_access_scope(&org, &federated),
+        scope,
         sandbox_id,
         e2b_native_pause_action(),
         SandboxApiMetricIdentity::ecw("pause"),
