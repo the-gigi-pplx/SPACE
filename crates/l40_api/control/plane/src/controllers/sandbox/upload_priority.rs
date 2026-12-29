@@ -321,6 +321,12 @@ impl SandboxController {
                         || fresh.active_pod_uid != current.active_pod_uid
                         || fresh.active_activation_attempt_id
                             != current.active_activation_attempt_id
+                        // A suspend opened and rolled back across the probe
+                        // leaves the same execution with a VM it may have
+                        // paused in place; its epoch moved, so the proof is
+                        // stale.
+                        || fresh.lease.as_ref().map(|lease| lease.epoch)
+                            != current.lease.as_ref().map(|lease| lease.epoch)
                     {
                         return Err(unavailable());
                     }
