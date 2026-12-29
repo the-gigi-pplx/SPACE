@@ -3902,7 +3902,7 @@ fn observed_access_admission_answers_as_the_terminal_check() {
             .is_none()
             .then(|| terminal_sandbox_error(&native).status);
         assert_eq!(
-            observed_access_error(&sandbox, &native).map(|error| error.status),
+            observed_access_error(&native).map(|error| error.status),
             expected,
             "{lifecycle}"
         );
@@ -7784,6 +7784,146 @@ async fn timeout_route_distinguishes_dormant_intent_from_unreachable_execution()
             );
         }
     }
+    Ok(())
+}
+
+/// Timeout and refresh answer as main for a row whose delete was accepted
+/// but hasn't moved it to `deleting` yet, and for a legacy `created` row: the
+/// admission check lets each through to the path main runs after its
+/// lifecycle-only check, which answers them unchanged: a paused row with an
+/// accepted delete proceeds (`204`); an unplaced started row with one reaches
+/// the runtime call, whose open lease makes it present on a released node
+/// (`503`); and a `created` row's timeout proceeds (`204`) while its refresh
+/// touch finds no node (`503`). Connect still refuses the `created` row as not
+/// ready (`412`).
+#[tokio::test(flavor = "current_thread")]
+async fn timeout_and_refresh_answer_accepted_deletes_and_created_rows_as_main() -> TestResult {
+    let db = pg_test_db().await?;
+    let org = seed_organization(&db.pool).await?;
+    let mut state = AppState::from_pool(db.pool.clone()).await?;
+    configure_test_ecw_credential_keyring(&mut state);
+    let app = e2b_api_routes()
+        .layer(Extension(AuthOrg(org)))
+        .layer(Extension(test_ecw_host_config()))
+        .with_state(state);
+
+    let mut rows = Vec::new();
+    for (label, lifecycle, expected) in [
+        (
+            "paused accepted delete",
+            "paused",
+            (StatusCode::NO_CONTENT, StatusCode::NO_CONTENT),
+        ),
+        (
+            "started accepted delete",
+            "started",
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ),
+    ] {
+        let sandbox_id = SandboxId::new();
+        let node = NodeId::new();
+        register_k8s_worker(&db.pool, node).await?;
+        SandboxSeed {
+            managed_by: "k8s",
+            auto_lifecycle: e2b_auto_lifecycle_policy(300, true, false),
+            ..SandboxSeed::new(sandbox_id)
+        }
+        .create(&db.pool)
+        .await?;
+        drive_sandbox_to(&db.pool, sandbox_id, lifecycle, Some(node)).await?;
+        unplace_sandbox(&db.pool, sandbox_id).await?;
+        sqlx::query(sql!(
+            "UPDATE sandboxes
+                SET op_kind = 'delete', op_owner = 'api',
+                    op_origin = $2, op_opened_at = now(),
+                    op_deadline = now() + interval '1 hour'
+              WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .bind(lifecycle)
+        .execute(&db.pool)
+        .await?;
+        rows.push((label, sandbox_id, expected));
+    }
+
+    let created = SandboxId::new();
+    SandboxSeed {
+        managed_by: "k8s",
+        auto_lifecycle: e2b_auto_lifecycle_policy(300, true, false),
+        ..SandboxSeed::new(created)
+    }
+    .create(&db.pool)
+    .await?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'created' WHERE id = $1"
+    ))
+    .bind(created)
+    .execute(&db.pool)
+    .await?;
+    rows.push((
+        "created",
+        created,
+        (StatusCode::NO_CONTENT, StatusCode::SERVICE_UNAVAILABLE),
+    ));
+
+    for (label, sandbox_id, (timeout_expected, refresh_expected)) in rows {
+        let timeout = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/sandboxes/{sandbox_id}/timeout"))
+                    .header(header::HOST, TEST_ECW_API_HOST)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"timeout":120}"#))?,
+            )
+            .await?;
+        let status = timeout.status();
+        let body = to_bytes(timeout.into_body(), usize::MAX).await?;
+        assert_eq!(
+            status,
+            timeout_expected,
+            "{label} timeout: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let refresh = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/sandboxes/{sandbox_id}/refreshes"))
+                    .header(header::HOST, TEST_ECW_API_HOST)
+                    .body(Body::empty())?,
+            )
+            .await?;
+        let status = refresh.status();
+        let body = to_bytes(refresh.into_body(), usize::MAX).await?;
+        assert_eq!(
+            status,
+            refresh_expected,
+            "{label} refresh: {}",
+            String::from_utf8_lossy(&body)
+        );
+    }
+
+    let connect = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/sandboxes/{created}/connect"))
+                .header(header::HOST, TEST_ECW_API_HOST)
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(
+        connect.status(),
+        StatusCode::PRECONDITION_FAILED,
+        "created connect"
+    );
     Ok(())
 }
 

@@ -44,7 +44,7 @@ async fn reread_woken(
     }
     // A wake that found the row already woken didn't reach the runtime, so
     // a terminal answer from its node refuses the connect, as on admission.
-    if !reached && let Some(err) = observed_access_error(&sandbox, &native) {
+    if !reached && let Some(err) = observed_access_error(&native) {
         return Err(err);
     }
     Ok((sandbox, native))
@@ -167,7 +167,7 @@ async fn settle_for_wake(
         .tracked_response(&state.pool, fresh.clone())
         .await
         .map_err(controller_error)?;
-    if let Some(err) = observed_access_error(&fresh, &native) {
+    if let Some(err) = observed_access_error(&native) {
         return Err(err);
     }
     Ok((fresh, native, proof, true))
@@ -490,8 +490,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     // waiter is still there: until its suspend opens, the row reads as it
     // did before (or as an earlier restore leaves it), and a keepalive or a
     // joined restore now would be undone by it. The connect goes on from
-    // the row the suspend leaves. Only a pause on the shared core can be
-    // left queued, so only those hold it, whichever process recorded them;
+    // the row the suspend leaves. Any product's queued suspend holds it;
     // with none recorded, a connect goes on as before.
     if teardown_lifecycle_connect_error(&sandbox).is_none() {
         sandbox = shared_core::await_pending_suspend(
@@ -520,7 +519,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         Ok(native) => native,
         Err(err) => return Err(controller_error(err)),
     };
-    if let Some(err) = observed_access_error(&sandbox, &native) {
+    if let Some(err) = observed_access_error(&native) {
         crate::controllers::sandbox::record_reconnect_attempt(
             reconnect_identity,
             &sandbox.lifecycle,
@@ -972,7 +971,22 @@ async fn connect_wake(
     match tokio::time::timeout(left, look).await {
         Ok(Ok(Some(fresh))) => Err(teardown_lifecycle_connect_error(&fresh).unwrap_or(err)),
         Ok(Ok(None)) => Err(E2bApiError::not_found("Sandbox")),
-        Ok(Err(_)) | Err(_) => Err(err),
+        // With no row to answer from, a wake admission refused as invalid
+        // (a row that stopped after the connect read it) answers not
+        // found, as a stopped row does.
+        Ok(Err(_)) | Err(_) => Err(unread_wake_refusal(err)),
+    }
+}
+
+/// A wake's refusal, answered when the connect couldn't read the row
+/// again: a wake admission refuses as invalid (`412`) only a row the
+/// connect's first read admitted that moved where no wake runs from since,
+/// a stopped one, which a connect answers not found.
+fn unread_wake_refusal(err: E2bApiError) -> E2bApiError {
+    if err.status == axum::http::StatusCode::PRECONDITION_FAILED {
+        E2bApiError::not_found("Sandbox")
+    } else {
+        err
     }
 }
 

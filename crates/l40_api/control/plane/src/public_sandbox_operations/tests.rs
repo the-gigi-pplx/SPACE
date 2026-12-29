@@ -3132,24 +3132,25 @@ fn claimed_lifecycle_operation(
     (operation, payload)
 }
 
-/// Only a user's wake or resume waits out a pending suspend: an ECW
-/// caller's always (its verb's switch put it here), a native caller's only
-/// with its own switch on, the system's implicit wake never.
+/// Only a user's wake or resume waits out a pending suspend, whichever
+/// product recorded it; the system's implicit wake never does.
 #[test]
-fn only_a_switched_on_user_wake_settles_a_pending_suspend() {
+fn only_a_user_wake_settles_a_pending_suspend() {
     let caller = |product, action| {
         let (operation, payload) = claimed_lifecycle_operation(product, None, action, None);
         OperationCaller::of(&operation, &payload)
     };
     for action in [SandboxLifecycleAction::Wake, SandboxLifecycleAction::Resume] {
-        let ecw = caller(ApiProduct::Ecw, action);
-        assert!(ecw.settles_pending_suspend(action, false), "{action:?}");
-        assert!(ecw.settles_pending_suspend(action, true), "{action:?}");
-        let native = OperationCaller::Native;
-        assert!(!native.settles_pending_suspend(action, false), "{action:?}");
-        assert!(native.settles_pending_suspend(action, true), "{action:?}");
         assert!(
-            !OperationCaller::System.settles_pending_suspend(action, true),
+            caller(ApiProduct::Ecw, action).settles_pending_suspend(action),
+            "{action:?}"
+        );
+        assert!(
+            OperationCaller::Native.settles_pending_suspend(action),
+            "{action:?}"
+        );
+        assert!(
+            !OperationCaller::System.settles_pending_suspend(action),
             "{action:?}"
         );
     }
@@ -3158,8 +3159,8 @@ fn only_a_switched_on_user_wake_settles_a_pending_suspend() {
         SandboxLifecycleAction::Stop,
         SandboxLifecycleAction::Delete,
     ] {
-        assert!(!caller(ApiProduct::Ecw, action).settles_pending_suspend(action, true));
-        assert!(!OperationCaller::Native.settles_pending_suspend(action, true));
+        assert!(!caller(ApiProduct::Ecw, action).settles_pending_suspend(action));
+        assert!(!OperationCaller::Native.settles_pending_suspend(action));
     }
 }
 

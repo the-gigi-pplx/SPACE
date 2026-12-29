@@ -262,8 +262,8 @@ pub async fn superseded_keys(
     )
 }
 
-/// The ECW suspends of `sandbox_id` (target `target_id` of `org_id`) a
-/// connect must land behind: whether one is queued (a superseded one,
+/// The suspends of `sandbox_id` (target `target_id` of `org_id`), any
+/// product's, that a connect or a resume must land behind: whether one is queued (a superseded one,
 /// requeued after its claim was reclaimed, won't suspend again and doesn't
 /// count), and whether one runs
 /// that hasn't opened its own suspend on the row. An operation opens its
@@ -276,7 +276,7 @@ pub async fn superseded_keys(
 /// that must land after the suspend ends rather than once it opens; the
 /// fourth the row's lifecycle epoch as read with them, so two reads that
 /// agree show no lease opened or closed between them.
-pub async fn ecw_suspends_ahead(
+pub async fn suspends_ahead(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     org_id: pplx_space_accounts::OrgId,
@@ -301,7 +301,6 @@ pub async fn ecw_suspends_ahead(
             AND op.kind = 'suspend_sandbox'
             AND op.target_type = 'sandbox'
             AND op.target_id = $3
-            AND op.api_product = 'ecw'
             AND op.state IN ('queued', 'running')"
         ))
         .bind(sandbox_id)

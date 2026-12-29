@@ -764,17 +764,14 @@ pub(super) async fn pause_sandbox_e2b(
     }
     // Run in the request, it lands after any ECW wake another process
     // recorded on the shared core, which would otherwise undo it if
-    // reclaimed after it. The suspend then takes its own full budget, so
-    // the hold is kept short and a wake still pending past it answers in
-    // progress for the client to retry.
+    // reclaimed after it, waiting within the request's budget. A wake
+    // still pending past it doesn't hold the pause, which runs as on main.
+    let started = std::time::Instant::now();
     let scope = ecw_access_scope(&org, &federated);
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    shared_core::await_pending_wake(
-        &state.pool,
-        &sandbox,
-        tokio::time::Instant::now() + shared_core::PAUSE_WAKE_HOLD,
-    )
-    .await?;
+    let _ =
+        shared_core::await_pending_wake(&state.pool, &sandbox, shared_core::wait_deadline(started))
+            .await;
     action_sandbox_e2b(
         state,
         scope,
@@ -1057,7 +1054,7 @@ pub(super) async fn timeout_sandbox(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
-    if let Some(err) = observed_access_error(&sandbox, &native) {
+    if let Some(err) = observed_access_error(&native) {
         return Err(err);
     }
     let observed_at = touch_observed_at_now()?;
@@ -1095,7 +1092,7 @@ pub(super) async fn refresh_sandbox(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
-    if let Some(err) = observed_access_error(&sandbox, &native) {
+    if let Some(err) = observed_access_error(&native) {
         return Err(err);
     }
     // After admission, so a renewal error cannot preempt its answer.

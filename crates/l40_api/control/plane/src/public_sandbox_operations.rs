@@ -269,21 +269,6 @@ impl From<ImplicitWakeActivity> for ExecutionActivityKind {
 /// wakes queued with it drain, before rolling one back.
 pub(crate) const IMPLICIT_WAKE_ACTIVITY_ENV: &str = "SPACE_IMPLICIT_WAKE_ACTIVITY_ENABLED";
 
-/// The switch for a native wake or resume waiting out a `started` row's
-/// pending suspend upload, and for a native or system wake settling a
-/// suspend it finds still finalizing, off by default: `1`, `true`, `yes`,
-/// `on` or `enabled`, in any case, turns it on. Off, a native wake or resume
-/// of such a row answers it already running, and a wake that meets a
-/// finalizing suspend answers the substrate's error, as before. Set it on every API and
-/// `space-cluster-controller` replica, since either may run the operation.
-pub const NATIVE_WAKE_SETTLE_ENV: &str = "SPACE_NATIVE_WAKE_SETTLES_PENDING_SUSPEND";
-
-/// Whether a native wake or resume waits out a pending suspend; see
-/// [`NATIVE_WAKE_SETTLE_ENV`].
-pub fn native_wake_settle_enabled() -> bool {
-    pplx_space_env_vars::env_flag_var(NATIVE_WAKE_SETTLE_ENV, false)
-}
-
 /// Whether the API records the activity on the system's wakes it queues; see
 /// [`IMPLICIT_WAKE_ACTIVITY_ENV`].
 pub(crate) fn implicit_wake_activity_enabled() -> bool {
@@ -745,9 +730,6 @@ impl CreateSandboxOperationExecutor {
 pub struct SandboxLifecycleOperationExecutor {
     pool: Db,
     controller: SandboxController,
-    /// Whether a native wake or resume waits out a pending suspend; see
-    /// [`NATIVE_WAKE_SETTLE_ENV`].
-    native_settles_pending_suspend: bool,
 }
 
 impl SandboxLifecycleOperationExecutor {
@@ -755,16 +737,7 @@ impl SandboxLifecycleOperationExecutor {
         Self {
             pool: pool.into(),
             controller,
-            native_settles_pending_suspend: native_wake_settle_enabled(),
         }
-    }
-
-    /// This executor with a native wake's settlement of a pending suspend
-    /// turned on or off, whatever [`NATIVE_WAKE_SETTLE_ENV`] says.
-    #[must_use]
-    pub fn with_native_settles_pending_suspend(mut self, on: bool) -> Self {
-        self.native_settles_pending_suspend = on;
-        self
     }
 
     pub async fn execute(
@@ -1008,15 +981,12 @@ impl SandboxLifecycleOperationExecutor {
         // [`OperationCaller::settles_pending_suspend`]) waits for the row to
         // move on, resumes a VM it left paused in place on its pod, or finds
         // it proven running, instead of answering it already running.
-        let settled = if caller
-            .settles_pending_suspend(payload.action, self.native_settles_pending_suspend)
-        {
-            // A connect's wake, which never starts a sandbox, also waits out
-            // a paused row's upload, as its route did: a drain that began
-            // while the wake was queued may tear the VM down before its
-            // snapshot is durable.
-            let paused_too =
-                payload.action == SandboxLifecycleAction::Wake && !caller.wake_may_start();
+        let settled = if caller.settles_pending_suspend(payload.action) {
+            // A wake, which never starts a sandbox (admission refuses a
+            // wake of a stopped one), also waits out a paused row's upload:
+            // a drain that began while the wake was queued may tear the VM
+            // down before its snapshot is durable.
+            let paused_too = payload.action == SandboxLifecycleAction::Wake;
             self.controller
                 .settle_pending_suspend(&self.pool, sandbox, paused_too)
                 .await?
@@ -1155,17 +1125,13 @@ impl SandboxLifecycleOperationExecutor {
         if timestamp == Some(ExternalLifecycleTimestamp::Activated) {
             // Record activation intent before dispatching Start/Wake/Restore so
             // a transient DB failure aborts before transitioning the sandbox.
-            // An ECW connect that joins a restore already in flight only
-            // warns on a failed stamp, as its in-request path did; every
-            // other caller aborts.
+            // A wake that joins a restore already in flight only warns on
+            // a failed stamp: the restore it joins recorded its own.
             let stamped =
                 record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp)
                     .await;
             match stamped {
-                Err(error)
-                    if matches!(caller, OperationCaller::Ecw { .. })
-                        && sandbox.lifecycle == SandboxLifecycle::Restoring.as_str() =>
-                {
+                Err(error) if sandbox.lifecycle == SandboxLifecycle::Restoring.as_str() => {
                     tracing::warn!(
                         sandbox_id = %sandbox_uuid,
                         %error,
@@ -1578,22 +1544,14 @@ impl OperationCaller {
     }
 
     /// Whether this caller's `action` waits out a `started` row's pending
-    /// suspend before it runs: only a user's wake or resume does. An ECW
-    /// caller's reaches the executor only with its verb's switch on, so it
-    /// settles as its route did; a native caller's settles only with
-    /// `native_on` ([`NATIVE_WAKE_SETTLE_ENV`]), and otherwise answers as
-    /// before. The system's implicit wake keeps its own runtime call.
-    fn settles_pending_suspend(&self, action: SandboxLifecycleAction, native_on: bool) -> bool {
-        let user_wake = matches!(
+    /// suspend before it runs: a user's wake or resume does, whichever
+    /// product recorded it. The system's implicit wake keeps its own
+    /// runtime call.
+    fn settles_pending_suspend(&self, action: SandboxLifecycleAction) -> bool {
+        matches!(
             action,
             SandboxLifecycleAction::Wake | SandboxLifecycleAction::Resume
-        );
-        user_wake
-            && match self {
-                Self::System => false,
-                Self::Ecw { .. } => true,
-                Self::Native => native_on,
-            }
+        ) && *self != Self::System
     }
 
     fn activation_client(&self) -> pplx_space_substrate::ActivationClient {
@@ -1604,12 +1562,6 @@ impl OperationCaller {
                 pplx_space_accounts::ClientId::from_header(client_id.as_deref()),
             ),
         }
-    }
-
-    /// Whether this caller's wake may start a stopped sandbox, as a native
-    /// or system wake does. An ECW wake is a connect, which only wakes.
-    fn wake_may_start(&self) -> bool {
-        !matches!(self, Self::Ecw { .. })
     }
 
     /// ECW names its verbs as the E2B wire does: a suspend is its `pause`

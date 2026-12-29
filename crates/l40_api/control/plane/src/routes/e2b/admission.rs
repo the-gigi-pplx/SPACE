@@ -10,7 +10,7 @@ use pplx_space_golden_lifecycle::admission::{
 use pplx_space_sandbox_model::SandboxLifecycle;
 
 use super::{E2bApiError, Sandbox, SandboxResponse};
-use crate::golden_lifecycle::admission::{UNFINISHED_CREATE_MESSAGE, seen_facts, seen_facts_as};
+use crate::golden_lifecycle::admission::{UNFINISHED_CREATE_MESSAGE, seen_facts, view_facts};
 
 /// A connect to the row the caller read: gone, a legacy `created` row's
 /// unfinished create, and every row a connect doesn't wake, as E2B answers
@@ -25,20 +25,25 @@ pub(in crate::routes::e2b) fn teardown_lifecycle_connect_error(
             StatusCode::PRECONDITION_FAILED,
             UNFINISHED_CREATE_MESSAGE,
         )),
-        AccessAdmission::NotRunning => match facts.lifecycle? {
-            SandboxLifecycle::Stopping => Some(E2bApiError::sandbox_not_ready()),
-            lifecycle => at_rest_refusal(lifecycle),
-        },
-        AccessAdmission::Allowed | AccessAdmission::Wake(_) => None,
+        AccessAdmission::AtRest(lifecycle) => at_rest_refusal(lifecycle),
+        AccessAdmission::Transitioning(SandboxLifecycle::Stopping) => {
+            Some(E2bApiError::sandbox_not_ready())
+        }
+        AccessAdmission::Allowed
+        | AccessAdmission::Wake(_)
+        | AccessAdmission::Converging(_)
+        | AccessAdmission::Transitioning(_) => None,
     }
 }
 
 /// A keepalive, timeout or connect check of the sandbox as its native view
 /// shows it, the node's observation of the current execution included:
 /// gone, and a sandbox at rest where nothing runs (stopped, failed or
-/// quarantined). Anything else the entry's own path answers.
+/// quarantined). Anything else the entry's own path answers. The view
+/// carries no lease, so a delete still open on a row its view doesn't yet
+/// render as `deleting` doesn't refuse a timeout or a refresh, which answer
+/// it `204` as on main; a connect refuses it first on the row it read.
 pub(in crate::routes::e2b) fn observed_access_error(
-    sandbox: &Sandbox,
     native: &SandboxResponse,
 ) -> Option<E2bApiError> {
     let state = &native.state_input;
@@ -49,11 +54,15 @@ pub(in crate::routes::e2b) fn observed_access_error(
     } else {
         state.normalized_lifecycle()
     };
-    let facts = seen_facts_as(sandbox, &lifecycle)?;
+    let facts = view_facts(&lifecycle)?;
     match admit_access(Access::Connect, &facts) {
         AccessAdmission::Gone => Some(not_found()),
-        AccessAdmission::NotRunning => at_rest_refusal(facts.lifecycle?),
-        AccessAdmission::Allowed | AccessAdmission::Wake(_) | AccessAdmission::Invalid => None,
+        AccessAdmission::AtRest(lifecycle) => at_rest_refusal(lifecycle),
+        AccessAdmission::Allowed
+        | AccessAdmission::Wake(_)
+        | AccessAdmission::Converging(_)
+        | AccessAdmission::Transitioning(_)
+        | AccessAdmission::Invalid => None,
     }
 }
 

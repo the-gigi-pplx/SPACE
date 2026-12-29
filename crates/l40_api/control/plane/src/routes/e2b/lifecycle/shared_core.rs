@@ -52,10 +52,6 @@ const OPERATION_POLL: Duration = Duration::from_millis(50);
 /// operation read it a few times a second each rather than twenty.
 const OPERATION_POLL_MAX: Duration = Duration::from_millis(250);
 
-/// How long an in-request pause waits out a pending ECW wake before it
-/// answers in progress: short, since the suspend after it waits a budget
-/// of its own.
-pub(in crate::routes::e2b) const PAUSE_WAKE_HOLD: Duration = Duration::from_secs(5);
 /// The answer when an operation outlasts the request's wait: it keeps
 /// running, and a retry joins it.
 const IN_PROGRESS_RETRY_AFTER: Duration = Duration::from_secs(1);
@@ -1043,7 +1039,7 @@ fn lifecycle_failure(
     failure
 }
 
-/// Wait, until `deadline`, for every ECW suspend recorded on the sandbox
+/// Wait, until `deadline`, for every suspend recorded on the sandbox
 /// before the connect, so a connect lands after a pause recorded before it, even
 /// one whose waiter already answered: until a suspend opens, the row reads
 /// as it did before (or as an earlier operation leaves it), and a
@@ -1055,9 +1051,8 @@ fn lifecycle_failure(
 /// settles as any other suspend, the supersede included. Another
 /// operation's move of the row doesn't end it. A wait that outlasts the
 /// budget, its reads included, answers in progress, and a retry waits
-/// again. Only a shared-core pause (an `ecw` suspend) can be left queued
-/// behind the connect's back, so only those are waited on, whatever this
-/// process's own pause switch says: another process may have recorded one.
+/// again. Any product's queued suspend holds it, native ones included:
+/// each lands on the row before a connect that reads it after.
 /// A row shared admission refuses a connect to isn't held: the connect
 /// answers it as admission maps it.
 pub(in crate::routes::e2b) async fn await_pending_suspend<F, Fut>(
@@ -1105,7 +1100,7 @@ where
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
     let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
     let ahead = || async {
-        pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_suspends_ahead(
+        pplx_space_sandbox_store::lifecycle_lease::supersede::suspends_ahead(
             db,
             sandbox_id,
             org_id,
@@ -1164,27 +1159,30 @@ where
 /// running, for a pause that runs in the request (its switch off) while
 /// another process's connect may run on the shared core: a wake that lost
 /// its claim would otherwise be reclaimed after the pause and undo it. A
-/// wait past the budget answers in progress, and a retry waits again.
+/// failed read, or a wake still pending at the deadline, ends the wait,
+/// and the pause runs as it does on main. Answers whether the wait saw no
+/// wake pending.
 pub(in crate::routes::e2b) async fn await_pending_wake(
     db: &pplx_space_postgres_pool::Db,
     sandbox: &Sandbox,
     deadline: tokio::time::Instant,
-) -> Result<(), E2bApiError> {
+) -> bool {
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
     let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
     let wait = async {
         let mut poll = OPERATION_POLL;
         loop {
-            let pending = pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
+            match pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
                 db, org_id, &target_id, None,
             )
             .await
-            .map_err(|error| {
-                tracing::warn!(%sandbox_id, %error, "failed to read pending wake operation");
-                in_progress()
-            })?;
-            if !pending {
-                return Ok(());
+            {
+                Ok(false) => return true,
+                Ok(true) => {}
+                Err(error) => {
+                    tracing::warn!(%sandbox_id, %error, "failed to read pending wake operation");
+                    return false;
+                }
             }
             tokio::time::sleep(poll).await;
             poll = (poll * 2).min(OPERATION_POLL_MAX);
@@ -1194,7 +1192,7 @@ pub(in crate::routes::e2b) async fn await_pending_wake(
         .await
         .unwrap_or_else(|_| {
             tracing::warn!(%sandbox_id, "pause outlasted a pending wake operation");
-            Err(in_progress())
+            false
         })
 }
 

@@ -941,9 +941,9 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
     Ok(())
 }
 
-/// A pause run in the request waits out an ECW wake recorded before it, to
-/// the budget's in-progress answer, and goes on at once with none pending
-/// or once the wake has ended.
+/// A pause run in the request waits out an ECW wake recorded before it,
+/// until the budget ends and then goes on as on main, and goes on at once
+/// with none pending or once the wake has ended.
 #[tokio::test]
 async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_env::TestResult {
     use crate::public_operations::CreatePublicOperation;
@@ -957,9 +957,10 @@ async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_e
     sandbox.org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
     let soon = || tokio::time::Instant::now() + Duration::from_millis(400);
 
-    await_pending_wake(&db, &sandbox, soon())
-        .await
-        .map_err(|error| format!("no wake pending goes on at once: {}", error.status))?;
+    assert!(
+        await_pending_wake(&db, &sandbox, soon()).await,
+        "no wake pending goes on at once"
+    );
 
     let sandbox_id = PublicSandboxId::from(sandbox.id);
     let target_id = sandbox_id.to_string();
@@ -990,20 +991,24 @@ async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_e
     else {
         return Err("the native wake was not created".into());
     };
-    await_pending_wake(&db, &sandbox, soon())
-        .await
-        .map_err(|error| format!("a native wake isn't waited on: {}", error.status))?;
+    assert!(
+        await_pending_wake(&db, &sandbox, soon()).await,
+        "a native wake isn't waited on"
+    );
 
     let CreatePublicOperationResult::Created(wake_id) =
         store.create_operation(wake(ApiProduct::Ecw)).await?
     else {
         return Err("the ECW wake was not created".into());
     };
-    let waited = await_pending_wake(&db, &sandbox, soon()).await;
-    assert_eq!(
-        waited.map_err(|error| error.status),
-        Err(StatusCode::SERVICE_UNAVAILABLE),
+    let before = tokio::time::Instant::now();
+    assert!(
+        !await_pending_wake(&db, &sandbox, soon()).await,
         "a queued ECW wake is waited out to the budget"
+    );
+    assert!(
+        before.elapsed() >= Duration::from_millis(350),
+        "the wait holds until the budget ends"
     );
     sqlx::query(pplx_space_sql_locator::sql!(
         "UPDATE public_operations SET state = 'succeeded', completed_at = now()
@@ -1012,9 +1017,10 @@ async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_e
     .bind(wake_id.as_uuid())
     .execute(&test_db.pool)
     .await?;
-    await_pending_wake(&db, &sandbox, soon())
-        .await
-        .map_err(|error| format!("an ended wake isn't waited on: {}", error.status))?;
+    assert!(
+        await_pending_wake(&db, &sandbox, soon()).await,
+        "an ended wake isn't waited on"
+    );
     Ok(())
 }
 
@@ -1046,4 +1052,64 @@ fn an_action_after_a_hold_waits_what_the_budget_left() {
             Some(StatusCode::SERVICE_UNAVAILABLE)
         );
     }
+}
+
+/// A suspend holds a connect whatever product recorded it: a native
+/// caller's queued suspend is waited out like an ECW one.
+#[tokio::test]
+async fn a_native_pending_suspend_holds_a_connect() -> pplx_space_test_env::TestResult {
+    use crate::public_operations::CreatePublicOperation;
+    use pplx_space_public_api::{OperationKind, OperationTargetType};
+    let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let store = PublicOperationStore::new(test_db.pool.clone());
+    let db = pplx_space_postgres_pool::Db::from(test_db.pool.clone());
+    let mut sandbox = crate::routes::e2b::tests::test_sandbox();
+    sandbox.org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
+    sandbox.lifecycle = "started".to_owned();
+    let soon = || tokio::time::Instant::now() + Duration::from_millis(400);
+    let unmoved = sandbox.clone();
+    let same = || {
+        let row = unmoved.clone();
+        async move { Ok(row) }
+    };
+    let sandbox_id = PublicSandboxId::from(sandbox.id);
+    let target_id = sandbox_id.to_string();
+    let payload = SandboxLifecycleOperationPayload {
+        sandbox_id,
+        action: PublicSandboxLifecycleAction::Pause,
+        rollback: None,
+        wake_activity: None,
+        delete_if_idle: None,
+        client_id: None,
+        metric_client_id: None,
+        metric_client_class: None,
+    }
+    .into_json();
+    let CreatePublicOperationResult::Created(_) = store
+        .create_operation(CreatePublicOperation {
+            org_id: sandbox.org_id,
+            actor_user_id: None,
+            api_product: ApiProduct::Native,
+            kind: OperationKind::SuspendSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&target_id),
+            payload_json: payload,
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    else {
+        return Err("the suspend was not created".into());
+    };
+    let waited = await_pending_suspend(&db, sandbox.clone(), soon(), same).await;
+    assert_eq!(
+        waited
+            .map(|row| row.lifecycle)
+            .map_err(|error| error.status),
+        Err(StatusCode::SERVICE_UNAVAILABLE),
+        "a queued native suspend is waited out to the budget"
+    );
+    Ok(())
 }

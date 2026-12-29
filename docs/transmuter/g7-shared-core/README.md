@@ -22,11 +22,11 @@ onto the E2B code the wire has always given for it.
 | ECW entry | Admission | E2B answer for a refusal |
 |---|---|---|
 | connect (first read, settle, fresh re-read, routing) | `admit_access(Connect)` | Gone 404; Invalid (unfinished `created` row) 412; Stopping `sandbox_not_ready`; Failed or Quarantined `failed_to_place`; Stopped 404 |
-| timeout, refresh, connect keepalive checks | `admit_access(Connect)` over the node-observed view | Gone 404; at rest as above |
+| timeout, refresh, connect keepalive checks | `admit_access(Connect)` over the node-observed view, which carries no lease | Gone 404; at rest as above |
 | resume and restore | `admit(BringUp)` at rest | Failed `failed_to_place`; the rest the controller's admission answers |
 | connect-wake (shared and in-request) | `admit_entry(Wake)` | as the controller answers it |
 | pause, kill, delete, stop | `admit_entry` / `admit(Op)` in the controller delegates and the operation engine | as before |
-| files and exec (data plane) | none: the route resolver checks route readiness, as on the base | unchanged; see [Residuals](#residuals) |
+| files and exec (data plane), native `resolve_session_route` | `admit_access(Files)` over the route row's lifecycle, plus the lease's open delete for the runtime-access decision when `SPACE_ECW_SHARED_CORE_FILES_EXEC` is on | as on main; see [API behavior changes vs main](#api-behavior-changes-vs-main) |
 
 Create has no row to admit. Removed: `connect_may_wake`,
 `holds_for_pending_suspend` and the executor's connect-only stopped check.
@@ -52,9 +52,10 @@ Create has no row to admit. Removed: `connect_may_wake`,
   - `SPACE_ECW_SHARED_CORE_PAUSE`
   - `SPACE_ECW_SHARED_CORE_CONNECT`
   - `SPACE_ECW_SHARED_CORE_DELETE`
-  - `SPACE_NATIVE_WAKE_SETTLES_PENDING_SUSPEND` (API and controller): the
-    wake and resume settle of a started row's pending suspend upload, for
-    every product. Off, wakes and resumes behave as on the base.
+  - `SPACE_ECW_SHARED_CORE_FILES_EXEC` (internal API): the data plane's
+    runtime-access decision also reads an accepted delete from the row's
+    lease. Its accessor is `files_exec_reads_open_delete()` in
+    `data_plane_sessions.rs`.
 
   Off, the verb runs in the request as before. There's no Eppo and no
   flagd; a ConfigMap flag store can replace the env behind the accessor
@@ -74,8 +75,9 @@ Create has no row to admit. Removed: `connect_may_wake`,
   refused-before-start) records `refused_before_dispatch`. Only such a
   refusal, with no earlier attempt that may have dispatched, lets the
   waiting owner cancel the operation rather than wait to its budget.
-- A connect lands after every ECW pause recorded before it. It holds,
-  within its budget, while an ECW suspend on the sandbox is queued or runs
+- A connect lands after every pause recorded before it, whatever product
+  recorded it. It holds, within its budget, while a suspend on the sandbox
+  is queued or runs
   without having opened its own lease on the row; the lease records the
   operation's ID as its key, which is how an open suspend is matched to its
   operation. Each poll reads the queue, then the row, and a row torn down
@@ -89,11 +91,11 @@ Create has no row to admit. Removed: `connect_may_wake`,
   commit; a pod-backed row stays behind the retryable fence, as the old
   connect fence kept it.
 - A settle that ends on a row being deleted answers not found.
-- A connect that settled re-holds for an ECW suspend recorded meanwhile.
+- A connect that settled re-holds for a suspend recorded meanwhile.
   A resume waits out suspends that ended before it (`await_ended_suspends`),
   and stops waiting once the row is one no bring-up runs from
-  (`bring_up_refused`). A legacy in-request pause waits up to 5 s for a
-  pending ECW wake. Superseded suspends, queued or running, are excluded
+  (`bring_up_refused`). A legacy in-request pause waits within its action
+  budget for a pending ECW wake, then runs as on main. Superseded suspends, queued or running, are excluded
   from joins and holds; an epoch compare tells a newer restore from the one
   the connect started.
 - A shared wake keeps the caller's client concurrency slot past the
@@ -106,6 +108,26 @@ Create has no row to admit. Removed: `connect_may_wake`,
   (`remaining_activation`), so holds and settles don't extend it.
 - ECW operations stay on the ECW surface: native owner-scoped reads
   (`in_owner_scope`) exclude `api_product = 'ecw'` operations.
+- A user's wake settles a started row's pending suspend upload for every
+  product, natively too (the switch that gated it is gone). The rule is the
+  wake's kind, not its product: a wake (which may not start a VM paused in
+  place) waits out a paused row's upload too; a resume settles only a
+  started row's; a system wake settles nothing. A failed activation stamp
+  is logged and doesn't fail the operation, for every caller.
+- G14's `AccessAdmission::NotRunning` is split. `AtRest` is a sandbox
+  nothing runs and no operation is moving (stopped, failed, quarantined; a
+  paused or suspended one for a snapshot). `Converging` is one an operation
+  is bringing up (starting, resuming, restoring, and a started row still
+  within its grace window, `Facts::settling`). `Transitioning` is one an
+  operation is moving elsewhere (creating, pausing, suspending, stopping,
+  checkpointing). `Invalid` is a legacy `created` row.
+- The data plane's `SandboxRuntimeAccessDecision` is derived from
+  `admit_access(Files)`: at rest is terminal; a wake or a converging row is
+  retryable; anything else is ready, and the runtime's own error decides.
+  Route refusals (restoring, and an ingress route on a row not started) are
+  derived the same way. The proto is unchanged, the decision table and the
+  refuse helpers are deleted, and tests check the derivation against
+  main's table for every lifecycle, grace and lease state.
 
 ## Wire answers
 
@@ -283,20 +305,12 @@ model.
   one extra row read for the pending-suspend and pending-wake holds, even
   with every switch off: in a mixed rollout another process may have
   recorded an ECW operation. The perf A/B measures it.
-- The hold counts every active ECW suspend on the sandbox, so a pause
-  recorded after the connect started can extend its wait, up to the
-  budget.
-- The hold covers ECW suspends only; native suspends are settled from the
-  row as before.
+- The hold counts every active suspend on the sandbox, of any product, so
+  a pause recorded after the connect started can extend its wait, up to
+  the budget.
 - A rollback between the connect's row read and its first upload read
   can't be pinned; the old fence had the same window, and the controller
   re-settles started rows.
-- The wake and resume settle of a pending suspend upload runs for every
-  product when `SPACE_NATIVE_WAKE_SETTLES_PENDING_SUSPEND` is on; off, the
-  native paths behave as on the base.
-- Files and exec on the data plane resolve the sandbox's route and check
-  its readiness, as on the base; they don't ask `admit_access`. Routing
-  them through admission means giving the data plane the row's facts.
 - A kept client slot is renewed by the API process that admitted the wake.
   If that process dies, the slot lapses at its lease while the durable wake
   may still run. The client limiter is the base's request-scoped, fail-open
@@ -306,16 +320,38 @@ model.
   admitting mark until the 30 s grace, rather than releasing it at once.
 - An ambiguous commit (the store's answer lost) is answered as not
   accepted, and a retry joins the wake if it was recorded.
-- A legacy in-request pause behind a pending ECW wake older than 5 s
-  answers 503 in progress.
 
-## E2B answers that moved
+## E2B answers
 
-Each is an existing E2B code, now chosen by shared admission:
+Every E2B answer is main's, now chosen by shared admission. Wire tests pin
+the corners where that took care:
 
-- Timeout and refresh on a row with an accepted delete answer 404 (were
-  204), as connect already did.
-- Timeout and refresh on a legacy `created` row still proceed; connect
-  answers it 412. Admission calls it Invalid for both.
-- A shared connect whose fresh re-read of the row fails answers 412
-  instead of 404 in that rare case.
+- Timeout and refresh on a row with an accepted delete proceed as on main
+  (the check reads the node-observed view, which carries no lease), and so
+  do they on a legacy `created` row; connect answers the `created` row 412,
+  as on main (`timeout_and_refresh_answer_accepted_deletes_and_created_rows_as_main`,
+  which passes on `907b1f03d0` too).
+- A shared connect whose fresh re-read of the row fails answers 404, as on
+  main (`an_unread_wake_refusal_answers_not_found`).
+- A legacy in-request pause behind a pending ECW wake waits within its
+  action budget and then runs, as on main; there's no 5 s cap and no 503.
+
+## API behavior changes vs main
+
+With `SPACE_ECW_SHARED_CORE_FILES_EXEC` off, the data plane answers
+byte-identically to main. On, it changes one rule, a correction to veto
+before the switch defaults on:
+
+- A file or process access to a sandbox whose delete was accepted (an open
+  `delete` lease, not yet `deleting`) no longer asks the client to retry.
+  Main answers such a row retryable ("Sandbox is waking; retry", E2B 502
+  with a 5 s retry) when it is starting, resuming, restoring, pausing,
+  paused, suspending, suspended, or started within its 150 s grace window.
+  On, it is ready, so the runtime's own error answers, as for a `deleting`
+  row. Every other row, at rest ones included, answers as on main.
+
+A second corner was considered and left as on main: an ingress route on a
+row with an accepted delete still refuses "not started" (main's answer).
+Reading the lease in route resolution would let a `restoring` row with an
+accepted delete resolve a route instead of refusing it as restoring, which
+would be a regression, so route refusals stay lifecycle-only.
