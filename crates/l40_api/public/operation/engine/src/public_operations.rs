@@ -2640,6 +2640,24 @@ async fn joinable_active_sandbox_operation(
     api_product: Option<ApiProduct>,
     activating_client: Option<Option<&str>>,
 ) -> Result<Option<JoinableOperation>, DbError> {
+    // A suspend a restore superseded is refused at its open, so a new
+    // suspend joining it would answer that refusal instead of suspending
+    // the sandbox the restore left running: it queues behind it instead.
+    let superseded = if kind == OperationKind::SuspendSandbox
+        && let Ok(sandbox) = target_id.parse::<pplx_space_public_api::PublicSandboxId>()
+    {
+        pplx_space_sandbox_store::lifecycle_lease::supersede::superseded_keys(
+            &mut *tx,
+            SandboxId::from(sandbox),
+        )
+        .await?
+        .iter()
+        .filter_map(|key| key.parse::<OperationId>().ok())
+        .map(OperationId::as_uuid)
+        .collect()
+    } else {
+        Vec::new()
+    };
     operation_store::operations::joinable_on_sandbox(
         &mut *tx,
         org_id,
@@ -2649,6 +2667,7 @@ async fn joinable_active_sandbox_operation(
         api_product.map(ApiProduct::as_str),
         activating_client,
         OUTSIDE_SANDBOX_QUEUE_KINDS,
+        &superseded,
     )
     .await
 }

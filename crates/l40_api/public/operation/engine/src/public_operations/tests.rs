@@ -3509,6 +3509,77 @@ async fn an_actorless_wake_joins_only_its_own_products_wake() -> TestResult {
     Ok(())
 }
 
+/// A pause never joins a suspend a restore superseded: that suspend is
+/// refused at its open, so joining it would answer the refusal instead of
+/// suspending the sandbox the restore left running. It records its own,
+/// queued behind, which a later pause joins.
+#[tokio::test]
+async fn a_pause_never_joins_a_superseded_suspend() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org = seed_org(&db.pool).await?;
+    let org_id = OrgId::from_uuid(org);
+    let user_id = UserId::from_uuid(seed_user(&db.pool, org_id).await?);
+    let sandbox = SandboxId::new();
+    seed_sandbox(&db.pool, sandbox, user_id, org_id, "started").await?;
+    let target_id = PublicSandboxId::from(sandbox).to_string();
+    let store = PublicOperationStore::new(db.pool.clone());
+    let pause = |store: PublicOperationStore, target_id: String| async move {
+        store
+            .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+                ApiProduct::Ecw,
+                org_id,
+                OperationKind::SuspendSandbox,
+                &target_id,
+                serde_json::json!({"action": "suspend"}),
+                None,
+                offer(None),
+            )
+            .await
+    };
+    let id_of = |result: CreateInlinePublicOperationResult| match result {
+        CreateInlinePublicOperationResult::Queued(id, _) => id,
+        CreateInlinePublicOperationResult::NotCreated(CreatePublicOperationResult::Existing(
+            id,
+        )) => id,
+        other => panic!("a pause records or joins a suspend: {other:?}"),
+    };
+    // The first is the sandbox's sole active operation, so it is claimed:
+    // committed, it runs.
+    let superseded = match pause(store.clone(), target_id.clone()).await? {
+        CreateInlinePublicOperationResult::Claimed(claim) => {
+            let id = claim.operation().id;
+            claim.commit().await?;
+            id
+        }
+        other => panic!("the first pause is claimed: {other:?}"),
+    };
+    assert_eq!(
+        id_of(pause(store.clone(), target_id.clone()).await?),
+        superseded,
+        "a pause joins a live suspend"
+    );
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET op_superseded_keys = ARRAY[$2::TEXT] WHERE id = $1"
+    ))
+    .bind(sandbox)
+    .bind(superseded.to_string())
+    .execute(&db.pool)
+    .await?;
+    let fresh = id_of(pause(store.clone(), target_id.clone()).await?);
+    assert_ne!(
+        fresh, superseded,
+        "a pause never joins a superseded suspend"
+    );
+    assert_eq!(
+        id_of(pause(store.clone(), target_id.clone()).await?),
+        fresh,
+        "a later pause joins the live one"
+    );
+    Ok(())
+}
+
 /// An actorless wake joins only one recorded for the same activation client:
 /// admission counts a wake against the client its payload names, so a
 /// connect of another client runs its own instead of sharing the first's

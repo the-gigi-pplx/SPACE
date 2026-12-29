@@ -1648,10 +1648,19 @@ impl super::lifecycle_controller::LifecycleController {
                                     .reason("substrate")
                                     .error(err.to_string()),
                             );
-                            if matches!(err, SubstrateError::SuspendInFlight { .. }) {
+                            // A native or system wake settles a finalizing
+                            // suspend, and waits it out typed by its cause,
+                            // only with its switch on; off, it answers the
+                            // substrate's error as before.
+                            let settles = !matches!(
+                                attribution.activation_client(),
+                                ActivationClient::Native | ActivationClient::Inherit
+                            )
+                                || crate::public_sandbox_operations::native_wake_settle_enabled();
+                            if settles && matches!(err, SubstrateError::SuspendInFlight { .. }) {
                                 Box::pin(self.settle_finalizing_suspend(db, id)).await;
                             }
-                            if matches!(err, SubstrateError::SuspendInFlight { .. }) {
+                            if settles && matches!(err, SubstrateError::SuspendInFlight { .. }) {
                                 // A connect in the request retries it on its
                                 // own budget. Every other caller keeps the
                                 // substrate's answer, typed by its cause, so

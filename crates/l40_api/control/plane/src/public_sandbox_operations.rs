@@ -270,9 +270,11 @@ impl From<ImplicitWakeActivity> for ExecutionActivityKind {
 pub(crate) const IMPLICIT_WAKE_ACTIVITY_ENV: &str = "SPACE_IMPLICIT_WAKE_ACTIVITY_ENABLED";
 
 /// The switch for a native wake or resume waiting out a `started` row's
-/// pending suspend upload, off by default: `1`, `true`, `yes`, `on` or
-/// `enabled`, in any case, turns it on. Off, a native wake or resume of such
-/// a row answers it already running, as before. Set it on every API and
+/// pending suspend upload, and for a native or system wake settling a
+/// suspend it finds still finalizing, off by default: `1`, `true`, `yes`,
+/// `on` or `enabled`, in any case, turns it on. Off, a native wake or resume
+/// of such a row answers it already running, and a wake that meets a
+/// finalizing suspend answers the substrate's error, as before. Set it on every API and
 /// `space-cluster-controller` replica, since either may run the operation.
 pub const NATIVE_WAKE_SETTLE_ENV: &str = "SPACE_NATIVE_WAKE_SETTLES_PENDING_SUSPEND";
 

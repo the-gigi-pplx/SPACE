@@ -704,7 +704,7 @@ pub struct JoinableOperation {
 /// `activating_client`, only one whose payload names the same activation
 /// client (`client_id`, absent and `null` alike when it's `None`): admission
 /// counts a wake against the client that recorded it, so a caller of another
-/// client runs its own.
+/// client runs its own. None of `excluded` is joined.
 #[allow(
     clippy::too_many_arguments,
     reason = "each filter is a separate join rule"
@@ -718,6 +718,7 @@ pub async fn joinable_on_sandbox(
     api_product: Option<&str>,
     activating_client: Option<Option<&str>>,
     outside_queue_kinds: &[OperationKind],
+    excluded: &[Uuid],
 ) -> Result<Option<JoinableOperation>, DbError> {
     let joinable = sqlx::query_as::<_, (Uuid, bool)>(sql!(
         "SELECT active.operation_id, active.actor_user_id IS NULL
@@ -734,6 +735,7 @@ pub async fn joinable_on_sandbox(
             AND ($6::TEXT IS NULL OR active.api_product = $6)
             AND (NOT $7::BOOLEAN
                  OR active.payload_json->>'client_id' IS NOT DISTINCT FROM $8::TEXT)
+            AND active.operation_id <> ALL($9::UUID[])
             AND NOT EXISTS (
                 SELECT 1
                   FROM public_operations later
@@ -757,6 +759,7 @@ pub async fn joinable_on_sandbox(
     .bind(api_product)
     .bind(activating_client.is_some())
     .bind(activating_client.flatten())
+    .bind(excluded)
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(joinable.map(|(operation_id, system)| JoinableOperation {

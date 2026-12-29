@@ -243,6 +243,25 @@ pub async fn open_suspend(
     .await?)
 }
 
+/// The keys of the suspends superseded on `sandbox_id`
+/// ([`supersede_captured_suspend`]), oldest first; none for a missing row.
+/// Each will be refused at its open, so none is a suspend to join.
+pub async fn superseded_keys(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Vec<String>, DbError> {
+    Ok(
+        sqlx::query_scalar::<_, Option<Vec<String>>>(crate::lease_sql!(
+            "SELECT op_superseded_keys FROM sandboxes WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .fetch_optional(executor.into_sqlx())
+        .await?
+        .flatten()
+        .unwrap_or_default(),
+    )
+}
+
 /// The ECW suspends of `sandbox_id` (target `target_id` of `org_id`) a
 /// connect must land behind: whether one is queued, and whether one runs
 /// that hasn't opened its own suspend on the row. An operation opens its
