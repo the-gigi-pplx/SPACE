@@ -454,7 +454,7 @@ impl SandboxController {
                     identity,
                     client.clone(),
                     started,
-                    IfResidentGone::WakeUnlessStopped,
+                    IfResidentGone::Wake,
                 ))
                 .await;
                 // A fallback wake reported its own reconnect.
@@ -871,33 +871,27 @@ pub(crate) enum IfResidentGone {
     /// Answer the resume's error: an explicit resume never starts or
     /// restores.
     Fail,
-    /// Wake the row as it now is, a stopped one included, as shared
-    /// admission admits a bring-up of it.
+    /// Wake the row as it now is, as shared admission admits a wake of it:
+    /// a row stopped or torn down meanwhile is refused as a connect refuses
+    /// it.
     Wake,
-    /// Wake the row as it now is unless it was stopped or torn down, which
-    /// a connect refuses, as shared admission admits a wake of it.
-    WakeUnlessStopped,
 }
 
 impl IfResidentGone {
-    /// The action a fallback wake of the row as it now is is admitted as.
+    /// The action a fallback wake of the row as it now is is admitted as:
+    /// the wake it dispatches.
     pub(crate) fn admitted_as(self) -> Option<SandboxAction> {
         match self {
             Self::Fail => None,
-            Self::Wake => Some(SandboxAction::Start),
-            Self::WakeUnlessStopped => Some(SandboxAction::Wake),
+            Self::Wake => Some(SandboxAction::Wake),
         }
     }
 
     /// The fallback a lifecycle operation's resident resume takes: a wake
-    /// keeps waking, under its caller's policy; a resume stays a resume.
-    pub(crate) fn for_action(
-        action: pplx_space_public_api::SandboxLifecycleAction,
-        wake_may_start: bool,
-    ) -> Self {
+    /// keeps waking; a resume stays a resume.
+    pub(crate) fn for_action(action: pplx_space_public_api::SandboxLifecycleAction) -> Self {
         match action {
-            pplx_space_public_api::SandboxLifecycleAction::Wake if wake_may_start => Self::Wake,
-            pplx_space_public_api::SandboxLifecycleAction::Wake => Self::WakeUnlessStopped,
+            pplx_space_public_api::SandboxLifecycleAction::Wake => Self::Wake,
             _ => Self::Fail,
         }
     }

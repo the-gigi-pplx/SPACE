@@ -2015,18 +2015,18 @@ mod response_tests {
         };
     }
 
-    /// A gone resident's fallback wake is admitted afresh: a may-start wake as
-    /// a bring-up (a stopped row starts, a failed one is refused), a connect's
-    /// as a wake (a stopped row is refused too), and a resume not at all.
+    /// A gone resident's fallback wake is admitted afresh as the wake it
+    /// dispatches, which refuses a row stopped or failed meanwhile; a resume
+    /// doesn't fall back.
     #[test]
     fn a_gone_residents_fallback_is_admitted_as_its_wake() {
         use crate::controllers::sandbox::IfResidentGone;
         assert_eq!(IfResidentGone::Fail.admitted_as(), None);
         for (if_gone, lifecycle, admitted) in [
-            (IfResidentGone::Wake, "stopped", true),
+            (IfResidentGone::Wake, "stopped", false),
             (IfResidentGone::Wake, "failed", false),
-            (IfResidentGone::WakeUnlessStopped, "stopped", false),
-            (IfResidentGone::WakeUnlessStopped, "suspended", true),
+            (IfResidentGone::Wake, "paused", true),
+            (IfResidentGone::Wake, "suspended", true),
         ] {
             let mut sandbox = sandbox_with_network_policy(None, 0, None, None);
             sandbox.lifecycle = lifecycle.to_string();
@@ -2165,20 +2165,10 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
 fn a_gone_resident_falls_back_only_for_a_wake() {
     use super::IfResidentGone;
     use pplx_space_public_api::SandboxLifecycleAction;
-    for (action, may_start, expected) in [
-        (SandboxLifecycleAction::Wake, true, IfResidentGone::Wake),
-        (
-            SandboxLifecycleAction::Wake,
-            false,
-            IfResidentGone::WakeUnlessStopped,
-        ),
-        (SandboxLifecycleAction::Resume, true, IfResidentGone::Fail),
-        (SandboxLifecycleAction::Resume, false, IfResidentGone::Fail),
+    for (action, expected) in [
+        (SandboxLifecycleAction::Wake, IfResidentGone::Wake),
+        (SandboxLifecycleAction::Resume, IfResidentGone::Fail),
     ] {
-        assert_eq!(
-            IfResidentGone::for_action(action, may_start),
-            expected,
-            "{action:?} may_start={may_start}"
-        );
+        assert_eq!(IfResidentGone::for_action(action), expected, "{action:?}");
     }
 }

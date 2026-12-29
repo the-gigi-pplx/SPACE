@@ -51,6 +51,11 @@ const OPERATION_POLL: Duration = Duration::from_millis(50);
 /// The longest a waiter's polls back off to, so many joiners of one slow
 /// operation read it a few times a second each rather than twenty.
 const OPERATION_POLL_MAX: Duration = Duration::from_millis(250);
+
+/// How long an in-request pause waits out a pending ECW wake before it
+/// answers in progress: short, since the suspend after it waits a budget
+/// of its own.
+pub(in crate::routes::e2b) const PAUSE_WAKE_HOLD: Duration = Duration::from_secs(5);
 /// The answer when an operation outlasts the request's wait: it keeps
 /// running, and a retry joins it.
 const IN_PROGRESS_RETRY_AFTER: Duration = Duration::from_secs(1);

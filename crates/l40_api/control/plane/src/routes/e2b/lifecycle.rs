@@ -764,12 +764,17 @@ pub(super) async fn pause_sandbox_e2b(
     }
     // Run in the request, it lands after any ECW wake another process
     // recorded on the shared core, which would otherwise undo it if
-    // reclaimed after it.
+    // reclaimed after it. The suspend then takes its own full budget, so
+    // the hold is kept short and a wake still pending past it answers in
+    // progress for the client to retry.
     let scope = ecw_access_scope(&org, &federated);
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    let started = std::time::Instant::now();
-    shared_core::await_pending_wake(&state.pool, &sandbox, shared_core::wait_deadline(started))
-        .await?;
+    shared_core::await_pending_wake(
+        &state.pool,
+        &sandbox,
+        tokio::time::Instant::now() + shared_core::PAUSE_WAKE_HOLD,
+    )
+    .await?;
     action_sandbox_e2b(
         state,
         scope,
@@ -777,10 +782,7 @@ pub(super) async fn pause_sandbox_e2b(
         e2b_native_pause_action(),
         SandboxApiMetricIdentity::ecw("pause"),
         Some(ecw_host_pair.host),
-        (
-            request_activation_client(client_id.as_deref()),
-            shared_core::remaining_activation(started)?,
-        ),
+        (request_activation_client(client_id.as_deref()), None),
     )
     .await
 }

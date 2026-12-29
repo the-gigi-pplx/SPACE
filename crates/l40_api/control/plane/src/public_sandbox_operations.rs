@@ -1184,10 +1184,7 @@ impl SandboxLifecycleOperationExecutor {
                     sandbox,
                     caller.metric_identity(payload.action),
                     caller.activation_client(),
-                    crate::controllers::sandbox::IfResidentGone::for_action(
-                        payload.action,
-                        caller.wake_may_start(),
-                    ),
+                    crate::controllers::sandbox::IfResidentGone::for_action(payload.action),
                     matches!(
                         controller_action,
                         SandboxAction::Wake | SandboxAction::ImplicitWake(_)
