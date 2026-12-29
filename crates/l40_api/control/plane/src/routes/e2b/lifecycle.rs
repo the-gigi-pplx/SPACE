@@ -805,6 +805,7 @@ pub(super) async fn resume_sandbox_e2b(
     headers: HeaderMap,
     body: Option<crate::e2b::E2bJson<SandboxResumeRequestE2b>>,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
+    let started = std::time::Instant::now();
     let request = body.map(|crate::e2b::E2bJson(request)| request);
     validate_resume_request(request)?;
     // A resume restores the sandbox, so it takes a per-client concurrency
@@ -830,6 +831,17 @@ pub(super) async fn resume_sandbox_e2b(
         None
     };
     let scope = ecw_access_scope(&org, &federated);
+    // A resume lands after any ECW pause recorded before it, as a connect
+    // does, so a pause whose waiter gave up and that runs later can't undo
+    // the restore.
+    let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+    shared_core::await_pending_suspend(
+        &state.pool,
+        sandbox,
+        shared_core::wait_deadline(started),
+        || fetch_scoped_sandbox(&state, &scope, &sandbox_id),
+    )
+    .await?;
     if let Some(request) = request
         && (request.timeout.is_some() || request.auto_pause.is_some())
     {
