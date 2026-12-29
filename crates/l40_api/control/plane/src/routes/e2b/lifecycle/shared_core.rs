@@ -166,6 +166,9 @@ enum Outstanding {
         db: pplx_space_postgres_pool::Db,
         org_id: OrgId,
         target_id: String,
+        /// Its canonical activation client: a wake joins only that
+        /// client's, so another client's wake isn't this one.
+        client_id: String,
     },
     /// The operation it created or joined, which may still be committing.
     Admitted {
@@ -190,8 +193,12 @@ impl Outstanding {
                 db,
                 org_id,
                 target_id,
+                client_id,
             } => match pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
-                db, *org_id, target_id,
+                db,
+                *org_id,
+                target_id,
+                Some(client_id),
             )
             .await
             {
@@ -373,6 +380,9 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
 ) -> Result<Ran, E2bApiError> {
     let public_sandbox_id = PublicSandboxId::from(sandbox_id);
     let target_id = public_sandbox_id.to_string();
+    let activation_client = pplx_space_accounts::ClientId::from_header(client_id)
+        .as_str()
+        .to_owned();
     let payload = SandboxLifecycleOperationPayload {
         sandbox_id: public_sandbox_id,
         action,
@@ -383,11 +393,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         // (`unknown` for a missing, invalid or reserved header): a wake joins
         // only one for the same client, so two callers admission counts as
         // one client share it.
-        client_id: Some(
-            pplx_space_accounts::ClientId::from_header(client_id)
-                .as_str()
-                .to_owned(),
-        ),
+        client_id: Some(activation_client.clone()),
         // Its tag as the route resolved it, never the raw header: an
         // unlisted caller's stays `unknown`.
         metric_client_id: (tags.client_id != ClientIdTag::UNKNOWN)
@@ -405,6 +411,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             db: state.pool.clone(),
             org_id: sandbox_org,
             target_id: target_id.clone(),
+            client_id: activation_client,
         });
     }
     // The request's budget bounds admission too: it may wait on the
@@ -430,11 +437,9 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     )
     .await
     .map_err(|_| admission_past_budget(sandbox_id, action))?;
-    let recorded = admitted.map_err(|error| {
-        // Refused outright: nothing was committed.
-        ActivationSlot::ended(&target_id);
-        not_accepted(sandbox_id, &error)
-    })?;
+    // A store error may follow a commit whose answer was lost: the wake
+    // stays tracked as admitting.
+    let recorded = admitted.map_err(|error| not_accepted(sandbox_id, &error))?;
     // Admission answered: the slot follows that operation, even while a
     // claim handed to the runner is still committing it.
     let admitted_id = {
@@ -1131,7 +1136,7 @@ pub(in crate::routes::e2b) async fn await_pending_wake(
         let mut poll = OPERATION_POLL;
         loop {
             let pending = pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
-                db, org_id, &target_id,
+                db, org_id, &target_id, None,
             )
             .await
             .map_err(|error| {
