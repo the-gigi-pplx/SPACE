@@ -35,10 +35,11 @@ use crate::public_operations::{ApiProduct, CreatePublicOperationResult, PublicOp
 use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 use crate::routes::AppState;
 
-/// `pause` runs as a `SuspendSandbox` operation.
-pub const PAUSE_ENV: &str = "SPACE_ECW_SHARED_CORE_PAUSE";
-/// `connect`'s wake runs as a `WakeSandbox` operation.
-pub const CONNECT_ENV: &str = "SPACE_ECW_SHARED_CORE_CONNECT";
+/// `pause` runs as a `SuspendSandbox` operation and `connect`'s wake as a
+/// `WakeSandbox` one. One switch for both: a pause in the request can't
+/// order itself behind a wake on the shared core, so the two move
+/// together.
+pub const PAUSE_CONNECT_ENV: &str = "SPACE_ECW_SHARED_CORE_PAUSE_CONNECT";
 /// `DELETE` records its operation as [`ApiProduct::Ecw`] rather than as an
 /// actorless native one.
 pub const DELETE_ENV: &str = "SPACE_ECW_SHARED_CORE_DELETE";
@@ -59,27 +60,25 @@ const IN_PROGRESS_RETRY_AFTER: Duration = Duration::from_secs(1);
 /// An ECW verb that can run on the shared core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EcwVerb {
-    Pause,
-    Connect,
+    /// `pause` and `connect`'s wake.
+    PauseConnect,
     Delete,
 }
 
-/// Which ECW verbs run on the shared core: one deploy-time env switch per
-/// verb, each off by default, read once at startup. [`Self::enabled`] is the
+/// Which ECW verbs run on the shared core: one deploy-time env switch for
+/// pause and connect and one for delete, each off by default, read once at startup. [`Self::enabled`] is the
 /// one accessor every route reads, so a flag store can replace the env
 /// later without touching the routes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EcwSharedCore {
-    pause: bool,
-    connect: bool,
+    pause_connect: bool,
     delete: bool,
 }
 
 impl EcwSharedCore {
     pub fn from_env() -> Self {
         Self {
-            pause: pplx_space_env_vars::env_flag_var(PAUSE_ENV, false),
-            connect: pplx_space_env_vars::env_flag_var(CONNECT_ENV, false),
+            pause_connect: pplx_space_env_vars::env_flag_var(PAUSE_CONNECT_ENV, false),
             delete: pplx_space_env_vars::env_flag_var(DELETE_ENV, false),
         }
     }
@@ -88,16 +87,14 @@ impl EcwSharedCore {
     #[cfg(test)]
     pub fn all() -> Self {
         Self {
-            pause: true,
-            connect: true,
+            pause_connect: true,
             delete: true,
         }
     }
 
     pub fn enabled(&self, verb: EcwVerb) -> bool {
         match verb {
-            EcwVerb::Pause => self.pause,
-            EcwVerb::Connect => self.connect,
+            EcwVerb::PauseConnect => self.pause_connect,
             EcwVerb::Delete => self.delete,
         }
     }
@@ -241,18 +238,24 @@ impl Outstanding {
         let mut seen = false;
         let grace = tokio::time::Instant::now() + SLOT_COMMIT_GRACE;
         while tokio::time::Instant::now() < until {
-            match self.read().await {
-                WakeSeen::Active => seen = true,
-                WakeSeen::Ended => return true,
-                WakeSeen::Missing if seen || tokio::time::Instant::now() >= grace => return true,
-                WakeSeen::Missing | WakeSeen::Unread => {}
-            }
+            // Renewed before the read, and the read bounded by the next
+            // renewal, so a slow database can't let the lease lapse.
             if tokio::time::Instant::now() >= renew_at {
                 match guard.renew().await {
                     Ok(true) => renew_at = tokio::time::Instant::now() + renew_every,
                     Ok(false) => return false,
                     Err(_) => {}
                 }
+            }
+            let read_until = renew_at.max(tokio::time::Instant::now() + SLOT_HOLD_POLL);
+            let seen_now = tokio::time::timeout_at(read_until.min(until), self.read())
+                .await
+                .unwrap_or(WakeSeen::Unread);
+            match seen_now {
+                WakeSeen::Active => seen = true,
+                WakeSeen::Ended => return true,
+                WakeSeen::Missing if seen || tokio::time::Instant::now() >= grace => return true,
+                WakeSeen::Missing | WakeSeen::Unread => {}
             }
             tokio::time::sleep(SLOT_HOLD_POLL).await;
         }
@@ -1156,17 +1159,18 @@ where
 }
 
 /// Wait, until `deadline`, while an ECW wake of `sandbox` is queued or
-/// running, for a pause that runs in the request (its switch off) while
-/// another process's connect may run on the shared core: a wake that lost
-/// its claim would otherwise be reclaimed after the pause and undo it. A
-/// failed read, or a wake still pending at the deadline, ends the wait,
-/// and the pause runs as it does on main. Answers whether the wait saw no
-/// wake pending.
+/// running, for a pause that runs in the request while another process's
+/// connect may run on the shared core (only in the window a switch
+/// rollout leaves between replicas): a wake that lost its claim would
+/// otherwise be reclaimed after the pause and undo it. With no wake
+/// pending the pause runs as on main. A wake still pending at the
+/// deadline, or a failed read, answers the retryable in-progress `503`,
+/// since the pause can't be ordered after it.
 pub(in crate::routes::e2b) async fn await_pending_wake(
     db: &pplx_space_postgres_pool::Db,
     sandbox: &Sandbox,
     deadline: tokio::time::Instant,
-) -> bool {
+) -> Result<(), E2bApiError> {
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
     let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
     let wait = async {
@@ -1177,11 +1181,11 @@ pub(in crate::routes::e2b) async fn await_pending_wake(
             )
             .await
             {
-                Ok(false) => return true,
+                Ok(false) => return Ok(()),
                 Ok(true) => {}
                 Err(error) => {
                     tracing::warn!(%sandbox_id, %error, "failed to read pending wake operation");
-                    return false;
+                    return Err(in_progress());
                 }
             }
             tokio::time::sleep(poll).await;
@@ -1192,7 +1196,7 @@ pub(in crate::routes::e2b) async fn await_pending_wake(
         .await
         .unwrap_or_else(|_| {
             tracing::warn!(%sandbox_id, "pause outlasted a pending wake operation");
-            false
+            Err(in_progress())
         })
 }
 

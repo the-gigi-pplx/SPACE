@@ -942,8 +942,8 @@ async fn a_connect_waits_out_an_earlier_pending_suspend() -> pplx_space_test_env
 }
 
 /// A pause run in the request waits out an ECW wake recorded before it,
-/// until the budget ends and then goes on as on main, and goes on at once
-/// with none pending or once the wake has ended.
+/// until the budget ends and then answers the retryable 503, and goes on
+/// at once with none pending or once the wake has ended.
 #[tokio::test]
 async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_env::TestResult {
     use crate::public_operations::CreatePublicOperation;
@@ -958,7 +958,7 @@ async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_e
     let soon = || tokio::time::Instant::now() + Duration::from_millis(400);
 
     assert!(
-        await_pending_wake(&db, &sandbox, soon()).await,
+        await_pending_wake(&db, &sandbox, soon()).await.is_ok(),
         "no wake pending goes on at once"
     );
 
@@ -992,7 +992,7 @@ async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_e
         return Err("the native wake was not created".into());
     };
     assert!(
-        await_pending_wake(&db, &sandbox, soon()).await,
+        await_pending_wake(&db, &sandbox, soon()).await.is_ok(),
         "a native wake isn't waited on"
     );
 
@@ -1002,9 +1002,13 @@ async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_e
         return Err("the ECW wake was not created".into());
     };
     let before = tokio::time::Instant::now();
-    assert!(
-        !await_pending_wake(&db, &sandbox, soon()).await,
-        "a queued ECW wake is waited out to the budget"
+    assert_eq!(
+        await_pending_wake(&db, &sandbox, soon())
+            .await
+            .err()
+            .map(|error| error.status),
+        Some(StatusCode::SERVICE_UNAVAILABLE),
+        "a queued ECW wake is waited out to the budget, then answers the retryable 503"
     );
     assert!(
         before.elapsed() >= Duration::from_millis(350),
@@ -1018,7 +1022,7 @@ async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_e
     .execute(&test_db.pool)
     .await?;
     assert!(
-        await_pending_wake(&db, &sandbox, soon()).await,
+        await_pending_wake(&db, &sandbox, soon()).await.is_ok(),
         "an ended wake isn't waited on"
     );
     Ok(())

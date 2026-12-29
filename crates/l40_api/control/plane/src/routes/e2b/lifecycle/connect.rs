@@ -1009,7 +1009,7 @@ async fn connect_wake_once(
     // suspend's own and wait out its upload.
     let in_request = sandbox.lifecycle == SandboxLifecycle::Started.as_str()
         || sandbox.lifecycle == SandboxLifecycle::Suspending.as_str();
-    if state.ecw_shared_core.enabled(EcwVerb::Connect) && !in_request {
+    if state.ecw_shared_core.enabled(EcwVerb::PauseConnect) && !in_request {
         return shared_core::run_lifecycle(
             state,
             sandbox.org_id,

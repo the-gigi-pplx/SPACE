@@ -744,7 +744,10 @@ pub(super) async fn pause_sandbox_e2b(
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     validate_pause_request(body.map(|crate::e2b::E2bJson(request)| request))?;
     let client_id = request_client_id(&headers);
-    if state.ecw_shared_core.enabled(shared_core::EcwVerb::Pause) {
+    if state
+        .ecw_shared_core
+        .enabled(shared_core::EcwVerb::PauseConnect)
+    {
         let started = std::time::Instant::now();
         let scope = ecw_access_scope(&org, &federated);
         let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
@@ -764,14 +767,14 @@ pub(super) async fn pause_sandbox_e2b(
     }
     // Run in the request, it lands after any ECW wake another process
     // recorded on the shared core, which would otherwise undo it if
-    // reclaimed after it, waiting within the request's budget. A wake
-    // still pending past it doesn't hold the pause, which runs as on main.
+    // reclaimed after it, waiting within the request's budget. That only
+    // happens while a switch rollout leaves replicas on both paths; a wake
+    // still pending past the budget answers the retryable 503.
     let started = std::time::Instant::now();
     let scope = ecw_access_scope(&org, &federated);
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    let _ =
-        shared_core::await_pending_wake(&state.pool, &sandbox, shared_core::wait_deadline(started))
-            .await;
+    shared_core::await_pending_wake(&state.pool, &sandbox, shared_core::wait_deadline(started))
+        .await?;
     action_sandbox_e2b(
         state,
         scope,

@@ -46,11 +46,13 @@ Create has no row to admit. Removed: `connect_may_wake`,
   product, with the right `ActivationClient` (the caller's `X-Client-ID` for
   ECW) and metric identity (`metric_client_id`, `metric_client_class`). The
   ECW routes stopped stamping on their own.
-- Each moved verb has its own default-off deploy-time switch, read once at
+- The moved verbs sit behind default-off deploy-time switches, read once at
   startup behind one accessor, `EcwSharedCore::enabled(EcwVerb)` in
   `routes/e2b/lifecycle/shared_core.rs`:
-  - `SPACE_ECW_SHARED_CORE_PAUSE`
-  - `SPACE_ECW_SHARED_CORE_CONNECT`
+  - `SPACE_ECW_SHARED_CORE_PAUSE_CONNECT`: pause and connect's wake
+    together. They were two switches; connect on with pause off left a
+    pause in the request that can't order itself behind a shared wake, so
+    that config no longer exists.
   - `SPACE_ECW_SHARED_CORE_DELETE`
   - `SPACE_ECW_SHARED_CORE_FILES_EXEC` (internal API): the data plane's
     runtime-access decision also reads an accepted delete from the row's
@@ -94,8 +96,12 @@ Create has no row to admit. Removed: `connect_may_wake`,
 - A connect that settled re-holds for a suspend recorded meanwhile.
   A resume waits out suspends that ended before it (`await_ended_suspends`),
   and stops waiting once the row is one no bring-up runs from
-  (`bring_up_refused`). A legacy in-request pause waits within its action
-  budget for a pending ECW wake, then runs as on main. Superseded suspends, queued or running, are excluded
+  (`bring_up_refused`). A pause in the request (pause-and-connect switch
+  off) waits within its action budget for a pending ECW wake; with none
+  pending it runs as on main, and a wake still pending or unreadable when
+  the budget ends answers the retryable in-progress 503. Main can't reach
+  that state (no shared wake exists there), and with one switch it arises
+  only in a rollout's cross-replica window. Superseded suspends, queued or running, are excluded
   from joins and holds; an epoch compare tells a newer restore from the one
   the connect started.
 - A shared wake keeps the caller's client concurrency slot past the
@@ -333,8 +339,11 @@ the corners where that took care:
   which passes on `907b1f03d0` too).
 - A shared connect whose fresh re-read of the row fails answers 404, as on
   main (`an_unread_wake_refusal_answers_not_found`).
-- A legacy in-request pause behind a pending ECW wake waits within its
-  action budget and then runs, as on main; there's no 5 s cap and no 503.
+- A pause in the request behind a pending ECW wake waits within its
+  action budget (no 5 s cap). With no wake pending it runs as on main; a
+  wake still pending or unreadable at the budget answers the retryable 503
+  (`an_in_request_pause_waits_out_a_pending_ecw_wake`), a state main can't
+  reach.
 
 ## API behavior changes vs main
 
