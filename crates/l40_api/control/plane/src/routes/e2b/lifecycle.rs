@@ -767,12 +767,9 @@ pub(super) async fn pause_sandbox_e2b(
     // reclaimed after it.
     let scope = ecw_access_scope(&org, &federated);
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    shared_core::await_pending_wake(
-        &state.pool,
-        &sandbox,
-        shared_core::wait_deadline(std::time::Instant::now()),
-    )
-    .await?;
+    let started = std::time::Instant::now();
+    shared_core::await_pending_wake(&state.pool, &sandbox, shared_core::wait_deadline(started))
+        .await?;
     action_sandbox_e2b(
         state,
         scope,
@@ -780,7 +777,10 @@ pub(super) async fn pause_sandbox_e2b(
         e2b_native_pause_action(),
         SandboxApiMetricIdentity::ecw("pause"),
         Some(ecw_host_pair.host),
-        request_activation_client(client_id.as_deref()),
+        (
+            request_activation_client(client_id.as_deref()),
+            shared_core::remaining_activation(started)?,
+        ),
     )
     .await
 }
@@ -855,7 +855,10 @@ pub(super) async fn resume_sandbox_e2b(
         e2b_native_resume_action(),
         SandboxApiMetricIdentity::ecw("resume"),
         Some(ecw_host_pair.host),
-        request_activation_client(client_id.as_deref()),
+        (
+            request_activation_client(client_id.as_deref()),
+            shared_core::remaining_activation(started)?,
+        ),
     )
     .await
 }
@@ -900,7 +903,10 @@ pub(super) async fn action_sandbox_e2b(
     action: SandboxAction,
     metric_identity: SandboxApiMetricIdentity,
     domain: Option<String>,
-    activating_client: ActivationClient,
+    (activating_client, activation): (
+        ActivationClient,
+        Option<pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest>,
+    ),
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
 
@@ -925,7 +931,7 @@ pub(super) async fn action_sandbox_e2b(
             Some(&sandbox),
             metric_identity,
             action,
-            None,
+            activation,
             activating_client,
         )
         .await

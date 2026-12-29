@@ -119,6 +119,30 @@ pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::In
     )
 }
 
+/// What is left of a request's wait budget from `started` for the action
+/// it runs after a hold: none to pass while the hold took under a second,
+/// so the action keeps its own default, else the whole seconds left; a
+/// budget spent answers in progress, and a retry starts afresh.
+pub(in crate::routes::e2b) fn remaining_activation(
+    started: Instant,
+) -> Result<Option<pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest>, E2bApiError>
+{
+    let elapsed = started.elapsed();
+    if elapsed < std::time::Duration::from_secs(1) {
+        return Ok(None);
+    }
+    let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(elapsed);
+    match u32::try_from(left.as_secs()) {
+        Ok(0) | Err(_) => Err(in_progress()),
+        Ok(secs) => Ok(Some(
+            pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest {
+                blocking: None,
+                ready_timeout_secs: Some(secs),
+            },
+        )),
+    }
+}
+
 /// Run `action` on `sandbox` as an ECW lifecycle operation and wait for its
 /// outcome until `deadline`, the end of the request's wait budget. `tags`
 /// carries the client class and ID the route resolved, which the operation

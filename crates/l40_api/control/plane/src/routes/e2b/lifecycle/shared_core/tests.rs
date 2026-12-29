@@ -958,3 +958,33 @@ async fn an_in_request_pause_waits_out_a_pending_ecw_wake() -> pplx_space_test_e
         .map_err(|error| format!("an ended wake isn't waited on: {}", error.status))?;
     Ok(())
 }
+
+/// An action after a hold waits only what the hold left of the budget: its
+/// own default after a short hold, the seconds left after a long one, and
+/// an in-progress answer once the budget is spent.
+#[test]
+fn an_action_after_a_hold_waits_what_the_budget_left() {
+    let budget = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT;
+    let now = Instant::now();
+    assert!(matches!(remaining_activation(now), Ok(None)));
+    let Some(long_ago) = now.checked_sub(budget / 2) else {
+        return;
+    };
+    let left = remaining_activation(long_ago)
+        .ok()
+        .flatten()
+        .and_then(|request| request.ready_timeout_secs)
+        .map(u64::from);
+    assert!(
+        left.is_some_and(|secs| secs > 0 && secs <= budget.as_secs() / 2 + 1),
+        "{left:?}"
+    );
+    if let Some(spent) = now.checked_sub(budget) {
+        assert_eq!(
+            remaining_activation(spent)
+                .map_err(|error| error.status)
+                .err(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+}

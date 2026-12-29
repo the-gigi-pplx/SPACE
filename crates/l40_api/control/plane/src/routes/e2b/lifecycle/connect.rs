@@ -875,9 +875,14 @@ async fn wake_for_connect(
         return Ok((true, Some((sandbox, native))));
     }
     // A peer finished the wake before this one ran: the rows it left are
-    // read again rather than the ones before it.
+    // read again rather than the ones before it. One that still needs a
+    // wake (a started row whose node reports it paused, which this second
+    // no-op didn't repair) is retried, not answered as connected.
     let (sandbox, native) = reread_woken(state, scope, sandbox_id, false).await?;
     refuse_overtaken(&sandbox, &native)?;
+    if should_wake_on_connect(&sandbox, &native) {
+        return Err(shared_core::in_progress());
+    }
     Ok((false, Some((sandbox, native))))
 }
 
