@@ -139,7 +139,9 @@ async fn settle_for_wake(
     // between, to be reclaimed): the queue is read again, so the connect
     // lands after that pause rather than being undone by its retry. A row
     // the hold moved on, or whose resident changed, carries no proof the
-    // settle took.
+    // settle took, nor does one a lifecycle operation moved meanwhile (a
+    // suspend that rolled back to `started` on the same execution bumped
+    // the lease epoch, and may have left the VM paused in place).
     let fresh = if teardown_lifecycle_connect_error(&settled_row).is_none() {
         let (scope, sandbox_id) = target;
         shared_core::await_pending_suspend(
@@ -158,6 +160,8 @@ async fn settle_for_wake(
             && fresh.active_node_id == settled_row.active_node_id
             && fresh.active_pod_uid == settled_row.active_pod_uid
             && fresh.active_activation_attempt_id == settled_row.active_activation_attempt_id
+            && fresh.lease.as_ref().map(|lease| lease.epoch)
+                == settled_row.lease.as_ref().map(|lease| lease.epoch)
     });
     if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
         return Err(err);
