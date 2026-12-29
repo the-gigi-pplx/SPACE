@@ -1737,6 +1737,30 @@ mod response_tests {
         assert_eq!(resident(&info, &sandbox, upload), None);
     }
 
+    /// Residency evidence speaks only for the row it was asked of: a row
+    /// whose lifecycle or execution changed has moved on, and one that only
+    /// aged has not.
+    #[test]
+    fn a_proof_is_of_the_row_it_was_asked_of() {
+        use crate::controllers::sandbox::lifecycle_delegates::row_moved_on;
+        let mut proven = sandbox_with_network_policy(None, 0, None, None);
+        proven.lifecycle = "suspending".into();
+        proven.active_execution_generation = Some(3);
+        proven.active_pod_uid = Some(PodUid::parse("pod-a").unwrap());
+        let mut aged = proven.clone();
+        aged.updated_at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5);
+        assert!(!row_moved_on(&proven, &aged), "an unchanged row");
+        let mut committed = proven.clone();
+        committed.lifecycle = "suspended".into();
+        assert!(row_moved_on(&proven, &committed), "its suspend committed");
+        let mut successor = proven.clone();
+        successor.active_execution_generation = Some(4);
+        assert!(row_moved_on(&proven, &successor), "a successor execution");
+        let mut replaced = proven.clone();
+        replaced.active_pod_uid = Some(PodUid::parse("pod-b").unwrap());
+        assert!(row_moved_on(&proven, &replaced), "a replaced pod");
+    }
+
     fn sandbox_with_network_policy(
         override_policy: Option<NetworkPolicyV1>,
         override_generation: i64,
@@ -2107,4 +2131,29 @@ async fn opening_a_port_on_a_suspended_sandbox_admits_its_access_wake()
         assert_eq!(admitted(id), expected, "{active_node:?}");
     }
     Ok(())
+}
+
+/// A resident resume whose resident is gone falls back to a wake only for
+/// a wake: an explicit resume answers its error rather than start or
+/// restore, and a connect's wake still refuses a stopped row.
+#[test]
+fn a_gone_resident_falls_back_only_for_a_wake() {
+    use super::IfResidentGone;
+    use pplx_space_public_api::SandboxLifecycleAction;
+    for (action, may_start, expected) in [
+        (SandboxLifecycleAction::Wake, true, IfResidentGone::Wake),
+        (
+            SandboxLifecycleAction::Wake,
+            false,
+            IfResidentGone::WakeUnlessStopped,
+        ),
+        (SandboxLifecycleAction::Resume, true, IfResidentGone::Fail),
+        (SandboxLifecycleAction::Resume, false, IfResidentGone::Fail),
+    ] {
+        assert_eq!(
+            IfResidentGone::for_action(action, may_start),
+            expected,
+            "{action:?} may_start={may_start}"
+        );
+    }
 }

@@ -1,7 +1,9 @@
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
 use pplx_space_sandbox_model::SandboxLifecycle;
+use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
+use pplx_space_snapshot_store::upload::SuspendUpload;
 
-use super::suspend_fence::fenced_connect;
+use super::shared_core::{self, EcwVerb};
 use super::{
     AppState, AuthOrg, ConnectSandboxRequestE2b, ConnectTouchRecovery, E2bApiError,
     ECW_DEFAULT_TEMPLATE_ID, Extension, HeaderMap, Json, LiveKeepaliveTouchOutcome, MatchedEcwHost,
@@ -10,11 +12,306 @@ use super::{
     deliver_keepalive_touch, ecw_access_scope, federated_grant_required, federated_owner_ref,
     fetch_scoped_sandbox, optional_request_federated_service_grant, persist_request_grant,
     record_e2b_connect_activation, request_activation_client, request_client_id,
-    should_touch_on_connect, should_wake_on_connect, teardown_lifecycle_connect_error,
-    terminal_sandbox_error, touch_observed_at_now, translate_sandbox_state,
+    observed_access_error, should_touch_on_connect, should_wake_on_connect,
+    teardown_lifecycle_connect_error, touch_observed_at_now,
 };
 
 const CONNECT_UNREACHABLE_TOUCH_RETRY_ATTEMPTS: usize = 2;
+
+/// The rows as a wake left them, which the connect's keepalive and answer
+/// use instead of what it first read, refused if a teardown landed since.
+///
+/// Only a wake that didn't reach the runtime (`reached` false) is refused on
+/// a terminal node observation: after a restore, the node's cached status
+/// from before the suspend may still read terminal until it publishes anew.
+async fn reread_woken(
+    state: &AppState,
+    scope: &super::SandboxAccessScope,
+    sandbox_id: &str,
+    reached: bool,
+) -> Result<(Sandbox, SandboxResponse), E2bApiError> {
+    let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+    if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
+        return Err(err);
+    }
+    let native = state
+        .sandbox_controller
+        .tracked_response(&state.pool, sandbox.clone())
+        .await
+        .map_err(controller_error)?;
+    if let Some(err) = stored_teardown_error(&sandbox, &native) {
+        return Err(err);
+    }
+    // A wake that found the row already woken didn't reach the runtime, so
+    // a terminal answer from its node refuses the connect, as on admission.
+    if !reached && let Some(err) = observed_access_error(&sandbox, &native) {
+        return Err(err);
+    }
+    Ok((sandbox, native))
+}
+
+/// The teardown answer for a stop or delete the native view's own read saw
+/// land after the row was read, as the initial connect answers one.
+fn stored_teardown_error(sandbox: &Sandbox, native: &SandboxResponse) -> Option<E2bApiError> {
+    let stored = native.state_input.stored_lifecycle()?;
+    if stored == sandbox.lifecycle {
+        return None;
+    }
+    let mut newer = sandbox.clone();
+    stored.clone_into(&mut newer.lifecycle);
+    teardown_lifecycle_connect_error(&newer)
+}
+
+/// A settled row, its native view, any proven resident state, and whether
+/// an upload was settled.
+type SettledForWake = (
+    Sandbox,
+    SandboxResponse,
+    Option<SandboxLifecycleState>,
+    bool,
+);
+
+/// A wake of a `started`, `paused` or finalizing `suspending` row settles
+/// its pending suspend upload first, as the connect fence did: the wake goes on from the settled row,
+/// refused if a teardown or terminal state landed meanwhile, with the
+/// resident state the node proved, so it isn't probed again, and whether
+/// there was an upload to settle. A `suspended` or `restoring` row has its
+/// committed upload promoted, unwaited; other rows go on as they are.
+async fn settle_for_wake(
+    state: &AppState,
+    target: (&super::SandboxAccessScope, &str),
+    sandbox: Sandbox,
+    native: SandboxResponse,
+    (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
+) -> Result<SettledForWake, E2bApiError> {
+    let settled = match sandbox.lifecycle.parse() {
+        Ok(SandboxLifecycle::Suspending) => {
+            match settle_finalizing(state, target, &sandbox, (identity, started)).await? {
+                // A suspend that rolled back leaves a started (or paused)
+                // row whose upload is settled in turn, so a VM paused in
+                // place on its pod is resumed on the node's proof. The
+                // rollback moves the row's lifecycle stamp past the
+                // capture's registration, so the upload the wait saw is
+                // carried, for the same execution, rather than looked up
+                // again.
+                Some((fresh, pinned))
+                    if matches!(
+                        fresh.lifecycle.parse(),
+                        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused)
+                    ) =>
+                {
+                    let pinned = pinned.map(|upload| (upload, sandbox.active_execution_generation));
+                    let proven = state
+                        .sandbox_controller
+                        .settle_connect_suspend(
+                            &state.pool,
+                            &fresh,
+                            (identity, started),
+                            true,
+                            pinned,
+                        )
+                        .await
+                        .map_err(fence_error)?;
+                    Some(proven.unwrap_or((fresh, None)))
+                }
+                other => other.map(|(fresh, _)| (fresh, None)),
+            }
+        }
+        Ok(SandboxLifecycle::Started | SandboxLifecycle::Paused) => state
+            .sandbox_controller
+            .settle_connect_suspend(&state.pool, &sandbox, (identity, started), true, None)
+            .await
+            .map_err(fence_error)?,
+        Ok(SandboxLifecycle::Suspended | SandboxLifecycle::Restoring) => {
+            state
+                .sandbox_controller
+                .promote_committed_suspend(&state.pool, sandbox.id)
+                .await;
+            return Ok((sandbox, native, None, false));
+        }
+        _ => return Ok((sandbox, native, None, false)),
+    };
+    let Some((fresh, proof)) = settled else {
+        return Ok((sandbox, native, None, false));
+    };
+    if let Some(err) = teardown_lifecycle_connect_error(&fresh) {
+        return Err(err);
+    }
+    let native = state
+        .sandbox_controller
+        .tracked_response(&state.pool, fresh.clone())
+        .await
+        .map_err(controller_error)?;
+    if let Some(err) = observed_access_error(&fresh, &native) {
+        return Err(err);
+    }
+    Ok((fresh, native, proof, true))
+}
+
+/// A suspend settlement's error, a finalizing one classified as the connect
+/// fence classified its retryable 503: a route not ready yet.
+fn fence_error(err: crate::controllers::ControllerError) -> E2bApiError {
+    let finalizing = err.retry_after_cause()
+        == Some(crate::controllers::ControllerRetryAfterCause::SuspendFinalizing);
+    let error = controller_error(err);
+    if finalizing {
+        error.with_classification(ResponseOrigin::Cluster, ResponseKind::RouteNotReady)
+    } else {
+        error
+    }
+}
+
+/// The longest a connect waits on a `suspending` row's upload, as the
+/// connect fence did, before answering the retryable finalizing 503.
+const SUSPEND_FINALIZE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A `suspending` row finalizing a suspend no longer open is settled first,
+/// as the fence settled it: its upload is waited on (an open suspend isn't
+/// while the supersede is on; the wake supersedes it) until the row moves
+/// on or the upload is gone.
+/// Returns the re-read row once it changed, `None` if nothing was pending
+/// and the row is as read. A suspend that rolled back since the row was
+/// read moved its lifecycle stamp past the upload's registration, so the
+/// row is read again to go on from the newer one.
+async fn settle_finalizing(
+    state: &AppState,
+    (scope, sandbox_id): (&super::SandboxAccessScope, &str),
+    sandbox: &Sandbox,
+    (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
+) -> Result<Option<(Sandbox, Option<SuspendUpload>)>, E2bApiError> {
+    let wait = async {
+        let UploadWait::Pending(mut pinned) = suspend_upload_wait(state, sandbox).await else {
+            let fresh = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+            let moved = fresh.lifecycle != sandbox.lifecycle
+                || fresh.active_execution_generation != sandbox.active_execution_generation;
+            return Ok(moved.then_some((fresh, None)));
+        };
+        #[cfg(all(test, feature = "kubernetes"))]
+        crate::controllers::sandbox::test_signals::suspend_settle_entered(sandbox.id);
+        let mut delay = std::time::Duration::from_millis(100);
+        let mut next_hint = tokio::time::Instant::now();
+        loop {
+            // Helped along as the fence did: a gone pod is retired, and the
+            // upload's priority raised, every few seconds.
+            if tokio::time::Instant::now() >= next_hint {
+                state
+                    .sandbox_controller
+                    .help_finalizing_suspend(&state.pool, sandbox.id)
+                    .await;
+                next_hint = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(1));
+            let fresh = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+            if fresh.lifecycle != sandbox.lifecycle
+                || fresh.active_execution_generation != sandbox.active_execution_generation
+            {
+                return Ok(Some((fresh, pinned)));
+            }
+            match suspend_upload_wait(state, &fresh).await {
+                UploadWait::Pending(upload) => pinned = upload.or(pinned),
+                // A rollback after the read moved the lifecycle stamp past
+                // the upload's registration: the row is read again, so a
+                // rolled-back suspend's started row is settled with the pin.
+                UploadWait::Settled => {
+                    let settled = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+                    return Ok(Some((settled, pinned)));
+                }
+            }
+        }
+    };
+    let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
+        .saturating_sub(started.elapsed())
+        .min(SUSPEND_FINALIZE_BUDGET);
+    match tokio::time::timeout(left, wait).await {
+        Ok(settled) => settled,
+        Err(_) => {
+            crate::controllers::sandbox::record_reconnect_attempt(
+                identity,
+                &sandbox.lifecycle,
+                crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
+                crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
+                crate::metrics::sandbox::api::ReconnectReason::Unavailable,
+                started,
+            );
+            Err(fence_error(
+                crate::controllers::sandbox::lifecycle::suspend_finalizing(),
+            ))
+        }
+    }
+}
+
+/// Whether a `suspending` row's upload is pending, as [`suspend_upload_wait`]
+/// reads it.
+#[cfg(test)]
+async fn suspend_upload_pending(state: &AppState, sandbox: &Sandbox) -> bool {
+    matches!(
+        suspend_upload_wait(state, sandbox).await,
+        UploadWait::Pending(_)
+    )
+}
+
+/// What a connect waits on for a `suspending` row: a pending upload (the
+/// one it read, unless the read failed), or nothing.
+enum UploadWait {
+    Pending(Option<SuspendUpload>),
+    Settled,
+}
+
+/// Whether a `suspending` row's upload is pending with no suspend open, and
+/// which; an unreadable answer counts as pending, as the fence waited then.
+/// With the supersede off
+/// ([`crate::golden_lifecycle::Gate::supersedes_captured_suspends`]), an
+/// open suspend doesn't release the wait either: the connect waits on its
+/// upload, as before the supersede.
+async fn suspend_upload_wait(state: &AppState, sandbox: &Sandbox) -> UploadWait {
+    if state
+        .sandbox_controller
+        .golden_lifecycle()
+        .supersedes_captured_suspends()
+        && matches!(
+            pplx_space_sandbox_store::lifecycle_lease::supersede::open_suspend(
+                &state.pool,
+                sandbox.id
+            )
+            .await,
+            Ok(Some(_))
+        )
+    {
+        return UploadWait::Settled;
+    }
+    match pplx_space_snapshot_store::upload::reconnect_upload(
+        &state.pool,
+        sandbox.id,
+        sandbox.active_execution_generation,
+    )
+    .await
+    {
+        Ok(None) => UploadWait::Settled,
+        Ok(Some(upload)) => UploadWait::Pending(Some(upload)),
+        Err(_) => UploadWait::Pending(None),
+    }
+}
+
+/// The timeout a connect answers once its keepalive retries are spent
+/// without reaching the runtime, reported as a rejected reconnect.
+fn touch_unavailable(
+    identity: SandboxApiMetricIdentity,
+    sandbox: &Sandbox,
+    started: std::time::Instant,
+) -> E2bApiError {
+    crate::controllers::sandbox::record_reconnect_attempt(
+        identity,
+        &sandbox.lifecycle,
+        crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
+        crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
+        crate::metrics::sandbox::api::ReconnectReason::Unavailable,
+        started,
+    );
+    E2bApiError::sandbox_timeout()
+        .with_classification(ResponseOrigin::Cluster, ResponseKind::RouteNotReady)
+}
+
 const CONNECT_UNREACHABLE_TOUCH_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(50);
 const CONNECT_V2_DEFAULT_TIMEOUT_SECS: u32 = 300;
@@ -160,7 +457,23 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         federated_grant_required(),
     )?;
     let scope = ecw_access_scope(&org, &federated);
-    let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+    let mut sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+    // A pause recorded before this connect lands first, whether or not its
+    // waiter is still there: until its suspend opens, the row reads as it
+    // did before (or as an earlier restore leaves it), and a keepalive or a
+    // joined restore now would be undone by it. The connect goes on from
+    // the row the suspend leaves. Only a pause on the shared core can be
+    // left queued, so only those hold it, whichever process recorded them;
+    // with none recorded, a connect goes on as before.
+    if teardown_lifecycle_connect_error(&sandbox).is_none() {
+        sandbox = shared_core::await_pending_suspend(
+            &state.pool,
+            sandbox,
+            shared_core::wait_deadline(reconnect_started_at),
+            || fetch_scoped_sandbox(&state, &scope, &sandbox_id),
+        )
+        .await?;
+    }
     // Informational only: log the connecting client so it shows in Datadog.
     // Never gates control-plane behavior. Metadata persistence is intentionally
     // deferred for now.
@@ -179,7 +492,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         Ok(native) => native,
         Err(err) => return Err(controller_error(err)),
     };
-    if translate_sandbox_state(&native).is_none() {
+    if let Some(err) = observed_access_error(&sandbox, &native) {
         crate::controllers::sandbox::record_reconnect_attempt(
             reconnect_identity,
             &sandbox.lifecycle,
@@ -188,23 +501,45 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             crate::metrics::sandbox::api::ReconnectReason::TerminalLifecycle,
             reconnect_started_at,
         );
-        return Err(terminal_sandbox_error(&native));
+        return Err(err);
     }
     if let Some(err) = teardown_lifecycle_connect_error(&sandbox) {
         return Err(err);
     }
-    let context = (reconnect_identity, reconnect_started_at);
-    let fence = |row, view| fenced_connect(&state, &scope, row, view, context);
-    let ((sandbox, native, in_place), wakes_into_suspend) =
-        if matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
-            || should_wake_on_connect(&sandbox, &native)
-        {
-            fence(sandbox, native).await?
-        } else {
-            ((sandbox, native, None), false)
-        };
-    // Renewed only once the lifecycle checks pass, so a renewal error cannot
-    // preempt their answer and a refused sandbox gets no newer grant.
+    // A connect into a suspending sandbox is a wake too, rather than a touch
+    // of a runtime being suspended: with the supersede on, the golden gate
+    // supersedes a suspend whose capture landed and answers busy to one
+    // still capturing; with it off, the connect first waits on the suspend's
+    // upload. A wake that meets one still finalizing settles it and retries.
+    let needs_wake = matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+        || should_wake_on_connect(&sandbox, &native);
+    // A `started` or `paused` row's suspend upload settles before the grant
+    // is renewed, as the fence once did, so a connect its settlement
+    // refuses, or whose row a teardown took meanwhile, renews nothing.
+    let (sandbox, native, in_place, settled) = if needs_wake {
+        settle_for_wake(
+            &state,
+            (&scope, &sandbox_id),
+            sandbox,
+            native,
+            (reconnect_identity, reconnect_started_at),
+        )
+        .await?
+    } else {
+        (sandbox, native, None, false)
+    };
+    // A settled row may be one a concurrent restore already brought back:
+    // only a proven resident, a suspending row or one still needing a wake
+    // is woken; the rest gets the ordinary keepalive.
+    let needs_wake = needs_wake
+        && (!settled
+            || in_place.is_some()
+            || matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+            || should_wake_on_connect(&sandbox, &native));
+    // Renewed only once the lifecycle checks pass (and a finalizing suspend
+    // settled), so a renewal error cannot preempt their answer and a refused
+    // sandbox gets no newer grant, yet before the wake, whose restore may
+    // need it to unwrap the rootfs key.
     // Warn-and-continue, unlike refresh: renewal on connect is opportunistic
     // (the headers are optional here during the ramp) and a transient store
     // failure must not kill a reconnect that would otherwise succeed. Refresh
@@ -226,40 +561,37 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 
     let mut touched_by_wake = false;
     let mut wake_attempted = false;
-    // A connect into a suspend still open is a wake: it supersedes a
-    // suspend whose capture landed, and is answered busy by one still
-    // capturing, rather than touching a runtime being suspended.
-    if in_place.is_some() || wakes_into_suspend || should_wake_on_connect(&sandbox, &native) {
+    // Whether a wake of this connect's reached the controller, which then
+    // reported the reconnect: one a peer's wake answered didn't.
+    let mut wake_reported = false;
+    let (sandbox, native) = if needs_wake {
         wake_attempted = true;
         wake_trace.wake_required();
-        if let Err(err) =
-            record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle).await
-        {
-            wake_trace.failed();
-            return Err(err);
-        }
-        match state
-            .sandbox_controller
-            .connect_wake(
-                &state.pool,
-                &sandbox,
-                reconnect_identity,
-                in_place,
-                request_activation_client(client_id.as_deref()),
-                reconnect_started_at,
-            )
-            .await
-        {
-            Ok(_) => {
-                wake_trace.wake_completed();
-                touched_by_wake = true;
-            }
+        let woken = wake_for_connect(
+            &state,
+            &scope,
+            &sandbox_id,
+            &sandbox,
+            (reconnect_identity, reconnect_started_at),
+            client_id.as_deref(),
+            in_place,
+        );
+        let (dispatched, reread) = match woken.await {
+            Ok(woken) => woken,
             Err(err) => {
                 wake_trace.failed();
-                return Err(controller_error(err));
+                return Err(err);
             }
-        }
-    }
+        };
+        wake_trace.wake_completed();
+        // A wake that found the sandbox already running didn't reach the
+        // runtime, so the connect still owes it its keepalive.
+        touched_by_wake = dispatched;
+        wake_reported = dispatched;
+        reread.unwrap_or((sandbox, native))
+    } else {
+        (sandbox, native)
+    };
 
     let current_policy = native
         .auto_lifecycle
@@ -301,48 +633,100 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
                 Ok(native) => native,
                 Err(err) => return Err(controller_error(err)),
             };
+            // A wake this connect already saw answered isn't followed by
+            // another behind a suspend that took the row since.
+            if wake_attempted {
+                refuse_overtaken(&sandbox, &native)?;
+            }
             match connect_touch_recovery(touch_outcome, &sandbox, &native, retries_remaining) {
                 ConnectTouchRecovery::Wake => {
-                    let ((sandbox, _, in_place), _) = fence(sandbox, native).await?;
+                    // A recovery wake settles a pending suspend upload too;
+                    // a row the settlement found already running again is
+                    // touched again, within the same retries.
+                    let before = (
+                        sandbox.lifecycle.clone(),
+                        sandbox.active_execution_generation,
+                    );
+                    let (sandbox, native, in_place, settled) = settle_for_wake(
+                        &state,
+                        (&scope, &sandbox_id),
+                        sandbox,
+                        native,
+                        (reconnect_identity, reconnect_started_at),
+                    )
+                    .await?;
+                    // A suspend that landed while the upload settled is
+                    // not undone by a second wake either.
+                    if settled && wake_attempted {
+                        refuse_overtaken(&sandbox, &native)?;
+                    }
+                    // One the settlement found newly suspending goes through
+                    // the wake gate, which supersedes or answers busy (or,
+                    // with the supersede off, refuses it for the open
+                    // suspend).
+                    // Only a row the settlement found moved on (another
+                    // execution, or a lifecycle that changed) skips the
+                    // repair wake; an unchanged one still gets it.
+                    let moved_on = sandbox.lifecycle != before.0
+                        || sandbox.active_execution_generation != before.1;
+                    if settled
+                        && moved_on
+                        && in_place.is_none()
+                        && !matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
+                        && !should_wake_on_connect(&sandbox, &native)
+                    {
+                        if retries_remaining == 0 {
+                            return Err(touch_unavailable(
+                                reconnect_identity,
+                                &sandbox,
+                                reconnect_started_at,
+                            ));
+                        }
+                        retried = Some((sandbox, native));
+                        retries_remaining -= 1;
+                        continue;
+                    }
                     wake_attempted = true;
                     wake_trace.wake_required();
-                    if let Err(err) =
-                        record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle)
-                            .await
-                    {
-                        wake_trace.failed();
-                        return Err(err);
-                    }
-                    state
-                        .sandbox_controller
-                        .connect_wake(
-                            &state.pool,
-                            &sandbox,
-                            reconnect_identity,
-                            in_place,
-                            request_activation_client(client_id.as_deref()),
-                            reconnect_started_at,
-                        )
-                        .await
-                        .map_err(|err| {
+                    let woken = wake_for_connect(
+                        &state,
+                        &scope,
+                        &sandbox_id,
+                        &sandbox,
+                        (reconnect_identity, reconnect_started_at),
+                        client_id.as_deref(),
+                        in_place,
+                    );
+                    let (dispatched, reread) = match woken.await {
+                        Ok(woken) => woken,
+                        Err(err) => {
                             wake_trace.failed();
-                            controller_error(err)
-                        })?;
+                            return Err(err);
+                        }
+                    };
                     wake_trace.wake_completed();
-                    break;
+                    if dispatched {
+                        wake_reported = true;
+                        break;
+                    }
+                    // A peer's wake restored it without reaching the
+                    // runtime for this connect: touch the sandbox it left,
+                    // within the same retries, which bound these too.
+                    if retries_remaining == 0 {
+                        return Err(touch_unavailable(
+                            reconnect_identity,
+                            &sandbox,
+                            reconnect_started_at,
+                        ));
+                    }
+                    retried = reread;
+                    retries_remaining -= 1;
                 }
                 ConnectTouchRecovery::Timeout => {
-                    crate::controllers::sandbox::record_reconnect_attempt(
+                    return Err(touch_unavailable(
                         reconnect_identity,
-                        &sandbox.lifecycle,
-                        crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
-                        crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
-                        crate::metrics::sandbox::api::ReconnectReason::Unavailable,
+                        &sandbox,
                         reconnect_started_at,
-                    );
-                    return Err(E2bApiError::sandbox_timeout().with_classification(
-                        ResponseOrigin::Cluster,
-                        ResponseKind::RouteNotReady,
                     ));
                 }
                 ConnectTouchRecovery::Continue => {
@@ -364,19 +748,23 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         // updates the runtime alone. Reconnects to running sandboxes are the
         // common case, so skip reading the same rows again.
         None if !wake_attempted => (sandbox, native),
+        // A stop or delete queued behind the wake answers as it would have
+        // up front, rather than a woken sandbox's credentials.
         None => {
-            let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-            let native = match state
-                .sandbox_controller
-                .tracked_response(&state.pool, sandbox.clone())
-                .await
-            {
-                Ok(native) => native,
-                Err(err) => return Err(controller_error(err)),
-            };
-            (sandbox, native)
+            let woken = reread_woken(&state, &scope, &sandbox_id, wake_reported).await?;
+            refuse_overtaken(&woken.0, &woken.1)?;
+            woken
         }
     };
+    // A newer restore that overtook a wake isn't ready to answer with
+    // credentials, whichever rows answer; the connect is retried to join it.
+    let restoring = SandboxLifecycle::Restoring.as_str();
+    if wake_attempted
+        && (sandbox.lifecycle == restoring
+            || native.state_input.stored_lifecycle() == Some(restoring))
+    {
+        return Err(shared_core::in_progress());
+    }
     if let Some(timeout) = requested_timeout_secs {
         let until = prost_types::Timestamp {
             seconds: observed_at.seconds.saturating_add(i64::from(timeout)),
@@ -400,7 +788,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         .or_else(|| sandbox.template_id.clone())
         .unwrap_or_else(|| ECW_DEFAULT_TEMPLATE_ID.to_string());
 
-    if !wake_attempted {
+    if !wake_reported {
         crate::controllers::sandbox::record_reconnect_attempt(
             reconnect_identity,
             &sandbox.lifecycle,
@@ -420,3 +808,183 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         sandbox.ecw_credential_epoch,
     )))
 }
+
+/// The connect's wake: a `WakeSandbox` operation on the shared executor,
+/// which stamps the activation, when the connect switch is on, and otherwise
+/// the in-request wake this route ran before. Either one resumes a VM paused
+/// in place on a `started` row, as a native wake would.
+///
+/// A `started` row this connect found unreachable or not started is a repair,
+/// not a lifecycle change: the operation would read the row as running and
+/// answer it done, so that one always runs the in-request wake, which
+/// re-establishes the runtime. A `suspending` row's wake runs there too:
+/// only that wake reaches the gate's supersede of a captured suspend, or
+/// its typed busy answer before the capture.
+/// A connect's wake, and whether it reached the runtime. One another
+/// operation's wake answered leaves the rows as that wake left them, which
+/// are re-read and returned. The operation reads a `started` row as woken
+/// even when its node still reports the VM paused (a suspend that rolled
+/// back leaves one): such a row gets the repair a connect that first found
+/// it so runs, once. `in_place` is the resident state the connect's
+/// settlement of `sandbox` proved, which its first wake uses as proven.
+async fn wake_for_connect(
+    state: &AppState,
+    scope: &super::SandboxAccessScope,
+    sandbox_id: &str,
+    sandbox: &Sandbox,
+    (identity, started): (SandboxApiMetricIdentity, std::time::Instant),
+    client_id: Option<&str>,
+    in_place: Option<SandboxLifecycleState>,
+) -> Result<(bool, Option<(Sandbox, SandboxResponse)>), E2bApiError> {
+    let ran = connect_wake(state, sandbox, identity, client_id, started, in_place).await?;
+    if reached_runtime(ran, identity, sandbox, started) {
+        return Ok((true, None));
+    }
+    let (sandbox, native) = reread_woken(state, scope, sandbox_id, false).await?;
+    refuse_overtaken(&sandbox, &native)?;
+    if !should_wake_on_connect(&sandbox, &native) {
+        return Ok((false, Some((sandbox, native))));
+    }
+    let ran = connect_wake(state, &sandbox, identity, client_id, started, None).await?;
+    if reached_runtime(ran, identity, &sandbox, started) {
+        return Ok((true, Some((sandbox, native))));
+    }
+    // A peer finished the wake before this one ran: the rows it left are
+    // read again rather than the ones before it.
+    let (sandbox, native) = reread_woken(state, scope, sandbox_id, false).await?;
+    refuse_overtaken(&sandbox, &native)?;
+    Ok((false, Some((sandbox, native))))
+}
+
+/// A row a suspend took after this connect's wake answered, `suspending`
+/// included: it is not woken again behind that suspend, nor answered as
+/// connected, so the connect is retried. Only a `started` row (the
+/// rolled-back suspend's, which the repair wakes) or a `restoring` one (a
+/// peer's wake to join) goes on.
+fn refuse_overtaken(sandbox: &Sandbox, native: &SandboxResponse) -> Result<(), E2bApiError> {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    let goes_on = [SandboxLifecycle::Started, SandboxLifecycle::Restoring]
+        .iter()
+        .any(|lifecycle| sandbox.lifecycle == lifecycle.as_str());
+    // ECW shows a suspending row as running, so it is named outright.
+    let suspending = sandbox.lifecycle == SandboxLifecycle::Suspending.as_str();
+    // The native view reads the row again: a suspend that committed between
+    // the two reads shows in its stored lifecycle, not the row's.
+    let suspended_since = native.state_input.stored_lifecycle().is_some_and(|stored| {
+        stored != sandbox.lifecycle
+            && [
+                SandboxLifecycle::Suspending,
+                SandboxLifecycle::Suspended,
+                SandboxLifecycle::Paused,
+            ]
+            .iter()
+            .any(|lifecycle| stored == lifecycle.as_str())
+    });
+    if let Some(err) = stored_teardown_error(sandbox, native) {
+        return Err(err);
+    }
+    if suspending || suspended_since || (should_wake_on_connect(sandbox, native) && !goes_on) {
+        return Err(shared_core::in_progress());
+    }
+    Ok(())
+}
+
+/// Whether a wake reached the runtime, which reported the reconnect: one
+/// this connect joined reported its owner's, so this one reports its own.
+fn reached_runtime(
+    ran: shared_core::Ran,
+    identity: SandboxApiMetricIdentity,
+    sandbox: &Sandbox,
+    started: std::time::Instant,
+) -> bool {
+    use crate::metrics::sandbox::api::{ReconnectOutcome, ReconnectReason, ReconnectTerminalPhase};
+    match ran {
+        shared_core::Ran::Dispatched => true,
+        shared_core::Ran::Joined => {
+            crate::controllers::sandbox::record_reconnect_attempt(
+                identity,
+                &sandbox.lifecycle,
+                ReconnectOutcome::WakeSubmitted,
+                ReconnectTerminalPhase::Ready,
+                ReconnectReason::Ok,
+                started,
+            );
+            true
+        }
+        shared_core::Ran::AlreadyCompleted => false,
+    }
+}
+
+async fn connect_wake(
+    state: &AppState,
+    sandbox: &Sandbox,
+    identity: SandboxApiMetricIdentity,
+    client_id: Option<&str>,
+    started: std::time::Instant,
+    in_place: Option<SandboxLifecycleState>,
+) -> Result<shared_core::Ran, E2bApiError> {
+    let woken = connect_wake_once(state, sandbox, identity, client_id, started, in_place).await;
+    let Err(err) = woken else {
+        return woken;
+    };
+    // A stop, delete or failure that landed while the wake waited or was
+    // queued answers as it would have up front. The look is held to what is
+    // left of the connect's budget, and skipped once none is.
+    let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
+        .saturating_sub(started.elapsed());
+    if left.is_zero() {
+        return Err(err);
+    }
+    let look = crate::controllers::sandbox::fetch_sandbox(&state.pool, sandbox.id);
+    match tokio::time::timeout(left, look).await {
+        Ok(Ok(Some(fresh))) => Err(teardown_lifecycle_connect_error(&fresh).unwrap_or(err)),
+        Ok(Ok(None)) => Err(E2bApiError::not_found("Sandbox")),
+        Ok(Err(_)) | Err(_) => Err(err),
+    }
+}
+
+async fn connect_wake_once(
+    state: &AppState,
+    sandbox: &Sandbox,
+    identity: SandboxApiMetricIdentity,
+    client_id: Option<&str>,
+    started: std::time::Instant,
+    in_place: Option<SandboxLifecycleState>,
+) -> Result<shared_core::Ran, E2bApiError> {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    // A `started` row's repair, and a wake into an open suspend: the gate
+    // supersedes a suspend that recorded its capture only for the wake it
+    // runs in the request, while an operation would queue behind the
+    // suspend's own and wait out its upload.
+    let in_request = sandbox.lifecycle == SandboxLifecycle::Started.as_str()
+        || sandbox.lifecycle == SandboxLifecycle::Suspending.as_str();
+    if state.ecw_shared_core.enabled(EcwVerb::Connect) && !in_request {
+        return shared_core::run_lifecycle(
+            state,
+            sandbox.org_id,
+            sandbox.id,
+            pplx_space_public_api::SandboxLifecycleAction::Wake,
+            client_id,
+            identity,
+            shared_core::wait_deadline(started),
+        )
+        .await;
+    }
+    record_e2b_connect_activation(&state.pool, sandbox.id, &sandbox.lifecycle).await?;
+    state
+        .sandbox_controller
+        .connect_wake(
+            &state.pool,
+            sandbox,
+            identity,
+            in_place,
+            request_activation_client(client_id),
+            started,
+        )
+        .await
+        .map(|()| shared_core::Ran::Dispatched)
+        .map_err(controller_error)
+}
+
+#[cfg(test)]
+mod tests;

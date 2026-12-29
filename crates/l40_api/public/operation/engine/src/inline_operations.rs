@@ -81,13 +81,24 @@ pub const INLINE_TEST_HOLD_SECS_ENV: &str = "SPACE_NATIVE_INLINE_TEST_HOLD_SECS"
 pub const INLINE_TEST_RELEASE_FILE_ENV: &str = "SPACE_NATIVE_INLINE_TEST_RELEASE_FILE";
 const MAX_INLINE_TEST_HOLD: Duration = Duration::from_secs(600);
 
-/// The kinds `SPACE_NATIVE_INLINE_KINDS` may name: wakes, which callers wait
-/// on, and creates. Everything else stays on the dispatcher.
+/// The kinds `SPACE_NATIVE_INLINE_KINDS` may name: creates, and the
+/// lifecycle actions native callers wait on.
+pub const NATIVE_INLINE_KINDS: &[OperationKind] = &[
+    OperationKind::CreateSandbox,
+    OperationKind::WakeSandbox,
+    OperationKind::ResumeSandbox,
+    OperationKind::StartSandbox,
+];
+
+/// The kinds that can run inline: the native ones, and the suspend an ECW
+/// pause waits for, which only its own switch offers. Everything else stays
+/// on the dispatcher.
 pub const INLINE_CAPABLE_KINDS: &[OperationKind] = &[
     OperationKind::CreateSandbox,
     OperationKind::WakeSandbox,
     OperationKind::ResumeSandbox,
     OperationKind::StartSandbox,
+    OperationKind::SuspendSandbox,
 ];
 
 /// The environment's inline switches.
@@ -125,7 +136,7 @@ impl InlineOperationsConfig {
         Self::from_environment(&pplx_space_env_vars::ProcessEnvironment)
     }
 
-    /// A kind outside [`INLINE_CAPABLE_KINDS`], or not a kind at all, is
+    /// A kind outside [`NATIVE_INLINE_KINDS`], or not a kind at all, is
     /// left out with a warning. A malformed limit keeps the default, and one
     /// above 1024 is capped. A malformed organization limit sets none, with
     /// a warning. The test hold is capped at 600 s; `0` or a malformed value
@@ -141,7 +152,7 @@ impl InlineOperationsConfig {
             .filter(|name| !name.is_empty())
         {
             match name.parse::<OperationKind>() {
-                Ok(kind) if INLINE_CAPABLE_KINDS.contains(&kind) => {
+                Ok(kind) if NATIVE_INLINE_KINDS.contains(&kind) => {
                     if !kinds.contains(&kind) {
                         kinds.push(kind);
                     }
@@ -450,7 +461,7 @@ impl InlineOperations {
                     Ok(committed) => committed,
                     Err(error) => {
                         let _ = answer.send(Err(error));
-                        return;
+                        return false;
                     }
                 };
                 crate::metrics::operations::inline_admission(
@@ -473,23 +484,29 @@ impl InlineOperations {
                 )
                 .await
                 {
-                    Ok(report) => tracing::debug!(
-                        operation_id = %operation_id,
-                        kind = kind.as_str(),
-                        succeeded = report.succeeded,
-                        failed = report.failed,
-                        retried = report.retried,
-                        stale_claims = report.stale_claims,
-                        "inline operation completed"
-                    ),
+                    Ok(report) => {
+                        tracing::debug!(
+                            operation_id = %operation_id,
+                            kind = kind.as_str(),
+                            succeeded = report.succeeded,
+                            failed = report.failed,
+                            retried = report.retried,
+                            stale_claims = report.stale_claims,
+                            "inline operation completed"
+                        );
+                        recorded_under_its_claim(&report)
+                    }
                     // The claim is left to go stale, and the dispatcher
                     // re-drives the operation.
-                    Err(error) => tracing::warn!(
-                        operation_id = %operation_id,
-                        kind = kind.as_str(),
-                        %error,
-                        "inline operation could not record its outcome"
-                    ),
+                    Err(error) => {
+                        tracing::warn!(
+                            operation_id = %operation_id,
+                            kind = kind.as_str(),
+                            %error,
+                            "inline operation could not record its outcome"
+                        );
+                        false
+                    }
                 }
             }
             .instrument(span),
@@ -502,11 +519,19 @@ impl InlineOperations {
     }
 }
 
+/// Whether a drive's report says it recorded the operation's outcome under
+/// its own claim: an outcome, and no claim found stale (another driver's
+/// since).
+fn recorded_under_its_claim(report: &crate::public_operation_driver::TickReport) -> bool {
+    report.stale_claims == 0
+        && report.succeeded + report.failed + report.retried + report.expired + report.canceled > 0
+}
+
 /// An inline execution [`InlineOperations::start`] started.
 pub struct InlineStart {
     operation_id: OperationId,
     committed: oneshot::Receiver<Result<(), PublicOperationStoreError>>,
-    finished: tokio::task::JoinHandle<()>,
+    finished: tokio::task::JoinHandle<bool>,
 }
 
 impl InlineStart {
@@ -523,8 +548,10 @@ impl InlineStart {
         self.operation_id
     }
 
-    /// The task, which ends with the execution.
-    pub fn finished(self) -> tokio::task::JoinHandle<()> {
+    /// The task, which ends with the execution: true when it recorded the
+    /// outcome under its own claim, false when the claim didn't commit, went
+    /// stale, or the record failed (the dispatcher then re-drives it).
+    pub fn finished(self) -> tokio::task::JoinHandle<bool> {
         self.finished
     }
 }
@@ -609,6 +636,18 @@ impl InlineLifecycle {
         }
     }
 
+    /// The offer for an operation whose surface admitted it for inline
+    /// execution under its own deploy-time switch, with no native env kinds
+    /// or flag consulted: this process's permits, drain state and the
+    /// organization limit still bound it. The same precondition as the
+    /// native master holds (see [`InlineOperations::kind_enabled`]).
+    pub fn claim_offer(
+        &self,
+        path: InlineAdmissionPath,
+    ) -> InlineClaimOffer<impl FnOnce() -> Option<InlinePermit> + Send + 'static> {
+        self.runner.claim_offer(path)
+    }
+
     /// Count a replay of an operation of `kind` that would have been offered.
     pub fn refuse_replay(&self, org_id: OrgId, kind: OperationKind, path: InlineAdmissionPath) {
         if self.enabled_for(org_id, kind) {
@@ -628,34 +667,122 @@ impl InlineLifecycle {
         store: &PublicOperationStore,
         recorded: CreateInlinePublicOperationResult<InlinePermit>,
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
+        self.settle_with_execution(path, store, recorded)
+            .await
+            .map(|settled| settled.recorded)
+    }
+
+    /// [`Self::settle`], also answering the inline execution's task when
+    /// this process runs it, so a caller that waits for the operation's
+    /// outcome can wait on the task instead of polling the store. The task
+    /// ends with the execution; the store holds its outcome, or the operation
+    /// went back to the dispatcher.
+    pub async fn settle_with_execution(
+        &self,
+        path: InlineAdmissionPath,
+        store: &PublicOperationStore,
+        recorded: CreateInlinePublicOperationResult<InlinePermit>,
+    ) -> Result<Settled, PublicOperationStoreError> {
         match recorded {
             CreateInlinePublicOperationResult::Claimed(claim) => {
                 let operation_id = claim.operation().id;
                 let execution = self.executor.execute(claim.operation().clone());
                 let hold = self.runner.inner.config.test_hold;
                 let release_file = self.runner.inner.config.test_release_file.clone();
+                let (tell, answer) = oneshot::channel();
                 let execution = async move {
                     if let Some(hold) = hold {
                         wait_inline_test_hold(hold, release_file.as_deref()).await;
                     }
-                    execution.await
+                    let (result, cause) = with_inline_cause(execution).await;
+                    let _ = tell.send(InlineAnswer {
+                        result: result.clone(),
+                        cause,
+                    });
+                    result
                 };
-                self.runner
-                    .start(store.clone(), claim, execution)
-                    .committed()
-                    .await?;
-                Ok(CreatePublicOperationResult::Created(operation_id))
+                let mut start = self.runner.start(store.clone(), claim, execution);
+                start.committed().await?;
+                Ok(Settled {
+                    recorded: CreatePublicOperationResult::Created(operation_id),
+                    execution: Some(start.finished()),
+                    answer: Some(answer),
+                })
             }
             CreateInlinePublicOperationResult::Queued(operation_id, reason) => {
                 self.runner.refuse_queued(path, reason);
-                Ok(CreatePublicOperationResult::Created(operation_id))
+                Ok(Settled::recorded(CreatePublicOperationResult::Created(
+                    operation_id,
+                )))
             }
             CreateInlinePublicOperationResult::NotCreated(result) => {
                 if matches!(result, CreatePublicOperationResult::Existing(_)) {
                     self.runner.refuse(path, InlineRefusal::Joined);
                 }
-                Ok(result)
+                Ok(Settled::recorded(result))
             }
+        }
+    }
+}
+
+/// What [`InlineLifecycle::settle_with_execution`] recorded, and the task
+/// running the operation when this process claimed it.
+pub struct Settled {
+    pub recorded: CreatePublicOperationResult,
+    /// The task running it here, which ends with the execution: true when
+    /// it recorded the outcome under its own claim.
+    pub execution: Option<tokio::task::JoinHandle<bool>>,
+    /// What the inline execution answered, before the driver recorded it:
+    /// a waiter reads why an operation went back to the queue (activation
+    /// backpressure, say) without inferring it from the store.
+    pub answer: Option<oneshot::Receiver<InlineAnswer>>,
+}
+
+/// What an inline execution answered, for the request waiting on it.
+#[derive(Debug)]
+pub struct InlineAnswer {
+    pub result: OperationExecutionResult,
+    /// The error behind the result, as the executor recorded it with
+    /// [`record_inline_cause`]: a waiter that speaks another wire translates
+    /// the error itself, as its in-request path would have, rather than the
+    /// operation's generic record of it.
+    pub cause: Option<InlineCause>,
+}
+
+/// An executor's error, type-erased for the engine; the waiter downcasts it.
+pub type InlineCause = Arc<dyn std::any::Any + Send + Sync>;
+type InlineCauseSlot = Arc<std::sync::Mutex<Option<InlineCause>>>;
+
+tokio::task_local! {
+    static INLINE_CAUSE: InlineCauseSlot;
+}
+
+/// Run `execution`, answering with its output the cause it recorded with
+/// [`record_inline_cause`], if any.
+pub async fn with_inline_cause<F: Future>(execution: F) -> (F::Output, Option<InlineCause>) {
+    let slot = InlineCauseSlot::default();
+    let output = INLINE_CAUSE.scope(slot.clone(), execution).await;
+    let cause = slot.lock().ok().and_then(|mut cause| cause.take());
+    (output, cause)
+}
+
+/// Record the error behind an inline execution's result for the request
+/// waiting on it. Outside an inline execution (the dispatcher's), nothing
+/// waits in process, and this does nothing.
+pub fn record_inline_cause(cause: InlineCause) {
+    let _ = INLINE_CAUSE.try_with(|slot| {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(cause);
+        }
+    });
+}
+
+impl Settled {
+    fn recorded(recorded: CreatePublicOperationResult) -> Self {
+        Self {
+            recorded,
+            execution: None,
+            answer: None,
         }
     }
 }
@@ -676,8 +803,7 @@ pub fn count_not_offered(
 }
 
 fn counts_as_not_offered(kind: OperationKind, result: &CreatePublicOperationResult) -> bool {
-    INLINE_CAPABLE_KINDS.contains(&kind)
-        && matches!(result, CreatePublicOperationResult::Created(_))
+    NATIVE_INLINE_KINDS.contains(&kind) && matches!(result, CreatePublicOperationResult::Created(_))
 }
 
 /// The execution driver renews the claim while this future is pending. A

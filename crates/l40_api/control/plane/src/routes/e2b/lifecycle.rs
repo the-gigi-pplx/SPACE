@@ -22,21 +22,19 @@ use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 
 mod connect;
 mod connect_routing;
-mod suspend_fence;
+pub(crate) mod shared_core;
 
 pub(super) use connect::{connect_sandbox, connect_sandbox_v2};
 #[cfg(test)]
 pub(super) use connect::{connect_sandbox_inner, validate_connect_request};
 pub(super) use connect_routing::{
     ConnectTouchRecovery, LiveKeepaliveTouchOutcome, classify_touch, connect_touch_recovery,
-    should_touch_on_connect, should_wake_on_connect, teardown_lifecycle_connect_error,
+    should_touch_on_connect, should_wake_on_connect,
 };
 #[cfg(test)]
 pub(super) use connect_routing::{
     can_retry_unreachable_connect_touch, should_ensure_usable_pod_on_connect,
 };
-#[cfg(all(test, feature = "kubernetes"))]
-pub(super) use suspend_fence::FENCE_ENTERED;
 
 const DELETE_OPERATION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const DELETE_OPERATION_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -533,6 +531,9 @@ pub(super) async fn delete_sandbox(
         rollback: None,
         wake_activity: None,
         delete_if_idle: None,
+        client_id: None,
+        metric_client_id: None,
+        metric_client_class: None,
     }
     .into_json();
     let target_id = public_sandbox_id.to_string();
@@ -542,6 +543,7 @@ pub(super) async fn delete_sandbox(
         // The scope check above authorizes the caller; the store anchors and
         // coalesces the operation under the sandbox's owning organization.
         .create_or_join_active_sandbox_delete(
+            state.ecw_shared_core.product(shared_core::EcwVerb::Delete),
             sandbox.org_id,
             &target_id,
             payload,
@@ -741,6 +743,25 @@ pub(super) async fn pause_sandbox_e2b(
     body: Option<crate::e2b::E2bJson<SandboxPauseRequestE2b>>,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     validate_pause_request(body.map(|crate::e2b::E2bJson(request)| request))?;
+    let client_id = request_client_id(&headers);
+    if state.ecw_shared_core.enabled(shared_core::EcwVerb::Pause) {
+        let started = std::time::Instant::now();
+        let scope = ecw_access_scope(&org, &federated);
+        let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+        shared_core::run_lifecycle(
+            &state,
+            sandbox.org_id,
+            sandbox.id,
+            PublicSandboxLifecycleAction::Suspend,
+            client_id.as_deref(),
+            crate::metrics::sandbox::api::SandboxApiMetricIdentity::ecw("pause")
+                .with_client_class(state.client_classification.classify(client_id.as_deref()))
+                .with_client_id(state.client_concurrency.client_id_tag(client_id.as_deref())),
+            shared_core::wait_deadline(started),
+        )
+        .await?;
+        return render_sandbox_e2b(&state, &scope, &sandbox_id, Some(ecw_host_pair.host)).await;
+    }
     action_sandbox_e2b(
         state,
         ecw_access_scope(&org, &federated),
@@ -748,7 +769,7 @@ pub(super) async fn pause_sandbox_e2b(
         e2b_native_pause_action(),
         SandboxApiMetricIdentity::ecw("pause"),
         Some(ecw_host_pair.host),
-        request_activation_client(request_client_id(&headers).as_deref()),
+        request_activation_client(client_id.as_deref()),
     )
     .await
 }
@@ -823,8 +844,8 @@ async fn update_resuming_sandbox_policy(
     request: SandboxResumeRequestE2b,
 ) -> Result<(), E2bApiError> {
     let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
-    if sandbox.lifecycle.eq_ignore_ascii_case("failed") {
-        return Err(E2bApiError::failed_to_place_sandbox());
+    if let Some(err) = bring_up_error(&sandbox) {
+        return Err(err);
     }
     if let Some(policy) =
         e2b_policy_for_resume_update(&sandbox.auto_lifecycle, request.timeout, request.auto_pause)
@@ -860,8 +881,10 @@ pub(super) async fn action_sandbox_e2b(
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
 
-    if action == SandboxAction::Restore && sandbox.lifecycle.eq_ignore_ascii_case("failed") {
-        return Err(E2bApiError::failed_to_place_sandbox());
+    if action == SandboxAction::Restore
+        && let Some(err) = bring_up_error(&sandbox)
+    {
+        return Err(err);
     }
 
     if matches!(
@@ -892,16 +915,22 @@ pub(super) async fn action_sandbox_e2b(
         Err(err) if action == SandboxAction::Restore => return Err(restore_controller_error(err)),
         Err(err) => return Err(controller_error(err)),
     }
+    render_sandbox_e2b(&state, &scope, &sandbox_id, domain).await
+}
 
-    let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    let native = match state
+/// The sandbox as the E2B wire shows it after a lifecycle action.
+async fn render_sandbox_e2b(
+    state: &AppState,
+    scope: &SandboxAccessScope,
+    sandbox_id: &str,
+    domain: Option<String>,
+) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
+    let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
+    let native = state
         .sandbox_controller
         .tracked_response(&state.pool, sandbox.clone())
         .await
-    {
-        Ok(native) => native,
-        Err(err) => return Err(controller_error(err)),
-    };
+        .map_err(controller_error)?;
     let template_id = native
         .template
         .clone()
@@ -997,8 +1026,8 @@ pub(super) async fn timeout_sandbox(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
-    if translate_sandbox_state(&native).is_none() {
-        return Err(terminal_sandbox_error(&native));
+    if let Some(err) = observed_access_error(&sandbox, &native) {
+        return Err(err);
     }
     let observed_at = touch_observed_at_now()?;
     let deadline = tokio::time::Instant::now() + crate::controllers::substrate::NODE_RPC_TIMEOUT;
@@ -1035,10 +1064,10 @@ pub(super) async fn refresh_sandbox(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
-    if translate_sandbox_state(&native).is_none() {
-        return Err(terminal_sandbox_error(&native));
+    if let Some(err) = observed_access_error(&sandbox, &native) {
+        return Err(err);
     }
-    // After the terminal check, so a renewal error cannot preempt its answer.
+    // After admission, so a renewal error cannot preempt its answer.
     persist_request_grant(
         &state,
         &sandbox,

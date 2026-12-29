@@ -87,6 +87,8 @@ pub struct AppState {
     /// Cold creates, wakes, resumes and starts offered to
     /// [`Self::inline_operations`].
     pub inline_lifecycle: crate::inline_operations::InlineLifecycle,
+    /// Which ECW verbs run as public operations on the shared executor.
+    pub ecw_shared_core: crate::routes::e2b::EcwSharedCore,
     /// Bookkeeping for the e2b-compat template build endpoints.
     /// See `routes::e2b::template_build` for the persisted keys.
     pub template_build_state: std::sync::Arc<crate::routes::e2b::TemplateBuildState>,
@@ -460,6 +462,7 @@ impl AppState {
             task_tracker,
             inline_operations,
             inline_lifecycle,
+            ecw_shared_core: crate::routes::e2b::EcwSharedCore::from_env(),
             template_build_state,
             federated_identity,
             external_console: None,

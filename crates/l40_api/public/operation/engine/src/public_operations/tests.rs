@@ -389,12 +389,14 @@ async fn active_sandbox_deletes_coalesce_per_tenant_and_target() -> TestResult {
 
     let (first, second) = tokio::join!(
         store.create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(org_id),
             &target_id,
             serde_json::json!({"action": "delete"}),
             None,
         ),
         store.create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(org_id),
             &target_id,
             serde_json::json!({"action": "delete"}),
@@ -410,6 +412,7 @@ async fn active_sandbox_deletes_coalesce_per_tenant_and_target() -> TestResult {
     let other_target = PublicSandboxId::new().to_string();
     let other_target_id = match store
         .create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(org_id),
             &other_target,
             serde_json::json!({"action": "delete"}),
@@ -423,6 +426,7 @@ async fn active_sandbox_deletes_coalesce_per_tenant_and_target() -> TestResult {
     let other_org_id = seed_org(&db.pool).await?;
     let other_org_operation_id = match store
         .create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(other_org_id),
             &target_id,
             serde_json::json!({"action": "delete"}),
@@ -647,6 +651,151 @@ async fn inserts_for_one_sandbox_commit_in_request_order() -> TestResult {
         dispatch_order(&db.pool, org_id, &target_id).await?,
         vec![first_id.as_uuid(), second_id.as_uuid()]
     );
+    Ok(())
+}
+
+/// A requeue's event names the cause the executor recorded, so a waiter
+/// that didn't run the attempt can answer it; a requeue without one stays
+/// as it was.
+#[tokio::test]
+async fn a_requeue_event_names_its_cause() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let target_id = PublicSandboxId::new().to_string();
+    let id =
+        create_test_operation_for_target(&store, org_id, OperationKind::CreateSandbox, &target_id)
+            .await?
+            .expect_created();
+    for carried in [Some(serde_json::json!({ "cause": "rate_limited" })), None] {
+        let claim = store
+            .claim_operations(ClaimPublicOperations {
+                limits: ClaimLimits::any(4),
+                claim_stale_after: Duration::from_secs(60),
+                claimable_kinds: &[OperationKind::CreateSandbox],
+            })
+            .await?;
+        assert_eq!(claim.operations.len(), 1);
+        let released = store
+            .release_claimed_operation(ReleaseClaimedPublicOperation {
+                claim_token: claim.claim_token,
+                operation_id: id,
+                progress_message: "live sandbox cap reached".to_string(),
+                retry_after: Duration::ZERO,
+                count_attempt: true,
+                undo_first_start: false,
+                cancel_if_superseded: true,
+                carried_error: carried.clone(),
+            })
+            .await?;
+        assert_eq!(released, ReleasedClaim::Requeued);
+        let events = store
+            .fetch_operation_events(org_id, id, None, 100)
+            .await?
+            .expect("the operation exists");
+        let requeued = events
+            .iter()
+            .rev()
+            .find(|event| event.event_type == PublicOperationEventType::Requeued)
+            .expect("a requeue event");
+        let expected = carried.as_ref().map(|_| serde_json::json!("rate_limited"));
+        assert_eq!(requeued.event.get("cause").cloned(), expected);
+        let message = carried
+            .as_ref()
+            .map(|_| serde_json::json!("live sandbox cap reached"));
+        assert_eq!(requeued.event.get("message").cloned(), message);
+    }
+    Ok(())
+}
+
+/// A waiter cancels an operation only while it is queued, unclaimed and
+/// still at the event it observed: a claimed one, or one requeued since, is
+/// left to its attempt, and the cancel records its terminal error and a
+/// `Canceled` event.
+#[tokio::test]
+async fn a_waiter_cancels_only_an_unclaimed_queued_operation() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let target_id = PublicSandboxId::new().to_string();
+    let id =
+        create_test_operation_for_target(&store, org_id, OperationKind::CreateSandbox, &target_id)
+            .await?
+            .expect_created();
+    let error = serde_json::json!({ "cause": "rate_limited", "retry_after_secs": 2 });
+    let claim = store
+        .claim_operations(ClaimPublicOperations {
+            limits: ClaimLimits::any(4),
+            claim_stale_after: Duration::from_secs(60),
+            claimable_kinds: &[OperationKind::CreateSandbox],
+        })
+        .await?;
+    assert_eq!(claim.operations.len(), 1);
+    let latest = |events: Vec<PublicOperationEvent>| events.last().map(|event| event.sequence);
+    let cancel = |sequence: Option<i64>| {
+        store.cancel_unclaimed_operation(
+            org_id,
+            id,
+            sequence.expect("an event"),
+            "live sandbox cap reached",
+            PublicErrorCode::OperationFailed,
+            error.clone(),
+        )
+    };
+    let claimed = latest(
+        store
+            .fetch_operation_events(org_id, id, None, 100)
+            .await?
+            .expect("the operation exists"),
+    );
+    assert!(
+        !cancel(claimed).await?,
+        "a claimed operation is left to its attempt"
+    );
+    let released = store
+        .release_claimed_operation(ReleaseClaimedPublicOperation {
+            claim_token: claim.claim_token,
+            operation_id: id,
+            progress_message: "live sandbox cap reached".to_string(),
+            retry_after: Duration::ZERO,
+            count_attempt: true,
+            undo_first_start: false,
+            cancel_if_superseded: true,
+            carried_error: Some(error.clone()),
+        })
+        .await?;
+    assert_eq!(released, ReleasedClaim::Requeued);
+    let requeued = latest(
+        store
+            .fetch_operation_events(org_id, id, None, 100)
+            .await?
+            .expect("the operation exists"),
+    );
+    assert!(
+        !cancel(claimed).await?,
+        "a requeue after the observed event is a later attempt's"
+    );
+    assert!(cancel(requeued).await?);
+    assert!(
+        !cancel(requeued).await?,
+        "a canceled operation stays as it ended"
+    );
+    let operation = store
+        .fetch_operation(org_id, id)
+        .await?
+        .expect("the operation exists");
+    assert_eq!(operation.state, OperationState::Canceled);
+    assert_eq!(operation.terminal_error.as_ref(), Some(&error));
+    let events = store
+        .fetch_operation_events(org_id, id, None, 100)
+        .await?
+        .expect("the operation exists");
+    let last = events.last().expect("events");
+    assert_eq!(last.event_type, PublicOperationEventType::Canceled);
     Ok(())
 }
 
@@ -1328,6 +1477,7 @@ async fn queued_delete_survives_observer_loss_and_reaches_authoritative_finality
     let target_id = sandbox_id.to_string();
     let operation_id = match PublicOperationStore::new(db.pool.clone())
         .create_or_join_active_sandbox_delete(
+            ApiProduct::Native,
             OrgId::from_uuid(org_id),
             &target_id,
             serde_json::json!({"action": "delete"}),
@@ -3290,5 +3440,151 @@ async fn operation_reads_survive_a_column_change_on_the_same_connection() -> Tes
         connection,
         "every read ran on the one connection, so it reused its cached statements"
     );
+    Ok(())
+}
+
+/// An operation recorded with no actor joins only its own product's: an ECW
+/// connect never joins the system's queued wake, whose payload runs under the
+/// sandbox's implicit wake policy, and the system's wake never joins ECW's.
+/// Two ECW connects still share one wake.
+#[tokio::test]
+async fn an_actorless_wake_joins_only_its_own_products_wake() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let target_id = PublicSandboxId::new().to_string();
+    let system = match store
+        .create_or_join_active_sandbox_wake(
+            org_id,
+            &target_id,
+            serde_json::json!({"action": "wake"}),
+            None,
+        )
+        .await?
+    {
+        CreatePublicOperationResult::Created(id) => id,
+        other => panic!("the system's wake is recorded: {other:?}"),
+    };
+    let ecw = |store: PublicOperationStore, target_id: String| async move {
+        store
+            .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+                ApiProduct::Ecw,
+                org_id,
+                OperationKind::WakeSandbox,
+                &target_id,
+                serde_json::json!({"action": "wake"}),
+                None,
+                offer(None),
+            )
+            .await
+    };
+    // Its own operation, queued behind the system's active wake.
+    let first = match ecw(store.clone(), target_id.clone()).await? {
+        CreateInlinePublicOperationResult::Queued(id, _) => id,
+        other => panic!("an ECW connect must not join the system's wake: {other:?}"),
+    };
+    assert_ne!(first, system);
+    match ecw(store.clone(), target_id.clone()).await? {
+        CreateInlinePublicOperationResult::NotCreated(CreatePublicOperationResult::Existing(
+            id,
+        )) => assert_eq!(id, first, "a second ECW connect joins the first"),
+        other => panic!("a second ECW connect joins the first: {other:?}"),
+    }
+    match store
+        .create_or_join_active_sandbox_wake(
+            org_id,
+            &target_id,
+            serde_json::json!({"action": "wake"}),
+            None,
+        )
+        .await?
+    {
+        CreatePublicOperationResult::Existing(id) => {
+            assert_eq!(id, system, "the system joins its own wake, not ECW's");
+        }
+        other => panic!("the system joins its own wake: {other:?}"),
+    }
+    Ok(())
+}
+
+/// An actorless wake joins only one recorded for the same activation client:
+/// admission counts a wake against the client its payload names, so a
+/// connect of another client runs its own instead of sharing the first's
+/// answer (a live cap's `429`, say). A payload with no client and one with a
+/// `null` client are the same client. A suspend has no activation client, so
+/// two pauses share one whichever clients sent them.
+#[tokio::test]
+async fn an_actorless_wake_joins_only_its_own_clients_wake() -> TestResult {
+    let Some(db) = try_pg_test_db_with_max_connections(4).await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let record = |kind: OperationKind, target_id: String, payload: serde_json::Value| {
+        let store = store.clone();
+        async move {
+            match store
+                .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+                    ApiProduct::Ecw,
+                    org_id,
+                    kind,
+                    &target_id,
+                    payload,
+                    None,
+                    offer(None),
+                )
+                .await?
+            {
+                CreateInlinePublicOperationResult::NotCreated(
+                    CreatePublicOperationResult::Existing(id),
+                ) => Ok::<_, PublicOperationStoreError>((id, true)),
+                CreateInlinePublicOperationResult::Queued(id, _) => Ok((id, false)),
+                CreateInlinePublicOperationResult::Claimed(claim) => {
+                    Ok((claim.commit().await?.operation.id, false))
+                }
+                other => panic!("the operation is recorded or joined: {other:?}"),
+            }
+        }
+    };
+    let wake = |client: Option<&str>| match client {
+        Some(client) => serde_json::json!({"action": "wake", "client_id": client}),
+        None => serde_json::json!({"action": "wake"}),
+    };
+
+    let target_id = PublicSandboxId::new().to_string();
+    let kind = OperationKind::WakeSandbox;
+    let (first, joined) = record(kind, target_id.clone(), wake(Some("a"))).await?;
+    assert!(!joined);
+    let (again, joined) = record(kind, target_id.clone(), wake(Some("a"))).await?;
+    assert!(joined && again == first, "the same client joins its wake");
+    let (other, joined) = record(kind, target_id.clone(), wake(Some("b"))).await?;
+    assert!(
+        !joined && other != first,
+        "another client records its own wake"
+    );
+
+    let target_id = PublicSandboxId::new().to_string();
+    let (unnamed, joined) = record(kind, target_id.clone(), wake(None)).await?;
+    assert!(!joined);
+    let null = serde_json::json!({"action": "wake", "client_id": null});
+    let (nulled, joined) = record(kind, target_id.clone(), null).await?;
+    assert!(
+        joined && nulled == unnamed,
+        "no client and a null one are one client"
+    );
+    let (named, joined) = record(kind, target_id.clone(), wake(Some("a"))).await?;
+    assert!(
+        !joined && named != unnamed,
+        "a named client doesn't join no client's"
+    );
+
+    let target_id = PublicSandboxId::new().to_string();
+    let kind = OperationKind::SuspendSandbox;
+    let pause = |client: &str| serde_json::json!({"action": "suspend", "client_id": client});
+    let (first, _) = record(kind, target_id.clone(), pause("a")).await?;
+    let (second, joined) = record(kind, target_id.clone(), pause("b")).await?;
+    assert!(joined && second == first, "two pauses share one suspend");
     Ok(())
 }

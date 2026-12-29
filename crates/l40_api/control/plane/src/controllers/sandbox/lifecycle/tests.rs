@@ -508,6 +508,9 @@ async fn queue_unguarded_lifecycle_operation(
                 rollback: None,
                 wake_activity: None,
                 delete_if_idle: None,
+                client_id: None,
+                metric_client_id: None,
+                metric_client_class: None,
             }
             .into_json(),
             idempotency: None,
@@ -571,6 +574,9 @@ async fn observe_guarded_delete(
                 rollback: None,
                 wake_activity: None,
                 delete_if_idle: Some(DeleteIfIdle { idle_since }),
+                client_id: None,
+                metric_client_id: None,
+                metric_client_class: None,
             }
             .into_json(),
             idempotency: None,

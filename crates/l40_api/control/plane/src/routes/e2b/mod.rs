@@ -35,6 +35,7 @@ use crate::{
     },
 };
 
+mod admission;
 pub(crate) mod auth;
 mod constants;
 mod fork;
@@ -45,11 +46,13 @@ mod template_build;
 mod translate;
 mod types;
 
+use admission::*;
 use auth::*;
 use constants::*;
 use fork::*;
 pub(crate) use hosts::EcwHostConfig;
 use hosts::*;
+pub(crate) use lifecycle::shared_core::EcwSharedCore;
 use lifecycle::*;
 pub(crate) use router::{dedicated_host_router, operations, path_root_router};
 #[cfg(test)]

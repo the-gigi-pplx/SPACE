@@ -243,6 +243,45 @@ pub async fn open_suspend(
     .await?)
 }
 
+/// The ECW suspends of `sandbox_id` (target `target_id` of `org_id`) a
+/// connect must land behind: whether one is queued, and whether one runs
+/// that hasn't opened its own suspend on the row. An operation opens its
+/// lease under its ID (`key_prefix` and the operation's UUID, the key
+/// [`acquire`](super::acquire) records), so a running suspend is open when
+/// the row's open suspend carries its key, or a restore superseded it
+/// ([`supersede_captured_suspend`]). A suspend open under another key is
+/// someone else's, and the running one is still to open.
+pub async fn ecw_suspends_ahead(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    org_id: pplx_space_accounts::OrgId,
+    target_id: &str,
+    key_prefix: &str,
+) -> Result<(bool, bool), DbError> {
+    Ok(sqlx::query_as::<_, (bool, bool)>(crate::lease_sql!(
+        "SELECT COALESCE(BOOL_OR(op.state = 'queued'), FALSE),
+                COALESCE(BOOL_OR(op.state = 'running' AND NOT COALESCE(
+                    (s.op_kind = 'suspend'
+                     AND LOWER(TRIM(s.lifecycle)) = 'suspending'
+                     AND s.op_key = $4 || op.operation_id::TEXT)
+                    OR ($4 || op.operation_id::TEXT) = ANY(s.op_superseded_keys), FALSE)), FALSE)
+           FROM public_operations op
+           LEFT JOIN sandboxes s ON s.id = $1
+          WHERE op.org_id = $2
+            AND op.kind = 'suspend_sandbox'
+            AND op.target_type = 'sandbox'
+            AND op.target_id = $3
+            AND op.api_product = 'ecw'
+            AND op.state IN ('queued', 'running')"
+    ))
+    .bind(sandbox_id)
+    .bind(org_id)
+    .bind(target_id)
+    .bind(key_prefix)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// Whether the open operation of `sandbox_id` at `epoch` is a restore that
 /// superseded a captured suspend ([`supersede_captured_suspend`]): it
 /// carries the captured step at its own epoch.

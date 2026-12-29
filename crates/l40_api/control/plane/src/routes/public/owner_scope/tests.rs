@@ -765,6 +765,48 @@ async fn native_command_capabilities_are_subject_scoped_through_get_and_revoke()
     Ok(())
 }
 
+/// An actorless ECW wake of `sandbox` in its organization, as the ECW
+/// connect records it.
+async fn ecw_lifecycle_operation(
+    fixture: &Fixture,
+    sandbox: PublicSandboxId,
+) -> TestDbResult<pplx_space_public_api::OperationId> {
+    use crate::public_operations::{
+        ApiProduct, CreatePublicOperation, CreatePublicOperationResult, PublicOperationStore,
+    };
+    use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
+    use pplx_space_public_api::{OperationKind, OperationTargetType, SandboxLifecycleAction};
+    let target_id = sandbox.to_string();
+    let payload = SandboxLifecycleOperationPayload {
+        sandbox_id: sandbox,
+        action: SandboxLifecycleAction::Wake,
+        rollback: None,
+        wake_activity: None,
+        delete_if_idle: None,
+        client_id: None,
+        metric_client_id: None,
+        metric_client_class: None,
+    }
+    .into_json();
+    match PublicOperationStore::new(fixture.db.pool.clone())
+        .create_operation(CreatePublicOperation {
+            org_id: sandbox_org(fixture, sandbox).await?,
+            actor_user_id: None,
+            api_product: ApiProduct::Ecw,
+            kind: OperationKind::WakeSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&target_id),
+            payload_json: payload,
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    {
+        CreatePublicOperationResult::Created(id) => Ok(id),
+        other => Err(format!("the ecw wake was not created: {other:?}").into()),
+    }
+}
+
 #[tokio::test]
 async fn a_local_credential_in_a_materialized_org_cannot_access_federated_resources()
 -> TestDbResult<()> {
@@ -781,12 +823,17 @@ async fn a_local_credential_in_a_materialized_org_cannot_access_federated_resour
     .await?;
     let mut local = HeaderMap::new();
     local.insert("authorization", format!("Bearer {LOCAL_KEY}").parse()?);
+    // An ECW lifecycle operation on the federated sandbox has no actor: it
+    // is in no native owner scope, so its result and events stay hidden.
+    let ecw = ecw_lifecycle_operation(&fixture, sandbox).await?;
     for path in [
         format!("/v1/sandboxes/{sandbox}"),
         format!(
             "/v1/operations/{}",
             created["operation_id"].as_str().unwrap()
         ),
+        format!("/v1/operations/{ecw}"),
+        format!("/v1/operations/{ecw}/events"),
     ] {
         let (status, _) =
             send(&fixture.app, Method::GET, &path, local.clone(), Value::Null).await?;
@@ -1791,6 +1838,9 @@ async fn a_same_key_retry_racing_an_early_delete_replays_it() -> TestDbResult<()
                 rollback: None,
                 wake_activity: None,
                 delete_if_idle: None,
+                client_id: None,
+                metric_client_id: None,
+                metric_client_class: None,
             }
             .into_json(),
             idempotency: Some(idempotency),

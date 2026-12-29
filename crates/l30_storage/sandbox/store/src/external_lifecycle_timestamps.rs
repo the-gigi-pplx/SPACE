@@ -68,5 +68,85 @@ pub async fn record_external_activated(
     Ok(result.rows_affected() > 0)
 }
 
+/// How [`record_external_activated_joining`] left the stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoiningStamp {
+    /// The joined wake was active and the activation is recorded.
+    Stamped,
+    /// The wake already ended (its owner's stamp covers the intent), or the
+    /// sandbox row is gone or being torn down, so the wake can't run.
+    WakeEnded,
+    /// Another writer holds the sandbox row; nothing was written.
+    RowBusy,
+}
+
+/// **Intent.** Record the activation of a caller that joined the active
+/// wake `operation_id` on `sandbox_id` (whose public operation target is
+/// `target_id`), only while that wake is still queued or running.
+///
+/// The wake's row is share-locked through the stamp, so the wake can't end
+/// (and a stop queued behind it can't run) until the stamp commits: it never
+/// lands after that stop. The sandbox row is taken with `SKIP LOCKED`, so the
+/// statement never waits on it while holding the wake's lock. A row a stop
+/// ahead of the wake already took down is left as it is: the executor
+/// refuses that wake, and the stop's stamp stays the latest word.
+pub async fn record_external_activated_joining(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    operation_id: uuid::Uuid,
+    target_id: &str,
+) -> Result<JoiningStamp, DbError> {
+    let (active, stamped) = sqlx::query_as::<_, (bool, bool)>(sql!(
+        "WITH wake AS (
+             SELECT 1 FROM public_operations
+              WHERE operation_id = $2
+                AND kind = 'wake_sandbox'
+                AND target_type = 'sandbox'
+                AND target_id = $3
+                AND state IN ('queued', 'running')
+                FOR SHARE
+         ),
+         eligible AS (
+             SELECT 1 FROM sandboxes
+              WHERE id = $1
+                AND lifecycle NOT IN (
+                    'stopping', 'stopped', 'deleting', 'deleted', 'failed', 'quarantined'
+                )
+         ),
+         locked AS (
+             SELECT id FROM sandboxes
+              WHERE id = $1
+                AND EXISTS (SELECT 1 FROM wake)
+                AND lifecycle NOT IN (
+                    'stopping', 'stopped', 'deleting', 'deleted', 'failed', 'quarantined'
+                )
+                FOR UPDATE SKIP LOCKED
+         ),
+         stamped AS (
+             UPDATE sandboxes s
+                SET last_external_activated_at = GREATEST(
+                        NOW(),
+                        clock_timestamp(),
+                        COALESCE(s.last_external_activated_at, '-infinity'::timestamptz)
+                    )
+               FROM locked
+              WHERE s.id = locked.id
+             RETURNING 1
+         )
+         SELECT EXISTS (SELECT 1 FROM wake) AND EXISTS (SELECT 1 FROM eligible),
+                EXISTS (SELECT 1 FROM stamped)"
+    ))
+    .bind(sandbox_id)
+    .bind(operation_id)
+    .bind(target_id)
+    .fetch_one(executor.into_sqlx())
+    .await?;
+    Ok(match (active, stamped) {
+        (_, true) => JoiningStamp::Stamped,
+        (true, false) => JoiningStamp::RowBusy,
+        (false, false) => JoiningStamp::WakeEnded,
+    })
+}
+
 #[cfg(test)]
 mod tests;

@@ -237,6 +237,9 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
                             rollback,
                             wake_activity,
                             delete_if_idle: None,
+                            client_id: None,
+                            metric_client_id: None,
+                            metric_client_class: None,
                         },
                     )
                 })
@@ -252,6 +255,9 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
             delete_if_idle: Some(DeleteIfIdle {
                 idle_since: time::OffsetDateTime::from_unix_timestamp(1_767_323_045)?,
             }),
+            client_id: None,
+            metric_client_id: None,
+            metric_client_class: None,
         },
     ));
     assert_payload_fixture(
@@ -265,6 +271,9 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
                 rollback,
                 wake_activity,
                 delete_if_idle,
+                client_id,
+                metric_client_id,
+                metric_client_class,
             } = got;
             assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
             assert_eq!(action, &want.action, "{case}: action");
@@ -273,6 +282,15 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
             assert_eq!(
                 delete_if_idle, &want.delete_if_idle,
                 "{case}: delete_if_idle"
+            );
+            assert_eq!(client_id, &want.client_id, "{case}: client_id");
+            assert_eq!(
+                metric_client_id, &want.metric_client_id,
+                "{case}: metric_client_id"
+            );
+            assert_eq!(
+                metric_client_class, &want.metric_client_class,
+                "{case}: metric_client_class"
             );
         },
     )

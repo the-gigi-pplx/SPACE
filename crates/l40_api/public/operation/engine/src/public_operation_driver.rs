@@ -83,8 +83,11 @@ fn native_expiry(
     }
 }
 
+/// A tenant's (native or ECW) operation of one of [`NATIVE_EXPIRING_KINDS`]:
+/// an ECW pause or connect queued behind other work is as stale past the
+/// deadline as a native one.
 fn expires_unrun(api_product: ApiProduct, kind: OperationKind) -> bool {
-    api_product == ApiProduct::Native && NATIVE_EXPIRING_KINDS.contains(&kind)
+    api_product.is_tenant() && NATIVE_EXPIRING_KINDS.contains(&kind)
 }
 
 /// The root span of one claimed attempt of an operation, linked to the
@@ -922,9 +925,9 @@ fn record_lost_claim(
     );
 }
 
-/// Expire up to `limit` queued Native operations of
-/// [`NATIVE_EXPIRING_KINDS`] that passed the deadline without ever
-/// starting: held back behind earlier work on their sandbox, or waiting for
+/// Expire up to `limit` queued tenant operations of
+/// [`NATIVE_EXPIRING_KINDS`], the limit shared fairly across tenant
+/// products, that passed the deadline without ever starting: held back behind earlier work on their sandbox, or waiting for
 /// a free slot. One first claimed past the deadline expires in
 /// [`drive_claimed_operation`] instead. Returns how many expired.
 pub async fn expire_overdue_queued_operations(
@@ -932,13 +935,71 @@ pub async fn expire_overdue_queued_operations(
     config: OperationExecutionConfig,
     limit: u32,
 ) -> Result<usize, PublicOperationStoreError> {
+    // The first product turns with each sweep, so a limit smaller than the
+    // product count still reaches every product in turn.
+    static NEXT_FIRST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let turn = NEXT_FIRST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    expire_overdue_queued_operations_from(store, config, limit, turn).await
+}
+
+/// [`expire_overdue_queued_operations`] with the sweep's turn given: the
+/// tenant product at `turn` (modulo their count) sweeps first.
+pub async fn expire_overdue_queued_operations_from(
+    store: &PublicOperationStore,
+    config: OperationExecutionConfig,
+    limit: u32,
+    turn: usize,
+) -> Result<usize, PublicOperationStoreError> {
     let Some(max_age) = config.native_max_age else {
         return Ok(0);
     };
+    // Each tenant product gets its share of the limit first, so a backlog in
+    // one never starves another's sweep; a share one left unused goes, in a
+    // second pass, to whichever products still have overdue work.
+    let mut products = ApiProduct::ALL
+        .into_iter()
+        .filter(|p| p.is_tenant())
+        .collect::<Vec<_>>();
+    if !products.is_empty() {
+        let first = turn % products.len();
+        products.rotate_left(first);
+    }
+    let share = (limit / u32::try_from(products.len()).unwrap_or(u32::MAX).max(1)).max(1);
+    let (mut total, mut left) = (0, limit);
+    let mut full = Vec::with_capacity(products.len());
+    for &api_product in &products {
+        let take = share.min(left);
+        if take == 0 {
+            break;
+        }
+        let expired = expire_overdue_queued_product(store, api_product, max_age, take).await?;
+        left = left.saturating_sub(u32::try_from(expired).unwrap_or(u32::MAX));
+        total += expired;
+        if u32::try_from(expired).unwrap_or(u32::MAX) >= take {
+            full.push(api_product);
+        }
+    }
+    for api_product in full {
+        if left == 0 {
+            break;
+        }
+        let expired = expire_overdue_queued_product(store, api_product, max_age, left).await?;
+        left = left.saturating_sub(u32::try_from(expired).unwrap_or(u32::MAX));
+        total += expired;
+    }
+    Ok(total)
+}
+
+async fn expire_overdue_queued_product(
+    store: &PublicOperationStore,
+    api_product: ApiProduct,
+    max_age: Duration,
+    limit: u32,
+) -> Result<usize, PublicOperationStoreError> {
     let expired = store
         .expire_overdue_queued_operations(
             OverdueQueuedPublicOperations {
-                api_product: ApiProduct::Native,
+                api_product,
                 kinds: NATIVE_EXPIRING_KINDS,
                 max_age,
                 limit,
@@ -948,12 +1009,12 @@ pub async fn expire_overdue_queued_operations(
         .await?;
     for operation in &expired {
         crate::metrics::operations::completed(
-            ApiProduct::Native.as_str(),
+            api_product.as_str(),
             operation.kind.as_str(),
             OperationState::Expired.as_str(),
         );
         crate::metrics::operations::duration(
-            ApiProduct::Native.as_str(),
+            api_product.as_str(),
             operation.kind.as_str(),
             OperationState::Expired.as_str(),
             operation.duration_ms,
@@ -1007,10 +1068,11 @@ fn retry_budget_exhausted(attempts: i32, max_retry_attempts: i32) -> bool {
 }
 
 /// The Native kinds bound by the Native deadline while they retry: the kinds
-/// that expire unrun, and a delete.
+/// that expire unrun, and a tenant's delete, native or ECW, as an ECW delete
+/// recorded as native before [`ApiProduct::Ecw`] was.
 fn is_native_terminalized_kind(api_product: ApiProduct, kind: OperationKind) -> bool {
     expires_unrun(api_product, kind)
-        || (api_product == ApiProduct::Native && kind == OperationKind::DeleteSandbox)
+        || (api_product.is_tenant() && kind == OperationKind::DeleteSandbox)
 }
 
 /// Whether operations of `kind` from `api_product` fail once they're older

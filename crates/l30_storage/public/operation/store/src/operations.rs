@@ -240,7 +240,9 @@ pub async fn fetch(
 
 /// Whether `operation_id` of `org_id` is in the owner scope of `subject_id`:
 /// a native operation that subject requested, or, with no subject, one with
-/// no actor or a local actor.
+/// no actor or a local actor. An `ecw` operation is in no native owner
+/// scope: it has no actor, and its sandbox may be a federated owner's that
+/// a local credential in the same organization can't see.
 pub async fn in_owner_scope(
     executor: impl Executor<'_>,
     org_id: OrgId,
@@ -253,6 +255,7 @@ pub async fn in_owner_scope(
              LEFT JOIN users actor ON actor.id = op.actor_user_id
              WHERE op.org_id = $1 AND op.operation_id = $2
                AND ($3::UUID IS NULL OR op.api_product = 'native')
+               AND op.api_product <> 'ecw'
                AND (($3::UUID IS NOT NULL AND op.actor_user_id = $3)
                  OR ($3::UUID IS NULL AND
                      (op.actor_user_id IS NULL OR actor.owner_source = 'local')))
@@ -695,13 +698,25 @@ pub struct JoinableOperation {
 /// `target_id` of `org_id` that no later operation in the sandbox's queue
 /// (of another kind, outside `outside_queue_kinds`) is queued or running
 /// behind. With `joiner`, only a native one that `joiner` requested, or the
-/// system's while it is still queued.
+/// system's while it is still queued. With `api_product`, only one that
+/// product recorded: an operation recorded with no actor joins only its own
+/// product's, whose payload carries the same caller semantics. With
+/// `activating_client`, only one whose payload names the same activation
+/// client (`client_id`, absent and `null` alike when it's `None`): admission
+/// counts a wake against the client that recorded it, so a caller of another
+/// client runs its own.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each filter is a separate join rule"
+)]
 pub async fn joinable_on_sandbox(
     executor: impl Executor<'_>,
     org_id: OrgId,
     kind: OperationKind,
     target_id: &str,
     joiner: Option<UserId>,
+    api_product: Option<&str>,
+    activating_client: Option<Option<&str>>,
     outside_queue_kinds: &[OperationKind],
 ) -> Result<Option<JoinableOperation>, DbError> {
     let joinable = sqlx::query_as::<_, (Uuid, bool)>(sql!(
@@ -716,6 +731,9 @@ pub async fn joinable_on_sandbox(
                  OR (active.api_product = 'native'
                      AND (active.actor_user_id = $4
                           OR (active.actor_user_id IS NULL AND active.state = 'queued'))))
+            AND ($6::TEXT IS NULL OR active.api_product = $6)
+            AND (NOT $7::BOOLEAN
+                 OR active.payload_json->>'client_id' IS NOT DISTINCT FROM $8::TEXT)
             AND NOT EXISTS (
                 SELECT 1
                   FROM public_operations later
@@ -736,6 +754,9 @@ pub async fn joinable_on_sandbox(
     .bind(kind.as_str())
     .bind(joiner)
     .bind(kind_labels(outside_queue_kinds))
+    .bind(api_product)
+    .bind(activating_client.is_some())
+    .bind(activating_client.flatten())
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(joinable.map(|(operation_id, system)| JoinableOperation {
@@ -989,6 +1010,64 @@ where
     .fetch_optional(tx.into_sqlx())
     .await?;
     Ok(duration_ms)
+}
+
+/// Record `operation_id` of `org_id` `canceled` with `code` and `error` if
+/// it is still queued and unclaimed and `last_sequence` is still its latest
+/// event, returning its product, kind and duration; `None` when a claim, a
+/// later attempt or an outcome got there first. The caller must pass its
+/// open transaction: the row is locked first, so the event check reads every
+/// claim and release that came before, and none can come between.
+pub async fn cancel_unclaimed<C>(
+    tx: &mut C,
+    org_id: OrgId,
+    operation_id: OperationId,
+    last_sequence: i64,
+    progress_message: &str,
+    code: &str,
+    error: serde_json::Value,
+) -> Result<Option<(String, String, f64)>, DbError>
+where
+    for<'a> &'a mut C: Executor<'a>,
+{
+    sqlx::query(sql!(
+        "SELECT 1 FROM public_operations WHERE operation_id = $1 AND org_id = $2 FOR UPDATE"
+    ))
+    .bind(operation_id.as_uuid())
+    .bind(org_id)
+    .fetch_optional((&mut *tx).into_sqlx())
+    .await?;
+    let canceled = sqlx::query_as::<_, (String, String, f64)>(sql!(
+        "UPDATE public_operations
+         SET state = $3,
+             completed_at = NOW(),
+             progress_message = $5,
+             terminal_error_code = $6,
+             terminal_error_json = $7,
+             updated_at = NOW()
+         WHERE operation_id = $1
+           AND org_id = $2
+           AND state = $4
+           AND claim_token = ''
+           AND NOT EXISTS (
+               SELECT 1 FROM public_operation_events
+               WHERE operation_id = $1 AND sequence > $8
+           )
+         RETURNING api_product,
+                   kind,
+                   GREATEST(EXTRACT(EPOCH FROM (completed_at - created_at)) * 1000, 0)::DOUBLE PRECISION"
+    ))
+    .bind(operation_id.as_uuid())
+    .bind(org_id)
+    .bind(OperationState::Canceled.as_str())
+    .bind(OperationState::Queued.as_str())
+    .bind(progress_message)
+    .bind(code)
+    .bind(Json(error))
+    .bind(last_sequence)
+    .fetch_optional(tx.into_sqlx())
+    .await?;
+    Ok(canceled)
 }
 
 /// One expiry for [`expire_each`]: the operations, and for each, at the

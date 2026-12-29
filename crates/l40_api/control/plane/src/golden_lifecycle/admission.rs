@@ -73,6 +73,12 @@ pub(crate) fn seen_facts(sandbox: &Sandbox) -> Option<Facts> {
     facts_seen(&sandbox.lifecycle, sandbox.lease.as_ref())
 }
 
+/// [`seen_facts`] for the row as `lifecycle` rather than its stored one:
+/// a surface that admits the sandbox where its view renders it.
+pub(crate) fn seen_facts_as(sandbox: &Sandbox, lifecycle: &str) -> Option<Facts> {
+    facts_seen(lifecycle, sandbox.lease.as_ref())
+}
+
 /// [`seen_facts`] from a stored lifecycle and lease columns.
 fn facts_seen(lifecycle: &str, columns: Option<&lease::LeaseColumns>) -> Option<Facts> {
     match columns {
