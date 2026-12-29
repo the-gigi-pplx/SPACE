@@ -437,14 +437,21 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     let reconnect_started_at = std::time::Instant::now();
     let client_id = request_client_id(&headers);
     // Reserve a per-client concurrency slot before touching the control plane.
-    // Held for the whole handler; released on return.
-    let client_slot = state
-        .client_concurrency
-        .try_acquire(
-            crate::metrics::sandbox::api::client_limit::Operation::Reconnect,
-            client_id.as_deref(),
-        )
-        .await;
+    // Held for the whole handler and released on return, or, on the shared
+    // core, kept until a wake it left outstanding ends: its lease then
+    // covers that hold.
+    let reconnect = crate::metrics::sandbox::api::client_limit::Operation::Reconnect;
+    let client_slot = if state.ecw_shared_core.enabled(EcwVerb::Connect) {
+        state
+            .client_concurrency
+            .try_acquire_for(reconnect, client_id.as_deref(), shared_core::SLOT_LEASE)
+            .await
+    } else {
+        state
+            .client_concurrency
+            .try_acquire(reconnect, client_id.as_deref())
+            .await
+    };
     // Stamp the coarse client class and the limiter's bounded client id onto
     // the metric identity once. They flow through every reconnect emission
     // this handler drives — the route-level rejections below and the

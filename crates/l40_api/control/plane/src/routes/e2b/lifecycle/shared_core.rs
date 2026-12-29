@@ -125,9 +125,14 @@ pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::In
 }
 
 /// The longest a connect's client concurrency slot is kept past the
-/// request for a wake it left outstanding. The slot's own lease in the
-/// limiter ends it sooner if shorter.
+/// request for a wake it left outstanding.
 const SLOT_HOLD_MAX: Duration = Duration::from_secs(600);
+/// The limiter lease a shared-core connect's slot takes: the request's
+/// budget and the hold past it, so the limiter doesn't expire a slot
+/// still kept.
+pub(in crate::routes::e2b) const SLOT_LEASE: Duration = Duration::from_secs(
+    pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT.as_secs() + SLOT_HOLD_MAX.as_secs(),
+);
 /// How often a kept slot reads whether its wakes have ended.
 const SLOT_HOLD_POLL: Duration = Duration::from_secs(1);
 /// How long a kept slot waits to see a wake whose admission or claim
@@ -153,8 +158,7 @@ pub(in crate::routes::e2b) struct ActivationSlot {
 #[derive(Default)]
 struct SlotHeld {
     guard: Option<crate::client_concurrency::ClientConcurrencyGuard>,
-    /// The wakes this request is admitting, started or joined, and hasn't
-    /// seen end.
+    /// The wakes this request is admitting or started and hasn't seen end.
     outstanding: Vec<Outstanding>,
 }
 
@@ -170,7 +174,7 @@ enum Outstanding {
         /// client's, so another client's wake isn't this one.
         client_id: String,
     },
-    /// The operation it created or joined, which may still be committing.
+    /// The operation it created, which may still be committing.
     Admitted {
         store: PublicOperationStore,
         org_id: OrgId,
@@ -284,22 +288,37 @@ impl ActivationSlot {
         guard
     }
 
-    /// Record `wake` for its sandbox, replacing what the request held for
-    /// it: admitting before admission commits anything, then the
-    /// operation admission answered.
+    /// Record `wake`: admitting before admission commits anything, then
+    /// the operation admission created in that mark's place. A wake the
+    /// request created earlier for the sandbox stays tracked.
     fn track(wake: Outstanding) {
         let _ = ACTIVATION_SLOT.try_with(|slot| {
             if let Ok(mut held) = slot.held.lock()
                 && held.guard.is_some()
             {
-                held.outstanding
-                    .retain(|tracked| tracked.target_id() != wake.target_id());
+                Self::unmark(&mut held, wake.target_id());
                 held.outstanding.push(wake);
             }
         });
     }
 
-    /// The request saw the wake of `target_id` end, or never admitted one.
+    /// This admission for `target_id` created no wake: drop its mark, but
+    /// not a wake the request created earlier.
+    fn not_admitted(target_id: &str) {
+        let _ = ACTIVATION_SLOT.try_with(|slot| {
+            if let Ok(mut held) = slot.held.lock() {
+                Self::unmark(&mut held, target_id);
+            }
+        });
+    }
+
+    fn unmark(held: &mut SlotHeld, target_id: &str) {
+        held.outstanding.retain(|tracked| {
+            !matches!(tracked, Outstanding::Admitting { .. }) || tracked.target_id() != target_id
+        });
+    }
+
+    /// The request saw the wake of `target_id` end.
     fn ended(target_id: &str) {
         let _ = ACTIVATION_SLOT.try_with(|slot| {
             if let Ok(mut held) = slot.held.lock() {
@@ -446,10 +465,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         use crate::public_operations::CreateInlinePublicOperationResult as Inline;
         match &recorded {
             Inline::Claimed(claim) => Some(claim.operation().id),
-            Inline::Queued(operation_id, _)
-            | Inline::NotCreated(CreatePublicOperationResult::Existing(operation_id)) => {
-                Some(*operation_id)
-            }
+            Inline::Queued(operation_id, _) => Some(*operation_id),
             Inline::NotCreated(_) => None,
         }
     };
@@ -461,8 +477,8 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             operation_id,
         }),
         Some(_) => {}
-        // Nothing was created.
-        None => ActivationSlot::ended(&target_id),
+        // Nothing created, or another request's wake joined.
+        None => ActivationSlot::not_admitted(&target_id),
     }
     let Settled {
         recorded,
