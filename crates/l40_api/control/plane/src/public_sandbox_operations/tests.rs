@@ -3132,6 +3132,37 @@ fn claimed_lifecycle_operation(
     (operation, payload)
 }
 
+/// Only a user's wake or resume waits out a pending suspend: an ECW
+/// caller's always (its verb's switch put it here), a native caller's only
+/// with its own switch on, the system's implicit wake never.
+#[test]
+fn only_a_switched_on_user_wake_settles_a_pending_suspend() {
+    let caller = |product, action| {
+        let (operation, payload) = claimed_lifecycle_operation(product, None, action, None);
+        OperationCaller::of(&operation, &payload)
+    };
+    for action in [SandboxLifecycleAction::Wake, SandboxLifecycleAction::Resume] {
+        let ecw = caller(ApiProduct::Ecw, action);
+        assert!(ecw.settles_pending_suspend(action, false), "{action:?}");
+        assert!(ecw.settles_pending_suspend(action, true), "{action:?}");
+        let native = OperationCaller::Native;
+        assert!(!native.settles_pending_suspend(action, false), "{action:?}");
+        assert!(native.settles_pending_suspend(action, true), "{action:?}");
+        assert!(
+            !OperationCaller::System.settles_pending_suspend(action, true),
+            "{action:?}"
+        );
+    }
+    for action in [
+        SandboxLifecycleAction::Suspend,
+        SandboxLifecycleAction::Stop,
+        SandboxLifecycleAction::Delete,
+    ] {
+        assert!(!caller(ApiProduct::Ecw, action).settles_pending_suspend(action, true));
+        assert!(!OperationCaller::Native.settles_pending_suspend(action, true));
+    }
+}
+
 /// The product that recorded an operation decides whom its action charges
 /// and the metric identity it reports under, and nothing else.
 #[test]
