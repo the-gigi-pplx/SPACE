@@ -312,37 +312,6 @@ pub async fn suspends_ahead(
     )
 }
 
-/// Whether an ECW wake of target `target_id` of `org_id` is queued or
-/// running. A pause run in the request (its shared-core switch off) waits
-/// these out, so a wake that lost its claim and is reclaimed later can't
-/// undo the pause.
-/// `client_id` narrows it to one activation client's wakes.
-pub async fn ecw_wakes_ahead(
-    executor: impl Executor<'_>,
-    org_id: pplx_space_accounts::OrgId,
-    target_id: &str,
-    client_id: Option<&str>,
-) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar::<_, bool>(crate::lease_sql!(
-        "SELECT EXISTS (
-             SELECT 1
-               FROM public_operations op
-              WHERE op.org_id = $1
-                AND op.kind = 'wake_sandbox'
-                AND op.target_type = 'sandbox'
-                AND op.target_id = $2
-                AND op.api_product = 'ecw'
-                AND op.state IN ('queued', 'running')
-                AND ($3::TEXT IS NULL OR op.payload_json->>'client_id' = $3)
-         )"
-    ))
-    .bind(org_id)
-    .bind(target_id)
-    .bind(client_id)
-    .fetch_one(executor.into_sqlx())
-    .await?)
-}
-
 /// Whether the open operation of `sandbox_id` at `epoch` is a restore that
 /// superseded a captured suspend ([`supersede_captured_suspend`]): it
 /// carries the captured step at its own epoch.

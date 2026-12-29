@@ -149,6 +149,10 @@ struct SlotHeld {
     guard: Option<crate::client_concurrency::ClientConcurrencyGuard>,
     /// The wakes this request is admitting or started and hasn't seen end.
     outstanding: Vec<Outstanding>,
+    /// The limiter's refusal of a connect let through only to join its
+    /// client's outstanding wake: it starts no work of its own, and answers
+    /// this where it would.
+    join_only: Option<E2bApiError>,
 }
 
 /// A wake a kept slot covers.
@@ -156,7 +160,7 @@ enum Outstanding {
     /// Its admission hadn't answered: a wake of the sandbox shows if it
     /// committed.
     Admitting {
-        db: pplx_space_postgres_pool::Db,
+        store: PublicOperationStore,
         org_id: OrgId,
         target_id: String,
         /// Its canonical activation client: a wake joins only that
@@ -183,20 +187,16 @@ impl Outstanding {
     async fn read(&self) -> WakeSeen {
         match self {
             Self::Admitting {
-                db,
+                store,
                 org_id,
                 target_id,
                 client_id,
-            } => match pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
-                db,
-                *org_id,
-                target_id,
-                Some(client_id),
-            )
-            .await
+            } => match store
+                .active_ecw_wake(*org_id, target_id, Some(client_id))
+                .await
             {
-                Ok(true) => WakeSeen::Active,
-                Ok(false) => WakeSeen::Missing,
+                Ok(Some(_)) => WakeSeen::Active,
+                Ok(None) => WakeSeen::Missing,
                 Err(_) => WakeSeen::Unread,
             },
             Self::Admitted {
@@ -302,6 +302,30 @@ impl ActivationSlot {
         guard
     }
 
+    /// Let the request through the limiter's `refusal` only to join its
+    /// client's outstanding wakes: one it would start answers `refusal`.
+    pub(in crate::routes::e2b) fn join_only(refusal: E2bApiError) {
+        let _ = ACTIVATION_SLOT.try_with(|slot| {
+            if let Ok(mut held) = slot.held.lock() {
+                held.join_only = Some(refusal);
+            }
+        });
+    }
+
+    /// The refusal a request let through only to join answers in place of
+    /// new work.
+    pub(in crate::routes::e2b) fn refusal() -> Option<E2bApiError> {
+        ACTIVATION_SLOT
+            .try_with(|slot| {
+                slot.held
+                    .lock()
+                    .ok()
+                    .and_then(|held| held.join_only.clone())
+            })
+            .ok()
+            .flatten()
+    }
+
     /// Record `wake`: admitting before admission commits anything, then
     /// the operation admission created in that mark's place. A wake the
     /// request created earlier for the sandbox stays tracked.
@@ -368,6 +392,27 @@ impl Drop for ActivationSlot {
         });
     }
 }
+
+/// Whether `client_id`'s ECW wake of `sandbox` is queued or running, for a
+/// connect the client limiter refused to join instead.
+pub(in crate::routes::e2b) async fn joinable_wake(
+    state: &AppState,
+    sandbox: &Sandbox,
+    client_id: Option<&str>,
+) -> bool {
+    let client = pplx_space_accounts::ClientId::from_header(client_id);
+    let store = PublicOperationStore::new(state.pool.clone());
+    let target_id = PublicSandboxId::from(sandbox.id).to_string();
+    let lookup = store.active_ecw_wake(sandbox.org_id, &target_id, Some(client.as_str()));
+    matches!(
+        tokio::time::timeout(JOINABLE_WAKE_READ, lookup).await,
+        Ok(Ok(Some(_)))
+    )
+}
+
+/// How long a refused connect reads for a wake to join before answering
+/// the refusal.
+const JOINABLE_WAKE_READ: Duration = Duration::from_secs(2);
 
 /// What is left of a request's wait budget from `started` for the action
 /// it runs after a hold: none to pass while the hold took under a second,
@@ -441,61 +486,78 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     // A wake keeps the connect's client slot until it ends, here or past
     // the request.
     let wake = matches!(action, PublicSandboxLifecycleAction::Wake);
-    if wake {
-        ActivationSlot::track(Outstanding::Admitting {
-            db: state.pool.clone(),
-            org_id: sandbox_org,
-            target_id: target_id.clone(),
-            client_id: activation_client,
-        });
-    }
-    // The request's budget bounds admission too: it may wait on the
-    // sandbox's operation lock. Admission cut short commits nothing, or
-    // only an operation left queued (its commit was in flight), which the
-    // dispatcher runs and a retry joins; a claim handed to the runner
-    // commits and runs in its own task either way.
-    let admitted = tokio::time::timeout_at(
-        deadline,
-        store
-            // The caller's scope check authorized it; the operation is
-            // anchored under the sandbox's owning organization, as an ECW
-            // delete is.
-            .create_or_join_active_sandbox_operation_claimed_if_sole_active(
-                ApiProduct::Ecw,
-                sandbox_org,
-                action.operation_kind(),
-                &target_id,
-                payload,
-                crate::public_operations::request_traceparent(),
-                state.inline_lifecycle.claim_offer(path),
-            ),
-    )
-    .await
-    .map_err(|_| admission_past_budget(sandbox_id, action))?;
-    // A store error may follow a commit whose answer was lost: the wake
-    // stays tracked as admitting.
-    let recorded = admitted.map_err(|error| not_accepted(sandbox_id, &error))?;
-    // Admission answered: the slot follows that operation, even while a
-    // claim handed to the runner is still committing it.
-    let admitted_id = {
-        use crate::public_operations::CreateInlinePublicOperationResult as Inline;
-        match &recorded {
-            Inline::Claimed(claim) => Some(claim.operation().id),
-            Inline::Queued(operation_id, _) => Some(*operation_id),
-            Inline::NotCreated(_) => None,
+    let recorded = if wake && let Some(refusal) = ActivationSlot::refusal() {
+        // Let through the limiter only to join its client's wake: with
+        // none left to join, it answers the limiter's refusal.
+        let joined = tokio::time::timeout_at(
+            deadline,
+            store.active_ecw_wake(sandbox_org, &target_id, Some(&activation_client)),
+        )
+        .await;
+        let Ok(Ok(Some(operation_id))) = joined else {
+            return Err(refusal);
+        };
+        crate::public_operations::CreateInlinePublicOperationResult::NotCreated(
+            CreatePublicOperationResult::Existing(operation_id),
+        )
+    } else {
+        if wake {
+            ActivationSlot::track(Outstanding::Admitting {
+                store: store.clone(),
+                org_id: sandbox_org,
+                target_id: target_id.clone(),
+                client_id: activation_client,
+            });
         }
+        // The request's budget bounds admission too: it may wait on the
+        // sandbox's operation lock. Admission cut short commits nothing, or
+        // only an operation left queued (its commit was in flight), which the
+        // dispatcher runs and a retry joins; a claim handed to the runner
+        // commits and runs in its own task either way.
+        let admitted = tokio::time::timeout_at(
+            deadline,
+            store
+                // The caller's scope check authorized it; the operation is
+                // anchored under the sandbox's owning organization, as an ECW
+                // delete is.
+                .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+                    ApiProduct::Ecw,
+                    sandbox_org,
+                    action.operation_kind(),
+                    &target_id,
+                    payload,
+                    crate::public_operations::request_traceparent(),
+                    state.inline_lifecycle.claim_offer(path),
+                ),
+        )
+        .await
+        .map_err(|_| admission_past_budget(sandbox_id, action))?;
+        // A store error may follow a commit whose answer was lost: the wake
+        // stays tracked as admitting.
+        let recorded = admitted.map_err(|error| not_accepted(sandbox_id, &error))?;
+        // Admission answered: the slot follows that operation, even while a
+        // claim handed to the runner is still committing it.
+        let admitted_id = {
+            use crate::public_operations::CreateInlinePublicOperationResult as Inline;
+            match &recorded {
+                Inline::Claimed(claim) => Some(claim.operation().id),
+                Inline::Queued(operation_id, _) => Some(*operation_id),
+                Inline::NotCreated(_) => None,
+            }
+        };
+        match admitted_id {
+            Some(operation_id) if wake => ActivationSlot::track(Outstanding::Admitted {
+                store: store.clone(),
+                org_id: sandbox_org,
+                target_id: target_id.clone(),
+                operation_id,
+            }),
+            Some(_) => {}
+            // Nothing created, or another request's wake joined.
+            None => ActivationSlot::not_admitted(&target_id),
+        }
+        recorded
     };
-    match admitted_id {
-        Some(operation_id) if wake => ActivationSlot::track(Outstanding::Admitted {
-            store: store.clone(),
-            org_id: sandbox_org,
-            target_id: target_id.clone(),
-            operation_id,
-        }),
-        Some(_) => {}
-        // Nothing created, or another request's wake joined.
-        None => ActivationSlot::not_admitted(&target_id),
-    }
     let Settled {
         recorded,
         execution,
@@ -1173,16 +1235,13 @@ pub(in crate::routes::e2b) async fn await_pending_wake(
 ) -> Result<(), E2bApiError> {
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
     let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
+    let store = PublicOperationStore::new(db.clone());
     let wait = async {
         let mut poll = OPERATION_POLL;
         loop {
-            match pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_wakes_ahead(
-                db, org_id, &target_id, None,
-            )
-            .await
-            {
-                Ok(false) => return Ok(()),
-                Ok(true) => {}
+            match store.active_ecw_wake(org_id, &target_id, None).await {
+                Ok(None) => return Ok(()),
+                Ok(Some(_)) => {}
                 Err(error) => {
                     tracing::warn!(%sandbox_id, %error, "failed to read pending wake operation");
                     return Err(in_progress());

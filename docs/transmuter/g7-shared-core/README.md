@@ -109,7 +109,13 @@ Create has no row to admit. Removed: `connect_may_wake`,
   being recorded and admitted once its operation exists, held for up to
   30 s for a commit to land, renewed every lease/3 in Redis (the key's TTL
   only lengthens) and dropped at the latest after 4 h. Joiners of an
-  existing wake don't take a slot.
+  existing wake don't keep a slot past the request. A connect the limiter
+  refuses (its client at the cap, say behind that kept slot) still joins
+  its client's queued or running wake of the sandbox without a slot, and
+  starts no work: with no such wake, or one it would run in the request,
+  it answers the same 429 (`a_refused_connect_joins_its_clients_outstanding_wake`).
+  On main the slot is freed when the request ends, so the retry would be
+  admitted; joining keeps that retry working.
 - The connect's wake budget is what's left of the request's
   (`remaining_activation`), so holds and settles don't extend it.
 - ECW operations stay on the ECW surface: native owner-scoped reads

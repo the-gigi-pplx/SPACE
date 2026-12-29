@@ -233,6 +233,21 @@ impl PublicOperationStore {
         row.map(public_operation_record).transpose()
     }
 
+    /// The oldest ECW wake of `target_id` of `org_id` still queued or
+    /// running, narrowed to one activation client's when `client_id` is set.
+    pub async fn active_ecw_wake(
+        &self,
+        org_id: OrgId,
+        target_id: &str,
+        client_id: Option<&str>,
+    ) -> Result<Option<OperationId>, PublicOperationStoreError> {
+        Ok(
+            operation_store::operations::active_ecw_wake(&self.db, org_id, target_id, client_id)
+                .await?
+                .map(OperationId::from_uuid),
+        )
+    }
+
     /// Queued creates have no sandbox row yet. Their durable actor is the
     /// authorization boundary, including after the target has been deleted.
     pub async fn operation_in_owner_scope(
