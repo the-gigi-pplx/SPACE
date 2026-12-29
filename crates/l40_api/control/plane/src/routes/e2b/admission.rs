@@ -5,7 +5,7 @@
 
 use axum::http::StatusCode;
 use pplx_space_golden_lifecycle::admission::{
-    Access, AccessAdmission, Admission, Request, admit, admit_access,
+    Access, AccessAdmission, Admission, Facts, Request, admit, admit_access,
 };
 use pplx_space_sandbox_model::SandboxLifecycle;
 
@@ -59,12 +59,15 @@ pub(in crate::routes::e2b) fn observed_access_error(
 
 /// A restore or resume of the row the caller read: a failed sandbox, which
 /// no bring-up runs from, is the placement failure E2B reports. Every other
-/// refusal the controller's own admission answers.
+/// refusal the controller's own admission answers. The row's lifecycle is
+/// admitted as if at rest: a hold or an open operation on a failed row
+/// leaves it one no bring-up runs from, refused before the resume's
+/// policy is written.
 pub(in crate::routes::e2b) fn bring_up_error(sandbox: &Sandbox) -> Option<E2bApiError> {
-    let facts = seen_facts(sandbox)?;
-    (admit(Request::BringUp, &facts) == Admission::Invalid
-        && facts.lifecycle == Some(SandboxLifecycle::Failed))
-    .then(E2bApiError::failed_to_place_sandbox)
+    let lifecycle = seen_facts(sandbox)?.lifecycle?;
+    (admit(Request::BringUp, &Facts::resting(lifecycle)) == Admission::Invalid
+        && lifecycle == SandboxLifecycle::Failed)
+        .then(E2bApiError::failed_to_place_sandbox)
 }
 
 /// A sandbox at rest that an access can't reach: a failed or quarantined

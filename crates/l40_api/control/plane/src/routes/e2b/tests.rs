@@ -3914,9 +3914,30 @@ fn observed_access_admission_answers_as_the_terminal_check() {
 /// every other row goes on to the controller's own admission.
 #[test]
 fn bring_up_admission_fails_placement_only_for_a_failed_sandbox() {
-    for lifecycle in SandboxLifecycle::all() {
+    use pplx_space_sandbox_store::lifecycle_lease::LeaseColumns;
+    // A hold or an open operation doesn't hide a failed row's answer.
+    let leases = [
+        None,
+        Some(LeaseColumns {
+            epoch: 3,
+            op_kind: None,
+            op_join: None,
+            hold_reason: Some("operator".to_string()),
+        }),
+        Some(LeaseColumns {
+            epoch: 3,
+            op_kind: Some("suspend".to_string()),
+            op_join: None,
+            hold_reason: None,
+        }),
+    ];
+    for (lifecycle, lease) in SandboxLifecycle::all()
+        .iter()
+        .flat_map(|lifecycle| leases.iter().map(move |lease| (lifecycle, lease)))
+    {
         let sandbox = Sandbox {
             lifecycle: lifecycle.as_str().to_string(),
+            lease: lease.clone(),
             ..test_sandbox()
         };
 
