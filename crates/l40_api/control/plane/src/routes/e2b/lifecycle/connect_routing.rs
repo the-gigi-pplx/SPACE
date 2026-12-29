@@ -2,9 +2,8 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_sandbox_model::SandboxLifecycle;
 
 use super::{
-    AutoLifecycleTouchOutcome, Sandbox, SandboxResponse, SandboxStateE2b,
-    e2b_policy_for_refresh, teardown_lifecycle_connect_error, translate_lifecycle_state,
-    translate_sandbox_state,
+    AutoLifecycleTouchOutcome, Sandbox, SandboxResponse, SandboxStateE2b, e2b_policy_for_refresh,
+    teardown_lifecycle_connect_error, translate_lifecycle_state, translate_sandbox_state,
 };
 
 /// Outcome of a best-effort ECW keepalive activity touch on a sandbox the API believed was

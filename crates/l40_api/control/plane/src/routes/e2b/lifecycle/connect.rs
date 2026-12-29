@@ -10,9 +10,9 @@ use super::{
     Path, Sandbox, SandboxApiMetricIdentity, SandboxResponse, SandboxResponseE2b, State,
     build_sandbox_response, client_slot_result, connect_touch_recovery, controller_error,
     deliver_keepalive_touch, ecw_access_scope, federated_grant_required, federated_owner_ref,
-    fetch_scoped_sandbox, optional_request_federated_service_grant, persist_request_grant,
-    record_e2b_connect_activation, request_activation_client, request_client_id,
-    observed_access_error, should_touch_on_connect, should_wake_on_connect,
+    fetch_scoped_sandbox, observed_access_error, optional_request_federated_service_grant,
+    persist_request_grant, record_e2b_connect_activation, request_activation_client,
+    request_client_id, should_touch_on_connect, should_wake_on_connect,
     teardown_lifecycle_connect_error, touch_observed_at_now,
 };
 
