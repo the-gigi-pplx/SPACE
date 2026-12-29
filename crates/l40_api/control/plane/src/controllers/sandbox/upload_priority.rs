@@ -309,6 +309,11 @@ impl SandboxController {
                         .await
                         .map_err(|_| unavailable())?
                         .ok_or_else(gone)?;
+                    // A delete accepted while the proof was taken answers
+                    // as the delete, not as a suspend still finalizing.
+                    if matches!(fresh.lifecycle.as_str(), "deleting" | "deleted") {
+                        return Err(gone());
+                    }
                     if (current.lifecycle == "started" && fresh.lifecycle != "started")
                         || !matches!(fresh.lifecycle.as_str(), "started" | "paused")
                         || fresh.active_node_id != current.active_node_id

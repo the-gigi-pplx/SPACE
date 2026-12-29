@@ -755,30 +755,35 @@ where
 {
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
     let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
+    let ahead = || async {
+        pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_suspends_ahead(
+            db,
+            sandbox_id,
+            org_id,
+            &target_id,
+            pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
+        )
+        .await
+        .map(|(queued, unopened)| queued || unopened)
+        .map_err(|error| {
+            tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
+            in_progress()
+        })
+    };
     let wait = async {
         let mut poll = OPERATION_POLL;
         loop {
-            let (queued, unopened) =
-                pplx_space_sandbox_store::lifecycle_lease::supersede::ecw_suspends_ahead(
-                    db,
-                    sandbox_id,
-                    org_id,
-                    &target_id,
-                    pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
-                )
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%sandbox_id, %error, "failed to read pending suspend operation");
-                    in_progress()
-                })?;
+            let pending = ahead().await?;
             // The row is read after the queue, so a suspend that ended or
             // opened before the queue read shows in it: the connect goes on
-            // from a row no older than what the queue says. A row torn down
-            // is answered as it is.
-            if !queued && !unopened {
-                return reread().await;
-            }
+            // from a row no older than what the queue says. The queue is
+            // read again after the row, so a suspend whose open rolled back
+            // in between, to retry, is waited for rather than missed. A row
+            // torn down is answered as it is.
             let current = reread().await?;
+            if !pending && !ahead().await? {
+                return Ok(current);
+            }
             if super::teardown_lifecycle_connect_error(&current).is_some() {
                 return Ok(current);
             }
