@@ -979,6 +979,12 @@ impl ClientConcurrencyGuard {
             client_id,
         }
     }
+
+    /// Whether this guard holds a limiter slot it releases on drop; one
+    /// admitted untracked (limiter off or failing open) holds none.
+    pub fn holds_slot(&self) -> bool {
+        self.slot.is_some()
+    }
 }
 
 impl Drop for ClientConcurrencyGuard {
