@@ -393,8 +393,9 @@ impl Drop for ActivationSlot {
     }
 }
 
-/// Whether `client_id`'s ECW wake of `sandbox` is queued or running, for a
-/// connect the client limiter refused to join instead.
+/// Whether `client_id` has an ECW wake of `sandbox` a connect would join
+/// (in admission's queue order), for a connect the client limiter refused
+/// to join instead.
 pub(in crate::routes::e2b) async fn joinable_wake(
     state: &AppState,
     sandbox: &Sandbox,
@@ -403,7 +404,7 @@ pub(in crate::routes::e2b) async fn joinable_wake(
     let client = pplx_space_accounts::ClientId::from_header(client_id);
     let store = PublicOperationStore::new(state.pool.clone());
     let target_id = PublicSandboxId::from(sandbox.id).to_string();
-    let lookup = store.active_ecw_wake(sandbox.org_id, &target_id, Some(client.as_str()));
+    let lookup = store.joinable_ecw_wake(sandbox.org_id, &target_id, client.as_str());
     matches!(
         tokio::time::timeout(JOINABLE_WAKE_READ, lookup).await,
         Ok(Ok(Some(_)))
@@ -491,7 +492,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         // none left to join, it answers the limiter's refusal.
         let joined = tokio::time::timeout_at(
             deadline,
-            store.active_ecw_wake(sandbox_org, &target_id, Some(&activation_client)),
+            store.joinable_ecw_wake(sandbox_org, &target_id, &activation_client),
         )
         .await;
         let Ok(Ok(Some(operation_id))) = joined else {

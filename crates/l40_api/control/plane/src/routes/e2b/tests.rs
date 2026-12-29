@@ -8870,16 +8870,19 @@ fn shared_core_inline_lifecycle(state: &AppState) -> crate::inline_operations::I
 /// On the shared core a connect the client limiter refuses still joins the
 /// wake its client left outstanding (whose kept slot fills the cap), and
 /// starts no wake of its own: it answers once that wake's runner brought
-/// the sandbox up. With no such wake, or nothing left to wake, it answers
+/// the sandbox up. With no such wake, one a suspend is queued behind (an
+/// admitted connect wouldn't join it), or nothing left to wake, it answers
 /// the 429.
 #[rstest]
-#[case::joins_its_clients_wake("suspended", true, StatusCode::OK)]
-#[case::refused_with_none("suspended", false, StatusCode::TOO_MANY_REQUESTS)]
-#[case::refused_with_nothing_to_wake("started", true, StatusCode::TOO_MANY_REQUESTS)]
+#[case::joins_its_clients_wake("suspended", true, false, StatusCode::OK)]
+#[case::refused_with_none("suspended", false, false, StatusCode::TOO_MANY_REQUESTS)]
+#[case::refused_with_nothing_to_wake("started", true, false, StatusCode::TOO_MANY_REQUESTS)]
+#[case::refused_behind_a_queued_suspend("suspended", true, true, StatusCode::TOO_MANY_REQUESTS)]
 #[tokio::test(flavor = "current_thread")]
 async fn a_refused_connect_joins_its_clients_outstanding_wake(
     #[case] lifecycle: &str,
     #[case] outstanding: bool,
+    #[case] suspend_behind: bool,
     #[case] expected: StatusCode,
 ) -> TestResult {
     use crate::client_concurrency::ClientConcurrencyDecision;
@@ -8957,6 +8960,24 @@ async fn a_refused_connect_joins_its_clients_outstanding_wake(
         else {
             return Err("the outstanding wake was not created".into());
         };
+        if suspend_behind {
+            let CreatePublicOperationResult::Created(_) = store
+                .create_operation(CreatePublicOperation {
+                    org_id: org.id,
+                    actor_user_id: None,
+                    api_product: ApiProduct::Ecw,
+                    kind: OperationKind::SuspendSandbox,
+                    target_type: Some(OperationTargetType::Sandbox),
+                    target_id: Some(&target_id),
+                    payload_json: serde_json::json!({}),
+                    idempotency: None,
+                    traceparent: None,
+                })
+                .await?
+            else {
+                return Err("the suspend behind the wake was not created".into());
+            };
+        }
         // Its runner wakes the sandbox once the retry joined it (and
         // stamped its activation), then records it succeeded.
         let mut runner_state = AppState::from_pool(db.pool.clone()).await?;

@@ -582,9 +582,14 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             || matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
             || should_wake_on_connect(&sandbox, &native));
     // A connect let through the limiter only to join its client's wake
-    // joins it in the wake below; one with nothing left to wake answers
-    // the limiter's refusal, before it renews or touches anything.
-    if !needs_wake && let Some(refusal) = shared_core::ActivationSlot::refusal() {
+    // joins it in the wake below. One with nothing left to wake, a wake it
+    // would run in the request, or no wake left to join answers the
+    // limiter's refusal, before it renews or touches anything.
+    if let Some(refusal) = shared_core::ActivationSlot::refusal()
+        && (!needs_wake
+            || connect_wakes_in_request(&sandbox)
+            || !shared_core::joinable_wake(&state, &sandbox, client_id.as_deref()).await)
+    {
         return Err(rate_limited(refusal));
     }
     // Renewed only once the lifecycle checks pass (and a finalizing suspend
@@ -1014,6 +1019,16 @@ fn unread_wake_refusal(err: E2bApiError) -> E2bApiError {
     }
 }
 
+/// A `started` row's repair, and a wake into an open suspend: the gate
+/// supersedes a suspend that recorded its capture only for the wake it runs
+/// in the request, while an operation would queue behind the suspend's own
+/// and wait out its upload.
+fn connect_wakes_in_request(sandbox: &Sandbox) -> bool {
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    sandbox.lifecycle == SandboxLifecycle::Started.as_str()
+        || sandbox.lifecycle == SandboxLifecycle::Suspending.as_str()
+}
+
 async fn connect_wake_once(
     state: &AppState,
     sandbox: &Sandbox,
@@ -1022,13 +1037,7 @@ async fn connect_wake_once(
     started: std::time::Instant,
     in_place: Option<SandboxLifecycleState>,
 ) -> Result<shared_core::Ran, E2bApiError> {
-    use pplx_space_sandbox_model::SandboxLifecycle;
-    // A `started` row's repair, and a wake into an open suspend: the gate
-    // supersedes a suspend that recorded its capture only for the wake it
-    // runs in the request, while an operation would queue behind the
-    // suspend's own and wait out its upload.
-    let in_request = sandbox.lifecycle == SandboxLifecycle::Started.as_str()
-        || sandbox.lifecycle == SandboxLifecycle::Suspending.as_str();
+    let in_request = connect_wakes_in_request(sandbox);
     if in_request && let Some(refusal) = shared_core::ActivationSlot::refusal() {
         // Let through the limiter only to join a wake: this one it would
         // run itself.

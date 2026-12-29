@@ -111,7 +111,8 @@ Create has no row to admit. Removed: `connect_may_wake`,
   only lengthens) and dropped at the latest after 4 h. Joiners of an
   existing wake don't keep a slot past the request. A connect the limiter
   refuses (its client at the cap, say behind that kept slot) still joins
-  its client's queued or running wake of the sandbox without a slot, and
+  its client's queued or running wake of the sandbox without a slot, by
+  admission's own join rule (nothing else queued behind it), and
   starts no work: with no such wake, nothing left to wake, or a wake it
   would run in the request, it answers the same 429 before renewing or
   touching anything (`a_refused_connect_joins_its_clients_outstanding_wake`).

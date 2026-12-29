@@ -248,6 +248,31 @@ impl PublicOperationStore {
         )
     }
 
+    /// The ECW wake of `target_id` of `org_id` that a connect of activation
+    /// client `client_id` would join, in admission's queue order: queued or
+    /// running, that client's, with nothing else in the sandbox's queue
+    /// behind it.
+    pub async fn joinable_ecw_wake(
+        &self,
+        org_id: OrgId,
+        target_id: &str,
+        client_id: &str,
+    ) -> Result<Option<OperationId>, PublicOperationStoreError> {
+        Ok(operation_store::operations::joinable_on_sandbox(
+            &self.db,
+            org_id,
+            OperationKind::WakeSandbox,
+            target_id,
+            None,
+            Some(ApiProduct::Ecw.as_str()),
+            Some(Some(client_id)),
+            OUTSIDE_SANDBOX_QUEUE_KINDS,
+            &[],
+        )
+        .await?
+        .map(|joinable| OperationId::from_uuid(joinable.operation_id)))
+    }
+
     /// Queued creates have no sandbox row yet. Their durable actor is the
     /// authorization boundary, including after the target has been deleted.
     pub async fn operation_in_owner_scope(
