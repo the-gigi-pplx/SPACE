@@ -251,7 +251,7 @@ distinct `space-%` stamps of its own login on its database and waits while:
 | Starting | Waits while |
 |---|---|
 | N+1, either service | any session is below level 2 (the base or earlier) |
-| N+1 API | no `space-cluster-controller@3` session is connected, or any controller session is below level 3 |
+| N+1 API | any cluster controller session is below level 3 |
 | N cluster controller, with a newer session connected (a rollback) | any newer non-controller session is connected, or `SELECT count(*) FILTER (WHERE kind IN ('wake_sandbox', 'resume_sandbox')), count(*) FILTER (WHERE api_product = 'ecw') FROM public_operations WHERE state IN ('queued', 'running')` reads anything but 0, 0 |
 
 The last row covers rolling back past N too: once an N controller has
@@ -263,7 +263,7 @@ Deployments roll with `maxUnavailable: 0`, and the newer controller a
 rolled-back one replaces keeps leading and drains the work it waits on. A
 held replica logs each reason when the reasons change and at most every
 30 s while they don't, and counts each held poll in `release_order.held`
-by `service` and `reason` (`older_peer`, `no_current_controller`,
+by `service` and `reason` (`older_peer`,
 `older_controller`, `newer_api`, `rollback_work`, `read_failed`). A held API
 replica fails its startup probe after the boot budget (90 s on KinD) and
 restarts into the same check; a held controller has no startup probe and
@@ -277,6 +277,18 @@ and an invisible base API replica's failure is a bounded request error that
 heals once it connects (and is then seen) or is replaced. Retained `ecw`
 rows aged out of an admin list page before rolling back past N stay a
 runbook step.
+
+The N+1 API holds on an older controller that is connected, not on the
+absence of an N+1 one: a fresh install (KinD's Tilt bring-up and the Bazel
+system-test deployer both start the controller once the API is ready) has
+no controller session when its API starts. Every running controller polls,
+so a connected older one is always seen. With no controller running at all
+an N+1 API starts, and an N controller that starts after it holds on the
+newer API (the table's rollback row), so only a base controller, which has no
+gate, could then run beside it. The same bring-ups, rerun over a live N, roll the
+API first and so stall at the gate until the controller is rolled; the
+pair is upgraded controller first.
+
 The drain is read once, when the check latches: a wake or resume queued
 after that and still open when the newer controller hands over runs on N,
 so pausing new wakes while the controller drains, bounded by the operation

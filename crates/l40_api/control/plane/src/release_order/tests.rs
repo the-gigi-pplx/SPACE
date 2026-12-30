@@ -98,10 +98,7 @@ fn an_n_plus_1_api_waits_until_every_controller_is_upgraded() {
     let n_controller = [at(API, 2), at(CONTROLLER, 2)];
     assert_eq!(
         holds(RULES, Role::Api, 3, &n_controller, None),
-        vec![
-            Hold::NoCurrentController { level: 3 },
-            Hold::OlderController(at(CONTROLLER, 2)),
-        ]
+        vec![Hold::OlderController(at(CONTROLLER, 2))]
     );
     let mid_rollout = [at(API, 2), at(CONTROLLER, 2), at(CONTROLLER, 3)];
     assert_eq!(
@@ -110,6 +107,8 @@ fn an_n_plus_1_api_waits_until_every_controller_is_upgraded() {
     );
     let upgraded = [at(API, 2), at(CONTROLLER, 3)];
     assert_eq!(holds(RULES, Role::Api, 3, &upgraded, None), vec![]);
+    // A fresh install starts its controller after its API is ready.
+    assert_eq!(holds(RULES, Role::Api, 3, &[], None), vec![]);
     assert_eq!(
         holds(RULES, Role::ClusterController, 3, &upgraded, None),
         vec![]
@@ -132,7 +131,6 @@ fn an_n_plus_1_api_waits_until_every_controller_is_upgraded() {
 fn every_hold_says_what_to_do() {
     let lines: Vec<String> = [
         Hold::OlderPeer(at(API, 1)),
-        Hold::NoCurrentController { level: 3 },
         Hold::OlderController(at(CONTROLLER, 2)),
         Hold::NewerApi(at(API, 3)),
         Hold::RollbackWork(WORK),
@@ -144,7 +142,6 @@ fn every_hold_says_what_to_do() {
         lines,
         [
             "space-api@1 runs a release this one can't run beside",
-            "no space-cluster-controller@3 is connected",
             "space-cluster-controller@2 still runs; the API starts once every controller is upgraded",
             "space-api@3 is newer; roll the API back before the controller",
             "2 wakes or resumes and 1 ecw operations are queued or running",
@@ -153,13 +150,18 @@ fn every_hold_says_what_to_do() {
 }
 
 /// An N+1 controller started beside a base replica holds, and an N+1 API
-/// holds until an N+1 controller is connected; each starts once its order
-/// is met.
+/// holds while an N controller is connected; each starts once its order is
+/// met.
 #[tokio::test]
 async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
     let db = pg_test_db().await?;
     let options: PgConnectOptions = db.database_url.parse()?;
     let base_api = options.clone().application_name(API).connect().await?;
+    let n_controller = options
+        .clone()
+        .application_name(&format!("{CONTROLLER}@2"))
+        .connect()
+        .await?;
     let shutdown = CancellationToken::new();
     let gate = |role| {
         let gate_db = Db::from(db.pool.clone());
@@ -175,12 +177,13 @@ async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(
         !api.is_finished(),
-        "an N+1 API started before an N+1 controller"
+        "an N+1 API started beside an N controller"
     );
     let _controller = options
         .application_name(&format!("{CONTROLLER}@3"))
         .connect()
         .await?;
+    n_controller.close().await?;
     assert!(tokio::time::timeout(Duration::from_secs(10), api).await??);
     Ok(())
 }
