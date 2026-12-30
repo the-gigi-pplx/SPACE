@@ -154,9 +154,10 @@ row.
   exists, that dispatcher claims nothing at all, for every product.
 - So the cluster controller (which runs the dispatcher) rolls out before
   the API, and on rollback the API goes first. Roll the controller back
-  only once no `ecw` operation is queued or running (every ECW verb waits
-  for its operation, so that takes at most the longest action budget after
-  the last new API replica is gone).
+  only once a query finds no `ecw` operation queued or running. Elapsed
+  time doesn't establish that: a waiter that times out leaves its
+  operation running, and queued work and deferred retries can live up to
+  the operation age deadline (1800 s by default).
 - An old admin list whose page holds an `ecw` row answers 500 (it parses
   the product). Retained `ecw` rows age out with operation retention;
   deleting them first gives a full page.
