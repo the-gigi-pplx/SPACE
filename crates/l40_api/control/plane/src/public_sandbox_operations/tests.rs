@@ -1825,9 +1825,9 @@ fn a_busy_kind_without_a_native_deadline_is_deferred_instead() {
 
 #[test]
 fn a_start_refused_for_an_open_suspend_waits_as_busy() {
-    // With the supersede off, the gate's refusal keeps the wake's `503`, as
-    // before the supersede, and the dispatcher waits for the suspend
-    // without spending an attempt. The same `503` from the substrate, not
+    // A wake refused before dispatch for a suspend ahead of it keeps the
+    // `503`, and the dispatcher waits for the suspend without spending an
+    // attempt. The same `503` from the substrate, not
     // the lease, still spends one.
     let sandbox_id = SandboxId::new();
     let mut op = claimed_delete_operation(sandbox_id, OrgId::new(), None, ApiProduct::Native);

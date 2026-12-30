@@ -481,7 +481,6 @@ space_rust_test(
         "src/golden_lifecycle/join.rs",
         "src/golden_lifecycle/reconciler.rs",
         "src/golden_lifecycle/retries_tests.rs",
-        "src/golden_lifecycle/supersede_switch_tests.rs",
         "src/golden_lifecycle/supersede_tests.rs",
         "src/golden_lifecycle/tests.rs",
         "src/fork_operation_executor/tests.rs",

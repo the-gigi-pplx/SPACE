@@ -56,11 +56,11 @@ Create has no row to admit. Removed: `connect_may_wake`,
   runs one operation per sandbox at a time, except that a queued wake whose
   only work ahead is running suspends is claimable (`claim_queue.rs`), so
   it reaches the lifecycle lease while the suspend still holds it. There
-  G12e's lease-level supersede decides, unchanged: with
-  `SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` on, the wake supersedes a
-  suspend that recorded its capture; off, or before the capture, the wake
-  is refused as the suspend in flight and requeued without spending its
-  retry budget, so it waits out the suspend from the queue (the busy answer
+  G12e's lease-level supersede decides, now always on (the
+  `SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` switch and its off path are
+  retired; see [Supersede always on](#supersede-always-on)): the wake
+  supersedes a suspend that recorded its capture; before the capture, the
+  wake is refused as busy and requeued without spending its retry budget, so it waits out the suspend from the queue (the busy answer
   is marked refused by the open suspend, so the waiter doesn't read it as
   a refusal before dispatch). The wake runs
   beside a suspend only on a row a suspend ahead of it holds open
@@ -162,7 +162,6 @@ than the old in-request path, it answers as follows:
 | A wake past the request's budget | 502 |
 | An operation expired past its age deadline | 503 |
 | A connect overtaken by a newer restore | 503 |
-| A suspend still finalizing (supersede off) | 503 in progress, `Retry-After: 1`; a retry joins the wake |
 | An operation that outlasts the wait | it keeps running; a retry joins it (`Retry-After: 1`) |
 | A connect wake that loses the route publication race | requeued and retried within the request, 200 (the in-request wake answered a paced 503) |
 | A connect to a `started` row whose runtime is down | the repairing wake runs as an operation; 200 as before |
@@ -255,6 +254,63 @@ inline claim, ECW's included, and leaves the operations to the dispatcher.
 The upgrade base → N → N+1 (controller first) and the rollback N+1 → N
 (API first) ran on KinD; see
 [Mixed versions](#mixed-versions).
+
+## Supersede always on
+
+G12e's `SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` is retired at N+1: a wake
+or an implicit wake always supersedes a suspend that recorded its capture,
+and the switch, its configuration reader, its off branches (the `503` a
+wake got behind an open suspend from the lease, and the requeue that
+re-checked it every second) and the KinD charts' `durableSuspendSupersede`
+values are deleted. Before the capture, the wake is the typed busy `409`
+with `BUSY_RETRY_AFTER`, and a queued wake waits from the queue as busy
+without spending its retry budget. The executor's own waits before
+dispatch (a wake behind a suspend requested ahead of it, and the reverse)
+are unchanged; they apply with the supersede on too.
+
+The release pair stays valid without a reader step. The base already
+honors a supersede whatever the switch says (an open whose key is
+superseded is refused, a takeover keeps a captured suspend's key, the
+reconciler quarantines an expired superseding restore), so N reads
+everything N+1 writes, and a rollback to N, whose switch is off by
+default, is the documented on-to-off flip: no new supersede opens, and one
+already open runs to its end. A memory-drop seal is an open suspend with no
+capture, so a wake of a sealed row is now the busy `409` from the gate
+(it was the `503`); the substrate's bounded wait on the seal still answers
+`503`, and E2B answers are unchanged.
+
+## Single-statement opens
+
+An operation that opens its lease before a node call it can't take back
+(pause, resume, stop, kill, and the Direct substrate's opens) opened it in
+a transaction of its own: `BEGIN`, the open, `COMMIT`. The open is now one
+autocommitted `UPDATE` (`lifecycle_lease::first_write::open_alone`), built
+from the same `open_set!`, `open_guard!` and `open_returning!` parts the
+fused first writes of start, restore, suspend and delete already use. It
+commits synchronously like every other statement (no asynchronous commit),
+the caller's deadline is the guard's, and because it committed when it
+returned, the scope records no transaction for the closing write to
+check. An open the fused statement doesn't take (one under the retry
+bound, a supersede, a refused scope) and a connect's bounded in-place
+resume (`open_pending_in`, which sets `lock_timeout`) keep their
+transaction.
+
+A request cancelled while its open is in flight now leaves the operation
+open, as one cancelled during its node call does, for its deadline and the
+reconciler's takeover; the transaction used to roll back.
+
+Statements per verb on the lease path:
+
+| Verb | Before | Now |
+|---|---|---|
+| pause | 4 (`BEGIN`, open, `COMMIT`, closing write) | 2 (open, closing write) |
+| resume | 4 | 2 |
+| stop, kill | the open's `BEGIN` and `COMMIT` plus the open | the open alone |
+| start, restore, suspend, delete | open fused into the first write | unchanged |
+
+Each autocommitted open is still one transaction, as the `BEGIN`/`COMMIT`
+pair was, so transactions per pause or resume stay 2 (open, close); the
+saving is two round trips and two statements per verb.
 
 ## ECW-only rules that remain
 
@@ -452,10 +508,10 @@ base are +3977/−615.
 - A connect waits out joiner retries and lock contention rather than
   failing fast.
 - The in-place proof's wait applies to native resume too.
-- A wake that waits out a finalizing suspend (supersede off) waits from the
-  queue: each requeue costs a claim cycle, so it lands up to a few seconds
-  after the suspend does, where the in-request wait answered as soon as it
-  ended. Its retry budget isn't spent.
+- A wake behind a suspend that hasn't recorded its capture waits from the
+  queue, polling the lease at most `LIFECYCLE_OPERATION_OPEN_POLL` (2 s)
+  apart; once the capture is recorded it supersedes the suspend. Its retry
+  budget isn't spent.
 - A wake claimed beside a running suspend holds an execution slot while the
   lease refuses it and it requeues.
 - System wakes skip the connect settle.

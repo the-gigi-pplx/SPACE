@@ -2199,7 +2199,7 @@ fn controller_error_outcome(
         // each refusal, and this operation's own deadline bounds the wait.
         // A kind with no Native deadline (a stop, a start) is deferred
         // instead, which the deferral window from its first claim bounds. A
-        // wake refused for an open suspend with the supersede off keeps its
+        // wake refused before dispatch for a suspend ahead of it keeps its
         // `503`, and waits alike.
         let mut busy = PublicOperationExecutionResult::workflow_progress(
             error.to_string(),

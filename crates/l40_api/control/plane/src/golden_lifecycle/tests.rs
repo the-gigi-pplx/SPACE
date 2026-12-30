@@ -219,7 +219,8 @@ fn internal(error: impl std::fmt::Display) -> ControllerError {
 /// A pause or a resume opens the lease on its own before its node call, as
 /// the controller runs it (`lifecycle_lease::open_pending_now_from`), and its
 /// result write closes it at that epoch: each one advances the epoch once
-/// and records itself completed.
+/// and records itself completed. The open is one autocommitted statement,
+/// so the scope keeps no transaction for its result write to check.
 #[tokio::test]
 async fn a_pause_or_a_resume_opens_before_its_node_call_and_closes_in_its_result() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -241,6 +242,11 @@ async fn a_pause_or_a_resume_opens_before_its_node_call_and_closes_in_its_result
             // The node call would run here, with the operation open.
             let (epoch, _, _) = lease_row(&pool_op, id).await.map_err(internal)?;
             assert_eq!(epoch, before + 1, "the open committed before the node call");
+            assert_eq!(
+                lease::fence_xact(id),
+                None,
+                "{kind:?}: the open committed alone"
+            );
             let open = lease::read(&db_op, id).await.map_err(internal)?;
             assert_eq!(
                 open.and_then(|lease| lease.open).map(|open| open.kind),
@@ -346,8 +352,8 @@ async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held(
     .bind(held)
     .execute(pool)
     .await?;
-    for (id, supersede) in [(open, false), (open, true), (held, false), (held, true)] {
-        let gate = super::supersede_tests::gate(supersede);
+    for id in [open, held] {
+        let gate = super::supersede_tests::gate();
         let before = lease_row(pool, id).await?;
         for kind in [OperationKind::Pause, OperationKind::Resume] {
             let ran = Arc::new(AtomicBool::new(false));
@@ -363,20 +369,9 @@ async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held(
                 .await
                 .expect_err("refused");
             assert!(!ran.load(Ordering::SeqCst), "{kind:?}: the node call ran");
-            // A wake refused by an open suspend answers retry-shortly with
-            // the supersede off, as before it, and gets the typed busy
-            // answer with it on.
-            if (id, kind, supersede) == (open, OperationKind::Resume, false) {
-                assert_eq!(
-                    refused.status(),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "{kind:?}"
-                );
-                assert!(refused.is_refused_behind_lifecycle_operation(), "{kind:?}");
-            } else {
-                assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
-            }
-            if (id, kind, supersede) == (open, OperationKind::Resume, true) {
+            // A wake refused by an open suspend gets the typed busy answer.
+            assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
+            if (id, kind) == (open, OperationKind::Resume) {
                 assert!(refused.retry_after_header().is_some(), "{kind:?}");
             }
         }

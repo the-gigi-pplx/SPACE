@@ -148,9 +148,7 @@ impl SandboxController {
         activating_client: ActivationClient,
     ) -> Result<serde_json::Value, ControllerError> {
         admit_entry(id, sandbox, metric_identity, action)?;
-        let kind = self
-            .golden_lifecycle
-            .operation_for(action, stored_lifecycle(sandbox));
+        let kind = crate::golden_lifecycle::operation_for(action, stored_lifecycle(sandbox));
         // Resolve the activation options before the gate, as the action
         // itself does first: a malformed request is refused even when it
         // would join another wake, and a join waits only the caller's own
@@ -194,9 +192,8 @@ impl SandboxController {
         };
         let seen = sandbox.and_then(|s| s.seen_lease(id));
         let joined = move || joined_wake_body(id, action);
-        // Only a wake's substrate wake hands a captured suspend over to it,
-        // and only with the supersede on.
-        if self.golden_lifecycle.supersedes(action) {
+        // Only a wake's substrate wake hands a captured suspend over to it.
+        if crate::golden_lifecycle::Gate::supersedes(action) {
             return self
                 .golden_lifecycle
                 .guard_waking_seen(
@@ -254,10 +251,10 @@ impl SandboxController {
         let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
         // The tracked action already spends from `started`.
         let seen = sandbox.seen_lease(sandbox.id);
-        let kind = gate.operation_for(action, stored);
+        let kind = crate::golden_lifecycle::operation_for(action, stored);
         let joined = move || joined_wake_body(sandbox.id, action);
         let wake = move |_| Box::pin(tracked);
-        if gate.supersedes(action) {
+        if crate::golden_lifecycle::Gate::supersedes(action) {
             gate.guard_waking_seen(
                 db,
                 sandbox.id,

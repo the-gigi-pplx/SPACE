@@ -82,9 +82,8 @@ enum ControllerErrorKind {
     /// ([`crate::SubstrateError::SuspendCaptureUnrecorded`]).
     SuspendCaptureUnrecorded,
     /// Work refused behind a lifecycle operation it must land after: a wake
-    /// the golden lifecycle refused because a suspend is open on the
-    /// sandbox, with the supersede off, or a wake or suspend the executor
-    /// found requested behind the other kind still in flight. A wake's
+    /// or suspend the executor found requested behind the other kind still
+    /// in flight, or an operation the golden lifecycle refused as busy. A wake's
     /// answer stays the `503` with the restore-in-flight `Retry-After` that
     /// a wake finding the suspend finalizing has always had, so synchronous
     /// surfaces are unchanged; the async dispatcher reads the kind to wait

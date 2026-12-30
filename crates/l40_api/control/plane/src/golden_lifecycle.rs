@@ -70,9 +70,6 @@ pub const DISCARD_LEGACY_CREATED_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_DISCARD_LEG
 /// Turns on the expired warm-claim discard ([`Config::discard_expired_claims`]);
 /// off by default.
 pub const DISCARD_EXPIRED_CLAIMS_ENV: &str = "SPACE_GOLDEN_LIFECYCLE_DISCARD_EXPIRED_CLAIMS";
-/// Lets a wake supersede a suspend that recorded its capture
-/// ([`Config::supersede_captured_suspends`]); off by default.
-pub const SUPERSEDE_CAPTURED_SUSPENDS_ENV: &str = "SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED";
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
@@ -123,20 +120,6 @@ pub struct Config {
     /// node rest there and is quarantined otherwise
     /// ([`pplx_space_golden_lifecycle::classify::decide_expired_retaining_claims`]).
     pub discard_expired_claims: bool,
-    /// Whether a wake supersedes a suspend that recorded its capture,
-    /// resuming the capture instead of waiting on its upload
-    /// ([`lease::supersede`]). Off by default, per the mixed-version rule:
-    /// a release before the supersede neither refuses a superseded
-    /// suspend's redelivery nor keeps its key across a takeover, so off, a
-    /// wake meets an open suspend as it did before (it opens a start, is
-    /// refused while the suspend is open, and a connect waits on the
-    /// upload). It's turned on once every API and cluster-controller
-    /// replica runs a release that honors a supersede. Off creates no new
-    /// supersede, and nothing else: whatever an earlier supersede wrote
-    /// (its superseding restore, its superseded keys) is honored either way.
-    /// Read once, when the process builds its gate; read it through
-    /// [`Gate::supersedes_captured_suspends`].
-    pub supersede_captured_suspends: bool,
 }
 
 impl Default for Config {
@@ -150,7 +133,6 @@ impl Default for Config {
             retry_hold: false,
             discard_legacy_created: false,
             discard_expired_claims: false,
-            supersede_captured_suspends: false,
         }
     }
 }
@@ -181,17 +163,6 @@ fn switch(
             _ => Err(ConfigError::Switch(name, raw)),
         },
     }
-}
-
-/// A switch that's on only when it's explicitly set to true. Anything but
-/// `true` or `1` leaves it off, and a value that's neither on nor off logs
-/// instead of failing the configuration, so a typo leaves the switch off
-/// without resetting the other settings to their defaults.
-fn opt_in(lookup: &impl Fn(&str) -> Option<String>, name: &'static str) -> bool {
-    switch(lookup, name).unwrap_or_else(|error| {
-        tracing::warn!(%error, "golden lifecycle: bad switch; leaving it off");
-        false
-    })
 }
 
 impl Config {
@@ -231,7 +202,6 @@ impl Config {
             retry_hold: switch(&lookup, RETRY_HOLD_ENV)?,
             discard_legacy_created: switch(&lookup, DISCARD_LEGACY_CREATED_ENV)?,
             discard_expired_claims: switch(&lookup, DISCARD_EXPIRED_CLAIMS_ENV)?,
-            supersede_captured_suspends: opt_in(&lookup, SUPERSEDE_CAPTURED_SUSPENDS_ENV),
         })
     }
 
@@ -260,10 +230,7 @@ impl Config {
 /// runs past an open operation or a hold; the action itself still decides
 /// whether that lifecycle can start, and the acquire refuses a lifecycle
 /// this release can't read.
-///
-/// This is the mapping with the supersede on; callers go through
-/// [`Gate::operation_for`], which applies the switch.
-fn operation_for(
+pub(crate) fn operation_for(
     action: SandboxAction,
     lifecycle: Option<SandboxLifecycle>,
 ) -> Option<OperationKind> {
@@ -281,8 +248,7 @@ fn operation_for(
                 Some(SandboxLifecycle::Restoring) => Some(OperationKind::Restore),
                 // A wake of a suspending row supersedes the suspend once its
                 // capture landed: it resumes the capture as a restore
-                // (`lease::supersede`), which later wakes join. With the
-                // supersede off, `Gate::operation_for` opens a start instead.
+                // (`lease::supersede`), which later wakes join.
                 Some(SandboxLifecycle::Suspending) => Some(OperationKind::Restore),
                 // The single-call resume is the `Resume` action's. A wake or
                 // a start of a paused row runs the start path (a route
@@ -335,43 +301,13 @@ impl Gate {
         &self.owner
     }
 
-    /// Whether a wake may supersede a suspend that recorded its capture
-    /// ([`Config::supersede_captured_suspends`]). Every call site reads the
-    /// switch here, so another store can back it without touching them.
-    pub fn supersedes_captured_suspends(&self) -> bool {
-        self.config.supersede_captured_suspends
-    }
-
     /// Whether `action`'s wake supersedes a suspend that recorded its
-    /// capture ([`Self::guard_waking_seen`]): only with the switch on, and
-    /// only a wake or an implicit wake, whose substrate wake resumes the
-    /// capture under the suspend it supersedes. A start or an explicit
-    /// restore takes a path that doesn't, so it stays refused as busy
-    /// behind the suspend.
-    pub fn supersedes(&self, action: SandboxAction) -> bool {
-        self.supersedes_captured_suspends()
-            && matches!(action, SandboxAction::Wake | SandboxAction::ImplicitWake(_))
-    }
-
-    /// [`operation_for`] under this gate's switch: with the supersede off, a
-    /// wake of a `suspending` row opens a start, as before the supersede, so
-    /// the open suspend refuses it and nothing resumes the capture under it.
-    pub fn operation_for(
-        &self,
-        action: SandboxAction,
-        lifecycle: Option<SandboxLifecycle>,
-    ) -> Option<OperationKind> {
-        let wake = matches!(
-            action,
-            SandboxAction::Start | SandboxAction::Wake | SandboxAction::ImplicitWake(_)
-        );
-        if wake
-            && lifecycle == Some(SandboxLifecycle::Suspending)
-            && !self.supersedes_captured_suspends()
-        {
-            return Some(OperationKind::Start);
-        }
-        operation_for(action, lifecycle)
+    /// capture ([`Self::guard_waking_seen`]): a wake or an implicit wake,
+    /// whose substrate wake resumes the capture under the suspend it
+    /// supersedes. A start or an explicit restore takes a path that doesn't,
+    /// so it stays refused as busy behind the suspend.
+    pub fn supersedes(action: SandboxAction) -> bool {
+        matches!(action, SandboxAction::Wake | SandboxAction::ImplicitWake(_))
     }
 
     /// Runs a create under the operation its insert opens
@@ -597,8 +533,6 @@ impl Gate {
     /// finds a suspend open after its capture landed opens over it
     /// ([`lease::supersede`]) as its deferred first write, instead of being
     /// refused as busy.
-    /// With the supersede off ([`Self::supersedes_captured_suspends`]), it's
-    /// [`Self::guard_joining_seen`]: the open suspend refuses it as busy.
     #[allow(
         clippy::too_many_arguments,
         reason = "the join's key, budget and answer are separate inputs of one call"
@@ -625,12 +559,7 @@ impl Gate {
             seen,
             kind,
             operation,
-            Some((
-                join_key.into(),
-                joined,
-                within,
-                self.supersedes_captured_suspends(),
-            )),
+            Some((join_key.into(), joined, within, true)),
         )
         .await
     }
@@ -910,15 +839,6 @@ impl Gate {
                         }
                     }
                 }
-                // With the supersede off, a wake refused by a suspend answers
-                // as it did before the supersede, as a wake that found the
-                // suspend finalizing always has: retry shortly.
-                Ok(Acquired::Busy {
-                    kind: OperationKind::Suspend,
-                    ..
-                }) if is_wake(kind) && !self.supersedes_captured_suspends() => {
-                    return Err(suspend_in_flight(sandbox_id, true));
-                }
                 Ok(Acquired::Busy {
                     kind: open, epoch, ..
                 }) => {
@@ -1083,15 +1003,8 @@ impl Gate {
     ) -> Result<T, ControllerError> {
         let result = result?;
         match lease::peek(db, sandbox_id).await {
-            // As a wake the gate refuses for an open suspend answers: with
-            // the supersede off, the `503` it answered before the supersede;
-            // with it on, the typed busy answer, which a caller retries.
-            Ok(lease::Peeked::Refused(Acquired::Busy {
-                kind: OperationKind::Suspend,
-                ..
-            })) if is_wake(kind) && !self.supersedes_captured_suspends() => {
-                Err(suspend_in_flight(sandbox_id, false))
-            }
+            // As a wake the gate refuses for an open suspend answers: the
+            // typed busy answer, which a caller retries.
             Ok(lease::Peeked::Refused(Acquired::Busy {
                 kind: OperationKind::Suspend,
                 epoch,
@@ -1555,10 +1468,6 @@ pub(crate) fn delete_retry_after(
         .max(MIN_DELETE_RETRY_AFTER)
 }
 
-/// What a wake the lease refuses for an open suspend answers with the
-/// supersede off: the `503` a wake that found the suspend finalizing always
-/// has, so it retries shortly. It's marked as the lease's refusal, so a
-/// queued wake waits for the suspend without spending its retry budget.
 /// A wake's busy answer for an open suspend (`by_suspend`), marked
 /// refused by it: the durable executor waits the suspend out from the queue
 /// rather than read the answer as a refusal before dispatch, which its
@@ -1607,9 +1516,6 @@ mod first_write_tests;
 
 #[cfg(test)]
 mod busy_tests;
-
-#[cfg(test)]
-mod supersede_switch_tests;
 
 #[cfg(test)]
 mod supersede_tests;

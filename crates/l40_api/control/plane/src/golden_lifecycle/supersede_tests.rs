@@ -61,23 +61,18 @@ pub(super) async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
     .await?)
 }
 
-/// A gate with the supersede switch (`supersede`) as given and the rest of
-/// its configuration at the defaults.
-pub(super) fn gate(supersede: bool) -> super::Gate {
-    super::Gate::new(super::Config {
-        supersede_captured_suspends: supersede,
-        ..super::Config::default()
-    })
+/// A gate with its configuration at the defaults.
+pub(super) fn gate() -> super::Gate {
+    super::Gate::new(super::Config::default())
 }
 
 /// Runs `wake` as a wake that may supersede a captured suspend
-/// ([`super::Gate::guard_waking_seen`]), as a restore of a `suspending` row,
-/// with the supersede on.
+/// ([`super::Gate::guard_waking_seen`]), as a restore of a `suspending` row.
 async fn waking<F>(db: &Db, id: SandboxId, wake: F) -> Result<(), ControllerError>
 where
     F: std::future::Future<Output = Result<(), ControllerError>>,
 {
-    gate(true)
+    gate()
         .guard_waking_seen(
             db,
             id,
@@ -240,7 +235,7 @@ async fn a_wake_refused_before_it_opens_leaves_the_suspend() -> TestResult {
 /// A wake of a suspend that hasn't recorded its capture is refused by its
 /// first write's open: the typed busy answer, and the suspend as it was.
 /// So is a start or an explicit restore of a captured one, which doesn't
-/// supersede even with the supersede on.
+/// supersede.
 #[tokio::test]
 async fn a_wake_before_the_capture_is_busy() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -260,7 +255,7 @@ async fn a_wake_before_the_capture_is_busy() -> TestResult {
 
     let (captured, _) = suspending(&db, pool, true).await?;
     let before = row(pool, captured).await?;
-    let error = gate(true)
+    let error = gate()
         .guard_joining_seen(
             &db,
             captured,

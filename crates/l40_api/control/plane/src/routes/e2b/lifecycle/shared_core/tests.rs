@@ -232,7 +232,7 @@ fn an_expired_operation_answers_in_progress_whatever_it_carried() {
     }
 }
 
-/// A wake refused for an open suspend (the supersede off) waits it out:
+/// A wake refused for a suspend ahead of it in the queue waits it out:
 /// its result records no timeout cause a waiter would answer early, only,
 /// when the refusal came before any runtime call, that it dispatched
 /// nothing.
