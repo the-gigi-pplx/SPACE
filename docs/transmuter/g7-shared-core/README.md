@@ -225,9 +225,16 @@ then dispatched only by an N+1 executor, which records the typed refusal
 `429` as the `429`, not a wait-budget error.
 
 Rollback: N+1 to N at any time, API first, then the cluster controller,
-for the same reason. N runs the
-`ecw` operations N+1 left queued or running (a `repair` wake repairs the
-runtime there too), owner scope keeps hiding them, and N's
+for the same reason. The controller goes back only once no `ecw` wake
+is queued or running (`SELECT count(*) FROM public_operations WHERE
+api_product = 'ecw' AND kind = 'wake_sandbox' AND state IN ('queued',
+'running')` reads 0): an N API writes none, so they drain within their
+request budgets and redeliveries, bounded by the operation age deadline.
+N's executor doesn't settle a pending suspend before a wake, so a wake N+1
+queued over a suspend that rolled back to `started` with its VM paused in
+place would be answered done there without the resume N+1 runs. N runs
+the other `ecw` operations N+1 left queued or running (a `repair` wake
+repairs the runtime there too), owner scope keeps hiding them, and N's
 in-request ECW paths take over new requests behind any queued pause.
 Rolling back past N, to the base, needs no `ecw` operation queued or
 running first (queued work and deferred retries can live up to the
@@ -394,12 +401,12 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 419 | +31065/−11595 (net +19470) |
-| base `907b1f03d0` | 53 | +3634/−772 (net +2862) |
-| release N `9cf337a499` | 48 | +3504/−966 (net +2538) |
-| the switch-free head `10d6a17617` | 22 | +449/−1008 (net −559) |
+| main `a229e69e8f` | 419 | +31076/−11595 (net +19481) |
+| base `907b1f03d0` | 53 | +3645/−772 (net +2873) |
+| release N `9cf337a499` | 48 | +3515/−966 (net +2549) |
+| the switch-free head `10d6a17617` | 22 | +460/−1008 (net −548) |
 
-Moving supersede into the engine is a net reduction of 559 production lines
+Moving supersede into the engine is a net reduction of 548 production lines
 against the switch-free head: it deletes the in-request connect wake, the
 controller's `connect_wake` and `settle_connect_suspend`,
 `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload

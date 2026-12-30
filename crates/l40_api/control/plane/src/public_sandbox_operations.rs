@@ -994,22 +994,33 @@ impl SandboxLifecycleOperationExecutor {
         // row, so a suspend that opened after the first read shows in the
         // fresh row, and one whose open rolled back between the reads shows
         // in the second queue read or in the lifecycle epoch.
-        // A suspend, alike, lands after every wake requested before it,
-        // which the claim queue orders only while its keyed claim is on.
-        if payload.action == SandboxLifecycleAction::Suspend
+        let fresh;
+        let (sandbox, admitted) = if payload.action == SandboxLifecycleAction::Suspend
             && let Some(target_id) = operation.target_id.as_deref()
-            && pplx_space_sandbox_store::lifecycle_lease::supersede::wakes_ahead(
+        {
+            // A suspend, alike, lands after every wake requested before it,
+            // which the claim queue orders only while its keyed claim is
+            // on. With none in flight, every earlier wake has landed, and
+            // the gate answers from a row read after them.
+            if pplx_space_sandbox_store::lifecycle_lease::supersede::wakes_ahead(
                 &self.pool,
                 operation.org_id,
                 target_id,
                 operation.id.as_uuid(),
             )
             .await?
-        {
-            return Err(crate::golden_lifecycle::wake_in_flight(sandbox.id).into());
-        }
-        let fresh;
-        let (sandbox, admitted) = if payload.action == SandboxLifecycleAction::Wake
+            {
+                return Err(crate::golden_lifecycle::wake_in_flight(sandbox.id).into());
+            }
+            fresh = fetch_sandbox(&self.pool, sandbox_uuid.into())
+                .await?
+                .ok_or(SandboxLifecycleExecutionError::SandboxNotFound)?;
+            let admitted = native_admission(payload.action, &fresh);
+            if admitted == Admission::Gone {
+                return Err(SandboxLifecycleExecutionError::SandboxNotFound);
+            }
+            (&fresh, admitted)
+        } else if payload.action == SandboxLifecycleAction::Wake
             && let Some(target_id) = operation.target_id.as_deref()
         {
             let ahead = || {
