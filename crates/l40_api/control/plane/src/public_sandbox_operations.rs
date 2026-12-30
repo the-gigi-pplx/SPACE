@@ -1002,7 +1002,7 @@ impl SandboxLifecycleOperationExecutor {
             // which the claim queue orders only while its keyed claim is
             // on. With none in flight, every earlier wake has landed, and
             // the gate answers from a row read after them.
-            if pplx_space_sandbox_store::lifecycle_lease::supersede::wakes_ahead(
+            if pplx_space_public_operation_store::claim_queue::wakes_ahead(
                 &self.pool,
                 operation.org_id,
                 target_id,

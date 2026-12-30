@@ -104,7 +104,7 @@ Create has no row to admit. Removed: `connect_may_wake`,
 - A suspend, any product's, lands after every wake requested before it, as
   a wake lands after every suspend requested before it: the executor
   requeues it (`lifecycle_wait`) while such a wake is queued or running
-  (`wakes_ahead`). The keyed claim queue already orders them; the check
+  (the operation store's `wakes_ahead`). The keyed claim queue already orders them; the check
   keeps the order with `SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED`
   off.
 - A connect lands after every pause recorded before it, whatever product
@@ -225,15 +225,15 @@ then dispatched only by an N+1 executor, which records the typed refusal
 `429` as the `429`, not a wait-budget error.
 
 Rollback: N+1 to N at any time, API first, then the cluster controller,
-for the same reason. The controller goes back only once no `ecw` wake
-is queued or running (`SELECT count(*) FROM public_operations WHERE
-api_product = 'ecw' AND kind = 'wake_sandbox' AND state IN ('queued',
-'running')` reads 0): an N API writes none, so they drain within their
-request budgets and redeliveries, bounded by the operation age deadline.
-N's executor doesn't settle a pending suspend before a wake, so a wake N+1
-queued over a suspend that rolled back to `started` with its VM paused in
-place would be answered done there without the resume N+1 runs. N runs
-the other `ecw` operations N+1 left queued or running (a `repair` wake
+for the same reason. The controller goes back only once no wake or
+resume, of any product, is queued or running (`SELECT count(*) FROM
+public_operations WHERE kind IN ('wake_sandbox', 'resume_sandbox') AND
+state IN ('queued', 'running')` reads 0; stop admitting new ones while it
+drains, bounded by the operation age deadline). N's executor doesn't
+settle a pending suspend before a user's wake or resume, so one over a
+suspend that rolled back to `started` with its VM paused in place would be
+answered done there without the resume N+1 runs. N runs the other `ecw`
+operations N+1 left queued or running (a `repair` wake
 repairs the runtime there too), owner scope keeps hiding them, and N's
 in-request ECW paths take over new requests behind any queued pause.
 Rolling back past N, to the base, needs no `ecw` operation queued or

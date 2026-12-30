@@ -32,6 +32,38 @@ where
     Ok(claim_lock_held)
 }
 
+/// Whether a wake of target `target_id` of `org_id`, any product's, that
+/// was requested ahead of the operation `before` is queued or running: a
+/// suspend lands after every wake requested before it, as a wake lands
+/// after every suspend requested before it (the sandbox store's
+/// `suspends_ahead`), whether or not the claim queue orders them.
+pub async fn wakes_ahead(
+    executor: impl Executor<'_>,
+    org_id: pplx_space_accounts::OrgId,
+    target_id: &str,
+    before: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+            SELECT 1
+              FROM public_operations op
+             WHERE op.org_id = $1
+               AND op.kind = 'wake_sandbox'
+               AND op.target_type = 'sandbox'
+               AND op.target_id = $2
+               AND op.state IN ('queued', 'running')
+               AND COALESCE((op.requested_at, op.operation_id) < (
+                   SELECT me.requested_at, me.operation_id
+                     FROM public_operations me
+                    WHERE me.org_id = $1 AND me.operation_id = $3), FALSE))"
+    ))
+    .bind(org_id)
+    .bind(target_id)
+    .bind(before)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// What [`claim_due`] claims, and how many.
 #[derive(Debug)]
 pub struct DueClaim<'a> {

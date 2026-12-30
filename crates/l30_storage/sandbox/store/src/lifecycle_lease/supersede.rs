@@ -262,38 +262,6 @@ pub async fn superseded_keys(
     )
 }
 
-/// Whether a wake of target `target_id` of `org_id`, any product's, that
-/// was requested ahead of the operation `before` is queued or running: a
-/// suspend lands after every wake requested before it, as a wake lands
-/// after every suspend requested before it ([`suspends_ahead`]), whether
-/// or not the claim queue orders them.
-pub async fn wakes_ahead(
-    executor: impl Executor<'_>,
-    org_id: pplx_space_accounts::OrgId,
-    target_id: &str,
-    before: uuid::Uuid,
-) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar::<_, bool>(crate::lease_sql!(
-        "SELECT EXISTS (
-            SELECT 1
-              FROM public_operations op
-             WHERE op.org_id = $1
-               AND op.kind = 'wake_sandbox'
-               AND op.target_type = 'sandbox'
-               AND op.target_id = $2
-               AND op.state IN ('queued', 'running')
-               AND COALESCE((op.requested_at, op.operation_id) < (
-                   SELECT me.requested_at, me.operation_id
-                     FROM public_operations me
-                    WHERE me.org_id = $1 AND me.operation_id = $3), FALSE))"
-    ))
-    .bind(org_id)
-    .bind(target_id)
-    .bind(before)
-    .fetch_one(executor.into_sqlx())
-    .await?)
-}
-
 /// The suspends of `sandbox_id` (target `target_id` of `org_id`), any
 /// product's, that a connect or a resume must land behind: whether one is queued (a superseded one,
 /// requeued after its claim was reclaimed, won't suspend again and doesn't
