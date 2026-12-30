@@ -27,13 +27,6 @@ clusterActivationAdmission:
 drainV2:
   enabled: "false"
 
-# SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED, which the public-operation
-# dispatcher's wakes read as the API's do. **Must equal
-# `durableSuspendSupersede.enabled` in `charts/space-api-local/values.yaml`.**
-# Off, as in the binary; the Kind bench turns it on in values-kind.yaml.
-durableSuspendSupersede:
-  enabled: "false"
-
 # SPACE_FIREWALL_RULES_CONTROLLER_ENABLED: the firewall rules rollout loop on
 # the elected replica. Empty renders no variable, which leaves it off; a
 # scenario that needs it sets it for its own run, with any timing overrides in

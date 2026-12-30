@@ -243,6 +243,25 @@ pub async fn open_suspend(
     .await?)
 }
 
+/// The keys of the suspends superseded on `sandbox_id`
+/// ([`supersede_captured_suspend`]), oldest first; none for a missing row.
+/// Each will be refused at its open, so none is a suspend to join.
+pub async fn superseded_keys(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+) -> Result<Vec<String>, DbError> {
+    Ok(
+        sqlx::query_scalar::<_, Option<Vec<String>>>(crate::lease_sql!(
+            "SELECT op_superseded_keys FROM sandboxes WHERE id = $1"
+        ))
+        .bind(sandbox_id)
+        .fetch_optional(executor.into_sqlx())
+        .await?
+        .flatten()
+        .unwrap_or_default(),
+    )
+}
+
 /// The suspends of `sandbox_id` (target `target_id` of `org_id`), any
 /// product's, that a connect or a resume must land behind: whether one is queued (a superseded one,
 /// requeued after its claim was reclaimed, won't suspend again and doesn't
@@ -256,13 +275,16 @@ pub async fn open_suspend(
 /// is whether one runs at all that no restore superseded, for a caller
 /// that must land after the suspend ends rather than once it opens; the
 /// fourth the row's lifecycle epoch as read with them, so two reads that
-/// agree show no lease opened or closed between them.
+/// agree show no lease opened or closed between them. With `before`, an
+/// operation of the same target, only suspends requested ahead of it in its
+/// queue count, so a suspend requested after it never holds it.
 pub async fn suspends_ahead(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     org_id: pplx_space_accounts::OrgId,
     target_id: &str,
     key_prefix: &str,
+    before: Option<uuid::Uuid>,
 ) -> Result<(bool, bool, bool, Option<i64>), DbError> {
     Ok(
         sqlx::query_as::<_, (bool, bool, bool, Option<i64>)>(crate::lease_sql!(
@@ -282,44 +304,20 @@ pub async fn suspends_ahead(
             AND op.kind = 'suspend_sandbox'
             AND op.target_type = 'sandbox'
             AND op.target_id = $3
-            AND op.state IN ('queued', 'running')"
+            AND op.state IN ('queued', 'running')
+            AND ($5::UUID IS NULL OR COALESCE((op.requested_at, op.operation_id) < (
+                SELECT me.requested_at, me.operation_id
+                  FROM public_operations me
+                 WHERE me.org_id = $2 AND me.operation_id = $5), TRUE))"
         ))
         .bind(sandbox_id)
         .bind(org_id)
         .bind(target_id)
         .bind(key_prefix)
+        .bind(before)
         .fetch_one(executor.into_sqlx())
         .await?,
     )
-}
-
-/// Whether a wake of `sandbox_id` (target `target_id` of `org_id`), any
-/// product's, is queued or running, for a pause that must land after it
-/// ends; and the row's lifecycle epoch as read with it, as
-/// [`suspends_ahead`] answers it.
-pub async fn wakes_ahead(
-    executor: impl Executor<'_>,
-    sandbox_id: SandboxId,
-    org_id: pplx_space_accounts::OrgId,
-    target_id: &str,
-) -> Result<(bool, Option<i64>), DbError> {
-    Ok(sqlx::query_as::<_, (bool, Option<i64>)>(crate::lease_sql!(
-        "SELECT EXISTS (
-                SELECT 1
-                  FROM public_operations
-                 WHERE org_id = $2
-                   AND kind = 'wake_sandbox'
-                   AND target_type = 'sandbox'
-                   AND target_id = $3
-                   AND state IN ('queued', 'running')
-            ),
-            (SELECT lifecycle_epoch FROM sandboxes WHERE id = $1)"
-    ))
-    .bind(sandbox_id)
-    .bind(org_id)
-    .bind(target_id)
-    .fetch_one(executor.into_sqlx())
-    .await?)
 }
 
 /// Whether the open operation of `sandbox_id` at `epoch` is a restore that

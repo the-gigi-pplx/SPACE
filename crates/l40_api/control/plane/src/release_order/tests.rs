@@ -21,19 +21,19 @@ const WORK: PendingRollbackWork = PendingRollbackWork {
     ecw: 1,
 };
 
-/// The rules the next release, N+1, holds itself to.
-const NEXT: Rules = Rules {
-    oldest_peer: 2,
-    api_needs_controller_at: Some(3),
-    controller_rollback_drains: false,
+/// The rules release N holds itself to.
+const N_RULES: Rules = Rules {
+    oldest_peer: release::UNSTAMPED_LEVEL,
+    api_needs_controller_at: None,
+    controller_rollback_drains: true,
 };
 
 #[test]
 fn n_starts_beside_the_base_and_itself() {
     let sessions = [at(API, 1), at(CONTROLLER, 1), at(API, 2), at(CONTROLLER, 2)];
     for role in [Role::Api, Role::ClusterController] {
-        assert!(!controller_rolls_back(RULES, role, 2, &sessions));
-        assert_eq!(holds(RULES, role, 2, &sessions, Some(WORK)), vec![]);
+        assert!(!controller_rolls_back(N_RULES, role, 2, &sessions));
+        assert_eq!(holds(N_RULES, role, 2, &sessions, Some(WORK)), vec![]);
     }
 }
 
@@ -41,18 +41,18 @@ fn n_starts_beside_the_base_and_itself() {
 fn an_n_controller_under_a_newer_api_waits_for_it_and_the_drain() {
     let sessions = [at(API, 3), at(CONTROLLER, 3), at(CONTROLLER, 2)];
     assert!(controller_rolls_back(
-        RULES,
+        N_RULES,
         Role::ClusterController,
         2,
         &sessions
     ));
     assert_eq!(
-        holds(RULES, Role::ClusterController, 2, &sessions, Some(WORK)),
+        holds(N_RULES, Role::ClusterController, 2, &sessions, Some(WORK)),
         vec![Hold::NewerApi(at(API, 3)), Hold::RollbackWork(WORK)]
     );
     assert_eq!(
         holds(
-            RULES,
+            N_RULES,
             Role::ClusterController,
             2,
             &sessions,
@@ -66,12 +66,12 @@ fn an_n_controller_under_a_newer_api_waits_for_it_and_the_drain() {
 fn an_n_controller_under_a_newer_controller_waits_for_the_drain_only() {
     let sessions = [at(API, 2), at(CONTROLLER, 3)];
     assert_eq!(
-        holds(RULES, Role::ClusterController, 2, &sessions, Some(WORK)),
+        holds(N_RULES, Role::ClusterController, 2, &sessions, Some(WORK)),
         vec![Hold::RollbackWork(WORK)]
     );
     assert_eq!(
         holds(
-            RULES,
+            N_RULES,
             Role::ClusterController,
             2,
             &sessions,
@@ -80,24 +80,24 @@ fn an_n_controller_under_a_newer_controller_waits_for_the_drain_only() {
         vec![]
     );
     // An N API rolled back under the same newer controller doesn't wait.
-    assert!(!controller_rolls_back(RULES, Role::Api, 2, &sessions));
-    assert_eq!(holds(RULES, Role::Api, 2, &sessions, None), vec![]);
+    assert!(!controller_rolls_back(N_RULES, Role::Api, 2, &sessions));
+    assert_eq!(holds(N_RULES, Role::Api, 2, &sessions, None), vec![]);
 }
 
 #[test]
-fn the_next_release_waits_for_every_base_session() {
+fn n_plus_1_waits_for_every_base_session() {
     let sessions = [at(API, 1), at(API, 2), at(CONTROLLER, 2)];
     assert_eq!(
-        holds(NEXT, Role::ClusterController, 3, &sessions, None),
+        holds(RULES, Role::ClusterController, 3, &sessions, None),
         vec![Hold::OlderPeer(at(API, 1))]
     );
 }
 
 #[test]
-fn the_next_api_waits_until_every_controller_is_upgraded() {
+fn an_n_plus_1_api_waits_until_every_controller_is_upgraded() {
     let n_controller = [at(API, 2), at(CONTROLLER, 2)];
     assert_eq!(
-        holds(NEXT, Role::Api, 3, &n_controller, None),
+        holds(RULES, Role::Api, 3, &n_controller, None),
         vec![
             Hold::NoCurrentController { level: 3 },
             Hold::OlderController(at(CONTROLLER, 2)),
@@ -105,13 +105,25 @@ fn the_next_api_waits_until_every_controller_is_upgraded() {
     );
     let mid_rollout = [at(API, 2), at(CONTROLLER, 2), at(CONTROLLER, 3)];
     assert_eq!(
-        holds(NEXT, Role::Api, 3, &mid_rollout, None),
+        holds(RULES, Role::Api, 3, &mid_rollout, None),
         vec![Hold::OlderController(at(CONTROLLER, 2))]
     );
     let upgraded = [at(API, 2), at(CONTROLLER, 3)];
-    assert_eq!(holds(NEXT, Role::Api, 3, &upgraded, None), vec![]);
+    assert_eq!(holds(RULES, Role::Api, 3, &upgraded, None), vec![]);
     assert_eq!(
-        holds(NEXT, Role::ClusterController, 3, &upgraded, None),
+        holds(RULES, Role::ClusterController, 3, &upgraded, None),
+        vec![]
+    );
+    // Started under a newer release, N+1 doesn't wait for a drain.
+    let newer = [at(API, 4), at(CONTROLLER, 4)];
+    assert!(!controller_rolls_back(
+        RULES,
+        Role::ClusterController,
+        3,
+        &newer
+    ));
+    assert_eq!(
+        holds(RULES, Role::ClusterController, 3, &newer, Some(WORK)),
         vec![]
     );
 }
@@ -140,28 +152,36 @@ fn every_hold_says_what_to_do() {
     );
 }
 
-/// A controller started while a newer API replica is connected holds, and
-/// starts once that replica's session ends.
+/// An N+1 controller started beside a base replica holds, and an N+1 API
+/// holds until an N+1 controller is connected; each starts once its order
+/// is met.
 #[tokio::test]
-async fn a_rolled_back_controller_starts_once_the_newer_api_leaves() -> TestResult {
+async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
     let db = pg_test_db().await?;
     let options: PgConnectOptions = db.database_url.parse()?;
-    let newer_api = options.application_name("space-api@3").connect().await?;
-    let gate_db = Db::from(db.pool.clone());
+    let base_api = options.clone().application_name(API).connect().await?;
     let shutdown = CancellationToken::new();
-    let gate = tokio::spawn({
+    let gate = |role| {
+        let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
-        async move {
-            await_release_order(&gate_db, Role::ClusterController, CONTROLLER, &shutdown).await
-        }
-    });
+        tokio::spawn(async move { await_release_order(&gate_db, role, "test", &shutdown).await })
+    };
+    let controller = gate(Role::ClusterController);
+    let api = gate(Role::Api);
     tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!controller.is_finished(), "N+1 started beside the base");
+    base_api.close().await?;
+    assert!(tokio::time::timeout(Duration::from_secs(10), controller).await??);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     assert!(
-        !gate.is_finished(),
-        "the controller started under a newer API"
+        !api.is_finished(),
+        "an N+1 API started before an N+1 controller"
     );
-    newer_api.close().await?;
-    assert!(tokio::time::timeout(Duration::from_secs(10), gate).await??);
+    let _controller = options
+        .application_name(&format!("{CONTROLLER}@3"))
+        .connect()
+        .await?;
+    assert!(tokio::time::timeout(Duration::from_secs(10), api).await??);
     Ok(())
 }
 
@@ -170,7 +190,7 @@ async fn a_rolled_back_controller_starts_once_the_newer_api_leaves() -> TestResu
 async fn a_held_replica_ends_on_shutdown() -> TestResult {
     let db = pg_test_db().await?;
     let options: PgConnectOptions = db.database_url.parse()?;
-    let _newer_api = options.application_name("space-api@3").connect().await?;
+    let _base_api = options.application_name(API).connect().await?;
     let shutdown = CancellationToken::new();
     shutdown.cancel();
     assert!(

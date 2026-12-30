@@ -7,13 +7,14 @@
 //! at startup and latches: a replica that started keeps running whatever
 //! starts after it, so a straggler can't take live replicas out of service.
 //!
-//! This release, N, starts beside any earlier release. Its cluster
-//! controller, started under a newer release (a rollback), waits until no
-//! newer API replica remains and no wake or resume, of any product, and no
-//! `ecw` operation is queued or running: N's executor doesn't settle a
-//! pending suspend before a wake as the shared core does, and with every
-//! `ecw` operation drained, rolling back past N is safe too. While it waits,
-//! the newer controller it replaces keeps leading and drains them.
+//! This release, N+1, starts only once no session of a release before N
+//! remains: those can't parse an `ecw` operation. Its API also waits until
+//! every cluster controller connected is N+1, with at least one: an `ecw`
+//! operation an N+1 API queues must be dispatched by an N+1 executor, which
+//! records the typed refusal its waiter answers a `429` from. Release N's
+//! cluster controller, started under N+1 (a rollback), waits until no N+1
+//! API replica remains and the wakes, resumes and `ecw` operations N+1 left
+//! drain; N+1 itself, started under a newer release, doesn't wait.
 
 use std::fmt;
 use std::time::Duration;
@@ -44,11 +45,11 @@ pub(crate) struct Rules {
     controller_rollback_drains: bool,
 }
 
-/// Release N's rules.
+/// Release N+1's rules.
 const RULES: Rules = Rules {
-    oldest_peer: release::UNSTAMPED_LEVEL,
-    api_needs_controller_at: None,
-    controller_rollback_drains: true,
+    oldest_peer: 2,
+    api_needs_controller_at: Some(release::READER_LEVEL),
+    controller_rollback_drains: false,
 };
 
 /// Which service a replica starting is.

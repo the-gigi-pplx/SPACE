@@ -443,13 +443,14 @@ pub async fn run<E>(
     // one of `execution_concurrency` slots but does not delay pickup into the
     // others. `busy_keys` is this process's view of the claim's one-per-
     // sandbox rule: a claim that would overlap a local execution of its key
-    // is handed back, beside the loop, instead of running twice. `slots`
+    // is handed back, beside the loop, instead of running twice, except a
+    // wake the claim admits over that key's running suspends. `slots`
     // splits the free slots between teardowns and other work at each claim.
     let mut claim_backoff_until: Option<Instant> = None;
     let execution_config = config.execution;
     let mut in_flight = JoinSet::new();
-    let mut busy_keys: HashMap<String, OperationId> = HashMap::new();
-    let mut task_keys: HashMap<tokio::task::Id, String> = HashMap::new();
+    let mut busy_keys: BusyKeys = HashMap::new();
+    let mut task_keys: HashMap<tokio::task::Id, (String, OperationId)> = HashMap::new();
     let mut other_tasks: HashSet<tokio::task::Id> = HashSet::new();
     // Each execution's claim, to hand back if shutdown stops the execution.
     let mut claims: HashMap<tokio::task::Id, (String, ClaimedPublicOperation)> = HashMap::new();
@@ -525,9 +526,11 @@ pub async fn run<E>(
                                 .then(|| operation.work_key().map(str::to_owned))
                                 .flatten();
                             if let Some(key) = &key
-                                && let Some(&running) = busy_keys.get(key)
+                                && let Some(running) = busy_keys.get(key)
+                                && !runs_beside(running, &operation)
                             {
-                                let executing_here = running == operation.id;
+                                let executing_here =
+                                    running.iter().any(|(id, _)| *id == operation.id);
                                 let retry_after = if executing_here {
                                     stale_reclaim_retry_after
                                 } else {
@@ -543,11 +546,15 @@ pub async fn run<E>(
                                 continue;
                             }
                             if let Some(key) = &key {
-                                busy_keys.insert(key.clone(), operation.id);
+                                busy_keys
+                                    .entry(key.clone())
+                                    .or_default()
+                                    .push((operation.id, operation.kind));
                             }
                             let is_teardown = TEARDOWN_KINDS.contains(&operation.kind);
                             let span = execution_span(&operation);
                             let claimed = (claim.claim_token.clone(), operation.clone());
+                            let operation_id = operation.id;
                             let execution = execute_claimed_operation(
                                 store.clone(),
                                 executor.clone(),
@@ -562,7 +569,7 @@ pub async fn run<E>(
                                 other_tasks.insert(task.id());
                             }
                             if let Some(key) = key {
-                                task_keys.insert(task.id(), key);
+                                task_keys.insert(task.id(), (key, operation_id));
                             }
                         }
                         if claimed > 0 {
@@ -643,6 +650,22 @@ pub async fn run<E>(
     }
 }
 
+/// The operations executing here, by work key.
+type BusyKeys = HashMap<String, Vec<(OperationId, OperationKind)>>;
+
+/// Whether `operation` may execute beside the key's `running` operations:
+/// the claim's one exception to its key rule, a wake over running suspends,
+/// whose lease decides whether the wake supersedes them or waits.
+fn runs_beside(
+    running: &[(OperationId, OperationKind)],
+    operation: &ClaimedPublicOperation,
+) -> bool {
+    operation.kind == OperationKind::WakeSandbox
+        && running
+            .iter()
+            .all(|(_, kind)| *kind == OperationKind::SuspendSandbox)
+}
+
 type ExecutionOutcome = Result<
     TickReport,
     pplx_space_public_operation_engine::public_operations::PublicOperationStoreError,
@@ -655,8 +678,8 @@ type ExecutionOutcome = Result<
 /// to hand back.
 fn finish_execution(
     joined: Result<(tokio::task::Id, ExecutionOutcome), tokio::task::JoinError>,
-    busy_keys: &mut HashMap<String, OperationId>,
-    task_keys: &mut HashMap<tokio::task::Id, String>,
+    busy_keys: &mut BusyKeys,
+    task_keys: &mut HashMap<tokio::task::Id, (String, OperationId)>,
     other_tasks: &mut HashSet<tokio::task::Id>,
     claims: &mut HashMap<tokio::task::Id, (String, ClaimedPublicOperation)>,
 ) -> Option<(String, ClaimedPublicOperation)> {
@@ -665,8 +688,13 @@ fn finish_execution(
         Err(error) => error.id(),
     };
     other_tasks.remove(&task_id);
-    if let Some(key) = task_keys.remove(&task_id) {
-        busy_keys.remove(&key);
+    if let Some((key, operation_id)) = task_keys.remove(&task_id)
+        && let Some(running) = busy_keys.get_mut(&key)
+    {
+        running.retain(|(id, _)| *id != operation_id);
+        if running.is_empty() {
+            busy_keys.remove(&key);
+        }
     }
     let claim = claims.remove(&task_id);
     match joined {

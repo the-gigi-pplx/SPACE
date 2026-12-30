@@ -543,8 +543,8 @@ async fn a_pause_or_a_resume_is_refused_before_its_node_call_by_the_callers_row(
     .bind(held)
     .execute(pool)
     .await?;
-    for (id, supersede) in [(open, false), (open, true), (held, false), (held, true)] {
-        let gate = super::supersede_tests::gate(supersede);
+    for id in [open, held] {
+        let gate = super::supersede_tests::gate();
         let (epoch, op_kind, hold_reason): (i64, Option<String>, Option<String>) = sqlx::query_as(
             sql!("SELECT lifecycle_epoch, op_kind, hold_reason FROM sandboxes WHERE id = $1"),
         )
@@ -574,20 +574,9 @@ async fn a_pause_or_a_resume_is_refused_before_its_node_call_by_the_callers_row(
                 .await
                 .expect_err("refused");
             assert!(!ran.load(Ordering::SeqCst), "{kind:?}: the node call ran");
-            // A wake refused by an open suspend answers retry-shortly with
-            // the supersede off, as before it, and gets the typed busy
-            // answer with it on.
-            if (id, kind, supersede) == (open, OperationKind::Resume, false) {
-                assert_eq!(
-                    refused.status(),
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "{kind:?}"
-                );
-                assert!(refused.is_refused_by_open_suspend(), "{kind:?}");
-            } else {
-                assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
-            }
-            if (id, kind, supersede) == (open, OperationKind::Resume, true) {
+            // A wake refused by an open suspend gets the typed busy answer.
+            assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
+            if (id, kind) == (open, OperationKind::Resume) {
                 assert!(refused.retry_after_header().is_some(), "{kind:?}");
             }
         }

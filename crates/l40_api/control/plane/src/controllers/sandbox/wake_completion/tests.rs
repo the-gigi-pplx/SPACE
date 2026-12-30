@@ -829,9 +829,8 @@ async fn redrive_terminates_immediately_when_row_is_deleted() -> TestResult {
 }
 
 /// The shield covers a wake of a `suspending` row only while that wake
-/// carries a pending supersede of a captured suspend: with the supersede
-/// off nothing opens one, so the wake keeps the unshielded semantics it had
-/// before the supersede.
+/// carries a pending supersede of a captured suspend: one with none keeps
+/// the unshielded semantics it had before the supersede.
 #[tokio::test]
 async fn a_suspending_wake_is_shielded_only_when_it_supersedes() {
     let kubernetes = SubstrateCapabilities::KUBERNETES;

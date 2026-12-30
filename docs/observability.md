@@ -1285,6 +1285,9 @@ A cancelled caller may leave server work running. Missing HTTP status is
 The connect handler records the existing `SPACE_API_CLIENT_CLASSES`
 classification as `client_class` (`interactive`, `cron`, or `other`). Configure
 caller IDs in deployment configuration; raw IDs are not added to this field.
+When the connect runs as an operation, the operation records the class and
+bounded `client_id` its route resolved, and whichever process executes it
+stamps those on the controller's wake emissions.
 Unmapped callers are `other`; requests rejected by middleware or extractors
 before reaching the handler may have no class. Do not silently count either as
 interactive traffic.
