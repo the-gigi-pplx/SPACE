@@ -205,9 +205,14 @@ then N+1. N+1's API may start only once no replica of the base or earlier
 remains, because those can't parse an `ecw` row: an old dispatcher's claim
 fails, and rolls back the whole tick, when any claimed row is `ecw`, and an
 old executor's `deny_unknown_fields` rejects the new payload keys. Within
-each release the order of controller and API doesn't matter.
+N the order of controller and API doesn't matter. N+1 goes to the cluster
+controller first, then the API: an `ecw` operation an N+1 API queues is
+then dispatched only by an N+1 executor, which records the typed refusal
+(`refused_before_dispatch`) the N+1 waiter needs to answer an admission
+`429` as the `429`, not a wait-budget error.
 
-Rollback: N+1 to N at any time, in any order of components. N runs the
+Rollback: N+1 to N at any time, API first, then the cluster controller,
+for the same reason. N runs the
 `ecw` operations N+1 left queued or running (a `repair` wake repairs the
 runtime there too), owner scope keeps hiding them, and N's
 in-request ECW paths take over new requests behind any queued pause.
@@ -227,7 +232,8 @@ The kill switch for ECW's inline claims is the native one:
 `SPACE_NATIVE_INLINE_MAX_CONCURRENT=0` on every API replica stops every
 inline claim, ECW's included, and leaves the operations to the dispatcher.
 
-The upgrade base → N → N+1 and the rollback N+1 → N ran on KinD; see
+The upgrade base → N → N+1 (controller first) and the rollback N+1 → N
+(API first) ran on KinD; see
 [Mixed versions](#mixed-versions).
 
 ## ECW-only rules that remain
@@ -411,8 +417,9 @@ are +3977/−615.
   12222 of 12230 nextest tests pass) has 8 nextest failures, all node-side
   tests that need a host this devbox lacks (7 `cloud_hypervisor` socket
   tests and `ext4_rootfs_grows_without_a_block_device`); no G7 crate is among them.
-- Requeues from older executors lack `refused_before_dispatch`, so they are
-  never cancelled by the owner and are observed to the end. An ambiguous
+- Requeues from executors older than N+1 lack `refused_before_dispatch`,
+  so they are never cancelled by the owner and are observed to the end;
+  the component order above keeps them from an N+1 waiter. An ambiguous
   bare 429 waits to the budget.
 - A wake joins an open wake of either kind.
 - A gone resident is decided on the row's word.
