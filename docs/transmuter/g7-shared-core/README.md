@@ -158,8 +158,14 @@ row.
   for its operation, so that takes at most the longest action budget after
   the last new API replica is gone).
 - An old API reading a retained `ecw` row by id (an operation fetch, an
-  event stream) answers 500. Retained `ecw` rows age out with operation
-  retention; deleting them first makes that read a 404.
+  event stream) answers 500, and an old admin list whose page holds one
+  answers 500 too. Retained `ecw` rows age out with operation retention;
+  deleting them first makes those reads a 404 and a full page. The old
+  owner check lacks the ECW exclusion, but an old reader fails on the row
+  before it could show it to a native owner.
+- `ecw` writes aren't staged behind a switch or a reader-first release:
+  rollback is the release, by decision. The cost is the floor above and
+  the deploy order; a reader-first release would remove both.
 - During the API rollout an old replica's in-request pause can race a new
   replica's shared connect-wake on the same sandbox. The row's lifecycle
   lease orders them, as two concurrent pause and connect calls race on

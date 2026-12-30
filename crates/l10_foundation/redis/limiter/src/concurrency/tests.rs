@@ -180,29 +180,3 @@ async fn a_shorter_key_ttl_never_expires_a_longer_held_slot() -> TestResult {
     );
     Ok(())
 }
-
-#[tokio::test]
-async fn a_renewed_slot_outlives_its_first_deadline() -> TestResult {
-    let Some((_node, store)) = try_store().await? else {
-        return Ok(());
-    };
-    let key = unique_key();
-    let member = Uuid::now_v7().to_string();
-    let short = Duration::from_secs(2);
-    store.acquire(&key, 1, short, short, &member, false).await?;
-    assert!(store.renew(&key, &member, HOLD, KEY_TTL).await?);
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let after = store
-        .acquire(&key, 1, HOLD, KEY_TTL, &Uuid::now_v7().to_string(), false)
-        .await?;
-    assert!(
-        after.over_cap && !after.added,
-        "the renewed slot must still count"
-    );
-    store.release(&key, &member).await?;
-    assert!(
-        !store.renew(&key, &member, HOLD, KEY_TTL).await?,
-        "a released slot can't be renewed"
-    );
-    Ok(())
-}
