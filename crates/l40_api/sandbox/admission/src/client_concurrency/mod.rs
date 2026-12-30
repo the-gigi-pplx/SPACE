@@ -389,11 +389,8 @@ fn intern_override_client_id(id: &str) -> Option<&'static str> {
 /// work that runs outside the admitting request's scope. Admission persists
 /// only an ID it already resolved, so the executing process need not hold the
 /// allowlist; the ID is interned like an override key, under the same cap.
-/// The overflow tag it persisted for a client past the cap stays overflow:
-/// no caller's ID can be named that.
 pub fn persisted_client_id_tag(client_id: Option<&str>) -> ClientIdTag {
     match ClientKey::normalize(client_id) {
-        Some(id) if id == ClientIdTag::OVERFLOW.as_str() => ClientIdTag::OVERFLOW,
         Some(id) if check_client_id(id).is_ok() => {
             intern_override_client_id(id).map_or(ClientIdTag::OVERFLOW, ClientIdTag::allowlisted)
         }

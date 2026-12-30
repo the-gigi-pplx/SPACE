@@ -833,6 +833,7 @@ async fn enqueue_admin_lifecycle_operation(
         client_id: None,
         metric_client_id: None,
         metric_client_class: None,
+        repair: false,
     }
     .into_json();
     admit_user_lifecycle(target.public_id.into(), UserLifecycleRequest::from(action));

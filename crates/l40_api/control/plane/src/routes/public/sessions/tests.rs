@@ -1194,6 +1194,7 @@ mod not_running {
                     client_id: None,
                     metric_client_id: None,
                     metric_client_class: None,
+                    repair: false,
                 }
                 .into_json(),
                 idempotency: None,
@@ -1637,14 +1638,7 @@ mod not_running {
         InlineOperations::new(
             InlineOperationsConfig {
                 enabled: true,
-                // The kinds a deployment names for native callers: a native
-                // `:suspend` stays queued for the dispatcher, which is the
-                // work these wakes queue behind.
-                kinds: INLINE_CAPABLE_KINDS
-                    .iter()
-                    .copied()
-                    .filter(|kind| *kind != OperationKind::SuspendSandbox)
-                    .collect(),
+                kinds: INLINE_CAPABLE_KINDS.to_vec(),
                 max_concurrent,
                 ..Default::default()
             },
@@ -2102,6 +2096,7 @@ mod not_running {
                     client_id: None,
                     metric_client_id: None,
                     metric_client_class: None,
+                    repair: false,
                 }
                 .into_json(),
                 None,

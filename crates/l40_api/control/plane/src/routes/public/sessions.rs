@@ -353,6 +353,7 @@ async fn enqueue_implicit_wake(
         client_id: None,
         metric_client_id: None,
         metric_client_class: None,
+        repair: false,
     }
     .into_json();
     let store = PublicOperationStore::new(db.clone());

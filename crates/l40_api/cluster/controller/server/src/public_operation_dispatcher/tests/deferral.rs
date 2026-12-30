@@ -501,6 +501,7 @@ async fn native_delete_behind_an_upload(
                     client_id: None,
                     metric_client_id: None,
                     metric_client_class: None,
+                    repair: false,
                 }
                 .into_json(),
             idempotency: None,

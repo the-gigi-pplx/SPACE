@@ -1,3 +1,4 @@
+use super::upload_priority::Hint;
 use axum::http::StatusCode;
 use pplx_space_accounts::OrgId;
 use pplx_space_sandbox_model::{SandboxId, SandboxLifecycle};
@@ -7,24 +8,8 @@ use super::SandboxController;
 #[cfg(test)]
 use super::responses::update_and_fetch_post_wake_sandbox;
 use super::{DEFAULT_BLOCKING_WAIT_TIMEOUT, sandbox_store_db_error, wake_completion};
-
-/// A connect's wake met a suspend still finalizing: retryable, and retried
-/// within the connect's own budget when it runs in the request.
-const SUSPEND_FINALIZING: &str = "Suspend is still finalizing; retry connect";
-
-/// A connect's wake that met a suspend still finalizing, typed so a retry
-/// keys off its cause rather than its wording.
-pub(crate) fn suspend_finalizing() -> ControllerError {
-    ControllerError::service_unavailable(SUSPEND_FINALIZING)
-        .with_retry_after_header(std::time::Duration::from_secs(1))
-        .with_retry_after_cause(ControllerRetryAfterCause::SuspendFinalizing)
-}
-
-pub(super) fn is_suspend_finalizing(error: &ControllerError) -> bool {
-    error.retry_after_cause() == Some(ControllerRetryAfterCause::SuspendFinalizing)
-}
-use super::reconnect_hold::{record_reconnect_attempt, record_reconnect_substrate_error};
 use crate::client_live_cap::{LiveHandoff, LiveReservation};
+#[cfg(test)]
 use crate::controllers::ControllerRetryAfterCause;
 #[cfg(all(test, feature = "kubernetes"))]
 use crate::controllers::substrate::Substrate;
@@ -71,7 +56,10 @@ use pplx_space_sbx_mgr_client::proto::{
 #[cfg(test)]
 use pplx_space_sql_locator::sql;
 use pplx_space_state_reconciliation::ReconcileFacet;
-use reconnect::{reconnect_admission_refusal_outcome, resolve_activation_options};
+use reconnect::{
+    reconnect_admission_refusal_outcome, record_reconnect_attempt,
+    record_reconnect_substrate_error, resolve_activation_options,
+};
 #[cfg(test)]
 use std::time::Duration;
 use user_admission::{UserLifecycleRequest, admit_user_lifecycle};
@@ -1041,7 +1029,7 @@ impl super::lifecycle_controller::LifecycleController {
             Err(error) => {
                 if error.snapshot_upload_in_flight_details().is_some() {
                     if !guarded {
-                        Box::pin(self.promote_pending_suspends(db, id)).await;
+                        Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
                     }
                 } else if error.status() != StatusCode::CONFLICT
                     && error.status() != StatusCode::PRECONDITION_FAILED
@@ -1115,7 +1103,7 @@ impl super::lifecycle_controller::LifecycleController {
                 // the upload does.
                 FinalizeSandboxDbDeleteError::InFlightSuspendUpload { idle_for } => {
                     if !guarded {
-                        Box::pin(self.promote_pending_suspends(db, id)).await;
+                        Box::pin(self.promote_without_probe(db, id, Hint::Delete)).await;
                     }
                     tracing::info!(
                         sandbox_id = %id,
@@ -1648,24 +1636,13 @@ impl super::lifecycle_controller::LifecycleController {
                                     .reason("substrate")
                                     .error(err.to_string()),
                             );
-                            // Every wake settles a finalizing suspend, and
-                            // waits it out typed by its cause.
-                            if matches!(err, SubstrateError::SuspendInFlight { .. }) {
-                                Box::pin(self.settle_finalizing_suspend(db, id)).await;
-                                // A connect in the request retries it on its
-                                // own budget. Every other caller keeps the
-                                // substrate's answer, typed by its cause, so
-                                // a waiter on the operation that retries it
-                                // (an ECW connect on the shared executor)
-                                // waits the finalization out, as that connect
-                                // does, rather than answering at once.
-                                return Err(if connect_start.is_some() {
-                                    suspend_finalizing()
-                                } else {
-                                    ControllerError::from(err).with_retry_after_cause(
-                                        ControllerRetryAfterCause::SuspendFinalizing,
-                                    )
-                                });
+                            if connect_start.is_some()
+                                && matches!(err, SubstrateError::SuspendInFlight { .. })
+                            {
+                                return Err(ControllerError::service_unavailable(
+                                    "Suspend is still finalizing; retry connect",
+                                )
+                                .with_retry_after_header(std::time::Duration::from_secs(1)));
                             }
                             return Err(ControllerError::from(err));
                         }

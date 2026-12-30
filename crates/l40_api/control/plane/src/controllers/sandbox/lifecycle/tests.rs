@@ -511,6 +511,7 @@ async fn queue_unguarded_lifecycle_operation(
                 client_id: None,
                 metric_client_id: None,
                 metric_client_class: None,
+                repair: false,
             }
             .into_json(),
             idempotency: None,
@@ -577,6 +578,7 @@ async fn observe_guarded_delete(
                 client_id: None,
                 metric_client_id: None,
                 metric_client_class: None,
+                repair: false,
             }
             .into_json(),
             idempotency: None,

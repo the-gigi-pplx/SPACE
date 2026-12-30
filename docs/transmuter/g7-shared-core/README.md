@@ -39,7 +39,7 @@ Create has no row to admit. Removed: `connect_may_wake`,
   otherwise.
 - `ApiProduct::Ecw` is a product, and `FromStr` parses `ecw`. Readers ship
   tolerant first in the dispatcher: see
-  [Mixed versions and rollback](#mixed-versions-and-rollback). ECW is no longer told apart by a null actor; an
+  [Release pair](#release-pair). ECW is no longer told apart by a null actor; an
   actorless operation joins only its own product's, and ECW rows carry the
   caller's `client_id` in the payload.
 - The shared executor sets the activation and stop stamps once, for every
@@ -47,47 +47,61 @@ Create has no row to admit. Removed: `connect_may_wake`,
   ECW) and metric identity (`metric_client_id`, `metric_client_class`). The
   ECW routes stopped stamping on their own.
 - The shared core is the only path. There are no switches: ECW pause,
-  connect's wake (except the two in-request cases below), delete, and the
-  data plane's open-delete rule always run on it. The in-request pause, its
-  wait for a pending ECW wake and that wait's 503 are deleted, and so are
-  the `SPACE_ECW_SHARED_CORE_*` variables. Rollback is the release.
-- `suspend_fence.rs` is gone. The connect fence it implemented (wait for a
-  `started` row's suspend upload to prove or release a VM paused in place)
-  is now the controller's `settle_connect_suspend` and
-  `upload_priority::in_place_proof`, which native resume uses too. No
-  ECW-only special case replaces it.
-- G12e's `SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` is honored on the shared
-  connect-wake path (`connect.rs::suspend_upload_wait`). On, a connect
-  supersedes a pending suspend upload as G12e does. Off, the connect waits
-  on the upload up to `SUSPEND_FINALIZE_BUDGET` (30 s) and keeps the busy
-  503, which is the pre-G12 behavior.
+  connect's wake, delete, and the data plane's open-delete rule always run
+  on it. The in-request pause, its wait for a pending ECW wake and that
+  wait's 503, the in-request connect wake, and the
+  `SPACE_ECW_SHARED_CORE_*` variables are deleted. It ships as a release
+  pair (see [Release pair](#release-pair)).
+- A wake may run beside a running suspend, for every product. The engine
+  runs one operation per sandbox at a time, except that a queued wake whose
+  only work ahead is running suspends is claimable (`claim_queue.rs`), so
+  it reaches the lifecycle lease while the suspend still holds it. There
+  G12e's lease-level supersede decides, unchanged: with
+  `SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` on, the wake supersedes a
+  suspend that recorded its capture; off, or before the capture, the wake
+  is refused as the suspend in flight and requeued without spending its
+  retry budget, so it waits out the suspend from the queue. A suspend that
+  is queued, or running without having opened its lease, still holds the
+  wake (`suspends_ahead`). Native `:wake` and ECW connect take the same
+  path; admission allows the wake over a running suspend instead of
+  answering busy.
+- A wake of a `started` row whose runtime the caller found unreachable or
+  not started carries `repair` in its payload; admission answers any other
+  wake of a `started` row Done, its target. ECW connect sets it from the
+  row it read (a connect wakes a `started` row only when its runtime didn't
+  answer), so the executor runs the controller's wake, which repairs the
+  runtime, rather than finishing early. A `started` row whose VM a
+  rolled-back suspend left paused in place is resumed by that wake, from
+  the node's proof (`upload_priority::in_place_proof`), as native resume
+  does.
+- Deleted with the in-request connect wake: the controller's
+  `connect_wake` and `settle_connect_suspend`, `SUSPEND_FINALIZING_WAIT`,
+  `reconnect_hold.rs`, the pinned upload carried into the settle, and the
+  connect's own holds and re-holds for pending suspends. `suspend_fence.rs`
+  was already gone. A wake of a finalizing suspend waits in the operation
+  (`settle_finalizing_suspend`) or the queue, not in the request.
+- A wake still waiting out a suspend at the request's budget answers 503
+  in progress with `Retry-After: 1` (the operation keeps running and a
+  retry joins it), not 502: the waiter tells a wake requeued only to wait
+  (`waited_out`) from one that ran, and reads the row (`under_suspend`,
+  within 500 ms) to confirm a suspend still holds it.
 - Refused operations are typed. A controller refusal before dispatch (busy,
   or a 429 that is a cluster admission rejection, live cap refusal or
   refused-before-start) records `refused_before_dispatch`. Only such a
   refusal, with no earlier attempt that may have dispatched, lets the
   waiting owner cancel the operation rather than wait to its budget.
 - A connect lands after every pause recorded before it, whatever product
-  recorded it. It holds, within its budget, while a suspend on the sandbox
-  is queued or runs
-  without having opened its own lease on the row; the lease records the
-  operation's ID as its key, which is how an open suspend is matched to its
-  operation. Each poll reads the queue, then the row, and a row torn down
-  meanwhile is answered as it is. A wait past the budget answers 503, and a
-  retry waits again.
-- A rolled-back suspend can leave a `started` row whose VM is paused in
-  place. The upload the connect or the wake retry saw for that execution is
-  carried (pinned) into the settle, since the rollback hides it from a
-  fresh lookup, and only the node's proof resumes the VM in place. A ready
-  backup no node can speak for releases a podless row as it reads after the
-  commit; a pod-backed row stays behind the retryable fence, as the old
-  connect fence kept it.
-- A settle that ends on a row being deleted answers not found.
-- A connect that settled re-holds for a suspend recorded meanwhile.
-  A resume waits out suspends that ended before it (`await_ended_suspends`),
-  and stops waiting once the row is one no bring-up runs from
-  (`bring_up_refused`). Superseded suspends, queued or running, are excluded
-  from joins and holds; an epoch compare tells a newer restore from the one
-  the connect started.
+  recorded it. Connect is a read-or-wake verb native doesn't have: it reads
+  the row to decide whether to wake, so before that read it holds, within
+  its budget, while a suspend on the sandbox is queued or runs without
+  having opened its own lease on the row (`await_pending_suspend`); a
+  native wake gets the same order from the queue. The lease records the
+  operation's ID as its key, which is how an open suspend is matched to
+  its operation. A wait past the budget answers 503, and a retry waits
+  again. A resume waits out suspends that ended before it
+  (`await_ended_suspends`), and stops waiting once the row is one no
+  bring-up runs from (`bring_up_refused`). Superseded suspends, queued or
+  running, are excluded from joins and holds.
 - The client concurrency slot is request-scoped, as on main and the base:
   the connect holds it for the handler and frees it on return, whether its
   wake ran inline or is still running. The kept slot (`ActivationSlot`), its
@@ -96,7 +110,7 @@ Create has no row to admit. Removed: `connect_may_wake`,
   outer gate; activations stay bounded by the cluster activation budget and
   the node's activation limiter, which every product shares.
 - The connect's wake budget is what's left of the request's
-  (`remaining_activation`), so holds and settles don't extend it.
+  (`remaining_activation`), so holds don't extend it.
 - ECW operations stay on the ECW surface: native owner-scoped reads
   (`in_owner_scope`) exclude `api_product = 'ecw'` operations. See
   [ECW-only rules that remain](#ecw-only-rules-that-remain).
@@ -131,9 +145,10 @@ than the old in-request path, it answers as follows:
 | A wake past the request's budget | 502 |
 | An operation expired past its age deadline | 503 |
 | A connect overtaken by a newer restore | 503 |
-| A suspend still finalizing (supersede off) | 503, busy, as before |
+| A suspend still finalizing (supersede off) | 503 in progress, `Retry-After: 1`; a retry joins the wake |
 | An operation that outlasts the wait | it keeps running; a retry joins it (`Retry-After: 1`) |
 | A connect wake that loses the route publication race | requeued and retried within the request, 200 (the in-request wake answered a paced 503) |
+| A connect to a `started` row whose runtime is down | the repairing wake runs as an operation; 200 as before |
 
 Additive JSON fields on operation payloads and errors: causes
 `rate_limited`, `node_rpc_timeout`, `convergence_timeout`, `lock_contended`,
@@ -141,65 +156,61 @@ Additive JSON fields on operation payloads and errors: causes
 `retry_after_secs`, `client_id`, `metric_client_id`, `metric_client_class`
 and `refused_before_dispatch`.
 
-## Mixed versions and rollback
+## Release pair
 
-There's no switch to turn off: rollback is redeploying the previous
-release. This release is the rollback floor once it has written an `ecw`
-row.
+The branch is two releases, deployed in order:
 
-- A release before this one (`907b1f03d0`) rejects `ecw` rows:
-  `ClaimedPublicOperation::try_from` fails on the unknown `api_product`.
-- An old dispatcher's claim transaction fails, and rolls back the whole
-  tick, when any row it claims is `ecw`. While a due `ecw` operation
-  exists, that dispatcher claims nothing at all, for every product.
-- So the cluster controller (which runs the dispatcher) rolls out before
-  the API, and on rollback the API goes first. Roll the controller back
-  only once a query finds no `ecw` operation queued or running. Elapsed
-  time doesn't establish that: a waiter that times out leaves its
-  operation running, and queued work and deferred retries can live up to
-  the operation age deadline (1800 s by default).
-- An old admin list whose page holds an `ecw` row answers 500 (it parses
-  the product). Retained `ecw` rows age out with operation retention;
-  deleting them first gives a full page.
-- An old API's operation fetch and event stream don't parse the product,
-  so they read retained `ecw` rows as they read any other row.
-- `ecw` writes aren't staged behind a switch or a reader-first release:
-  rollback is the release, by decision. The cost is the floor above, the
-  deploy order and old readers' handling of `ecw` rows; a reader-first
-  release (the product parse, the claim's tolerance and the owner exclusion
-  first) would remove all three.
-- During the API rollout an old replica's in-request pause can race a new
-  replica's shared connect-wake on the same sandbox. The row's lifecycle
-  lease orders them, as two concurrent pause and connect calls race on
-  main, and every answer is one main gives.
-- A new API over rows an old API wrote (actorless native deletes, no
-  operations for in-request pause and connect) answers as for any native
-  row: an actorless delete is joined and waited on as before.
+- N (`READERS_SHA`) reads everything N+1 writes and writes nothing new. It
+  is the base's behavior plus readers: `ApiProduct::Ecw` parses (`ecw`), so
+  a dispatcher's claim and an admin list read `ecw` rows; the lifecycle
+  payload reads `client_id`, `metric_client_id`, `metric_client_class` and
+  `repair` (absent keys re-encode byte-identically); tenant deadlines cover
+  `ecw` operations; and `in_owner_scope` excludes them from native
+  owner-scoped reads. ECW pause and connect still run in the request.
+- N+1 (`WRITERS_SHA`) is the shared core: ECW routes record `ecw`
+  operations with the new payload keys, and wakes run beside running
+  suspends.
+
+Deploy order: N everywhere (cluster controller and every API replica),
+then N+1. N+1's API may start only once no replica of the base or earlier
+remains, because those can't parse an `ecw` row: an old dispatcher's claim
+fails, and rolls back the whole tick, when any claimed row is `ecw`, and an
+old executor's `deny_unknown_fields` rejects the new payload keys.
+Within each release the order of controller and API doesn't matter.
+
+Rollback: N+1 to N at any time, in any order of components. N runs the
+`ecw` operations N+1 left queued or running (a `repair` wake runs as a
+plain wake, which answers a `started` row done), owner scope keeps hiding
+them, and N's in-request ECW paths take over new requests. Rolling back
+past N, to the base, needs no `ecw` operation queued or running first
+(queued work and deferred retries can live up to the operation age
+deadline, 1800 s by default) and retained `ecw` rows aged out of an admin
+list page.
+
+During either rollout an N replica's in-request pause or connect can race
+an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
+orders them, as two concurrent pause and connect calls race on main, and
+every answer is one main gives. N+1 over rows the base or N wrote (actorless
+native deletes, no operations for in-request pause and connect) answers as
+for any native row.
 
 The kill switch for ECW's inline claims is the native one:
 `SPACE_NATIVE_INLINE_MAX_CONCURRENT=0` on every API replica stops every
 inline claim, ECW's included, and leaves the operations to the dispatcher.
 
-Both directions ran on KinD; see [Mixed versions](#mixed-versions).
+The upgrade base → N → N+1 and the rollback N+1 → N ran on KinD; see
+[Mixed versions](#mixed-versions).
 
 ## ECW-only rules that remain
 
-- Connect's wake runs in the request for a `started` row it must repair
-  (the VM unreachable or not started) and for a `suspending` row
-  (`connect_wakes_in_request`), with the controller's finalizing wait
-  (`connect_wake`, `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the
-  pinned upload settle). The shared executor can't take either case:
-  admission answers a `started` row's wake Done (its target), so an
-  operation can't repair one, and a wake operation queues behind the
-  pause's still-running `SuspendSandbox` (the engine runs one operation per
-  target at a time), so it never reaches G12e's lease-level supersede.
-  Moving either would change engine or native lifecycle semantics for
-  every product, which this branch doesn't do. This is an ECW-only fence
-  and it trips the G7 kill criterion.
 - `in_owner_scope` excludes `ecw` operations from native owner-scoped
   reads. It's product-scoped visibility, the same boundary as the admin
-  surface's exclusion (federated ECW sandboxes have no native owner), not a
-  lifecycle rule.
+  surface's exclusion (an `ecw` operation has no actor, and federated ECW
+  sandboxes have no native owner), not a lifecycle rule.
+
+No ECW-only lifecycle rule remains: connect's wake, a `started` row's
+repair and a wake over a running suspend run on the engine and executor
+every product uses.
 
 ## Evidence
 
@@ -352,9 +363,16 @@ pinned-upload settle, which the in-request ECW path didn't model.
 
 - A connect waits out joiner retries and lock contention rather than
   failing fast.
-- The connect fence's wait applies to native resume too.
-- Started-row repair and connects to a `suspending` row run the wake in the
-  request, not as an operation (see "ECW-only rules that remain").
+- The in-place proof's wait applies to native resume too.
+- A wake that waits out a finalizing suspend (supersede off) waits from the
+  queue: each requeue costs a claim cycle, so it lands up to a few seconds
+  after the suspend does, where the in-request wait answered as soon as it
+  ended. Its retry budget isn't spent.
+- A wake claimed beside a running suspend holds an execution slot while the
+  lease refuses it and it requeues.
+- An N executor runs a `repair` wake N+1 recorded as a plain wake, which
+  answers a `started` row done; the connect's retry repairs it after a
+  rollback.
 - System wakes skip the connect settle.
 - A suspend that lands after the connect read the row can queue the wake.
 - The joined stamp is best-effort: `SKIP LOCKED` plus a teardown fence
@@ -372,8 +390,7 @@ pinned-upload settle, which the in-request ECW path didn't model.
 - The engine's inline "queued" answer is removed; a waiter reads the row.
 - The controller re-settles started rows.
 - The sweep rotation is per process.
-- The waiter's poll backoff adds up to 250 ms; the finalizing wait probes
-  and promotes every 3 s.
+- The waiter's poll backoff adds up to 250 ms.
 - ECW lifecycle operations show in native sandbox event streams. The stream
   is authorized by access to the sandbox, not by operation ownership, and
   actorless ECW deletes already showed there.
@@ -388,9 +405,6 @@ pinned-upload settle, which the in-request ECW path didn't model.
 - The hold counts every active suspend on the sandbox, of any product, so
   a pause recorded after the connect started can extend its wait, up to
   the budget.
-- A rollback between the connect's row read and its first upload read
-  can't be pinned; the old fence had the same window, and the controller
-  re-settles started rows.
 - An ambiguous commit (the store's answer lost) is answered as not
   accepted, and a retry joins the wake if it was recorded.
 

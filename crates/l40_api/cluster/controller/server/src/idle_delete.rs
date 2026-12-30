@@ -210,6 +210,7 @@ impl IdleDeleteStore {
             client_id: None,
             metric_client_id: None,
             metric_client_class: None,
+            repair: false,
         }
         .into_json();
         let key = IdempotencyKey::parse(format!(

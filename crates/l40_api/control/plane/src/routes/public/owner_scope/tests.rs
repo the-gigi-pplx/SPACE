@@ -786,6 +786,7 @@ async fn ecw_lifecycle_operation(
         client_id: None,
         metric_client_id: None,
         metric_client_class: None,
+        repair: false,
     }
     .into_json();
     match PublicOperationStore::new(fixture.db.pool.clone())
@@ -1841,6 +1842,7 @@ async fn a_same_key_retry_racing_an_early_delete_replays_it() -> TestDbResult<()
                 client_id: None,
                 metric_client_id: None,
                 metric_client_class: None,
+                repair: false,
             }
             .into_json(),
             idempotency: Some(idempotency),

@@ -240,6 +240,7 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
                             client_id: None,
                             metric_client_id: None,
                             metric_client_class: None,
+                            repair: false,
                         },
                     )
                 })
@@ -258,6 +259,7 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
             client_id: None,
             metric_client_id: None,
             metric_client_class: None,
+            repair: false,
         },
     ));
     assert_payload_fixture(
@@ -274,6 +276,7 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
                 client_id,
                 metric_client_id,
                 metric_client_class,
+                repair,
             } = got;
             assert_eq!(sandbox_id, &want.sandbox_id, "{case}: sandbox_id");
             assert_eq!(action, &want.action, "{case}: action");
@@ -292,6 +295,7 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
                 metric_client_class, &want.metric_client_class,
                 "{case}: metric_client_class"
             );
+            assert_eq!(repair, &want.repair, "{case}: repair");
         },
     )
 }
@@ -356,4 +360,21 @@ fn update_payload_fixture_decodes_and_re_encodes() -> TestResult {
             );
         },
     )
+}
+
+/// The keys the next release's ECW routes write are read here, and an absent
+/// key re-encodes byte-identically, so this release runs either payload.
+#[test]
+fn lifecycle_payload_reads_the_next_releases_ecw_keys() -> TestResult {
+    let json = r#"{"sandbox_id":"sbx_01930000-0000-7000-8000-000000000021","action":"wake","client_id":"c","metric_client_id":"m","metric_client_class":"k","repair":true}"#;
+    let payload: SandboxLifecycleOperationPayload = serde_json::from_str(json)?;
+    assert_eq!(payload.client_id.as_deref(), Some("c"));
+    assert_eq!(payload.metric_client_id.as_deref(), Some("m"));
+    assert_eq!(payload.metric_client_class.as_deref(), Some("k"));
+    assert!(payload.repair);
+    assert_eq!(serde_json::to_string(&payload)?, json);
+    let plain = r#"{"sandbox_id":"sbx_01930000-0000-7000-8000-000000000021","action":"wake"}"#;
+    let payload: SandboxLifecycleOperationPayload = serde_json::from_str(plain)?;
+    assert_eq!(serde_json::to_string(&payload)?, plain);
+    Ok(())
 }

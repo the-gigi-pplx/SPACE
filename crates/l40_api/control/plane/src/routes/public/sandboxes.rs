@@ -1210,6 +1210,7 @@ async fn enqueue_lifecycle_operation(
         client_id: None,
         metric_client_id: None,
         metric_client_class: None,
+        repair: false,
     }
     .into_json();
     let input = CreatePublicOperation {
