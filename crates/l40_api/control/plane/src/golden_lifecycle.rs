@@ -6,8 +6,8 @@
 //! (start, stop, pause, resume, suspend, restore and wake, delete) runs
 //! under it, but the gate commits nothing of its own: it reads the lease,
 //! and an operation open or a hold set fails the request with `409
-//! Conflict` before the operation starts, except that a wake that finds the
-//! same wake open joins it instead (see [`joins`]), and answers once it
+//! Conflict` before the operation starts, except that a wake that finds a
+//! wake open under its own join key joins it instead (see [`joins`]), and answers once it
 //! lands without running again ([`Gate::guard_joining`]). Otherwise the
 //! operation runs with its open deferred to its first write
 //! (`lifecycle_lease::deferred`): the transaction of a claim, an execution
@@ -1405,17 +1405,23 @@ pub(crate) fn is_wake(kind: OperationKind) -> bool {
 }
 
 /// Whether a `kind` that finds `open` in flight joins it instead of being
-/// refused: a wake that finds the same wake open, opened with the same join
-/// key. Concurrent connects to one sandbox converge on one restore (or
-/// start) with every caller answered; refusing all but one would turn the
-/// race into errors.
+/// refused: a wake that finds a wake open, opened with the same join key.
+/// Concurrent connects to one sandbox converge on one restore (or start)
+/// with every caller answered; refusing all but one would turn the race
+/// into errors. The key names what the caller asked for (its action, and
+/// whether it waits for readiness), which is what its answer depends on.
+/// A wake's kind is only what the row it last read resolves to, so two
+/// callers that read the row on either side of a landed restore (one sees
+/// it `restoring`, the other `started`) ask for the same wake under
+/// different kinds; [`join`] still answers only once the joined operation
+/// leaves the sandbox started.
 fn joins(
     kind: OperationKind,
     open: OperationKind,
     key: Option<&str>,
     open_key: Option<&str>,
 ) -> bool {
-    kind == open && is_wake(kind) && key.is_some() && key == open_key
+    is_wake(kind) && is_wake(open) && key.is_some() && key == open_key
 }
 
 const CONTENDED_RETRIES: u32 = 3;
