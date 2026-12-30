@@ -1032,3 +1032,103 @@ async fn a_native_pending_suspend_holds_a_connect() -> pplx_space_test_env::Test
     );
     Ok(())
 }
+
+/// At its budget a wake is held by a suspend when one requested ahead of it
+/// is queued, or when its row's suspend upload is still pending (a drain's,
+/// with no suspend operation); not by a pause requested after it.
+#[tokio::test]
+async fn a_wake_is_under_a_suspend_ahead_of_it_or_a_pending_upload()
+-> pplx_space_test_env::TestResult {
+    use crate::public_operations::CreatePublicOperation;
+    use pplx_space_public_api::{OperationKind, OperationTargetType};
+    use pplx_space_sandbox_model::SandboxLifecycle;
+    let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let db = pplx_space_postgres_pool::Db::from(test_db.pool.clone());
+    let pool = &test_db.pool;
+    let store = PublicOperationStore::new(pool.clone());
+    let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
+    let user_id = pplx_space_accounts::UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID);
+    let seed = |lifecycle: SandboxLifecycle| async move {
+        let id = SandboxId::new();
+        crate::test_support::seed_sandbox(
+            pool,
+            crate::test_support::SandboxSeed::new(id, user_id, org_id, lifecycle),
+        )
+        .await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(id)
+    };
+    let record = |id: SandboxId, kind: OperationKind| {
+        let store = &store;
+        async move {
+            let target_id = PublicSandboxId::from(id).to_string();
+            match store
+                .create_operation(CreatePublicOperation {
+                    org_id,
+                    actor_user_id: None,
+                    api_product: crate::public_operations::ApiProduct::Ecw,
+                    kind,
+                    target_type: Some(OperationTargetType::Sandbox),
+                    target_id: Some(&target_id),
+                    payload_json: serde_json::json!({}),
+                    idempotency: None,
+                    traceparent: None,
+                })
+                .await?
+            {
+                CreatePublicOperationResult::Created(operation_id) => {
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(operation_id)
+                }
+                _ => Err("the operation is recorded".into()),
+            }
+        }
+    };
+
+    let id = seed(SandboxLifecycle::Started).await?;
+    let wake = record(id, OperationKind::WakeSandbox).await?;
+    assert!(
+        !under_suspend(&db, org_id, id, wake).await,
+        "nothing holds it"
+    );
+    record(id, OperationKind::SuspendSandbox).await?;
+    assert!(
+        !under_suspend(&db, org_id, id, wake).await,
+        "a pause requested after the wake doesn't hold it"
+    );
+
+    let id = seed(SandboxLifecycle::Started).await?;
+    record(id, OperationKind::SuspendSandbox).await?;
+    let wake = record(id, OperationKind::WakeSandbox).await?;
+    assert!(
+        under_suspend(&db, org_id, id, wake).await,
+        "a pause requested ahead of it does"
+    );
+
+    let id = seed(SandboxLifecycle::Paused).await?;
+    let wake = record(id, OperationKind::WakeSandbox).await?;
+    assert!(!under_suspend(&db, org_id, id, wake).await);
+    sqlx::query(
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO snapshots (
+             id, sandbox_id, type, state, artifact_kind, artifact_origin, local_artifact_id,
+             timestamp
+         )
+         VALUES ($1, $2, 'full', 'creating', 'full', 'suspend', $3, NOW() - INTERVAL '1 hour')",
+    )
+    .bind(pplx_space_snapshot_model::SnapshotId::new())
+    .bind(id)
+    .bind(uuid::Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    assert!(
+        under_suspend(&db, org_id, id, wake).await,
+        "a pending upload holds it"
+    );
+    Ok(())
+}

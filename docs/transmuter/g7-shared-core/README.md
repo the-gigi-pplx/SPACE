@@ -89,8 +89,9 @@ Create has no row to admit. Removed: `connect_may_wake`,
 - A wake still waiting out a suspend at the request's budget answers 503
   in progress with `Retry-After: 1` (the operation keeps running and a
   retry joins it), not 502, when a suspend still holds the sandbox
-  (`under_suspend`, within 500 ms: the row is suspending, or a suspend is
-  queued or unopened ahead of it; an unread row counts as held).
+  (`under_suspend`, within 500 ms: the row is suspending, a started or
+  paused row's suspend upload is still pending, or a suspend requested
+  ahead of the wake is queued or unopened; an unread row counts as held).
 - Refused operations are typed. A controller refusal before dispatch (busy,
   or a 429 that is a cluster admission rejection, live cap refusal or
   refused-before-start) records `refused_before_dispatch`. Only such a
@@ -372,12 +373,12 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 404 | +30324/−10993 (net +19331) |
-| base `907b1f03d0` | 52 | +3466/−742 (net +2724) |
-| release N `3961710798` | 47 | +3342/−873 (net +2469) |
-| the switch-free head `10d6a17617` | 19 | +274/−971 (net −697) |
+| main `a229e69e8f` | 404 | +30340/−10993 (net +19347) |
+| base `907b1f03d0` | 52 | +3482/−742 (net +2740) |
+| release N `3961710798` | 47 | +3358/−873 (net +2485) |
+| the switch-free head `10d6a17617` | 19 | +290/−971 (net −681) |
 
-Moving supersede into the engine is a net reduction of 697 production lines
+Moving supersede into the engine is a net reduction of 681 production lines
 against the switch-free head: it deletes the in-request connect wake, the
 controller's `connect_wake` and `settle_connect_suspend`,
 `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload
@@ -385,7 +386,7 @@ settle, and adds the engine's claim rule beside a running suspend, the
 `repair` flag and the waiter's in-progress answer under a suspend. Release
 N is +266/−11 production lines over the base (net +255: the readers,
 the ecw caller attribution and the connect and resume holds). Tests against the base
-are +3745/−615.
+are +3845/−615.
 
 ## Residuals
 

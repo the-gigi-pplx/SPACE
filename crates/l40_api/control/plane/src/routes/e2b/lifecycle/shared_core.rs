@@ -310,35 +310,51 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 "ecw operation remains in progress after the request's wait budget"
             );
             let executing = executing.load(std::sync::atomic::Ordering::Relaxed)
-                && !under_suspend(state, sandbox_org, sandbox_id, operation_id).await;
+                && !under_suspend(&state.pool, sandbox_org, sandbox_id, operation_id).await;
             Err(past_budget(action, executing))
         }
     }
 }
 
 /// Whether a suspend still holds the wake at its budget, read now rather
-/// than from the attempts seen: the row reads `suspending`, or a suspend on
-/// it requested ahead of the wake (`operation_id`) is queued or runs
+/// than from the attempts seen: the row reads `suspending`, or its
+/// suspend's upload is still pending on a started or paused row, or a
+/// suspend on it requested ahead of the wake (`operation_id`) is queued or runs
 /// without having opened (`suspends_ahead`), or neither can be read in
 /// time; a pause requested after the wake waits behind it, so it doesn't
 /// count. A wake waiting one out, whether requeued or in an attempt, hasn't
 /// begun converging, so it answers in progress.
 async fn under_suspend(
-    state: &AppState,
+    pool: &pplx_space_postgres_pool::Db,
     org_id: OrgId,
     sandbox_id: SandboxId,
     operation_id: OperationId,
 ) -> bool {
     let read = async {
-        let row = crate::controllers::sandbox::fetch_sandbox(&state.pool, sandbox_id).await?;
+        let row = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id).await?;
         if row.as_ref().is_some_and(|sandbox| {
             sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Suspending.as_str()
         }) {
             return Ok::<_, pplx_space_postgres_pool::DbError>(true);
         }
+        // A started or paused row whose suspend's upload is still pending
+        // (a drain's, with no suspend operation) holds the wake in the
+        // executor's settle, which answers the suspend finalizing.
+        if let Some(sandbox) = row.as_ref()
+            && matches!(sandbox.lifecycle.as_str(), "started" | "paused")
+            && pplx_space_snapshot_store::upload::reconnect_upload(
+                pool,
+                sandbox_id,
+                sandbox.active_execution_generation,
+            )
+            .await?
+            .is_some()
+        {
+            return Ok(true);
+        }
         let (queued, unopened, _, _) =
             pplx_space_sandbox_store::lifecycle_lease::supersede::suspends_ahead(
-                &state.pool,
+                pool,
                 sandbox_id,
                 org_id,
                 &PublicSandboxId::from(sandbox_id).to_string(),
