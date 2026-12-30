@@ -7,14 +7,11 @@
 //! only what the E2B wire needs (its shapes, the connect keepalive and
 //! timeout extension).
 //!
-//! Each verb moves behind its own deploy-time switch ([`EcwSharedCore`]),
-//! off by default; off, the verb runs in the request as before. A switch
-//! goes on only once every API and dispatcher process runs a release that
-//! reads [`ApiProduct::Ecw`] and the payload's `client_id`. That release,
-//! with its switches off, is also the rollback floor: a release older than
-//! it reads no `ecw` row, so rolling back past it takes every switch off,
-//! a drain of queued and running `ecw` operations to zero, and the removal
-//! of the retained `ecw` rows first.
+//! This is the only path for ECW `pause`, `connect`'s wake and `DELETE`:
+//! there is no switch. A release older than this one rejects `ecw` rows, so
+//! it is the rollback floor: its dispatcher rolls out before the API that
+//! writes them, and rolls back only after that API did and its `ecw`
+//! operations ended.
 
 use std::time::{Duration, Instant};
 
@@ -35,15 +32,6 @@ use crate::public_operations::{ApiProduct, CreatePublicOperationResult, PublicOp
 use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 use crate::routes::AppState;
 
-/// `pause` runs as a `SuspendSandbox` operation and `connect`'s wake as a
-/// `WakeSandbox` one. One switch for both: a pause in the request can't
-/// order itself behind a wake on the shared core, so the two move
-/// together.
-pub const PAUSE_CONNECT_ENV: &str = "SPACE_ECW_SHARED_CORE_PAUSE_CONNECT";
-/// `DELETE` records its operation as [`ApiProduct::Ecw`] rather than as an
-/// actorless native one.
-pub const DELETE_ENV: &str = "SPACE_ECW_SHARED_CORE_DELETE";
-
 /// The `reason` an operation expired past its age deadline records.
 const OPERATION_DEADLINE_EXCEEDED: &str = "operation_deadline_exceeded";
 /// How often a request waiting on an operation another process runs reads
@@ -57,58 +45,6 @@ const OPERATION_POLL_MAX: Duration = Duration::from_millis(250);
 /// running, and a retry joins it.
 const IN_PROGRESS_RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// An ECW verb that can run on the shared core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EcwVerb {
-    /// `pause` and `connect`'s wake.
-    PauseConnect,
-    Delete,
-}
-
-/// Which ECW verbs run on the shared core: one deploy-time env switch for
-/// pause and connect and one for delete, each off by default, read once at startup. [`Self::enabled`] is the
-/// one accessor every route reads, so a flag store can replace the env
-/// later without touching the routes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct EcwSharedCore {
-    pause_connect: bool,
-    delete: bool,
-}
-
-impl EcwSharedCore {
-    pub fn from_env() -> Self {
-        Self {
-            pause_connect: pplx_space_env_vars::env_flag_var(PAUSE_CONNECT_ENV, false),
-            delete: pplx_space_env_vars::env_flag_var(DELETE_ENV, false),
-        }
-    }
-
-    /// Every verb on, for tests.
-    #[cfg(test)]
-    pub fn all() -> Self {
-        Self {
-            pause_connect: true,
-            delete: true,
-        }
-    }
-
-    pub fn enabled(&self, verb: EcwVerb) -> bool {
-        match verb {
-            EcwVerb::PauseConnect => self.pause_connect,
-            EcwVerb::Delete => self.delete,
-        }
-    }
-
-    /// The product a verb's operations are recorded as.
-    pub fn product(&self, verb: EcwVerb) -> ApiProduct {
-        if self.enabled(verb) {
-            ApiProduct::Ecw
-        } else {
-            ApiProduct::Native
-        }
-    }
-}
-
 /// The end of an ECW request's wait budget for a request that began at
 /// `started`: admission and the wait both stop there.
 pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::Instant {
@@ -116,333 +52,6 @@ pub(in crate::routes::e2b) fn wait_deadline(started: Instant) -> tokio::time::In
         started + pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT,
     )
 }
-
-/// A backstop on how long a connect's client concurrency slot is kept past
-/// the request for a wake it left outstanding, well past the operation
-/// driver's age deadline: the hold otherwise lasts until the wake ends,
-/// renewing the slot's lease as it goes.
-const SLOT_HOLD_MAX: Duration = Duration::from_secs(4 * 60 * 60);
-/// How often a kept slot reads whether its wakes have ended.
-const SLOT_HOLD_POLL: Duration = Duration::from_secs(1);
-/// How long a kept slot waits to see a wake whose admission or claim
-/// commit was in flight when the request ended: one that never shows by
-/// then was rolled back.
-const SLOT_COMMIT_GRACE: Duration = Duration::from_secs(30);
-
-tokio::task_local! {
-    static ACTIVATION_SLOT: ActivationSlot;
-}
-
-/// A connect's client concurrency slot, kept for as long as a wake it
-/// started on the shared core stays outstanding: in the request a wake
-/// ends with it, but an operation can outlive the request (its waiter's
-/// budget ran out, or the client went away), and the slot that admitted
-/// it is released only once it ends, so short-lived requests can't run
-/// more activations at once than the client's cap.
-#[derive(Default)]
-pub(in crate::routes::e2b) struct ActivationSlot {
-    held: std::sync::Mutex<SlotHeld>,
-}
-
-#[derive(Default)]
-struct SlotHeld {
-    guard: Option<crate::client_concurrency::ClientConcurrencyGuard>,
-    /// The wakes this request is admitting or started and hasn't seen end.
-    outstanding: Vec<Outstanding>,
-    /// The limiter's refusal of a connect let through only to join its
-    /// client's outstanding wake: it starts no work of its own, and answers
-    /// this where it would.
-    join_only: Option<E2bApiError>,
-    /// The wake such a connect joins, found before it renewed anything.
-    join_target: Option<OperationId>,
-}
-
-/// A wake a kept slot covers.
-enum Outstanding {
-    /// Its admission hadn't answered: a wake of the sandbox shows if it
-    /// committed.
-    Admitting {
-        store: PublicOperationStore,
-        org_id: OrgId,
-        target_id: String,
-        /// Its canonical activation client: a wake joins only that
-        /// client's, so another client's wake isn't this one.
-        client_id: String,
-        /// When its admission began, less a clock margin: a wake requested
-        /// before it is another request's, which a canceled admission
-        /// doesn't hold a slot for.
-        since: time::OffsetDateTime,
-    },
-    /// The operation it created, which may still be committing.
-    Admitted {
-        store: PublicOperationStore,
-        org_id: OrgId,
-        target_id: String,
-        operation_id: OperationId,
-    },
-}
-
-impl Outstanding {
-    fn target_id(&self) -> &str {
-        match self {
-            Self::Admitting { target_id, .. } | Self::Admitted { target_id, .. } => target_id,
-        }
-    }
-
-    /// What a read shows of the wake.
-    async fn read(&self) -> WakeSeen {
-        match self {
-            Self::Admitting {
-                store,
-                org_id,
-                target_id,
-                client_id,
-                since,
-            } => match store
-                .active_ecw_wake(*org_id, target_id, Some(client_id), Some(*since))
-                .await
-            {
-                Ok(Some(_)) => WakeSeen::Active,
-                Ok(None) => WakeSeen::Missing,
-                Err(_) => WakeSeen::Unread,
-            },
-            Self::Admitted {
-                store,
-                org_id,
-                operation_id,
-                ..
-            } => match store.fetch_operation(*org_id, *operation_id).await {
-                Ok(Some(operation))
-                    if matches!(
-                        operation.state,
-                        OperationState::Queued | OperationState::Running
-                    ) =>
-                {
-                    WakeSeen::Active
-                }
-                Ok(Some(_)) => WakeSeen::Ended,
-                Ok(None) => WakeSeen::Missing,
-                Err(_) => WakeSeen::Unread,
-            },
-        }
-    }
-
-    /// Keep `guard`'s slot until the wake ends, or `until`, renewing its
-    /// lease at once and a third of the way through each; `false` once the
-    /// limiter let the slot go. A failed read (or renewal) keeps it and
-    /// tries again; a wake not yet visible (its commit in flight) gets the
-    /// commit grace to show.
-    async fn hold(
-        &self,
-        guard: &crate::client_concurrency::ClientConcurrencyGuard,
-        until: tokio::time::Instant,
-    ) -> bool {
-        let renew_every = guard
-            .lease()
-            .map_or(SLOT_HOLD_POLL, |lease| (lease / 3).max(SLOT_HOLD_POLL));
-        // Renewed at once: the request may have used most of its lease.
-        let mut renew_at = tokio::time::Instant::now();
-        let mut seen = false;
-        let grace = tokio::time::Instant::now() + SLOT_COMMIT_GRACE;
-        while tokio::time::Instant::now() < until {
-            // Renewed before the read, and the read bounded by the next
-            // renewal, so a slow database can't let the lease lapse.
-            if tokio::time::Instant::now() >= renew_at {
-                match guard.renew().await {
-                    Ok(true) => renew_at = tokio::time::Instant::now() + renew_every,
-                    Ok(false) => return false,
-                    Err(_) => {}
-                }
-            }
-            let read_until = renew_at.max(tokio::time::Instant::now() + SLOT_HOLD_POLL);
-            let seen_now = tokio::time::timeout_at(read_until.min(until), self.read())
-                .await
-                .unwrap_or(WakeSeen::Unread);
-            match seen_now {
-                WakeSeen::Active => seen = true,
-                WakeSeen::Ended => return true,
-                WakeSeen::Missing if seen || tokio::time::Instant::now() >= grace => return true,
-                WakeSeen::Missing | WakeSeen::Unread => {}
-            }
-            tokio::time::sleep(SLOT_HOLD_POLL).await;
-        }
-        true
-    }
-}
-
-/// What a kept slot's read shows of a wake.
-enum WakeSeen {
-    /// Queued or running.
-    Active,
-    /// Terminal.
-    Ended,
-    /// No visible wake: not committed yet, rolled back, or (by sandbox)
-    /// ended.
-    Missing,
-    /// The read failed.
-    Unread,
-}
-
-impl ActivationSlot {
-    /// Run `request` with a slot it may keep for its wakes.
-    pub(in crate::routes::e2b) async fn scope<F: std::future::Future>(request: F) -> F::Output {
-        ACTIVATION_SLOT.scope(Self::default(), request).await
-    }
-
-    /// Keep `guard` for the request's wakes, when it runs in [`Self::scope`]
-    /// and holds a limiter slot; otherwise it is handed back for the caller
-    /// to hold.
-    pub(in crate::routes::e2b) fn keep(
-        guard: crate::client_concurrency::ClientConcurrencyGuard,
-    ) -> Option<crate::client_concurrency::ClientConcurrencyGuard> {
-        let mut guard = Some(guard);
-        if guard
-            .as_ref()
-            .is_some_and(crate::client_concurrency::ClientConcurrencyGuard::holds_slot)
-        {
-            let _ = ACTIVATION_SLOT.try_with(|slot| {
-                if let Ok(mut held) = slot.held.lock() {
-                    held.guard = guard.take();
-                }
-            });
-        }
-        guard
-    }
-
-    /// Let the request through the limiter's `refusal` only to join its
-    /// client's outstanding wakes: one it would start answers `refusal`.
-    pub(in crate::routes::e2b) fn join_only(refusal: E2bApiError) {
-        let _ = ACTIVATION_SLOT.try_with(|slot| {
-            if let Ok(mut held) = slot.held.lock() {
-                held.join_only = Some(refusal);
-            }
-        });
-    }
-
-    /// Join `operation_id`, the wake a connect let through only to join
-    /// found before renewing anything.
-    pub(in crate::routes::e2b) fn bind_join(operation_id: OperationId) {
-        let _ = ACTIVATION_SLOT.try_with(|slot| {
-            if let Ok(mut held) = slot.held.lock() {
-                held.join_target = Some(operation_id);
-            }
-        });
-    }
-
-    fn join_target() -> Option<OperationId> {
-        ACTIVATION_SLOT
-            .try_with(|slot| slot.held.lock().ok().and_then(|held| held.join_target))
-            .ok()
-            .flatten()
-    }
-
-    /// The refusal a request let through only to join answers in place of
-    /// new work.
-    pub(in crate::routes::e2b) fn refusal() -> Option<E2bApiError> {
-        ACTIVATION_SLOT
-            .try_with(|slot| {
-                slot.held
-                    .lock()
-                    .ok()
-                    .and_then(|held| held.join_only.clone())
-            })
-            .ok()
-            .flatten()
-    }
-
-    /// Record `wake`: admitting before admission commits anything, then
-    /// the operation admission created in that mark's place. A wake the
-    /// request created earlier for the sandbox stays tracked.
-    fn track(wake: Outstanding) {
-        let _ = ACTIVATION_SLOT.try_with(|slot| {
-            if let Ok(mut held) = slot.held.lock()
-                && held.guard.is_some()
-            {
-                Self::unmark(&mut held, wake.target_id());
-                held.outstanding.push(wake);
-            }
-        });
-    }
-
-    /// This admission for `target_id` created no wake: drop its mark, but
-    /// not a wake the request created earlier.
-    fn not_admitted(target_id: &str) {
-        let _ = ACTIVATION_SLOT.try_with(|slot| {
-            if let Ok(mut held) = slot.held.lock() {
-                Self::unmark(&mut held, target_id);
-            }
-        });
-    }
-
-    fn unmark(held: &mut SlotHeld, target_id: &str) {
-        held.outstanding.retain(|tracked| {
-            !matches!(tracked, Outstanding::Admitting { .. }) || tracked.target_id() != target_id
-        });
-    }
-
-    /// The request saw the wake of `target_id` end.
-    fn ended(target_id: &str) {
-        let _ = ACTIVATION_SLOT.try_with(|slot| {
-            if let Ok(mut held) = slot.held.lock() {
-                held.outstanding
-                    .retain(|tracked| tracked.target_id() != target_id);
-            }
-        });
-    }
-}
-
-impl Drop for ActivationSlot {
-    fn drop(&mut self) {
-        let held = std::mem::take(
-            self.held
-                .get_mut()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
-        let (Some(guard), false) = (held.guard, held.outstanding.is_empty()) else {
-            return;
-        };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let outstanding = held.outstanding;
-        runtime.spawn(async move {
-            let until = tokio::time::Instant::now() + SLOT_HOLD_MAX;
-            for wake in &outstanding {
-                if !wake.hold(&guard, until).await {
-                    break;
-                }
-            }
-            drop(guard);
-        });
-    }
-}
-
-/// The ECW wake of `sandbox` a connect of `client_id` would join (in
-/// admission's queue order), for a connect the client limiter refused to
-/// join instead.
-pub(in crate::routes::e2b) async fn joinable_wake(
-    state: &AppState,
-    sandbox: &Sandbox,
-    client_id: Option<&str>,
-) -> Option<OperationId> {
-    let client = pplx_space_accounts::ClientId::from_header(client_id);
-    let store = PublicOperationStore::new(state.pool.clone());
-    let target_id = PublicSandboxId::from(sandbox.id).to_string();
-    let lookup = store.joinable_ecw_wake(sandbox.org_id, &target_id, client.as_str());
-    tokio::time::timeout(JOINABLE_WAKE_READ, lookup)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-}
-
-/// How far a kept slot's admitting mark looks back past its admission's
-/// start, for the clock between this process and the database.
-const ADMITTING_CLOCK_MARGIN: Duration = Duration::from_secs(1);
-
-/// How long a refused connect reads for a wake to join before answering
-/// the refusal.
-const JOINABLE_WAKE_READ: Duration = Duration::from_secs(2);
 
 /// What is left of a request's wait budget from `started` for the action
 /// it runs after a hold: none to pass while the hold took under a second,
@@ -490,9 +99,7 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
 ) -> Result<Ran, E2bApiError> {
     let public_sandbox_id = PublicSandboxId::from(sandbox_id);
     let target_id = public_sandbox_id.to_string();
-    let activation_client = pplx_space_accounts::ClientId::from_header(client_id)
-        .as_str()
-        .to_owned();
+    let wake = matches!(action, PublicSandboxLifecycleAction::Wake);
     let payload = SandboxLifecycleOperationPayload {
         sandbox_id: public_sandbox_id,
         action,
@@ -503,7 +110,11 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
         // (`unknown` for a missing, invalid or reserved header): a wake joins
         // only one for the same client, so two callers admission counts as
         // one client share it.
-        client_id: Some(activation_client.clone()),
+        client_id: Some(
+            pplx_space_accounts::ClientId::from_header(client_id)
+                .as_str()
+                .to_owned(),
+        ),
         // Its tag as the route resolved it, never the raw header: an
         // unlisted caller's stays `unknown`.
         metric_client_id: (tags.client_id != ClientIdTag::UNKNOWN)
@@ -513,78 +124,30 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
     .into_json();
     let store = PublicOperationStore::new(state.pool.clone());
     let path = InlineAdmissionPath::EcwLifecycle;
-    // A wake keeps the connect's client slot until it ends, here or past
-    // the request.
-    let wake = matches!(action, PublicSandboxLifecycleAction::Wake);
-    let recorded = if wake && let Some(refusal) = ActivationSlot::refusal() {
-        // Let through the limiter only to join its client's wake, the one
-        // it found before renewing anything; with none bound, it answers
-        // the limiter's refusal.
-        let Some(operation_id) = ActivationSlot::join_target() else {
-            return Err(refusal);
-        };
-        crate::public_operations::CreateInlinePublicOperationResult::NotCreated(
-            CreatePublicOperationResult::Existing(operation_id),
-        )
-    } else {
-        if wake {
-            ActivationSlot::track(Outstanding::Admitting {
-                store: store.clone(),
-                org_id: sandbox_org,
-                target_id: target_id.clone(),
-                client_id: activation_client,
-                since: time::OffsetDateTime::now_utc() - ADMITTING_CLOCK_MARGIN,
-            });
-        }
-        // The request's budget bounds admission too: it may wait on the
-        // sandbox's operation lock. Admission cut short commits nothing, or
-        // only an operation left queued (its commit was in flight), which the
-        // dispatcher runs and a retry joins; a claim handed to the runner
-        // commits and runs in its own task either way.
-        let admitted = tokio::time::timeout_at(
-            deadline,
-            store
-                // The caller's scope check authorized it; the operation is
-                // anchored under the sandbox's owning organization, as an ECW
-                // delete is.
-                .create_or_join_active_sandbox_operation_claimed_if_sole_active(
-                    ApiProduct::Ecw,
-                    sandbox_org,
-                    action.operation_kind(),
-                    &target_id,
-                    payload,
-                    crate::public_operations::request_traceparent(),
-                    state.inline_lifecycle.claim_offer(path),
-                ),
-        )
-        .await
-        .map_err(|_| admission_past_budget(sandbox_id, action))?;
-        // A store error may follow a commit whose answer was lost: the wake
-        // stays tracked as admitting.
-        let recorded = admitted.map_err(|error| not_accepted(sandbox_id, &error))?;
-        // Admission answered: the slot follows that operation, even while a
-        // claim handed to the runner is still committing it.
-        let admitted_id = {
-            use crate::public_operations::CreateInlinePublicOperationResult as Inline;
-            match &recorded {
-                Inline::Claimed(claim) => Some(claim.operation().id),
-                Inline::Queued(operation_id, _) => Some(*operation_id),
-                Inline::NotCreated(_) => None,
-            }
-        };
-        match admitted_id {
-            Some(operation_id) if wake => ActivationSlot::track(Outstanding::Admitted {
-                store: store.clone(),
-                org_id: sandbox_org,
-                target_id: target_id.clone(),
-                operation_id,
-            }),
-            Some(_) => {}
-            // Nothing created, or another request's wake joined.
-            None => ActivationSlot::not_admitted(&target_id),
-        }
-        recorded
-    };
+    // The request's budget bounds admission too: it may wait on the
+    // sandbox's operation lock. Admission cut short commits nothing, or only
+    // an operation left queued (its commit was in flight), which the
+    // dispatcher runs and a retry joins; a claim handed to the runner
+    // commits and runs in its own task either way.
+    let recorded = tokio::time::timeout_at(
+        deadline,
+        store
+            // The caller's scope check authorized it; the operation is
+            // anchored under the sandbox's owning organization, as an ECW
+            // delete is.
+            .create_or_join_active_sandbox_operation_claimed_if_sole_active(
+                ApiProduct::Ecw,
+                sandbox_org,
+                action.operation_kind(),
+                &target_id,
+                payload,
+                crate::public_operations::request_traceparent(),
+                state.inline_lifecycle.claim_offer(path),
+            ),
+    )
+    .await
+    .map_err(|_| admission_past_budget(sandbox_id, action))?
+    .map_err(|error| not_accepted(sandbox_id, &error))?;
     let Settled {
         recorded,
         execution,
@@ -683,15 +246,6 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 && operation.state == OperationState::Failed
             {
                 return Err(error);
-            }
-            if matches!(
-                operation.state,
-                OperationState::Succeeded
-                    | OperationState::Failed
-                    | OperationState::Canceled
-                    | OperationState::Expired
-            ) {
-                ActivationSlot::ended(&target_id);
             }
             match operation.state {
                 OperationState::Succeeded => {
@@ -1243,45 +797,6 @@ where
         .await
         .unwrap_or_else(|_| {
             tracing::warn!(%sandbox_id, "connect outlasted a pending suspend operation");
-            Err(in_progress())
-        })
-}
-
-/// Wait, until `deadline`, while an ECW wake of `sandbox` is queued or
-/// running, for a pause that runs in the request while another process's
-/// connect may run on the shared core (only in the window a switch
-/// rollout leaves between replicas): a wake that lost its claim would
-/// otherwise be reclaimed after the pause and undo it. With no wake
-/// pending the pause runs as on main. A wake still pending at the
-/// deadline, or a failed read, answers the retryable in-progress `503`,
-/// since the pause can't be ordered after it.
-pub(in crate::routes::e2b) async fn await_pending_wake(
-    db: &pplx_space_postgres_pool::Db,
-    sandbox: &Sandbox,
-    deadline: tokio::time::Instant,
-) -> Result<(), E2bApiError> {
-    let target_id = PublicSandboxId::from(sandbox.id).to_string();
-    let (org_id, sandbox_id) = (sandbox.org_id, sandbox.id);
-    let store = PublicOperationStore::new(db.clone());
-    let wait = async {
-        let mut poll = OPERATION_POLL;
-        loop {
-            match store.active_ecw_wake(org_id, &target_id, None, None).await {
-                Ok(None) => return Ok(()),
-                Ok(Some(_)) => {}
-                Err(error) => {
-                    tracing::warn!(%sandbox_id, %error, "failed to read pending wake operation");
-                    return Err(in_progress());
-                }
-            }
-            tokio::time::sleep(poll).await;
-            poll = (poll * 2).min(OPERATION_POLL_MAX);
-        }
-    };
-    tokio::time::timeout_at(deadline, wait)
-        .await
-        .unwrap_or_else(|_| {
-            tracing::warn!(%sandbox_id, "pause outlasted a pending wake operation");
             Err(in_progress())
         })
 }

@@ -106,10 +106,6 @@ pub(super) fn client_slot_result(
     }
 }
 
-pub(super) fn e2b_native_pause_action() -> SandboxAction {
-    SandboxAction::Suspend
-}
-
 pub(super) fn e2b_native_resume_action() -> SandboxAction {
     SandboxAction::Restore
 }
@@ -543,7 +539,7 @@ pub(super) async fn delete_sandbox(
         // The scope check above authorizes the caller; the store anchors and
         // coalesces the operation under the sandbox's owning organization.
         .create_or_join_active_sandbox_delete(
-            state.ecw_shared_core.product(shared_core::EcwVerb::Delete),
+            crate::public_operations::ApiProduct::Ecw,
             sandbox.org_id,
             &target_id,
             payload,
@@ -744,47 +740,22 @@ pub(super) async fn pause_sandbox_e2b(
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     validate_pause_request(body.map(|crate::e2b::E2bJson(request)| request))?;
     let client_id = request_client_id(&headers);
-    if state
-        .ecw_shared_core
-        .enabled(shared_core::EcwVerb::PauseConnect)
-    {
-        let started = std::time::Instant::now();
-        let scope = ecw_access_scope(&org, &federated);
-        let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-        shared_core::run_lifecycle(
-            &state,
-            sandbox.org_id,
-            sandbox.id,
-            PublicSandboxLifecycleAction::Suspend,
-            client_id.as_deref(),
-            crate::metrics::sandbox::api::SandboxApiMetricIdentity::ecw("pause")
-                .with_client_class(state.client_classification.classify(client_id.as_deref()))
-                .with_client_id(state.client_concurrency.client_id_tag(client_id.as_deref())),
-            shared_core::wait_deadline(started),
-        )
-        .await?;
-        return render_sandbox_e2b(&state, &scope, &sandbox_id, Some(ecw_host_pair.host)).await;
-    }
-    // Run in the request, it lands after any ECW wake another process
-    // recorded on the shared core, which would otherwise undo it if
-    // reclaimed after it, waiting within the request's budget. That only
-    // happens while a switch rollout leaves replicas on both paths; a wake
-    // still pending past the budget answers the retryable 503.
     let started = std::time::Instant::now();
     let scope = ecw_access_scope(&org, &federated);
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    shared_core::await_pending_wake(&state.pool, &sandbox, shared_core::wait_deadline(started))
-        .await?;
-    action_sandbox_e2b(
-        state,
-        scope,
-        sandbox_id,
-        e2b_native_pause_action(),
-        SandboxApiMetricIdentity::ecw("pause"),
-        Some(ecw_host_pair.host),
-        (request_activation_client(client_id.as_deref()), None),
+    shared_core::run_lifecycle(
+        &state,
+        sandbox.org_id,
+        sandbox.id,
+        PublicSandboxLifecycleAction::Suspend,
+        client_id.as_deref(),
+        SandboxApiMetricIdentity::ecw("pause")
+            .with_client_class(state.client_classification.classify(client_id.as_deref()))
+            .with_client_id(state.client_concurrency.client_id_tag(client_id.as_deref())),
+        shared_core::wait_deadline(started),
     )
-    .await
+    .await?;
+    render_sandbox_e2b(&state, &scope, &sandbox_id, Some(ecw_host_pair.host)).await
 }
 
 pub(super) fn validate_pause_request(

@@ -3,7 +3,7 @@ use pplx_space_sandbox_model::SandboxLifecycle;
 use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
 use pplx_space_snapshot_store::upload::SuspendUpload;
 
-use super::shared_core::{self, EcwVerb};
+use super::shared_core;
 use super::{
     AppState, AuthOrg, ConnectSandboxRequestE2b, ConnectTouchRecovery, E2bApiError,
     ECW_DEFAULT_TEMPLATE_ID, Extension, HeaderMap, Json, LiveKeepaliveTouchOutcome, MatchedEcwHost,
@@ -394,9 +394,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox(
     validate_connect_request(body.as_ref().map(|crate::e2b::E2bJson(request)| *request))?;
     let observed_at = touch_observed_at_now()?;
     let wake_trace = crate::wake_trace::WakeTrace::new();
-    // The client's slot is kept past the request for a wake it leaves
-    // outstanding on the shared core.
-    shared_core::ActivationSlot::scope(crate::wake_trace::scope(
+    crate::wake_trace::scope(
         Some(wake_trace),
         // Keep the large reconnect state machine out of the task-local wrapper's
         // stack frame (including on small integration-test thread stacks).
@@ -410,7 +408,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox(
             body,
             observed_at,
         )),
-    ))
+    )
     .await
 }
 
@@ -441,8 +439,7 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     let reconnect_started_at = std::time::Instant::now();
     let client_id = request_client_id(&headers);
     // Reserve a per-client concurrency slot before touching the control plane.
-    // Held for the whole handler and released on return, or, on the shared
-    // core, kept (and renewed) until a wake it left outstanding ends.
+    // Held for the whole handler; released on return.
     let client_slot = state
         .client_concurrency
         .try_acquire(
@@ -458,30 +455,25 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
     let reconnect_identity = SandboxApiMetricIdentity::ecw("connect")
         .with_client_class(state.client_classification.classify(client_id.as_deref()))
         .with_client_id(client_slot.client_id());
-    // In enforce mode the per-client limiter rejects here, before any
-    // control-plane work — and that is exactly the retry-storm traffic.
-    // Record it on the authoritative reconnect series (carrying the client
-    // class) so the retry-storm alert isn't blind to the rejected fraction
-    // once enforcement is on. The lifecycle isn't known yet (the sandbox
-    // hasn't been fetched), so it tags as `unknown`.
-    let rate_limited = |err: E2bApiError| {
-        crate::controllers::sandbox::record_reconnect_attempt(
-            reconnect_identity,
-            "",
-            crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
-            crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
-            crate::metrics::sandbox::api::ReconnectReason::RateLimited,
-            reconnect_started_at,
-        );
-        err
-    };
-    // On the shared core a refused connect may still join the wake its
-    // client left outstanding (whose kept slot it would otherwise wait
-    // behind); anything else answers the refusal, as it always did.
-    let (_client_slot, refused) = match client_slot_result(client_slot) {
-        Ok(slot) => (shared_core::ActivationSlot::keep(slot), None),
-        Err(err) if state.ecw_shared_core.enabled(EcwVerb::PauseConnect) => (None, Some(err)),
-        Err(err) => return Err(rate_limited(err)),
+    let _client_slot = match client_slot_result(client_slot) {
+        Ok(slot) => slot,
+        Err(err) => {
+            // In enforce mode the per-client limiter rejects here, before any
+            // control-plane work — and that is exactly the retry-storm traffic.
+            // Record it on the authoritative reconnect series (carrying the
+            // client class) so the retry-storm alert isn't blind to the rejected
+            // fraction once enforcement is on. The lifecycle isn't known yet
+            // (the sandbox hasn't been fetched), so it tags as `unknown`.
+            crate::controllers::sandbox::record_reconnect_attempt(
+                reconnect_identity,
+                "",
+                crate::metrics::sandbox::api::ReconnectOutcome::Rejected,
+                crate::metrics::sandbox::api::ReconnectTerminalPhase::Api,
+                crate::metrics::sandbox::api::ReconnectReason::RateLimited,
+                reconnect_started_at,
+            );
+            return Err(err);
+        }
     };
     let federated_owner = federated_owner_ref(&federated);
     // Reconnects renew the persisted federated grant when the request
@@ -492,21 +484,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
         &headers,
         federated_owner,
         federated_grant_required(),
-    )
-    .map_err(|err| refused.clone().map_or(err, rate_limited))?;
+    )?;
     let scope = ecw_access_scope(&org, &federated);
-    let mut sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id)
-        .await
-        .map_err(|err| refused.clone().map_or(err, rate_limited))?;
-    if let Some(refusal) = refused {
-        if shared_core::joinable_wake(&state, &sandbox, client_id.as_deref())
-            .await
-            .is_none()
-        {
-            return Err(rate_limited(refusal));
-        }
-        shared_core::ActivationSlot::join_only(refusal);
-    }
+    let mut sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
     // A pause recorded before this connect lands first, whether or not its
     // waiter is still there: until its suspend opens, the row reads as it
     // did before (or as an earlier restore leaves it), and a keepalive or a
@@ -584,21 +564,6 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
             || in_place.is_some()
             || matches!(sandbox.lifecycle.parse(), Ok(SandboxLifecycle::Suspending))
             || should_wake_on_connect(&sandbox, &native));
-    // A connect let through the limiter only to join its client's wake
-    // binds it here and joins it in the wake below. One with nothing left
-    // to wake, a wake it would run in the request, or no wake left to join
-    // answers the limiter's refusal, before it renews or touches anything.
-    if let Some(refusal) = shared_core::ActivationSlot::refusal() {
-        let joinable = if needs_wake && !connect_wakes_in_request(&sandbox) {
-            shared_core::joinable_wake(&state, &sandbox, client_id.as_deref()).await
-        } else {
-            None
-        };
-        let Some(operation_id) = joinable else {
-            return Err(rate_limited(refusal));
-        };
-        shared_core::ActivationSlot::bind_join(operation_id);
-    }
     // Renewed only once the lifecycle checks pass (and a finalizing suspend
     // settled), so a renewal error cannot preempt their answer and a refused
     // sandbox gets no newer grant, yet before the wake, whose restore may
@@ -873,9 +838,9 @@ pub(in crate::routes::e2b) async fn connect_sandbox_inner(
 }
 
 /// The connect's wake: a `WakeSandbox` operation on the shared executor,
-/// which stamps the activation, when the connect switch is on, and otherwise
-/// the in-request wake this route ran before. Either one resumes a VM paused
-/// in place on a `started` row, as a native wake would.
+/// which stamps the activation, or, for a `started` or `suspending` row, the
+/// in-request wake ([`connect_wakes_in_request`]). Either one resumes a VM
+/// paused in place on a `started` row, as a native wake would.
 ///
 /// A `started` row this connect found unreachable or not started is a repair,
 /// not a lifecycle change: the operation would read the row as running and
@@ -1044,13 +1009,7 @@ async fn connect_wake_once(
     started: std::time::Instant,
     in_place: Option<SandboxLifecycleState>,
 ) -> Result<shared_core::Ran, E2bApiError> {
-    let in_request = connect_wakes_in_request(sandbox);
-    if in_request && let Some(refusal) = shared_core::ActivationSlot::refusal() {
-        // Let through the limiter only to join a wake: this one it would
-        // run itself.
-        return Err(refusal);
-    }
-    if state.ecw_shared_core.enabled(EcwVerb::PauseConnect) && !in_request {
+    if !connect_wakes_in_request(sandbox) {
         return shared_core::run_lifecycle(
             state,
             sandbox.org_id,

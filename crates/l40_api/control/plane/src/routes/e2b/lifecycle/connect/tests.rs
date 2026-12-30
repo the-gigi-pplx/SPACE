@@ -72,6 +72,7 @@ async fn an_open_suspend_releases_the_upload_wait_only_with_the_supersede_on() -
                 ..crate::golden_lifecycle::Config::default()
             }),
         );
+        state.use_test_inline_lifecycle();
         assert_eq!(
             suspend_upload_pending(&state, &sandbox).await,
             pending,

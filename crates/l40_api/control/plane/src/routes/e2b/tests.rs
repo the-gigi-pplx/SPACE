@@ -49,14 +49,14 @@ use super::{
     build_sandbox_response, can_retry_unreachable_connect_touch, classify_touch,
     connect_touch_recovery, decode_list_cursor, dedicated_host_router_with_ecw_hosts,
     e2b_api_routes, e2b_auto_lifecycle_policy, e2b_lifecycle_config_from_policy,
-    e2b_native_pause_action, e2b_native_resume_action, e2b_policy_for_refresh,
-    e2b_policy_for_resume_update, ecw_template_selector_metric_labels, encode_list_cursor,
-    file_upload_capability_org, file_upload_signing_secret, mint_file_upload_query,
-    observed_access_error, parse_metadata_query, parse_state_filter,
-    path_root_router_with_ecw_hosts, request_client_id, sandbox_metadata, sandbox_template_id,
-    should_ensure_usable_pod_on_connect, should_touch_on_connect, should_wake_on_connect,
-    teardown_lifecycle_connect_error, terminal_sandbox_error, translate_create_request,
-    translate_sandbox_state, validate_connect_request, validate_list_query, validate_pause_request,
+    e2b_native_resume_action, e2b_policy_for_refresh, e2b_policy_for_resume_update,
+    ecw_template_selector_metric_labels, encode_list_cursor, file_upload_capability_org,
+    file_upload_signing_secret, mint_file_upload_query, observed_access_error,
+    parse_metadata_query, parse_state_filter, path_root_router_with_ecw_hosts, request_client_id,
+    sandbox_metadata, sandbox_template_id, should_ensure_usable_pod_on_connect,
+    should_touch_on_connect, should_wake_on_connect, teardown_lifecycle_connect_error,
+    terminal_sandbox_error, translate_create_request, translate_sandbox_state,
+    validate_connect_request, validate_list_query, validate_pause_request,
     validate_refresh_request, validate_resume_request,
 };
 use crate::{
@@ -402,6 +402,7 @@ async fn build_kubernetes_app_state_fixture(
     configure_test_ecw_credential_keyring(&mut state);
     state.sandbox_controller =
         crate::controllers::sandbox::SandboxController::new(substrate.clone());
+    state.use_test_inline_lifecycle();
     state.template_controller =
         crate::controllers::template::TemplateController::new(substrate.clone(), pool.clone());
 
@@ -445,6 +446,7 @@ async fn missing_recovery_app_state_fixture() -> TestResult<MissingRecoveryAppSt
     let mut state = AppState::from_pool(pool.clone()).await?;
     state.sandbox_controller =
         crate::controllers::sandbox::SandboxController::new(substrate.clone());
+    state.use_test_inline_lifecycle();
     state.template_controller =
         crate::controllers::template::TemplateController::new(substrate, pool.clone());
 
@@ -1973,6 +1975,7 @@ async fn egress_profile_header_applies_only_to_federated_creates(
         .with_egress_profiles(crate::egress_profiles::EgressProfiles::from_config(
             r#"{"sensor":{"allow":[{"domain":"sensor.example.test"}]}}"#,
         )?);
+    fixture.state.use_test_inline_lifecycle();
     use pplx_space_accounts::{UpstreamIssuer, UpstreamOrgId, UpstreamSubjectId};
     let owner = crate::federated_identity::FederatedOwner {
         issuer: UpstreamIssuer::parse("example-issuer")?,
@@ -3588,9 +3591,8 @@ fn e2b_touch_on_not_running_sandbox_is_delivered() {
 }
 
 #[test]
-fn e2b_pause_and_resume_actions_use_suspend_and_restore() {
+fn e2b_resume_action_uses_restore() {
     use crate::controllers::sandbox::lifecycle::SandboxAction;
-    assert_eq!(e2b_native_pause_action(), SandboxAction::Suspend);
     assert_eq!(e2b_native_resume_action(), SandboxAction::Restore);
 }
 
@@ -4879,6 +4881,7 @@ async fn connect_route_recovers_interrupted_source_pin_after_flag_rollback() -> 
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
         crate::controllers::substrate::Substrate::from_kubernetes(kubernetes),
     );
+    state.use_test_inline_lifecycle();
     let org = seed_organization(&fixture.pool).await?;
     let app = e2b_api_routes()
         .layer(Extension(AuthOrg(org)))
@@ -5045,13 +5048,14 @@ async fn connect_route_recovers_missing_pod_after_current_suspend_snapshot(
 }
 
 /// A connect whose wake loses the race to publish a live execution's route on
-/// every try, after the node acknowledged its Wake, answers the retryable 503
-/// with the one-second `Retry-After` a lost lock race carries. The connect
-/// that retries it joins the same activation and succeeds.
+/// every try of its first attempt, after the node acknowledged its Wake, is
+/// requeued with the lost lock race's one-second pacing, and the
+/// dispatcher's retry publishes the route: the connect succeeds without the
+/// client retrying, where the in-request wake answered the paced 503.
 #[cfg(feature = "kubernetes")]
 #[rstest]
 #[tokio::test(flavor = "current_thread")]
-async fn connect_route_answers_a_lost_route_publication_race_with_a_paced_503() -> TestResult {
+async fn connect_route_retries_a_lost_route_publication_race_within_the_request() -> TestResult {
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -5132,40 +5136,27 @@ async fn connect_route_answers_a_lost_route_publication_race_with_a_paced_503() 
         )
     };
 
+    let _dispatcher = spawn_test_dispatcher(&app_state.state);
+
     // Act.
-    let response = app.clone().oneshot(connect()?).await?;
-
-    // Assert: the paced, retryable 503 of a lost lock race.
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        response
-            .headers()
-            .get(header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok()),
-        Some("1")
-    );
-    let body: serde_json::Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await?)?;
-    assert_eq!(
-        body,
-        json!({
-            "code": 503,
-            "message": "Operation conflicted with a concurrent change; retry the request",
-        })
-    );
-
-    // Act: the client retries the connect.
     let response = app.oneshot(connect()?).await?;
 
-    // Assert: it joins the activation and succeeds.
+    // Assert: the retry the lost race was requeued for succeeds.
     assert_connect_success_response(
         response,
         StatusCode::OK,
         sandbox_id,
         "empty body",
-        "retry after a lost route publication race",
+        "a lost route publication race retried",
     )
     .await?;
+    let attempts: (i32,) = sqlx::query_as(sql!(
+        "SELECT attempts FROM public_operations WHERE target_id = $1"
+    ))
+    .bind(pplx_space_public_api::PublicSandboxId::from(sandbox_id).to_string())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(attempts.0, 2, "the lost race costs one requeue");
     let route_activation_id =
         pplx_space_sandbox_store::k8s_executions::active_execution(pool, sandbox_id, 0)
             .await?
@@ -6429,6 +6420,7 @@ async fn resume_route_takes_a_client_concurrency_slot(
                 .with_activation_client_attribution(attribution),
         ),
     );
+    state.use_test_inline_lifecycle();
     // One slot per client: the one held below fills it.
     state.client_concurrency = redis_limiter(&redis_url, tight_enforce(&client));
     let ClientConcurrencyDecision::Admitted(_held) = state
@@ -7168,12 +7160,23 @@ async fn offer_federated_grant(
             issued_at_unix.to_string(),
         );
     }
-    Ok(fixture
-        .app
-        .clone()
-        .oneshot(request.body(Body::empty())?)
-        .await?)
+    // A wake the connect runs has no dispatcher here, so a requeued one
+    // would hold the request for its whole budget. The grant is renewed
+    // before the wake; its answer isn't what this checks.
+    let response = tokio::time::timeout(
+        OFFER_ANSWER_WAIT,
+        fixture.app.clone().oneshot(request.body(Body::empty())?),
+    )
+    .await;
+    match response {
+        Ok(response) => Ok(response?),
+        Err(_) => Ok(StatusCode::ACCEPTED.into_response()),
+    }
 }
+
+/// How long a grant offer's connect is waited on before its wake, still
+/// queued, is left behind.
+const OFFER_ANSWER_WAIT: Duration = Duration::from_secs(3);
 
 /// Replaces the sandbox's grant with `stored-grant`, issued an hour before
 /// `now_unix` and since expired.
@@ -8110,6 +8113,7 @@ async fn ecw_create_refuses_out_of_bounds_resources_up_front() -> TestResult {
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
         crate::controllers::substrate::Substrate::from_kubernetes(kubernetes),
     );
+    state.use_test_inline_lifecycle();
     state.sandbox_resource_limits = ResourceLimits::with_max_memory_mib(MEMORY_CEILING_MIB)
         .expect("the ceiling admits some memory size");
     let (_, actor) = seed_ecw_caller(&db.pool).await?;
@@ -8230,6 +8234,7 @@ async fn a_create_a_direct_worker_refuses_as_full_marks_the_worker_full() -> Tes
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
         crate::test_support::direct_substrate(&db.pool),
     );
+    state.use_test_inline_lifecycle();
     let (_, actor) = seed_ecw_caller(&db.pool).await?;
     let app = e2b_api_routes()
         .layer(Extension(AuthEcwActor(Some(actor))))
@@ -8547,6 +8552,7 @@ async fn ecw_fork_replay_survives_a_removed_egress_profile() -> TestResult {
                     profiles,
                 )?)
                 .with_fork_egress_profile_additions(true);
+            state.use_test_inline_lifecycle();
             let expires_at = (OffsetDateTime::now_utc() + time::Duration::hours(1))
                 .unix_timestamp()
                 .to_string();
@@ -8758,6 +8764,7 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
     state.sandbox_controller = crate::controllers::sandbox::SandboxController::new(
         crate::controllers::substrate::Substrate::from_kubernetes(kubernetes),
     );
+    state.use_test_inline_lifecycle();
     let app = e2b_api_routes()
         .layer(Extension(AuthEcwActor(Some(actor))))
         .layer(Extension(AuthOrg(org)))
@@ -8841,233 +8848,11 @@ async fn ecw_create_cleans_up_a_failed_create_after_its_client_disconnects() -> 
     Ok(())
 }
 
-/// An inline runner for `state` as a process with a route-signing authority
-/// has one, so the ECW verbs it admits run in this process: these tests run
-/// no dispatcher.
-fn shared_core_inline_lifecycle(state: &AppState) -> crate::inline_operations::InlineLifecycle {
-    crate::public_sandbox_operations::inline::with_native_executors(
-        crate::inline_operations::InlineOperations::new(
-            crate::inline_operations::InlineOperationsConfig::default(),
-            tokio_util::task::TaskTracker::new(),
-            pplx_space_service_lifecycle::DrainSignal::new(),
-            crate::public_operation_driver::OperationExecutionConfig::default(),
-            true,
-        ),
-        crate::public_sandbox_operations::CreateSandboxOperationExecutor::new(
-            state.pool.clone(),
-            state.sandbox_controller.clone(),
-        ),
-        crate::public_sandbox_operations::SandboxLifecycleOperationExecutor::new(
-            state.pool.clone(),
-            state.sandbox_controller.clone(),
-        ),
-        pplx_space_feature_flags::FeatureFlagClient::disabled(),
-    )
-}
-
-/// The same stamps whether connect and pause run in the request or as
-/// operations on the shared executor, which then sets them once.
-/// On the shared core a connect the client limiter refuses still joins the
-/// wake its client left outstanding (whose kept slot fills the cap), and
-/// starts no wake of its own: it answers once that wake's runner brought
-/// the sandbox up. With no such wake, one a suspend is queued behind (an
-/// admitted connect wouldn't join it), or nothing left to wake, it answers
-/// the 429.
-#[rstest]
-#[case::joins_its_clients_wake("suspended", true, false, StatusCode::OK)]
-#[case::refused_with_none("suspended", false, false, StatusCode::TOO_MANY_REQUESTS)]
-#[case::refused_with_nothing_to_wake("started", true, false, StatusCode::TOO_MANY_REQUESTS)]
-#[case::refused_behind_a_queued_suspend("suspended", true, true, StatusCode::TOO_MANY_REQUESTS)]
+/// Connect and pause run as operations on the shared executor, which sets
+/// the stamps once.
 #[tokio::test(flavor = "current_thread")]
-async fn a_refused_connect_joins_its_clients_outstanding_wake(
-    #[case] lifecycle: &str,
-    #[case] outstanding: bool,
-    #[case] suspend_behind: bool,
-    #[case] expected: StatusCode,
-) -> TestResult {
-    use crate::client_concurrency::ClientConcurrencyDecision;
-    use crate::client_concurrency::test_support::{redis_limiter, tight_enforce};
-    use crate::metrics::sandbox::api::client_limit::Operation;
-    use crate::public_operations::{
-        ApiProduct, CreatePublicOperation, CreatePublicOperationResult, PublicOperationStore,
-    };
-    use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
-    use pplx_space_public_api::{
-        OperationKind, OperationTargetType, PublicSandboxId, SandboxLifecycleAction,
-    };
-
-    if !crate::test_support::enter_sim_worker_process() {
-        return Ok(());
-    }
-    let Some((_redis, redis_url)) = pplx_space_db_test_fixtures::try_redis_url().await? else {
-        return Ok(());
-    };
-    let db = pg_test_db().await?;
-    let node = NodeId::new();
-    let worker = start_connect_route_sim_worker(node).await?;
-    insert_connect_route_ready_worker(&db.pool, node, worker.endpoint()).await?;
-    let sandbox = SandboxId::new();
-    let started_node = (lifecycle != "started").then_some(node);
-    insert_connect_route_sandbox(&db.pool, sandbox, lifecycle, "on_node", started_node).await?;
-    let org = seed_organization(&db.pool).await?;
-    let client = format!("joiner-{}", Uuid::now_v7());
-    let mut state = AppState::from_pool(db.pool.clone()).await?;
-    configure_test_ecw_credential_keyring(&mut state);
-    state.ecw_shared_core = crate::routes::e2b::EcwSharedCore::all();
-    state.inline_lifecycle = shared_core_inline_lifecycle(&state);
-    state.client_concurrency = redis_limiter(&redis_url, tight_enforce(&client));
-    // The kept slot of the client's earlier connect fills its one slot.
-    let ClientConcurrencyDecision::Admitted(_kept) = state
-        .client_concurrency
-        .try_acquire(Operation::Reconnect, Some(&client))
-        .await
-    else {
-        panic!("the client's first slot is free");
-    };
-    let target_id = PublicSandboxId::from(sandbox).to_string();
-    let mut runs = None;
-    let store = PublicOperationStore::new(db.pool.clone());
-    if outstanding {
-        // That connect's wake, still queued: the retry joins it.
-        let payload = SandboxLifecycleOperationPayload {
-            sandbox_id: PublicSandboxId::from(sandbox),
-            action: SandboxLifecycleAction::Wake,
-            rollback: None,
-            wake_activity: None,
-            delete_if_idle: None,
-            client_id: Some(
-                pplx_space_accounts::ClientId::from_header(Some(&client))
-                    .as_str()
-                    .to_owned(),
-            ),
-            metric_client_id: None,
-            metric_client_class: None,
-        }
-        .into_json();
-        let CreatePublicOperationResult::Created(wake_id) = store
-            .create_operation(CreatePublicOperation {
-                org_id: org.id,
-                actor_user_id: None,
-                api_product: ApiProduct::Ecw,
-                kind: OperationKind::WakeSandbox,
-                target_type: Some(OperationTargetType::Sandbox),
-                target_id: Some(&target_id),
-                payload_json: payload,
-                idempotency: None,
-                traceparent: None,
-            })
-            .await?
-        else {
-            return Err("the outstanding wake was not created".into());
-        };
-        if suspend_behind {
-            let CreatePublicOperationResult::Created(_) = store
-                .create_operation(CreatePublicOperation {
-                    org_id: org.id,
-                    actor_user_id: None,
-                    api_product: ApiProduct::Ecw,
-                    kind: OperationKind::SuspendSandbox,
-                    target_type: Some(OperationTargetType::Sandbox),
-                    target_id: Some(&target_id),
-                    payload_json: serde_json::json!({}),
-                    idempotency: None,
-                    traceparent: None,
-                })
-                .await?
-            else {
-                return Err("the suspend behind the wake was not created".into());
-            };
-        }
-        // Its runner wakes the sandbox once the retry joined it (and
-        // stamped its activation), then records it succeeded.
-        let mut runner_state = AppState::from_pool(db.pool.clone()).await?;
-        configure_test_ecw_credential_keyring(&mut runner_state);
-        let runner = e2b_api_routes()
-            .layer(Extension(AuthOrg(org.clone())))
-            .layer(Extension(test_ecw_host_config()))
-            .with_state(runner_state);
-        let pool = db.pool.clone();
-        runs = Some(tokio::spawn(async move {
-            let joined = async {
-                loop {
-                    let row = pplx_space_sandbox_store::get(&pool, sandbox).await?;
-                    if row.is_some_and(|row| row.last_external_activated_at.is_some()) {
-                        return TestResult::Ok(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            };
-            tokio::time::timeout(Duration::from_secs(20), joined)
-                .await
-                .map_err(|_| "the retry never joined the wake")??;
-            let woken = runner
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri(format!("/sandboxes/{sandbox}/connect"))
-                        .header(header::HOST, TEST_ECW_API_HOST)
-                        .header(header::CONTENT_TYPE, "application/json")
-                        .body(Body::from(r#"{"timeout":300}"#))?,
-                )
-                .await?;
-            assert_eq!(
-                woken.status(),
-                StatusCode::OK,
-                "the runner wakes the sandbox"
-            );
-            sqlx::query(sql!(
-                "UPDATE public_operations SET state = 'succeeded', completed_at = now()
-                  WHERE operation_id = $1"
-            ))
-            .bind(wake_id.as_uuid())
-            .execute(&pool)
-            .await?;
-            TestResult::Ok(())
-        }));
-    }
-    let app = e2b_api_routes()
-        .layer(Extension(AuthOrg(org)))
-        .layer(Extension(test_ecw_host_config()))
-        .with_state(state);
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri(format!("/sandboxes/{sandbox}/connect"))
-                .header(header::HOST, TEST_ECW_API_HOST)
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("x-client-id", &client)
-                .body(Body::from(r#"{"timeout":300}"#))?,
-        )
-        .await?;
-
-    assert_eq!(response.status(), expected);
-    if let Some(runs) = runs.filter(|_| expected == StatusCode::OK) {
-        runs.await??;
-    }
-    let wakes: i64 = sqlx::query_scalar(sql!(
-        "SELECT count(*) FROM public_operations
-          WHERE target_id = $1 AND kind = 'wake_sandbox'"
-    ))
-    .bind(&target_id)
-    .fetch_one(&db.pool)
-    .await?;
-    assert_eq!(
-        wakes,
-        i64::from(outstanding),
-        "a refused connect starts no wake"
-    );
-    Ok(())
-}
-
-#[rstest]
-#[case::in_request(false)]
-#[case::shared_core(true)]
-#[tokio::test(flavor = "current_thread")]
-async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_null(
-    #[case] shared_core: bool,
-) -> TestResult {
+async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_null() -> TestResult
+{
     if !crate::test_support::enter_sim_worker_process() {
         return Ok(());
     }
@@ -9085,10 +8870,6 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
     let org_id = org.id;
     let mut state = AppState::from_pool(db.pool.clone()).await?;
     configure_test_ecw_credential_keyring(&mut state);
-    if shared_core {
-        state.ecw_shared_core = crate::routes::e2b::EcwSharedCore::all();
-        state.inline_lifecycle = shared_core_inline_lifecycle(&state);
-    }
     let app = e2b_api_routes()
         .layer(Extension(AuthOrg(org)))
         .layer(Extension(test_ecw_host_config()))
@@ -9139,21 +8920,19 @@ async fn e2b_connect_wake_and_resume_stamp_activated_while_pause_leaves_stopped_
         .expect("sandbox exists");
     assert_eq!(after_pause.last_external_stopped_at, None);
     assert_eq!(after_pause.last_external_activated_at, Some(connect_ts));
-    if shared_core {
-        // Each verb ran as one ECW operation, to completion, before it answered.
-        let recorded: Vec<(String, String, String)> = sqlx::query_as(sql!(
-            "SELECT api_product, kind, state FROM public_operations
-              WHERE target_id = $1 ORDER BY requested_at"
-        ))
-        .bind(pplx_space_public_api::PublicSandboxId::from(sandbox).to_string())
-        .fetch_all(&db.pool)
-        .await?;
-        let succeeded = |kind: &str| ("ecw".to_owned(), kind.to_owned(), "succeeded".to_owned());
-        assert_eq!(
-            recorded,
-            [succeeded("wake_sandbox"), succeeded("suspend_sandbox")]
-        );
-    }
+    // Each verb ran as one ECW operation, to completion, before it answered.
+    let recorded: Vec<(String, String, String)> = sqlx::query_as(sql!(
+        "SELECT api_product, kind, state FROM public_operations
+          WHERE target_id = $1 ORDER BY requested_at"
+    ))
+    .bind(pplx_space_public_api::PublicSandboxId::from(sandbox).to_string())
+    .fetch_all(&db.pool)
+    .await?;
+    let succeeded = |kind: &str| ("ecw".to_owned(), kind.to_owned(), "succeeded".to_owned());
+    assert_eq!(
+        recorded,
+        [succeeded("wake_sandbox"), succeeded("suspend_sandbox")]
+    );
 
     // 3. E2B resume maps to SPACE restore, so it advances
     // last_external_activated_at and keeps last_external_stopped_at NULL.
@@ -9508,6 +9287,48 @@ async fn connect_suspend_race_fixture(
         },
         app_state,
     })
+}
+
+#[cfg(feature = "kubernetes")]
+/// A dispatcher for the lifecycle operations `state`'s routes record, as
+/// the cluster controller runs one: it claims each due operation and drives
+/// it on `state`'s controller until the handle drops.
+fn spawn_test_dispatcher(state: &AppState) -> tokio_util::task::AbortOnDropHandle<()> {
+    use crate::public_operation_driver::{
+        OperationExecutionConfig, OperationExecutor, drive_claimed_operation,
+    };
+    use crate::public_operations::{ClaimLimits, ClaimPublicOperations, PublicOperationStore};
+    let store = PublicOperationStore::new(state.pool.clone());
+    let executor = crate::public_sandbox_operations::SandboxLifecycleOperationExecutor::new(
+        state.pool.clone(),
+        state.sandbox_controller.clone(),
+    );
+    tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            let claimed = store
+                .claim_operations(ClaimPublicOperations {
+                    limits: ClaimLimits::any(4),
+                    claim_stale_after: Duration::from_secs(60),
+                    claimable_kinds: crate::inline_operations::INLINE_CAPABLE_KINDS,
+                })
+                .await;
+            if let Ok(claimed) = claimed {
+                for operation in claimed.operations {
+                    let executor = executor.clone();
+                    let _ = drive_claimed_operation(
+                        store.clone(),
+                        claimed.claim_token.clone(),
+                        OperationExecutionConfig::default(),
+                        operation.clone(),
+                        OperationExecutor::Dispatcher,
+                        async move { executor.execute(&operation).await.into() },
+                    )
+                    .await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }))
 }
 
 #[cfg(feature = "kubernetes")]

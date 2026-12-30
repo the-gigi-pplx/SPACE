@@ -41,11 +41,12 @@ fn runtime_row(lifecycle: &str, recently: bool, op_kind: Option<&str>) -> Sandbo
     }
 }
 
-/// With the switch off, every lifecycle, grace flag and open operation
-/// answers exactly what main's table answered, unreadable lifecycles and
-/// tombstones included.
+/// Every lifecycle, grace flag and open operation answers what main's table
+/// answered, unreadable lifecycles and tombstones included, except that an
+/// accepted delete answers as a `deleting` row does: the runtime's own
+/// answer, never a retry.
 #[test]
-fn runtime_access_off_the_switch_matches_main_for_every_row() {
+fn runtime_access_matches_main_but_reads_an_accepted_delete() {
     let mut lifecycles: Vec<String> = SandboxLifecycle::all()
         .iter()
         .map(|lifecycle| lifecycle.to_string())
@@ -55,41 +56,18 @@ fn runtime_access_off_the_switch_matches_main_for_every_row() {
         let parsed = lifecycle.trim().to_ascii_lowercase().parse().ok();
         for recently in [false, true] {
             for op_kind in [None, Some("delete"), Some("suspend"), Some("teleport")] {
-                assert_eq!(
-                    runtime_access_decision(&runtime_row(lifecycle, recently, op_kind), false),
-                    main_runtime_access_decision(parsed, recently),
-                    "{lifecycle} recently={recently} op={op_kind:?}"
-                );
-            }
-        }
-    }
-}
-
-/// With the switch on, an accepted delete answers as a `deleting` row
-/// does: the runtime's own answer, never a retry. Every other row answers
-/// as main.
-#[test]
-fn runtime_access_on_the_switch_reads_an_accepted_delete() {
-    for lifecycle in SandboxLifecycle::all() {
-        let name = lifecycle.to_string();
-        for recently in [false, true] {
-            // An accepted delete never asks for a retry; every other answer
-            // stays main's.
-            let main = main_runtime_access_decision(Some(*lifecycle), recently);
-            assert_eq!(
-                runtime_access_decision(&runtime_row(&name, recently, Some("delete")), true),
-                if main == SandboxRuntimeAccessDecision::RetryableConverging {
+                let main = main_runtime_access_decision(parsed, recently);
+                let expected = if op_kind == Some("delete")
+                    && main == SandboxRuntimeAccessDecision::RetryableConverging
+                {
                     SandboxRuntimeAccessDecision::Ready
                 } else {
                     main
-                },
-                "{name} recently={recently}"
-            );
-            for op_kind in [None, Some("suspend")] {
+                };
                 assert_eq!(
-                    runtime_access_decision(&runtime_row(&name, recently, op_kind), true),
-                    main_runtime_access_decision(Some(*lifecycle), recently),
-                    "{name} recently={recently} op={op_kind:?}"
+                    runtime_access_decision(&runtime_row(lifecycle, recently, op_kind)),
+                    expected,
+                    "{lifecycle} recently={recently} op={op_kind:?}"
                 );
             }
         }

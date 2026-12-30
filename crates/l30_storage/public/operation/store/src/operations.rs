@@ -268,41 +268,6 @@ pub async fn in_owner_scope(
     .await?)
 }
 
-/// The oldest ECW wake of target `target_id` of `org_id` still queued or
-/// running, if any. A pause run in the request (its shared-core switch
-/// off) waits these out, so a wake that lost its claim and is reclaimed
-/// later can't undo the pause; a connect's kept slot holds for one its
-/// admission may have committed. `client_id` narrows it to one activation client's wakes, and
-/// `requested_since` to those requested at or after it.
-pub async fn active_ecw_wake(
-    executor: impl Executor<'_>,
-    org_id: OrgId,
-    target_id: &str,
-    client_id: Option<&str>,
-    requested_since: Option<OffsetDateTime>,
-) -> Result<Option<Uuid>, DbError> {
-    Ok(sqlx::query_scalar::<_, Uuid>(sql!(
-        "SELECT op.operation_id
-           FROM public_operations op
-          WHERE op.org_id = $1
-            AND op.kind = 'wake_sandbox'
-            AND op.target_type = 'sandbox'
-            AND op.target_id = $2
-            AND op.api_product = 'ecw'
-            AND op.state IN ('queued', 'running')
-            AND ($3::TEXT IS NULL OR op.payload_json->>'client_id' = $3)
-            AND ($4::TIMESTAMPTZ IS NULL OR op.requested_at >= $4)
-          ORDER BY op.created_at, op.operation_id
-          LIMIT 1"
-    ))
-    .bind(org_id)
-    .bind(target_id)
-    .bind(client_id)
-    .bind(requested_since)
-    .fetch_optional(executor.into_sqlx())
-    .await?)
-}
-
 /// What a fork operation's outcome is read from.
 #[derive(Debug)]
 pub struct ForkOutcomeRow {

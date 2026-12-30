@@ -45,8 +45,8 @@ pub use sandbox_quota::{
 ///
 /// Readers parse every product before any writer records a new one: an
 /// executor that can't parse a row's product can't run it. `Ecw` is written
-/// only under the ECW verbs' deploy-time switches, which go on once every
-/// API and dispatcher process reads it.
+/// by the ECW routes of the first release that reads it, so its dispatcher
+/// deploys before its API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiProduct {
     Native,
@@ -231,52 +231,6 @@ impl PublicOperationStore {
     ) -> Result<Option<PublicOperationRecord>, PublicOperationStoreError> {
         let row = operation_store::operations::fetch(&self.db, org_id, operation_id).await?;
         row.map(public_operation_record).transpose()
-    }
-
-    /// The oldest ECW wake of `target_id` of `org_id` still queued or
-    /// running, narrowed to one activation client's when `client_id` is set
-    /// and to those requested at or after `requested_since` when that is.
-    pub async fn active_ecw_wake(
-        &self,
-        org_id: OrgId,
-        target_id: &str,
-        client_id: Option<&str>,
-        requested_since: Option<OffsetDateTime>,
-    ) -> Result<Option<OperationId>, PublicOperationStoreError> {
-        Ok(operation_store::operations::active_ecw_wake(
-            &self.db,
-            org_id,
-            target_id,
-            client_id,
-            requested_since,
-        )
-        .await?
-        .map(OperationId::from_uuid))
-    }
-
-    /// The ECW wake of `target_id` of `org_id` that a connect of activation
-    /// client `client_id` would join, in admission's queue order: queued or
-    /// running, that client's, with nothing else in the sandbox's queue
-    /// behind it.
-    pub async fn joinable_ecw_wake(
-        &self,
-        org_id: OrgId,
-        target_id: &str,
-        client_id: &str,
-    ) -> Result<Option<OperationId>, PublicOperationStoreError> {
-        Ok(operation_store::operations::joinable_on_sandbox(
-            &self.db,
-            org_id,
-            OperationKind::WakeSandbox,
-            target_id,
-            None,
-            Some(ApiProduct::Ecw.as_str()),
-            Some(Some(client_id)),
-            OUTSIDE_SANDBOX_QUEUE_KINDS,
-            &[],
-        )
-        .await?
-        .map(|joinable| OperationId::from_uuid(joinable.operation_id)))
     }
 
     /// Queued creates have no sandbox row yet. Their durable actor is the

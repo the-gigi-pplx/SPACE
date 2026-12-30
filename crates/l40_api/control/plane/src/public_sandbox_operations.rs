@@ -206,9 +206,8 @@ pub struct SandboxLifecycleOperationPayload {
     pub delete_if_idle: Option<DeleteIfIdle>,
     /// The `X-Client-ID` an ECW caller sent, which the executor activates
     /// the sandbox for (`ActivationClient::Client`). Only an
-    /// [`ApiProduct::Ecw`] operation carries it, and ECW records one only
-    /// under its verbs' switches, which also gate the product itself, so
-    /// the same mixed-version rule as `wake_activity` holds.
+    /// [`ApiProduct::Ecw`] operation carries it, so a reader that parses
+    /// the product also reads the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
     /// The `client_id` metric tag the ECW caller's route resolved against
@@ -758,8 +757,8 @@ impl SandboxLifecycleOperationExecutor {
     /// lifetime. ECW deletes carry no key, so an ECW caller can retry after
     /// the 409. Admin force-deletes keep the 409 for the operator to act on.
     /// Only a native delete with an actor waits: an ECW delete is recorded
-    /// as [`ApiProduct::Ecw`], or, by an API from before that product or
-    /// with its switch off, as an actorless native one.
+    /// as [`ApiProduct::Ecw`], or, by an API from before that product, as
+    /// an actorless native one.
     /// `actor_user_id` is cleared if the user row is deleted, so a native
     /// delete whose user is deleted while it waits fails at its next check.
     ///

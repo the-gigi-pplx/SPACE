@@ -91,7 +91,7 @@ pub const NATIVE_INLINE_KINDS: &[OperationKind] = &[
 ];
 
 /// The kinds that can run inline: the native ones, and the suspend an ECW
-/// pause waits for, which only its own switch offers. Everything else stays
+/// pause waits for, which its route always offers. Everything else stays
 /// on the dispatcher.
 pub const INLINE_CAPABLE_KINDS: &[OperationKind] = &[
     OperationKind::CreateSandbox,
@@ -637,7 +637,7 @@ impl InlineLifecycle {
     }
 
     /// The offer for an operation whose surface admitted it for inline
-    /// execution under its own deploy-time switch, with no native env kinds
+    /// execution on its own, with no native env kinds
     /// or flag consulted: this process's permits, drain state and the
     /// organization limit still bound it. The same precondition as the
     /// native master holds (see [`InlineOperations::kind_enabled`]).

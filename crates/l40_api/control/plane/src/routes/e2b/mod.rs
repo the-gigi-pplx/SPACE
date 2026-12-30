@@ -52,7 +52,6 @@ use constants::*;
 use fork::*;
 pub(crate) use hosts::EcwHostConfig;
 use hosts::*;
-pub(crate) use lifecycle::shared_core::EcwSharedCore;
 use lifecycle::*;
 pub(crate) use router::{dedicated_host_router, operations, path_root_router};
 #[cfg(test)]

@@ -105,20 +105,6 @@ fn activation_may_repair(ingress: bool, error: &Status) -> bool {
         )
 }
 
-/// Whether the runtime-access decision reads the lease's open delete
-/// (`SPACE_ECW_SHARED_CORE_FILES_EXEC`, off by default, read once): with it
-/// on, a sandbox whose delete was accepted answers as a `deleting` one does
-/// before the row moves there. Off, the decision reads the lifecycle alone,
-/// as it always has. The one accessor the data plane's admission reads.
-pub(crate) fn files_exec_reads_open_delete() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| pplx_space_env_vars::env_flag_var(FILES_EXEC_ENV, false));
-    *ON
-}
-
-/// The switch [`files_exec_reads_open_delete`] reads.
-pub(crate) const FILES_EXEC_ENV: &str = "SPACE_ECW_SHARED_CORE_FILES_EXEC";
-
 /// What the shared admission gate answers a data-plane file or process
 /// access to a sandbox in `lifecycle`: `settling` when it reached `started`
 /// within [`POST_WAKE_LISTENER_REBIND_GRACE_SECS`], and `open_delete` when

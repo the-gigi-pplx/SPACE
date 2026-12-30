@@ -3243,7 +3243,7 @@ fn operation_caller_follows_the_recording_product() {
 
 /// With no client recorded, a lifecycle payload is byte for byte the one a
 /// release before the field writes, and that release's payload reads back
-/// with none: rows cross releases unchanged while the ECW switches are off.
+/// with none: a native row crosses releases unchanged.
 #[test]
 fn lifecycle_payload_without_client_matches_the_previous_release() -> TestResult {
     let sandbox_id = PublicSandboxId::from(SandboxId::new());
