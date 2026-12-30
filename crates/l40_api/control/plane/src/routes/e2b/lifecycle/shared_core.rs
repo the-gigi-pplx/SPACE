@@ -336,6 +336,7 @@ async fn under_suspend(state: &AppState, org_id: OrgId, sandbox_id: SandboxId) -
                 org_id,
                 &PublicSandboxId::from(sandbox_id).to_string(),
                 pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
+                None,
             )
             .await?;
         Ok(row.is_some() && (queued || unopened))
@@ -793,6 +794,7 @@ where
             org_id,
             &target_id,
             pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
+            None,
         )
         .await
         .map(|(queued, unopened, unsettled, epoch)| {

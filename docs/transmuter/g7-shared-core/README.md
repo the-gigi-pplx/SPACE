@@ -60,9 +60,12 @@ Create has no row to admit. Removed: `connect_may_wake`,
   `SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` on, the wake supersedes a
   suspend that recorded its capture; off, or before the capture, the wake
   is refused as the suspend in flight and requeued without spending its
-  retry budget, so it waits out the suspend from the queue. A suspend that
-  is queued, or running without having opened its lease, still holds the
-  wake (`suspends_ahead`). Native `:wake` and ECW connect take the same
+  retry budget, so it waits out the suspend from the queue. The wake runs
+  beside a suspend only on the row that suspend holds open (`suspending`):
+  a suspend requested ahead of it that went back to the queue, or one
+  running on any other row (not yet opened, or committed without its
+  outcome recorded, whose redelivery would undo a restore), still holds
+  the wake (`suspends_ahead`); a suspend requested after it never does. Native `:wake` and ECW connect take the same
   path; admission allows the wake over a running suspend instead of
   answering busy.
 - A wake of a `started` row whose runtime the caller found unreachable or
@@ -164,7 +167,7 @@ fast-forward only, so each release is a commit whose tree is that release:
 | Release | Commit | Tree |
 |---|---|---|
 | N | `ae6905fb1d` | the base plus readers; it records nothing new |
-| N+1 | the commit after `ae6905fb1d` | the shared core |
+| N+1 | the branch head | the shared core |
 
 `7d2e5f16c5` and `58d76a0ef2` are the first cut of the same pair, before
 review added N's caller attribution and connect hold; deploy the two
@@ -365,12 +368,12 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 404 | +30266/−10993 (net +19273) |
-| base `907b1f03d0` | 52 | +3400/−734 (net +2666) |
-| release N `ae6905fb1d` | 47 | +3275/−845 (net +2430) |
-| the switch-free head `10d6a17617` | 17 | +205/−960 (net −755) |
+| main `a229e69e8f` | 404 | +30283/−10993 (net +19290) |
+| base `907b1f03d0` | 52 | +3417/−734 (net +2683) |
+| release N `ae6905fb1d` | 47 | +3294/−847 (net +2447) |
+| the switch-free head `10d6a17617` | 18 | +224/−962 (net −738) |
 
-Moving supersede into the engine is a net reduction of 755 production lines
+Moving supersede into the engine is a net reduction of 738 production lines
 against the switch-free head: it deletes the in-request connect wake, the
 controller's `connect_wake` and `settle_connect_suspend`,
 `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload
@@ -378,7 +381,7 @@ settle, and adds the engine's claim rule beside a running suspend, the
 `repair` flag and the waiter's in-progress answer under a suspend. Release
 N is +247/−11 production lines over the base (net +236: the readers,
 the ecw caller attribution and the connect hold). Tests against the base
-are +3608/−615.
+are +3712/−615.
 
 ## Residuals
 

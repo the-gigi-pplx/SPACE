@@ -275,13 +275,16 @@ pub async fn superseded_keys(
 /// is whether one runs at all that no restore superseded, for a caller
 /// that must land after the suspend ends rather than once it opens; the
 /// fourth the row's lifecycle epoch as read with them, so two reads that
-/// agree show no lease opened or closed between them.
+/// agree show no lease opened or closed between them. With `before`, an
+/// operation of the same target, only suspends requested ahead of it in its
+/// queue count, so a suspend requested after it never holds it.
 pub async fn suspends_ahead(
     executor: impl Executor<'_>,
     sandbox_id: SandboxId,
     org_id: pplx_space_accounts::OrgId,
     target_id: &str,
     key_prefix: &str,
+    before: Option<uuid::Uuid>,
 ) -> Result<(bool, bool, bool, Option<i64>), DbError> {
     Ok(
         sqlx::query_as::<_, (bool, bool, bool, Option<i64>)>(crate::lease_sql!(
@@ -301,12 +304,17 @@ pub async fn suspends_ahead(
             AND op.kind = 'suspend_sandbox'
             AND op.target_type = 'sandbox'
             AND op.target_id = $3
-            AND op.state IN ('queued', 'running')"
+            AND op.state IN ('queued', 'running')
+            AND ($5::UUID IS NULL OR COALESCE((op.requested_at, op.operation_id) < (
+                SELECT me.requested_at, me.operation_id
+                  FROM public_operations me
+                 WHERE me.org_id = $2 AND me.operation_id = $5), TRUE))"
         ))
         .bind(sandbox_id)
         .bind(org_id)
         .bind(target_id)
         .bind(key_prefix)
+        .bind(before)
         .fetch_one(executor.into_sqlx())
         .await?,
     )

@@ -983,17 +983,19 @@ impl SandboxLifecycleOperationExecutor {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         }
         // A wake claimed beside a suspend (the claim queue starts a wake
-        // with only suspends running ahead of it) waits for that suspend to
-        // open: until then the row reads as it did before, and a wake
-        // answered from it would be undone by the suspend. Once it opens,
-        // the gate supersedes it or answers busy. The row is read again
-        // after the queue, and the queue after the row, so a suspend that
-        // opened after the first read shows in the fresh row, and one whose
-        // open rolled back between the reads shows in the second queue read
-        // or in the lifecycle epoch.
+        // with only suspends running ahead of it) runs only on a row that
+        // suspend holds open, `suspending`, where the gate supersedes it or
+        // answers busy. Any other row reads as it did before the suspend
+        // landed or after it committed without recording its outcome, and
+        // a wake answered or restored from it would be undone by the
+        // suspend, or by its redelivery; so is one answered while a suspend
+        // ahead of it went back to the queue. Both wait the suspend out.
+        // The row is read again after the queue, and the queue after the
+        // row, so a suspend that opened after the first read shows in the
+        // fresh row, and one whose open rolled back between the reads shows
+        // in the second queue read or in the lifecycle epoch.
         let fresh;
         let (sandbox, admitted) = if payload.action == SandboxLifecycleAction::Wake
-            && matches!(sandbox.lifecycle.as_str(), "started" | "paused")
             && let Some(target_id) = operation.target_id.as_deref()
         {
             let ahead = || {
@@ -1003,14 +1005,19 @@ impl SandboxLifecycleOperationExecutor {
                     operation.org_id,
                     target_id,
                     pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
+                    Some(operation.id.as_uuid()),
                 )
             };
-            let (_, unopened, _, epoch) = ahead().await?;
+            let (queued, _, running, epoch) = ahead().await?;
             fresh = fetch_sandbox(&self.pool, sandbox_uuid.into())
                 .await?
                 .ok_or(SandboxLifecycleExecutionError::SandboxNotFound)?;
-            let (_, still_unopened, _, epoch_after) = ahead().await?;
-            if unopened || still_unopened || epoch != epoch_after {
+            let (still_queued, _, still_running, epoch_after) = ahead().await?;
+            let held_open = fresh.lifecycle == SandboxLifecycle::Suspending.as_str();
+            if queued
+                || still_queued
+                || (!held_open && (running || still_running || epoch != epoch_after))
+            {
                 return Err(crate::golden_lifecycle::suspend_in_flight(sandbox.id).into());
             }
             let admitted = native_admission(payload.action, &fresh);

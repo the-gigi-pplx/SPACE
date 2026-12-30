@@ -2630,6 +2630,110 @@ async fn a_started_rows_wake_repairs_on_request_and_waits_for_an_unopened_suspen
     Ok(())
 }
 
+/// A wake runs beside a suspend only on the row that suspend holds open:
+/// it waits out a suspend that committed the row `suspended` without
+/// recording its outcome (its redelivery would undo a restore), and one
+/// requested ahead of it that went back to the queue, but not a suspend
+/// requested after it.
+#[tokio::test]
+async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestResult {
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let executor = SandboxLifecycleOperationExecutor::new(
+        db.pool.clone(),
+        direct_sandbox_controller(&db.pool),
+    );
+    let store = crate::public_operations::PublicOperationStore::new(db.pool.clone());
+    let seed = |lifecycle: SandboxLifecycle| {
+        seed_sandbox(
+            &db.pool,
+            SandboxSeed {
+                org_id,
+                user_id,
+                lifecycle,
+                placement: SeedSandboxPlacement::Unplaced,
+            },
+        )
+    };
+    let record = |sandbox_id: SandboxId, kind: OperationKind| {
+        let store = &store;
+        async move {
+            let target_id = PublicSandboxId::from(sandbox_id).to_string();
+            match store
+                .create_operation(crate::public_operations::CreatePublicOperation {
+                    org_id,
+                    actor_user_id: None,
+                    api_product: ApiProduct::Ecw,
+                    kind,
+                    target_type: Some(OperationTargetType::Sandbox),
+                    target_id: Some(&target_id),
+                    payload_json: serde_json::json!({}),
+                    idempotency: None,
+                    traceparent: None,
+                })
+                .await?
+            {
+                crate::public_operations::CreatePublicOperationResult::Created(id) => {
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(id)
+                }
+                _ => Err("the operation is recorded".into()),
+            }
+        }
+    };
+    let wake = |sandbox_id: SandboxId, id: OperationId| -> TestResult<ClaimedPublicOperation> {
+        Ok(ClaimedPublicOperation {
+            id,
+            kind: OperationKind::WakeSandbox,
+            payload: serde_json::to_value(SandboxLifecycleOperationPayload {
+                sandbox_id: PublicSandboxId::from(sandbox_id),
+                action: SandboxLifecycleAction::Wake,
+                rollback: None,
+                wake_activity: None,
+                delete_if_idle: None,
+                client_id: None,
+                metric_client_id: None,
+                metric_client_class: None,
+                repair: false,
+            })?,
+            ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Ecw)
+        })
+    };
+    let waits = |result: &PublicOperationExecutionResult| {
+        result.state == OperationState::Queued && result.requeue_reason.preserves_retry_budget()
+    };
+
+    // Committed `suspended`, its outcome unrecorded under a live claim.
+    let id = seed(SandboxLifecycle::Suspended).await?;
+    let suspend = record(id, OperationKind::SuspendSandbox).await?;
+    let claim = store
+        .claim_operations(crate::public_operations::ClaimPublicOperations {
+            limits: crate::public_operations::ClaimLimits::any(4),
+            claim_stale_after: Duration::from_secs(60),
+            claimable_kinds: &[OperationKind::SuspendSandbox],
+        })
+        .await?;
+    assert!(claim.operations.iter().any(|op| op.id == suspend));
+    let woken = record(id, OperationKind::WakeSandbox).await?;
+    let waited = executor.execute(&wake(id, woken)?).await;
+    assert!(waits(&waited), "{waited:?}");
+
+    // Requested ahead of the wake and back in the queue.
+    let id = seed(SandboxLifecycle::Started).await?;
+    record(id, OperationKind::SuspendSandbox).await?;
+    let woken = record(id, OperationKind::WakeSandbox).await?;
+    let waited = executor.execute(&wake(id, woken)?).await;
+    assert!(waits(&waited), "{waited:?}");
+
+    // Requested after the wake: the wake answers the row.
+    let id = seed(SandboxLifecycle::Started).await?;
+    let woken = record(id, OperationKind::WakeSandbox).await?;
+    record(id, OperationKind::SuspendSandbox).await?;
+    let answered = executor.execute(&wake(id, woken)?).await;
+    assert_eq!(answered.state, OperationState::Succeeded, "{answered:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn already_completed_external_lifecycle_actions_stamp_only_stop_and_activation_timestamps()
 -> TestResult {
