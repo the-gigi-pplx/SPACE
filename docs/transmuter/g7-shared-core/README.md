@@ -60,8 +60,11 @@ Create has no row to admit. Removed: `connect_may_wake`,
   `SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` on, the wake supersedes a
   suspend that recorded its capture; off, or before the capture, the wake
   is refused as the suspend in flight and requeued without spending its
-  retry budget, so it waits out the suspend from the queue. The wake runs
-  beside a suspend only on the row that suspend holds open (`suspending`):
+  retry budget, so it waits out the suspend from the queue (the busy answer
+  is marked refused by the open suspend, so the waiter doesn't read it as
+  a refusal before dispatch). The wake runs
+  beside a suspend only on a row a suspend ahead of it holds open
+  (`suspending` under its key, every running one opened):
   a suspend requested ahead of it that went back to the queue, or one
   running on any other row (not yet opened, or committed without its
   outcome recorded, whose redelivery would undo a restore), still holds
@@ -368,12 +371,12 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 404 | +30283/−10993 (net +19290) |
-| base `907b1f03d0` | 52 | +3417/−734 (net +2683) |
-| release N `ae6905fb1d` | 47 | +3294/−847 (net +2447) |
-| the switch-free head `10d6a17617` | 18 | +224/−962 (net −738) |
+| main `a229e69e8f` | 404 | +30317/−10993 (net +19324) |
+| base `907b1f03d0` | 52 | +3459/−742 (net +2717) |
+| release N `ae6905fb1d` | 47 | +3336/−855 (net +2481) |
+| the switch-free head `10d6a17617` | 19 | +267/−971 (net −704) |
 
-Moving supersede into the engine is a net reduction of 738 production lines
+Moving supersede into the engine is a net reduction of 704 production lines
 against the switch-free head: it deletes the in-request connect wake, the
 controller's `connect_wake` and `settle_connect_suspend`,
 `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload
@@ -381,7 +384,7 @@ settle, and adds the engine's claim rule beside a running suspend, the
 `repair` flag and the waiter's in-progress answer under a suspend. Release
 N is +247/−11 production lines over the base (net +236: the readers,
 the ecw caller attribution and the connect hold). Tests against the base
-are +3712/−615.
+are +3745/−615.
 
 ## Residuals
 

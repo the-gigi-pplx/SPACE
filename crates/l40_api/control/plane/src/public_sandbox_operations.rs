@@ -983,9 +983,9 @@ impl SandboxLifecycleOperationExecutor {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         }
         // A wake claimed beside a suspend (the claim queue starts a wake
-        // with only suspends running ahead of it) runs only on a row that
-        // suspend holds open, `suspending`, where the gate supersedes it or
-        // answers busy. Any other row reads as it did before the suspend
+        // with only suspends running ahead of it) runs only on a row a
+        // suspend ahead of it holds open (`suspending` under its key, every
+        // running one opened), where the gate supersedes it or answers busy. Any other row reads as it did before the suspend
         // landed or after it committed without recording its outcome, and
         // a wake answered or restored from it would be undone by the
         // suspend, or by its redelivery; so is one answered while a suspend
@@ -1008,15 +1008,19 @@ impl SandboxLifecycleOperationExecutor {
                     Some(operation.id.as_uuid()),
                 )
             };
-            let (queued, _, running, epoch) = ahead().await?;
+            let (queued, unopened, running, epoch) = ahead().await?;
             fresh = fetch_sandbox(&self.pool, sandbox_uuid.into())
                 .await?
                 .ok_or(SandboxLifecycleExecutionError::SandboxNotFound)?;
-            let (still_queued, _, still_running, epoch_after) = ahead().await?;
-            let held_open = fresh.lifecycle == SandboxLifecycle::Suspending.as_str();
+            let (still_queued, still_unopened, still_running, epoch_after) = ahead().await?;
+            // Held open by a suspend ahead of the wake, not by another's.
+            let held_open = fresh.lifecycle == SandboxLifecycle::Suspending.as_str()
+                && !unopened
+                && !still_unopened;
             if queued
                 || still_queued
-                || (!held_open && (running || still_running || epoch != epoch_after))
+                || epoch != epoch_after
+                || (!held_open && (running || still_running))
             {
                 return Err(crate::golden_lifecycle::suspend_in_flight(sandbox.id).into());
             }
@@ -2075,8 +2079,11 @@ fn controller_error_result(
     // the limit's, so it doesn't make it a timeout.
     let rate_limited = error.status() == StatusCode::TOO_MANY_REQUESTS;
     let contended = error.is_lock_contention();
+    // A wake's busy answer for an open suspend is waited out, as the
+    // suspend's own refusal is, not a refusal before dispatch.
     let busy = error.status() == StatusCode::CONFLICT
-        && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen);
+        && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
+        && !error.is_refused_by_open_suspend();
     let unavailable = error.status() == StatusCode::SERVICE_UNAVAILABLE;
     let internal =
         error.status().is_server_error() && is_non_retryable_create_controller_error(&error);

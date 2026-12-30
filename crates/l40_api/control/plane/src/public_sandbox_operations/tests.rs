@@ -1768,6 +1768,22 @@ fn a_busy_refusal_carries_its_cause() {
             .and_then(|error| error.get("cause"))
             .is_none_or(|cause| cause != LIFECYCLE_BUSY_CAUSE)
     );
+    // A wake's busy answer for an open suspend polls alike but is no
+    // refusal before dispatch, so its waiter keeps waiting.
+    let by_suspend = ControllerError::conflict("a suspend is open")
+        .with_retry_after_header(std::time::Duration::from_secs(1))
+        .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
+        .refused_by_open_suspend();
+    let waited = controller_error_result(&op, by_suspend);
+    assert_eq!(waited.state, OperationState::Queued);
+    assert!(
+        waited
+            .terminal_error_json
+            .as_ref()
+            .and_then(|error| error.get("refused_before_dispatch"))
+            .is_none_or(|refused| refused != true),
+        "{waited:?}"
+    );
 }
 
 #[test]
@@ -2632,9 +2648,9 @@ async fn a_started_rows_wake_repairs_on_request_and_waits_for_an_unopened_suspen
 
 /// A wake runs beside a suspend only on the row that suspend holds open:
 /// it waits out a suspend that committed the row `suspended` without
-/// recording its outcome (its redelivery would undo a restore), and one
-/// requested ahead of it that went back to the queue, but not a suspend
-/// requested after it.
+/// recording its outcome (its redelivery would undo a restore), one not yet
+/// open on a row another suspend holds, and one requested ahead of it that
+/// went back to the queue, but not a suspend requested after it.
 #[tokio::test]
 async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestResult {
     let db = pg_test_db().await?;
@@ -2705,6 +2721,22 @@ async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestR
 
     // Committed `suspended`, its outcome unrecorded under a live claim.
     let id = seed(SandboxLifecycle::Suspended).await?;
+    let suspend = record(id, OperationKind::SuspendSandbox).await?;
+    let claim = store
+        .claim_operations(crate::public_operations::ClaimPublicOperations {
+            limits: crate::public_operations::ClaimLimits::any(4),
+            claim_stale_after: Duration::from_secs(60),
+            claimable_kinds: &[OperationKind::SuspendSandbox],
+        })
+        .await?;
+    assert!(claim.operations.iter().any(|op| op.id == suspend));
+    let woken = record(id, OperationKind::WakeSandbox).await?;
+    let waited = executor.execute(&wake(id, woken)?).await;
+    assert!(waits(&waited), "{waited:?}");
+
+    // `suspending` under no suspend of the queue (another's), while the
+    // one running ahead of the wake hasn't opened.
+    let id = seed(SandboxLifecycle::Suspending).await?;
     let suspend = record(id, OperationKind::SuspendSandbox).await?;
     let claim = store
         .claim_operations(crate::public_operations::ClaimPublicOperations {
