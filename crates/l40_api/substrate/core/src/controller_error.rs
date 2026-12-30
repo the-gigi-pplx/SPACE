@@ -189,9 +189,6 @@ pub enum ControllerRetryAfterCause {
     /// transient-error retry budget; the operation's own deadline bounds
     /// the wait.
     LifecycleOperationOpen,
-    /// A connect's wake met a suspend whose upload hasn't finished
-    /// finalizing; a retry once it settles wakes from its outcome.
-    SuspendFinalizing,
 }
 
 impl ControllerError {

@@ -203,16 +203,6 @@ async fn render_row(
     } else {
         "pass".to_string()
     };
-    // The admission gate connect, timeout and refresh run answers as main's.
-    let admitted_gate = crate::routes::e2b::admission::observed_access_error(&tracked).map_or_else(
-        || "pass".to_string(),
-        |error| error.status.as_u16().to_string(),
-    );
-    assert_eq!(
-        admitted_gate, ecw_gate,
-        "stored {:?} observed {:?}",
-        row.lifecycle, tracked.status
-    );
     let wake = should_wake_on_connect(&row, &tracked);
     let pod = should_ensure_usable_pod_on_connect(&tracked);
     let not_started =

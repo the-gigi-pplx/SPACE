@@ -160,14 +160,14 @@ and `refused_before_dispatch`.
 
 The branch is two releases, deployed in order:
 
-- N (`7d2e5f16c5`) reads everything N+1 writes and writes nothing new. It
+- N (`READERS_SHA`) reads everything N+1 writes and writes nothing new. It
   is the base's behavior plus readers: `ApiProduct::Ecw` parses (`ecw`), so
   a dispatcher's claim and an admin list read `ecw` rows; the lifecycle
   payload reads `client_id`, `metric_client_id`, `metric_client_class` and
   `repair` (absent keys re-encode byte-identically); tenant deadlines cover
   `ecw` operations; and `in_owner_scope` excludes them from native
   owner-scoped reads. ECW pause and connect still run in the request.
-- N+1 (the commit after it) is the shared core: ECW routes record `ecw`
+- N+1 (`WRITERS_SHA`) is the shared core: ECW routes record `ecw`
   operations with the new payload keys, and wakes run beside running
   suspends.
 
@@ -342,23 +342,22 @@ check), so they ran on the uniform stacks only.
 
 ## Size
 
-Production code at N+1 (tests, docs and snapshots excluded):
+Production code (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 404 | +30237/−10993 (net +19244) |
-| base `907b1f03d0` | 52 | +3371/−734 (net +2637) |
-| release N `7d2e5f16c5` | 48 | +3314/−741 (net +2573) |
-| the switch-free head `10d6a17617` | 17 | +178/−962 (net −784) |
+| main `a229e69e8f` | 403 | +30956/−10928 (net +20028) |
+| base `907b1f03d0` | 50 | +4080/−659 (net +3421) |
+| switch-on state `ce55d2d370` | 14 | +119/−848 (net −729) |
 
-Moving supersede into the engine is a net reduction of 784 production lines
-against the switch-free head: it deletes the in-request connect wake, the
-controller's `connect_wake` and `settle_connect_suspend`,
-`SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload
-settle, and adds the engine's claim rule beside a running suspend, the
-`repair` flag and the waiter's in-progress answer under a suspend. Release
-N is +64 production lines over the base (the readers). Tests against the
-base are +3592/−615.
+Retiring the switches is a net reduction of 729 production lines against
+the switch-on state (+4817/−667 against the base there). It deletes the
+legacy in-request pause and its pending-wake wait, the kept client slot
+with its marks and renewal, the active and joinable ECW wake queries and
+the switch plumbing. Tests, docs and snapshots against the base are
++3823/−562. The remaining growth against the base is the shared path's
+typed refusals, joiner waits, the pending-suspend hold and the
+pinned-upload settle, which the in-request ECW path didn't model.
 
 ## Residuals
 

@@ -78,7 +78,7 @@ impl InlineCreate {
     pub(crate) async fn wait(&self, started: InlineStart) -> bool {
         let operation_id = started.operation_id();
         match tokio::time::timeout(self.wait, started.finished()).await {
-            Ok(Ok(_)) => true,
+            Ok(Ok(())) => true,
             Ok(Err(error)) => {
                 tracing::error!(
                     operation_id = %operation_id,

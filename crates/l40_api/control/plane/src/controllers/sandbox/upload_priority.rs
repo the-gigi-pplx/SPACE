@@ -99,251 +99,42 @@ fn promotion_request(
 mod tests;
 
 impl SandboxController {
-    /// A wake of a `suspended` or `restoring` row raises its committed
-    /// suspend's upload priority without waiting on it, as the connect fence
-    /// did, so the restore isn't left behind background uploads. A stalled lookup only costs the hint budget.
+    /// The execution is already retired. Even a stalled catalog read must
+    /// only cost the hint budget, never refuse a local restore or lease join.
     pub(crate) async fn promote_committed_suspend(&self, db: &Db, id: SandboxId) {
-        let promote = async {
-            use pplx_space_snapshot_store::upload::reconnect_upload;
-            stream::iter(reconnect_upload(db, id, None).await?)
-                .for_each_concurrent(4, |upload| async move {
-                    self.lifecycle
-                        .promote_suspend_upload(db, id, upload, None)
-                        .await;
-                })
-                .await;
-            Ok::<_, pplx_space_postgres_pool::DbError>(())
-        };
-        match tokio::time::timeout(HINT_BUDGET, promote).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!(%id, %error, "failed to look up suspend uploads"),
-            Err(_) => tracing::debug!(%id, "suspend promotion budget exhausted"),
-        }
+        self.lifecycle
+            .promote_without_probe(db, id, Hint::Committed)
+            .await;
     }
 
-    /// Waits out a `started` row's suspend upload, as the connect fence
-    /// once did, for up to [`IN_PLACE_PROOF_WAIT`]: the row either moves on
-    /// (to `suspended`, say) or its suspend rolls back to a live VM paused in
-    /// place on its pod, which only a resume on that node brings back.
-    /// Answers `None` when there was nothing to wait for, and otherwise the
-    /// fresh row with the resident state the node proved (`Paused` or
-    /// `Started`), or no proof when the row moved on. A wake of any product
-    /// asks this before treating a `started` row as already running.
-    ///
-    /// For a connect (`paused_too`), also a `paused` row's pending suspend
-    /// upload, as the connect fence waited one out: a v2 drain can tear down a paused VM before its snapshot is durable,
-    /// so the row moves on once the upload commits, and the connect wakes
-    /// what it left. A paused row is never proven a resident.
-    pub(crate) async fn settle_pending_suspend(
+    pub(crate) async fn promote_suspend_upload(
         &self,
         db: &Db,
         sandbox: &Sandbox,
-        paused_too: bool,
-    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
-    {
-        let proof = self.in_place_proof(db, sandbox, paused_too);
-        match tokio::time::timeout(IN_PLACE_PROOF_WAIT, proof).await {
-            Ok(settled) => settled,
-            Err(_) => Err(super::lifecycle::suspend_finalizing()),
-        }
-    }
-
-    async fn in_place_proof(
-        &self,
-        db: &Db,
-        sandbox: &Sandbox,
-        paused_too: bool,
-    ) -> Result<Option<(Sandbox, Option<SandboxLifecycleState>)>, crate::controllers::ControllerError>
-    {
-        use super::lifecycle::suspend_finalizing as unavailable;
-        // A row deleted meanwhile is not found, as the fence answered it.
-        let gone = || crate::controllers::ControllerError::not_found("Sandbox");
-        use pplx_space_sandbox_model::SandboxLifecycle;
-        let paused = paused_too && sandbox.lifecycle == "paused";
-        // A podless started row (a direct execution keeps its live
-        // lifecycle until the upload is durable) waits on its upload too;
-        // only a pod-backed one can be proven a resident.
-        if !paused && sandbox.lifecycle != "started" {
-            return Ok(None);
-        }
-        let generation = sandbox.active_execution_generation;
-        let upload =
-            pplx_space_snapshot_store::upload::reconnect_upload(db, sandbox.id, generation)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "failed to read pending suspend");
-                    unavailable()
-                })?;
-        let Some(upload) = upload else {
-            return Ok(None);
-        };
-        #[cfg(all(test, feature = "kubernetes"))]
-        super::test_signals::suspend_settle_entered(sandbox.id);
-        let mut delay = Duration::from_millis(100);
-        let mut next_hint = tokio::time::Instant::now();
-        let mut current = sandbox.clone();
-        loop {
-            // A ready backup doesn't retire a started carrier. Only a
-            // successor or live proof releases it.
-            match current
-                .lifecycle
-                .parse::<SandboxLifecycle>()
-                .map_err(|_| unavailable())?
-            {
-                // A successor execution, started or paused, is its own
-                // evidence: its own pending suspend is settled the same way, within the same
-                // budget, and only a successor with none goes on as it is.
-                SandboxLifecycle::Started | SandboxLifecycle::Paused
-                    if current.active_execution_generation > generation =>
-                {
-                    let successor = Box::pin(self.in_place_proof(db, &current, paused_too)).await?;
-                    return Ok(successor.or(Some((current, None))));
-                }
-                // A paused carrier that turned started on the same
-                // execution is a rolled-back suspend, still to be proven.
-                SandboxLifecycle::Started => {}
-                SandboxLifecycle::Paused if paused => {}
-                // A carrier a drain paused meanwhile has its own upload to
-                // settle before a connect may wake it.
-                SandboxLifecycle::Paused if paused_too => {
-                    let settled = Box::pin(self.in_place_proof(db, &current, true)).await?;
-                    return Ok(settled.or(Some((current, None))));
-                }
-                _ => return Ok(Some((current, None))),
-            }
-            if tokio::time::Instant::now() >= next_hint {
-                use crate::controllers::substrate::SubstrateAdapter;
-                let status = pplx_space_snapshot_store::attempt::state(db, upload.id)
-                    .await
-                    .map_err(|_| unavailable())?;
-                if status.as_deref() == Some("ready")
-                    && current.active_pod_uid.is_none()
-                    && (upload.source_node_id.is_none() || upload.local_artifact_id.is_none())
-                {
-                    // A committed backup no node can speak for (a podless
-                    // execution's retained one) proves nothing and holds
-                    // nothing: the row goes on as it reads after the
-                    // commit, and one a finalize moved on meanwhile is
-                    // settled from there. A pod-backed carrier stays fenced
-                    // until its pod is resolved.
-                    let fresh = super::fetch_sandbox(db, sandbox.id)
-                        .await
-                        .map_err(|_| unavailable())?
-                        .ok_or_else(gone)?;
-                    if fresh.lifecycle == current.lifecycle
-                        && fresh.active_execution_generation == current.active_execution_generation
-                        && fresh.active_pod_uid.is_none()
-                    {
-                        return Ok(Some((fresh, None)));
-                    }
-                    current = fresh;
-                    continue;
-                }
-                if status.as_deref() == Some("ready") {
-                    // Only the substrate can confirm absence and retire the
-                    // exact pod under lock. A failed dial never releases it.
-                    // A paused row waits for its lifecycle to move on.
-                    if current.lifecycle == "started" && current.active_pod_uid.is_some() {
-                        let probe = self
-                            .lifecycle
-                            .substrate
-                            .reachable_runtime_client(current.id);
-                        let _ = tokio::time::timeout(Duration::from_secs(1), probe).await;
-                    }
-                } else if status.as_deref() != Some("creating") {
-                    return Err(unavailable());
-                }
-                if let Some(proof) = self
-                    .lifecycle
-                    .promote_suspend_upload(db, current.id, upload, Some(&current))
-                    .await
-                {
-                    let fresh = super::fetch_sandbox(db, sandbox.id)
-                        .await
-                        .map_err(|_| unavailable())?
-                        .ok_or_else(gone)?;
-                    // A delete accepted while the proof was taken answers
-                    // as the delete, not as a suspend still finalizing.
-                    if matches!(fresh.lifecycle.as_str(), "deleting" | "deleted") {
-                        return Err(gone());
-                    }
-                    if (current.lifecycle == "started" && fresh.lifecycle != "started")
-                        || !matches!(fresh.lifecycle.as_str(), "started" | "paused")
-                        || fresh.active_node_id != current.active_node_id
-                        || fresh.active_execution_generation != current.active_execution_generation
-                        || fresh.active_pod_uid != current.active_pod_uid
-                        || fresh.active_activation_attempt_id
-                            != current.active_activation_attempt_id
-                        // A suspend opened and rolled back across the probe
-                        // leaves the same execution with a VM it may have
-                        // paused in place; its epoch moved, so the proof is
-                        // stale.
-                        || fresh.lease.as_ref().map(|lease| lease.epoch)
-                            != current.lease.as_ref().map(|lease| lease.epoch)
-                    {
-                        return Err(unavailable());
-                    }
-                    // Only a started row with its pod is a proven resident;
-                    // the connect wakes a paused one.
-                    let resident = fresh.lifecycle == "started" && fresh.active_pod_uid.is_some();
-                    // A podless started row whose VM is proven paused isn't
-                    // running: once its upload is durable (a retained backup
-                    // needn't move the row on) its proof goes to the
-                    // generation-fenced resident resume; until then it waits
-                    // on the upload. A paused row the node proves live goes
-                    // on without waiting for replication, as under the fence.
-                    let podless_paused = fresh.lifecycle == "started"
-                        && !resident
-                        && proof == SandboxLifecycleState::Paused;
-                    let durable = status.as_deref() == Some("ready");
-                    if durable || !podless_paused {
-                        let proven = resident || podless_paused;
-                        return Ok(Some((fresh, proven.then_some(proof))));
-                    }
-                }
-                next_hint = tokio::time::Instant::now() + Duration::from_secs(3);
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(1));
-            current = super::fetch_sandbox(db, sandbox.id)
-                .await
-                .map_err(|_| unavailable())?
-                .ok_or_else(gone)?;
-        }
+        upload: SuspendUpload,
+    ) -> Option<SandboxLifecycleState> {
+        self.lifecycle
+            .promote_suspend_upload(db, sandbox.id, upload, Some(sandbox))
+            .await
     }
 }
 
-/// How long a wake waits for a `started` row's suspend upload to prove, or
-/// release, a VM paused in place, as the connect fence once did.
-const IN_PLACE_PROOF_WAIT: Duration = Duration::from_secs(30);
-
-/// How long a wake that met a suspend still finalizing spends confirming a
-/// gone pod, as the suspend's own completion would, before it answers.
-const FINALIZING_PROBE_BUDGET: Duration = Duration::from_secs(1);
+pub(super) enum Hint {
+    Committed,
+    Delete,
+}
 
 impl LifecycleController {
-    /// A wake met a suspend still finalizing: its capture landed, no
-    /// suspend holds the sandbox, and the row stays `suspending` until the
-    /// upload commits. Whoever wakes it, on whichever surface, helps it
-    /// along before retrying: resolving the pod retires one that is gone,
-    /// which finalizes the suspend when its snapshot is ready, and the
-    /// upload's priority is raised so the retry finds it committed sooner.
-    pub(super) async fn settle_finalizing_suspend(&self, db: &Db, id: SandboxId) {
-        use crate::controllers::substrate::SubstrateAdapter;
-        #[cfg(all(test, feature = "kubernetes"))]
-        super::test_signals::suspend_settle_entered(id);
-        let probe = self.substrate.reachable_runtime_client(id);
-        let _ = tokio::time::timeout(FINALIZING_PROBE_BUDGET, probe).await;
-        self.promote_pending_suspends(db, id).await;
-    }
-
-    /// A delete raises the priority of the sandbox's pending suspend
-    /// uploads before it tears them down. The locked delete gate remains
-    /// authoritative, even if the node disappeared or doesn't implement
-    /// promotion yet, so a stalled lookup only costs the hint budget.
-    pub(super) async fn promote_pending_suspends(&self, db: &Db, id: SandboxId) {
+    pub(super) async fn promote_without_probe(&self, db: &Db, id: SandboxId, hint: Hint) {
+        // The locked delete gate remains authoritative, even if the node
+        // disappeared or doesn't implement promotion yet.
         let promote = async {
-            stream::iter(pending_suspends(db, id).await?)
+            use pplx_space_snapshot_store::upload::reconnect_upload;
+            let uploads = match hint {
+                Hint::Delete => pending_suspends(db, id).await?,
+                Hint::Committed => reconnect_upload(db, id, None).await?.into_iter().collect(),
+            };
+            stream::iter(uploads)
                 .for_each_concurrent(4, |upload| async move {
                     self.promote_suspend_upload(db, id, upload, None).await;
                 })
