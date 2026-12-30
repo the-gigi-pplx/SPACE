@@ -11,6 +11,7 @@ pub mod node_drain;
 pub mod node_group_placement;
 pub use pplx_space_public_operation_engine::metrics::operations;
 pub use pplx_space_sandbox_lifecycle::metrics::reconcile;
+pub mod release_order;
 pub mod sandbox;
 pub use pplx_space_public_operation_engine::metrics::sandbox_fork;
 /// Re-exported from `pplx-space-template-builds` so this public path keeps

@@ -261,6 +261,20 @@ pub async fn run_with(
     let credentials_pool = CredentialsPool::connect_lazy(&config.database_url, service_name)
         .map_err(RunApiError::CredentialsPool)?;
     tracing::info!("prepared lazy space_user and space_creds API database pools");
+    // Hold this replica, before it builds its state or serves, so before
+    // `/readyz` can answer, until the releases connected beside it are ones
+    // it can run beside (`release_order`).
+    if !pplx_space_control_plane::release_order::await_release_order(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        pplx_space_control_plane::release_order::Role::Api,
+        service_name,
+        &shutdown,
+    )
+    .await
+    {
+        tracing::info!("{service_name} asked to shut down before its release order was met");
+        return Ok(());
+    }
     let drain_signal = pplx_space_service_lifecycle::DrainSignal::new();
     let shutdown_token = drain_before_shutdown(drain_signal.clone(), shutdown);
     let task_tracker = TaskTracker::new();

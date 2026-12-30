@@ -219,8 +219,7 @@ fn internal(error: impl std::fmt::Display) -> ControllerError {
 /// A pause or a resume opens the lease on its own before its node call, as
 /// the controller runs it (`lifecycle_lease::open_pending_now_from`), and its
 /// result write closes it at that epoch: each one advances the epoch once
-/// and records itself completed. The open is one autocommitted statement,
-/// so the scope keeps no transaction for its result write to check.
+/// and records itself completed.
 #[tokio::test]
 async fn a_pause_or_a_resume_opens_before_its_node_call_and_closes_in_its_result() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -242,11 +241,6 @@ async fn a_pause_or_a_resume_opens_before_its_node_call_and_closes_in_its_result
             // The node call would run here, with the operation open.
             let (epoch, _, _) = lease_row(&pool_op, id).await.map_err(internal)?;
             assert_eq!(epoch, before + 1, "the open committed before the node call");
-            assert_eq!(
-                lease::fence_xact(id),
-                None,
-                "{kind:?}: the open committed alone"
-            );
             let open = lease::read(&db_op, id).await.map_err(internal)?;
             assert_eq!(
                 open.and_then(|lease| lease.open).map(|open| open.kind),
@@ -352,8 +346,8 @@ async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held(
     .bind(held)
     .execute(pool)
     .await?;
-    for id in [open, held] {
-        let gate = super::supersede_tests::gate();
+    for (id, supersede) in [(open, false), (open, true), (held, false), (held, true)] {
+        let gate = super::supersede_tests::gate(supersede);
         let before = lease_row(pool, id).await?;
         for kind in [OperationKind::Pause, OperationKind::Resume] {
             let ran = Arc::new(AtomicBool::new(false));
@@ -369,9 +363,20 @@ async fn a_pause_or_a_resume_open_is_refused_while_an_operation_is_open_or_held(
                 .await
                 .expect_err("refused");
             assert!(!ran.load(Ordering::SeqCst), "{kind:?}: the node call ran");
-            // A wake refused by an open suspend gets the typed busy answer.
-            assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
-            if (id, kind) == (open, OperationKind::Resume) {
+            // A wake refused by an open suspend answers retry-shortly with
+            // the supersede off, as before it, and gets the typed busy
+            // answer with it on.
+            if (id, kind, supersede) == (open, OperationKind::Resume, false) {
+                assert_eq!(
+                    refused.status(),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "{kind:?}"
+                );
+                assert!(refused.is_refused_by_open_suspend(), "{kind:?}");
+            } else {
+                assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
+            }
+            if (id, kind, supersede) == (open, OperationKind::Resume, true) {
                 assert!(refused.retry_after_header().is_some(), "{kind:?}");
             }
         }
@@ -1104,26 +1109,10 @@ async fn until_joining(id: SandboxId) {
     .await;
 }
 
-/// Waits for `count` joiners of `id` to reach the lease.
-async fn until_joining_count(id: SandboxId, count: usize) {
-    within("the joiners reaching the lease", async {
-        let joined = || {
-            let joining = super::JOINING.lock().expect("joining");
-            joining.iter().filter(|joining| **joining == id).count()
-        };
-        while joined() < count {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await;
-}
-
 /// Concurrent connects converge on one wake with every caller answered: a
-/// second wake under the same key waits for the open one instead of failing
+/// second wake of the same kind waits for the open one instead of failing
 /// with `409`, answers once it lands without running the wake again, and
-/// opens no epoch of its own. For each wake kind, from its origin, and for
-/// a joiner whose own read of the row resolved its wake to another kind (it
-/// read the row before or after another wake landed).
+/// opens no epoch of its own. For each wake kind, from its origin.
 #[tokio::test]
 async fn a_wake_joins_the_same_wake_open_and_answers_when_it_lands() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -1131,15 +1120,13 @@ async fn a_wake_joins_the_same_wake_open_and_answers_when_it_lands() -> TestResu
     };
     let db = Db::from(test_db.pool.clone());
     let gate = gate(Duration::from_secs(60));
-    for (kind, joining, origin) in [
-        (OperationKind::Start, OperationKind::Start, "stopped"),
-        (OperationKind::Restore, OperationKind::Restore, "suspended"),
-        (OperationKind::Restore, OperationKind::Start, "suspended"),
-        (OperationKind::Start, OperationKind::Restore, "stopped"),
+    for (kind, origin) in [
+        (OperationKind::Start, "stopped"),
+        (OperationKind::Restore, "suspended"),
     ] {
         let id = insert_sandbox(&test_db.pool, origin).await?;
         let (release, first) = open_wake(&gate, &test_db.pool, id, kind, true).await;
-        let (second_ran, second) = joiner(&gate, &db, id, joining);
+        let (second_ran, second) = joiner(&gate, &db, id, kind);
         until_joining(id).await;
         assert!(!second.is_finished(), "{kind:?}: the second wake waits");
         assert!(!second_ran.load(Ordering::SeqCst), "{kind:?}");
@@ -1253,9 +1240,8 @@ async fn a_wake_doesnt_join_one_that_opened_with_another_key() -> TestResult {
 }
 
 /// A wake that already ran and lost its open to a racing opener is
-/// answered by that opener only by the rule a waiting caller joins by: a
-/// wake opened with the same key, landing, whichever kind the caller's own
-/// read of the row resolved to. Once it has closed,
+/// answered by that opener only by the rule a waiting caller joins by: the
+/// same wake, opened with the same key, and landing. Once it has closed,
 /// the key it opened with still answers, and only while it's the last
 /// operation that opened and started the sandbox; a different key, an open
 /// since, or a winner that failed, answers nothing, and a background write's
@@ -1280,8 +1266,7 @@ async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult
     .await;
     for (kind, key) in [
         (OperationKind::Restore, "start"),
-        (OperationKind::Start, "start"),
-        (OperationKind::Stop, "restore"),
+        (OperationKind::Start, "restore"),
     ] {
         assert!(
             !within(
@@ -1299,24 +1284,12 @@ async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult
                 .await
         }
     });
-    // A caller that read the row after another restore landed resolves its
-    // wake to a start: the key it asked under still joins the open restore.
-    let stale_kind = tokio::spawn({
-        let db = db.clone();
-        async move {
-            super::answered_by_winner(&db, id, OperationKind::Start, Some("restore"), until()).await
-        }
-    });
-    until_joining_count(id, 2).await;
+    until_joining(id).await;
     let _ = release.send(());
     within("the first wake", first).await??;
     assert!(
         within("the same wake", answered).await?,
         "the same restore is answered once it lands"
-    );
-    assert!(
-        within("a wake read under another kind", stale_kind).await?,
-        "a start asked under the restore's key is answered once it lands"
     );
     assert!(
         within(

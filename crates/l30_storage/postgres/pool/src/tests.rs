@@ -80,6 +80,10 @@ fn identity_options_preserve_endpoint_and_replace_only_credentials() {
         assert!(debug.contains(identity.as_str()), "{debug}");
         assert!(!debug.contains("space_admin"), "{debug}");
         assert!(!debug.contains("admin"), "{debug}");
+        assert_eq!(
+            options.get_application_name(),
+            Some(crate::release::stamped("test-service").as_str())
+        );
     }
 }
 

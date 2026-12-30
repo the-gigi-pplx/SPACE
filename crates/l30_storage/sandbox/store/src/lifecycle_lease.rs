@@ -2242,27 +2242,15 @@ pub async fn refuse_if_present(
     Ok(())
 }
 
-/// [`open_pending`] committed on its own: for an operation that must hold
-/// the lease before work it can't write first, such as a node call it
-/// can't take back. Nothing pending commits nothing. The open is one
-/// autocommitted statement ([`first_write::open_alone`]), committed
-/// synchronously like any other; an open the fused statement doesn't take
-/// (one under the retry bound, a supersede, a refused scope) runs in a
-/// transaction of its own.
+/// [`open_pending`] in a transaction of its own: for an operation that
+/// must hold the lease before work it can't write first, such as a node
+/// call it can't take back. Nothing pending commits nothing.
 pub async fn open_pending_now(db: &Db, sandbox_id: SandboxId) -> Result<(), DbError> {
-    open_now(db, sandbox_id, None).await
-}
-
-async fn open_now(
-    db: &Db,
-    sandbox_id: SandboxId,
-    lifecycles: Option<&[&str]>,
-) -> Result<(), DbError> {
-    if !open_must_run(sandbox_id) || first_write::open_alone(db, sandbox_id, lifecycles).await? {
+    if !open_must_run(sandbox_id) {
         return Ok(());
     }
     let mut tx = db.begin().await?;
-    open_with(&mut tx, sandbox_id, lifecycles).await?;
+    open_pending(&mut tx, sandbox_id).await?;
     tx.commit().await
 }
 
@@ -2275,7 +2263,12 @@ pub async fn open_pending_now_from(
     sandbox_id: SandboxId,
     lifecycles: &[&str],
 ) -> Result<(), DbError> {
-    open_now(db, sandbox_id, Some(lifecycles)).await
+    if !open_must_run(sandbox_id) {
+        return Ok(());
+    }
+    let mut tx = db.begin().await?;
+    open_pending_from(&mut tx, sandbox_id, lifecycles).await?;
+    tx.commit().await
 }
 
 /// [`open_pending_now_from`] in `tx`, which the caller began and commits,

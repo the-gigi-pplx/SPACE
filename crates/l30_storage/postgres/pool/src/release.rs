@@ -1,0 +1,90 @@
+//! Which release each service connected to the database runs, read from
+//! Postgres's own session tracking.
+//!
+//! Every pool stamps `application_name` as `<service>@<level>`, where the
+//! level is the reader level of the release the process runs
+//! ([`READER_LEVEL`]). A release that predates the stamp sends the bare
+//! service name, which reads as level 1. Every service keeps at least one
+//! connection open (`min_connections` is never below 1), so
+//! `pg_stat_activity` lists each running replica with its level, and a
+//! release can refuse to start next to a peer it can't run beside. The one
+//! blind spot is a replica of a release before the stamp that holds no
+//! connection at that moment.
+
+use pplx_space_sql_locator::sql;
+
+use crate::{DbError, Executor};
+
+/// The reader level of this release: 2 for release N, which reads
+/// everything the shared core writes.
+pub const READER_LEVEL: u32 = 2;
+
+/// The level a bare service name, from a release before the stamp, reads as.
+pub const UNSTAMPED_LEVEL: u32 = 1;
+
+/// The cluster controller's service name.
+pub const CLUSTER_CONTROLLER: &str = "space-cluster-controller";
+
+/// `application_name` for `service` at this release's level.
+pub(crate) fn stamped(service: &str) -> String {
+    format!("{service}@{READER_LEVEL}")
+}
+
+/// One connected session's service and release level.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Session {
+    pub service: String,
+    pub level: u32,
+}
+
+impl Session {
+    /// Read `application_name`: `<service>@<level>`, or a bare service name
+    /// at [`UNSTAMPED_LEVEL`]. A suffix that isn't a level is part of the
+    /// name.
+    #[must_use]
+    pub fn parse(application_name: &str) -> Self {
+        match application_name.rsplit_once('@') {
+            Some((service, level)) if !service.is_empty() => match level.parse() {
+                Ok(level) => Self {
+                    service: service.to_owned(),
+                    level,
+                },
+                Err(_) => Self::unstamped(application_name),
+            },
+            _ => Self::unstamped(application_name),
+        }
+    }
+
+    fn unstamped(service: &str) -> Self {
+        Self {
+            service: service.to_owned(),
+            level: UNSTAMPED_LEVEL,
+        }
+    }
+
+    #[must_use]
+    pub fn is_cluster_controller(&self) -> bool {
+        self.service == CLUSTER_CONTROLLER
+    }
+}
+
+/// The distinct SPACE sessions open on this database under the caller's
+/// login, the caller's own included.
+pub async fn space_sessions(executor: impl Executor<'_>) -> Result<Vec<Session>, DbError> {
+    let names = sqlx::query_scalar::<_, String>(sql!(
+        "SELECT DISTINCT application_name
+         FROM pg_stat_activity
+         WHERE datname = current_database()
+           AND usename = current_user
+           AND application_name LIKE 'space-%'"
+    ))
+    .fetch_all(executor.into_sqlx())
+    .await?;
+    let mut sessions: Vec<Session> = names.iter().map(|name| Session::parse(name)).collect();
+    sessions.sort();
+    sessions.dedup();
+    Ok(sessions)
+}
+
+#[cfg(test)]
+mod tests;

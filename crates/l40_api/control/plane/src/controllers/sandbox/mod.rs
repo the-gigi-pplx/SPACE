@@ -867,13 +867,9 @@ mod ports;
 mod queries;
 mod responses;
 pub mod spaced;
-#[cfg(all(test, feature = "kubernetes"))]
-pub(crate) mod test_signals;
 mod upload_priority;
 pub(crate) use ingress::ingress_activation;
-pub(crate) use lifecycle_delegates::IfResidentGone;
-pub(crate) use pplx_space_sandbox_lifecycle::reconnect::record_reconnect_attempt;
-pub(crate) use upload_priority::is_retained_backup;
+pub(crate) use lifecycle::reconnect::record_reconnect_attempt;
 mod wake_completion;
 pub use spaced::{
     SpacedFileChunkStream, SpacedFileEventStream, SpacedFileInfoStream, SpacedListOptions,
@@ -891,7 +887,6 @@ pub use org::{SandboxAccessScope, SandboxPageCursor};
 pub(crate) use org::{matches_federated_owner, sandbox_matches_federated_owner};
 use pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT;
 pub use pplx_space_substrate::fetch_sandbox;
-
 pub(crate) use queries::org_byok_enabled;
 #[cfg(all(test, feature = "kubernetes"))]
 pub(crate) use queries::pooled_prepare_error_is_reclaimable;

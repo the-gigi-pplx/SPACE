@@ -41,6 +41,7 @@ pub mod public_sandbox_operations;
 pub mod public_sandbox_projection;
 pub use pplx_space_data_plane_sessions as public_sessions;
 pub mod public_template_operations;
+pub mod release_order;
 pub mod reconcile_queue {
     pub use pplx_space_sandbox_lifecycle::reconcile_queue::*;
 

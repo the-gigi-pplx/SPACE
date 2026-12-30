@@ -64,7 +64,7 @@ mod warn_pacer;
 
 /// The service name the controller reports to telemetry and tags its database
 /// pools with.
-pub const SERVICE_NAME: &str = "space-cluster-controller";
+pub const SERVICE_NAME: &str = pplx_space_postgres_pool::release::CLUSTER_CONTROLLER;
 
 /// The Kubernetes namespace the leadership `Lease` lives in when the downward
 /// API does not supply one.
@@ -212,6 +212,22 @@ pub async fn run_with(
             node_drain::ReconcilerConfig::from_env().enabled,
         )
         .map_err(RunClusterControllerError::DrainV2Config)?;
+    }
+
+    // Hold this replica, before it contends for the lease and so before it
+    // can go Ready, until the releases connected beside it are ones it can
+    // run beside (`release_order`). A held replica runs no reconciler, and
+    // under maxUnavailable:0 the replicas it would replace keep leading.
+    if !pplx_space_control_plane::release_order::await_release_order(
+        &pplx_space_postgres_pool::Db::from(pool.clone()),
+        pplx_space_control_plane::release_order::Role::ClusterController,
+        SERVICE_NAME,
+        &shutdown_token,
+    )
+    .await
+    {
+        tracing::info!("{SERVICE_NAME} asked to shut down before its release order was met");
+        return Ok(());
     }
 
     // Contend for cluster-controller leadership when the process runs in a

@@ -22,6 +22,7 @@ mod error;
 pub mod identity;
 mod listener;
 pub mod metrics;
+pub mod release;
 
 pub use db::{Db, DbOptions, Executor, SavedLockTimeout, Tx, TxSettings};
 pub use error::{DbError, DbErrorKind};
@@ -68,9 +69,10 @@ pub enum DatabaseConnectOptionsError {
 /// connection options are preserved. The connecting admin embedded in the
 /// URL is never used as a pool login.
 ///
-/// `application_name` (the caller's service name) is stamped on every
-/// connection so `pg_stat_activity` and server logs attribute connections to
-/// the owning service when debugging pool or server-side saturation.
+/// `application_name` (the caller's service name and this release's reader
+/// level, see [`release`]) is stamped on every connection so
+/// `pg_stat_activity` and server logs attribute connections to the owning
+/// service and release, and a release can tell which releases run beside it.
 pub(crate) fn database_connect_options(
     database_url: &str,
     application_name: &str,
@@ -86,7 +88,7 @@ pub(crate) fn database_connect_options(
     let options = database_url
         .parse::<PgConnectOptions>()
         .map_err(|source| DatabaseConnectOptionsError::InvalidDatabaseUrl { identity, source })?
-        .application_name(application_name)
+        .application_name(&release::stamped(application_name))
         .username(identity.as_str())
         .password(password);
     Ok(options)

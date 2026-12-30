@@ -304,8 +304,11 @@ async fn a_suspend_claim_behind_another_operation_is_busy() -> TestResult {
 }
 
 /// A wake that finds a suspend open before the suspend recorded its capture
-/// doesn't run, and the row is untouched: it's the typed busy `409` and its
-/// `Retry-After`, like any operation that finds another one open.
+/// doesn't run, and the row is untouched. With the supersede off, it keeps
+/// the `503` a wake that found the suspend finalizing has always answered,
+/// marked as the lease's refusal so a queued wake waits for it as busy; with
+/// it on, it's the typed busy `409` and its `Retry-After`, like any
+/// operation that finds another one open.
 #[tokio::test]
 async fn a_wake_behind_an_uncaptured_suspend_is_refused() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -321,30 +324,46 @@ async fn a_wake_behind_an_uncaptured_suspend_is_refused() -> TestResult {
     // A resume reads nothing first, so the refusal reaches it at its own
     // open before the node call (tests.rs pins that); a start and a
     // restore read the row first.
-    for kind in [OperationKind::Start, OperationKind::Restore] {
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = ran.clone();
-        let error = super::supersede_tests::gate()
-            .guard(&db, id, Some(kind), async move {
-                flag.store(true, Ordering::SeqCst);
-                Ok(())
-            })
-            .await
-            .expect_err("refused");
-        let case = format!("{kind:?}");
-        assert!(!ran.load(Ordering::SeqCst), "{case} ran");
-        assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{case}");
-        assert_eq!(
-            error.retry_after_cause(),
-            Some(ControllerRetryAfterCause::LifecycleOperationOpen),
-            "{case}"
-        );
-        assert_eq!(
-            error.retry_after_header(),
-            Some(super::BUSY_RETRY_AFTER),
-            "{case}"
-        );
-        assert_eq!(snapshot(pool, id).await?, before, "{case}");
+    for supersede in [false, true] {
+        for kind in [OperationKind::Start, OperationKind::Restore] {
+            let ran = Arc::new(AtomicBool::new(false));
+            let flag = ran.clone();
+            let error = super::supersede_tests::gate(supersede)
+                .guard(&db, id, Some(kind), async move {
+                    flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+                .expect_err("refused");
+            let case = format!("{kind:?}, supersede {supersede}");
+            assert!(!ran.load(Ordering::SeqCst), "{case} ran");
+            if supersede {
+                assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{case}");
+                assert_eq!(
+                    error.retry_after_cause(),
+                    Some(ControllerRetryAfterCause::LifecycleOperationOpen),
+                    "{case}"
+                );
+                assert_eq!(
+                    error.retry_after_header(),
+                    Some(super::BUSY_RETRY_AFTER),
+                    "{case}"
+                );
+            } else {
+                assert_eq!(
+                    error.status(),
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    "{case}"
+                );
+                assert_eq!(
+                    error.retry_after_cause(),
+                    Some(ControllerRetryAfterCause::RestoreInFlight),
+                    "{case}"
+                );
+                assert!(error.is_refused_by_open_suspend(), "{case}");
+            }
+            assert_eq!(snapshot(pool, id).await?, before, "{case}");
+        }
     }
     Ok(())
 }

@@ -598,3 +598,50 @@ fn advisory_lock_key_matches_a_second_implementation() {
         );
     }
 }
+
+/// A rolled-back controller's drain counts queued or running wakes and
+/// resumes of any product and every queued or running `ecw` operation, and
+/// stops counting each once it settles.
+#[tokio::test(flavor = "current_thread")]
+async fn pending_rollback_work_counts_open_wakes_and_ecw_operations() -> TestResult {
+    let db = pg_test_db().await?;
+    assert!(
+        operations::pending_rollback_work(&db.pool)
+            .await?
+            .is_empty()
+    );
+    let target = format!("sbx_{}", Uuid::now_v7());
+    let wake = insert_queued(&db.pool, OperationKind::WakeSandbox, &target).await?;
+    insert_queued(&db.pool, OperationKind::ResumeSandbox, &target).await?;
+    insert_queued(&db.pool, OperationKind::DeleteSandbox, &target).await?;
+    let ecw = insert_queued(&db.pool, OperationKind::DeleteSandbox, &target).await?;
+    sqlx::query(sql!(
+        "UPDATE public_operations SET api_product = 'ecw', state = 'running'
+         WHERE operation_id = $1"
+    ))
+    .bind(ecw.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        operations::pending_rollback_work(&db.pool).await?,
+        operations::PendingRollbackWork {
+            wakes_and_resumes: 2,
+            ecw: 1,
+        }
+    );
+    sqlx::query(sql!(
+        "UPDATE public_operations SET state = 'succeeded'
+         WHERE operation_id = ANY($1)"
+    ))
+    .bind(vec![wake.as_uuid(), ecw.as_uuid()])
+    .execute(&db.pool)
+    .await?;
+    assert_eq!(
+        operations::pending_rollback_work(&db.pool).await?,
+        operations::PendingRollbackWork {
+            wakes_and_resumes: 1,
+            ecw: 0,
+        }
+    );
+    Ok(())
+}

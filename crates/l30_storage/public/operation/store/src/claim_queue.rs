@@ -32,38 +32,6 @@ where
     Ok(claim_lock_held)
 }
 
-/// Whether a wake of target `target_id` of `org_id`, any product's, that
-/// was requested ahead of the operation `before` is queued or running: a
-/// suspend lands after every wake requested before it, as a wake lands
-/// after every suspend requested before it (the sandbox store's
-/// `suspends_ahead`), whether or not the claim queue orders them.
-pub async fn wakes_ahead(
-    executor: impl Executor<'_>,
-    org_id: pplx_space_accounts::OrgId,
-    target_id: &str,
-    before: Uuid,
-) -> Result<bool, DbError> {
-    Ok(sqlx::query_scalar::<_, bool>(sql!(
-        "SELECT EXISTS (
-            SELECT 1
-              FROM public_operations op
-             WHERE op.org_id = $1
-               AND op.kind = 'wake_sandbox'
-               AND op.target_type = 'sandbox'
-               AND op.target_id = $2
-               AND op.state IN ('queued', 'running')
-               AND COALESCE((op.requested_at, op.operation_id) < (
-                   SELECT me.requested_at, me.operation_id
-                     FROM public_operations me
-                    WHERE me.org_id = $1 AND me.operation_id = $3), FALSE))"
-    ))
-    .bind(org_id)
-    .bind(target_id)
-    .bind(before)
-    .fetch_one(executor.into_sqlx())
-    .await?)
-}
-
 /// What [`claim_due`] claims, and how many.
 #[derive(Debug)]
 pub struct DueClaim<'a> {
@@ -134,11 +102,7 @@ pub struct DueClaimed {
 /// sandbox can start beside its old execution; otherwise the
 /// earliest-requested one if it is due; otherwise the earliest due
 /// unconditional delete with no create requested before it, so it is not
-/// stuck behind work in retry backoff but never overtakes a create. A wake
-/// (`$18`) with only suspends (`$19`) running under a live claim ahead of it
-/// starts beside them: the lifecycle gate hands it a suspend whose capture
-/// landed and answers busy to one still capturing, which the wake retries,
-/// so a wake never waits out a suspend's upload. Only sandboxes with
+/// stuck behind work in retry backoff but never overtakes a create. Only sandboxes with
 /// more than one active operation can hold anything back, so the window
 /// pass reads just those, in one sort. Kinds outside a sandbox's queue
 /// (`$8`, `outside_queue_kinds`) stay outside the key.
@@ -205,8 +169,6 @@ where
                     requested_at,
                     kind,
                     kind = $9 AND NOT (op.payload_json ? 'delete_if_idle') AS free_delete,
-                    kind = $18 AS wake,
-                    kind = $19 AS suspend,
                     next_attempt_at <= NOW() AS due,
                     state = $5 AND claim_token <> ''
                         AND claimed_at > NOW() - make_interval(secs => $2::BIGINT) AS live,
@@ -232,11 +194,7 @@ where
                         AND due
                         AND NOT COALESCE(BOOL_OR(kind = $10) OVER earlier, FALSE)
                         AND NOT COALESCE(BOOL_OR(free_delete AND due) OVER earlier, FALSE)
-                        AS first_free_delete,
-                    wake
-                        AND NOT live
-                        AND COALESCE(BOOL_AND(suspend AND live) OVER earlier, FALSE)
-                        AS over_suspend
+                        AS first_free_delete
              FROM active
              WINDOW queue AS (
                         PARTITION BY org_id, target_id ORDER BY requested_at, operation_id
@@ -247,10 +205,10 @@ where
          blocked AS (
              SELECT operation_id
              FROM ranked
-             WHERE NOT over_suspend AND (sandbox_live
+             WHERE sandbox_live
                 OR (sandbox_stale AND NOT first_stale)
                 OR (NOT sandbox_stale AND head_due AND position > 1)
-                OR (NOT sandbox_stale AND NOT head_due AND NOT first_free_delete))
+                OR (NOT sandbox_stale AND NOT head_due AND NOT first_free_delete)
          ),
          org_live AS (
              SELECT org_id, COUNT(*) AS live
@@ -452,8 +410,6 @@ where
     .bind(claim.per_org_non_teardown)
     .bind(claim.per_org_headroom)
     .bind(claim.admission_claim_token_prefix)
-    .bind(OperationKind::WakeSandbox.as_str())
-    .bind(OperationKind::SuspendSandbox.as_str())
     .fetch_all(conn.into_sqlx())
     .await?;
 

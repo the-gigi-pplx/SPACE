@@ -38,10 +38,6 @@ if over_cap == 0 or force == 1 then
   count = count + 1
 end
 
--- Only ever lengthen the key's expiry: a shorter-hold acquisition must not
--- expire a longer-held slot with the key (TTL is -1 or -2 when unset).
-if redis.call('TTL', key) < key_ttl then
-  redis.call('EXPIRE', key, key_ttl)
-end
+redis.call('EXPIRE', key, key_ttl)
 
 return { over_cap, added, count }

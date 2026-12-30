@@ -53,12 +53,11 @@ fn inline_switches_default_off_and_read_from_the_environment() {
     );
 
     env.set(INLINE_OPERATIONS_ENABLED_ENV, "true");
-    // Kinds that cannot run inline natively, the suspend only an ECW pause
-    // runs inline included, and names that are not kinds, are left out; a
-    // repeat counts once.
+    // Kinds that cannot run inline, and names that are not kinds, are left
+    // out; a repeat counts once.
     env.set(
         INLINE_KINDS_ENV,
-        " wake_sandbox,create_sandbox, delete_sandbox,suspend_sandbox,,not_a_kind,wake_sandbox",
+        " wake_sandbox,create_sandbox, delete_sandbox,,not_a_kind,wake_sandbox",
     );
     env.set(INLINE_MAX_CONCURRENT_ENV, "8");
     assert_eq!(
@@ -283,7 +282,7 @@ fn the_flag_holds_an_organization_back_under_the_env_master() {
 fn only_a_new_inline_capable_operation_counts_as_not_offered() {
     let created = CreatePublicOperationResult::Created(OperationId::new());
     let existing = CreatePublicOperationResult::Existing(OperationId::new());
-    for kind in NATIVE_INLINE_KINDS {
+    for kind in INLINE_CAPABLE_KINDS {
         assert!(counts_as_not_offered(*kind, &created), "{kind}");
         assert!(!counts_as_not_offered(*kind, &existing), "{kind}");
     }
@@ -291,37 +290,4 @@ fn only_a_new_inline_capable_operation_counts_as_not_offered() {
         OperationKind::DeleteSandbox,
         &created
     ));
-}
-
-/// A cause recorded inside an inline execution reaches its waiter;
-/// outside one, recording does nothing.
-#[tokio::test]
-async fn a_recorded_cause_reaches_only_its_own_execution() {
-    record_inline_cause(Arc::new("outside"));
-    let ((), cause) = with_inline_cause(async { record_inline_cause(Arc::new("inside")) }).await;
-    let cause = cause.expect("recorded");
-    assert_eq!(cause.downcast_ref::<&str>(), Some(&"inside"));
-}
-/// An inline answer counts only when its drive recorded an outcome
-/// under its own claim: a stale claim, or no outcome, leaves the
-/// operation's answer to the store.
-#[test]
-fn an_inline_outcome_counts_only_under_its_own_claim() {
-    use crate::public_operation_driver::TickReport;
-    let retried = TickReport {
-        claimed: 1,
-        retried: 1,
-        ..TickReport::default()
-    };
-    assert!(recorded_under_its_claim(&retried));
-    assert!(!recorded_under_its_claim(&TickReport {
-        stale_claims: 1,
-        ..retried.clone()
-    }));
-    assert!(!recorded_under_its_claim(&TickReport {
-        claimed: 1,
-        stale_claims: 1,
-        ..TickReport::default()
-    }));
-    assert!(!recorded_under_its_claim(&TickReport::default()));
 }

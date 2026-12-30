@@ -10,6 +10,7 @@ space_rust_library(
         "src/lib.rs",
         "src/listener.rs",
         "src/metrics.rs",
+        "src/release.rs",
     ],
     aliases = {
         "//crates/l10_foundation/metrics/emit:lib": "pplx_space_metrics_emit",
@@ -60,6 +61,8 @@ space_rust_test(
         "src/listener.rs",
         "src/listener/tests.rs",
         "src/metrics.rs",
+        "src/release.rs",
+        "src/release/tests.rs",
         "src/tests.rs",
     ],
     aliases = {
