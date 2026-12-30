@@ -339,18 +339,22 @@ async fn under_suspend(
         }
         // A started or paused row whose suspend's upload is still pending
         // (a drain's, with no suspend operation) holds the wake in the
-        // executor's settle, which answers the suspend finalizing.
+        // executor's settle, which answers the suspend finalizing; a
+        // retained backup there holds nothing.
         if let Some(sandbox) = row.as_ref()
             && matches!(sandbox.lifecycle.as_str(), "started" | "paused")
-            && pplx_space_snapshot_store::upload::reconnect_upload(
+            && let Some(upload) = pplx_space_snapshot_store::upload::reconnect_upload(
                 pool,
                 sandbox_id,
                 sandbox.active_execution_generation,
             )
             .await?
-            .is_some()
         {
-            return Ok(true);
+            let status = pplx_space_snapshot_store::attempt::state(pool, upload.id).await?;
+            if !crate::controllers::sandbox::is_retained_backup(status.as_deref(), sandbox, &upload)
+            {
+                return Ok(true);
+            }
         }
         let (queued, unopened, _, _) =
             pplx_space_sandbox_store::lifecycle_lease::supersede::suspends_ahead(

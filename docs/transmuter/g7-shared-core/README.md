@@ -401,12 +401,12 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 419 | +31076/−11595 (net +19481) |
-| base `907b1f03d0` | 53 | +3645/−772 (net +2873) |
-| release N `9cf337a499` | 48 | +3515/−966 (net +2549) |
-| the switch-free head `10d6a17617` | 22 | +460/−1008 (net −548) |
+| main `a229e69e8f` | 419 | +31089/−11595 (net +19494) |
+| base `907b1f03d0` | 53 | +3658/−772 (net +2886) |
+| release N `9cf337a499` | 48 | +3528/−966 (net +2562) |
+| the switch-free head `10d6a17617` | 22 | +483/−1018 (net −535) |
 
-Moving supersede into the engine is a net reduction of 548 production lines
+Moving supersede into the engine is a net reduction of 535 production lines
 against the switch-free head: it deletes the in-request connect wake, the
 controller's `connect_wake` and `settle_connect_suspend`,
 `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload

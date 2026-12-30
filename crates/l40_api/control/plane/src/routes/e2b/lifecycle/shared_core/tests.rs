@@ -1151,5 +1151,45 @@ async fn a_wake_is_under_a_suspend_ahead_of_it_or_a_pending_upload()
         under_suspend(&db, org_id, id, wake).await,
         "a pending upload holds it"
     );
+
+    // A podless execution's retained backup, committed with no source node
+    // to speak for it, holds nothing, as the executor's settle lets it go.
+    let id = seed(SandboxLifecycle::Started).await?;
+    let wake = record(id, OperationKind::WakeSandbox).await?;
+    sqlx::query(
+        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO snapshots (
+             id, sandbox_id, type, state, artifact_kind, artifact_origin, local_artifact_id,
+             timestamp
+         )
+         VALUES ($1, $2, 'full', 'ready', 'full', 'suspend', $3, NOW() - INTERVAL '1 hour')",
+    )
+    .bind(pplx_space_snapshot_model::SnapshotId::new())
+    .bind(id)
+    .bind(uuid::Uuid::now_v7())
+    .execute(pool)
+    .await?;
+    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db, id)
+        .await?
+        .ok_or("the sandbox is seeded")?;
+    assert!(
+        pplx_space_snapshot_store::upload::reconnect_upload(
+            &db,
+            id,
+            sandbox.active_execution_generation
+        )
+        .await?
+        .is_some(),
+        "the backup reads as the row's suspend upload"
+    );
+    assert!(
+        !under_suspend(&db, org_id, id, wake).await,
+        "a retained backup doesn't hold it"
+    );
     Ok(())
 }

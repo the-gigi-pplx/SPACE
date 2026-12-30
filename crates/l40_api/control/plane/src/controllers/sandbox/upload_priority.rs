@@ -98,6 +98,19 @@ fn promotion_request(
 #[cfg(test)]
 mod tests;
 
+/// Whether `upload`, its attempt reading `status`, is a committed backup no
+/// node can speak for on `sandbox` (a podless execution's retained one): it
+/// proves nothing and holds no wake.
+pub(crate) fn is_retained_backup(
+    status: Option<&str>,
+    sandbox: &Sandbox,
+    upload: &SuspendUpload,
+) -> bool {
+    status == Some("ready")
+        && sandbox.active_pod_uid.is_none()
+        && (upload.source_node_id.is_none() || upload.local_artifact_id.is_none())
+}
+
 impl SandboxController {
     /// A wake of a `suspended` or `restoring` row raises its committed
     /// suspend's upload priority without waiting on it, as the connect fence
@@ -216,16 +229,11 @@ impl SandboxController {
                 let status = pplx_space_snapshot_store::attempt::state(db, upload.id)
                     .await
                     .map_err(|_| unavailable())?;
-                if status.as_deref() == Some("ready")
-                    && current.active_pod_uid.is_none()
-                    && (upload.source_node_id.is_none() || upload.local_artifact_id.is_none())
-                {
-                    // A committed backup no node can speak for (a podless
-                    // execution's retained one) proves nothing and holds
-                    // nothing: the row goes on as it reads after the
-                    // commit, and one a finalize moved on meanwhile is
-                    // settled from there. A pod-backed carrier stays fenced
-                    // until its pod is resolved.
+                if is_retained_backup(status.as_deref(), &current, &upload) {
+                    // A retained backup holds nothing: the row goes on as
+                    // it reads after the commit, and one a finalize moved
+                    // on meanwhile is settled from there. A pod-backed
+                    // carrier stays fenced until its pod is resolved.
                     let fresh = super::fetch_sandbox(db, sandbox.id)
                         .await
                         .map_err(|_| unavailable())?
