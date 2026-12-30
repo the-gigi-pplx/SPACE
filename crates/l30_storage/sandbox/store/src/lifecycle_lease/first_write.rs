@@ -25,7 +25,7 @@
 //! opened and closed in between left.
 
 use pplx_space_golden_lifecycle::lease::Epoch;
-use pplx_space_postgres_pool::{Db, DbError, Executor};
+use pplx_space_postgres_pool::{Conn, Db, DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryAs;
@@ -247,11 +247,13 @@ impl FirstOpen {
     }
 
     /// [`Self::resolve_in`] for a fused write that ran as a statement of its
-    /// own on `db`. That statement committed when it returned, so the open
-    /// records no transaction for its later writes to check.
+    /// own on `conn` ([`Db::acquire`], taken before [`Self::bind`] so the
+    /// deadline it binds isn't spent waiting for a connection). That
+    /// statement committed when it returned, so the open records no
+    /// transaction for its later writes to check.
     pub async fn resolve_on(
         self,
-        db: &Db,
+        conn: &mut Conn,
         sandbox_id: SandboxId,
         opened: Result<Option<(i64, Option<String>)>, DbError>,
         from: Option<&[&str]>,
@@ -261,7 +263,7 @@ impl FirstOpen {
             Ok(resolved) => return Ok(resolved),
             Err(missed) => missed,
         };
-        let peeked = peek_lifecycle(db, sandbox_id).await;
+        let peeked = peek_lifecycle(&mut *conn, sandbox_id).await;
         match missed.classify(sandbox_id, peeked, from)? {
             Miss::Resolved(resolved) => Ok(resolved),
             Miss::Refuse => refuse(sandbox_id),
@@ -403,15 +405,22 @@ pub(super) async fn open_alone(
     let Some(mut first) = take(sandbox_id) else {
         return Ok(false);
     };
+    // The guard measures the caller's deadline from the statement's start,
+    // the seconds left that [`FirstOpen::bind`] reads, so the wait for a
+    // connection comes before that read, not inside the statement.
+    let mut conn = db.acquire().await?;
     loop {
         let opened = first
             .bind(sqlx::query_as::<_, (i64, Option<String>)>(OPEN_ALONE_SQL))
             .bind(sandbox_id.as_uuid())
             .bind(lifecycles)
-            .fetch_optional(db.into_sqlx())
+            .fetch_optional((&mut conn).into_sqlx())
             .await
             .map_err(DbError::from);
-        match first.resolve_on(db, sandbox_id, opened, lifecycles).await? {
+        match first
+            .resolve_on(&mut conn, sandbox_id, opened, lifecycles)
+            .await?
+        {
             Resolved::Opened | Resolved::Missed => return Ok(true),
             Resolved::Retry(again) => first = again,
         }

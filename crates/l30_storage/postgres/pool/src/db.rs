@@ -187,6 +187,22 @@ impl Db {
                 .await?,
         })
     }
+
+    /// Take one connection from the pool, held until dropped, for a caller
+    /// that measures what its statements do from once it holds one: a
+    /// statement run on `&Db` waits for a connection inside the call.
+    pub async fn acquire(&self) -> Result<Conn, DbError> {
+        Ok(Conn {
+            inner: self.pool.acquire().await?,
+        })
+    }
+}
+
+/// One pooled connection from [`Db::acquire`], back in the pool when
+/// dropped. Pass `&mut conn` to store verbs; each statement autocommits.
+#[derive(Debug)]
+pub struct Conn {
+    inner: sqlx::pool::PoolConnection<Postgres>,
 }
 
 /// What applies to every connection in a pool; what applies to one
@@ -569,6 +585,7 @@ mod sealed {
 
     impl Sealed for &super::Db {}
     impl Sealed for &mut super::Tx<'_> {}
+    impl Sealed for &mut super::Conn {}
     impl Sealed for &sqlx::PgPool {}
     impl Sealed for &mut sqlx::PgConnection {}
     impl Sealed for super::Tx<'_> {}
@@ -596,6 +613,12 @@ impl<'c> Executor<'c> for &'c Db {
 }
 
 impl<'c> Executor<'c> for &'c mut Tx<'_> {
+    fn into_sqlx(self) -> SqlxExecutor<'c> {
+        SqlxExecutor(SqlxExecutorInner::Connection(&mut self.inner))
+    }
+}
+
+impl<'c> Executor<'c> for &'c mut Conn {
     fn into_sqlx(self) -> SqlxExecutor<'c> {
         SqlxExecutor(SqlxExecutorInner::Connection(&mut self.inner))
     }

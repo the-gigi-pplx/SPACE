@@ -24,7 +24,7 @@ mod listener;
 pub mod metrics;
 pub mod release;
 
-pub use db::{Db, DbOptions, Executor, SavedLockTimeout, Tx, TxSettings};
+pub use db::{Conn, Db, DbOptions, Executor, SavedLockTimeout, Tx, TxSettings};
 pub use error::{DbError, DbErrorKind};
 pub use listener::set_listener_keepalives;
 

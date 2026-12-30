@@ -2643,33 +2643,56 @@ async fn joinable_active_sandbox_operation(
     // A suspend a restore superseded is refused at its open, so a new
     // suspend joining it would answer that refusal instead of suspending
     // the sandbox the restore left running: it queues behind it instead.
-    let superseded = if kind == OperationKind::SuspendSandbox
-        && let Ok(sandbox) = target_id.parse::<pplx_space_public_api::PublicSandboxId>()
-    {
-        pplx_space_sandbox_store::lifecycle_lease::supersede::superseded_keys(
+    let sandbox = (kind == OperationKind::SuspendSandbox)
+        .then(|| {
+            target_id
+                .parse::<pplx_space_public_api::PublicSandboxId>()
+                .ok()
+        })
+        .flatten()
+        .map(SandboxId::from);
+    loop {
+        let superseded = match sandbox {
+            Some(sandbox) => superseded_suspends(tx, sandbox).await?,
+            None => Vec::new(),
+        };
+        let joinable = operation_store::operations::joinable_on_sandbox(
             &mut *tx,
-            SandboxId::from(sandbox),
+            org_id,
+            kind,
+            target_id,
+            joiner,
+            api_product.map(ApiProduct::as_str),
+            activating_client,
+            OUTSIDE_SANDBOX_QUEUE_KINDS,
+            &superseded,
         )
-        .await?
-        .iter()
-        .filter_map(|key| key.parse::<OperationId>().ok())
-        .map(OperationId::as_uuid)
-        .collect()
-    } else {
-        Vec::new()
-    };
-    operation_store::operations::joinable_on_sandbox(
-        &mut *tx,
-        org_id,
-        kind,
-        target_id,
-        joiner,
-        api_product.map(ApiProduct::as_str),
-        activating_client,
-        OUTSIDE_SANDBOX_QUEUE_KINDS,
-        &superseded,
+        .await?;
+        // The two reads are separate statements, so a wake can supersede
+        // the suspend found, and finish, between them. Read the keys again:
+        // one superseded since is looked for again, without it.
+        if let (Some(sandbox), Some(found)) = (sandbox, &joinable)
+            && superseded_suspends(tx, sandbox)
+                .await?
+                .contains(&found.operation_id)
+        {
+            continue;
+        }
+        return Ok(joinable);
+    }
+}
+
+/// The operations of the suspends superseded on `sandbox`
+/// ([`pplx_space_sandbox_store::lifecycle_lease::supersede::superseded_keys`]).
+async fn superseded_suspends(tx: &mut Tx<'_>, sandbox: SandboxId) -> Result<Vec<Uuid>, DbError> {
+    Ok(
+        pplx_space_sandbox_store::lifecycle_lease::supersede::superseded_keys(&mut *tx, sandbox)
+            .await?
+            .iter()
+            .filter_map(|key| key.parse::<OperationId>().ok())
+            .map(OperationId::as_uuid)
+            .collect(),
     )
-    .await
 }
 
 /// The kinds that activate a sandbox, which admission counts against the

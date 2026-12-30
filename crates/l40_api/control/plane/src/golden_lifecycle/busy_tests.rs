@@ -212,6 +212,43 @@ async fn a_late_open_is_busy_and_rolls_back() -> TestResult {
     Ok(())
 }
 
+/// An open committed on its own that waits for a connection past the
+/// caller's deadline is refused as late, and lands nothing: the deadline it
+/// binds is read once it holds the connection.
+#[tokio::test]
+async fn a_lone_open_that_waits_for_a_connection_past_its_deadline_is_late() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let one = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&test_db.database_url)
+        .await?;
+    let db = Db::from(one.clone());
+    let id = insert_sandbox(pool, "stopped").await?;
+    let before = snapshot(pool, id).await?;
+    let held = one.acquire().await?;
+    let late = lease::PendingOpen {
+        open_by: Some(Instant::now() + Duration::from_millis(300)),
+        ..pending(OperationKind::Start)
+    };
+    let (opened, end) = lease::deferred(id, late, async {
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(held);
+        });
+        let opened = lease::open_pending_now(&db, id).await;
+        release.await?;
+        TestResult::Ok(opened)
+    })
+    .await;
+    assert_busy(&opened?);
+    assert!(matches!(end, lease::DeferredEnd::Late), "{end:?}");
+    assert_eq!(snapshot(pool, id).await?, before);
+    Ok(())
+}
+
 /// Work that outlives its gate (a cancelled request's detached work) is
 /// refused as busy: nothing is left to close what it would open.
 #[tokio::test]
