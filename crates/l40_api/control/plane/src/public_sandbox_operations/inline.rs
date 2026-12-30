@@ -25,7 +25,13 @@ impl InlineExecutor for CreateSandboxOperationExecutor {
 impl InlineExecutor for SandboxLifecycleOperationExecutor {
     fn execute(&self, operation: ClaimedPublicOperation) -> InlineExecution {
         let executor = self.clone();
-        Box::pin(async move { executor.execute(&operation).await.into() })
+        // The execution runs in its own task: the request's wake trace
+        // goes with it, so the restore it observes reaches the request's
+        // span, as the substrate's detached wakes carry it.
+        let trace = crate::wake_trace::current();
+        Box::pin(crate::wake_trace::scope(trace, async move {
+            executor.execute(&operation).await.into()
+        }))
     }
 }
 
@@ -51,7 +57,8 @@ impl NativeExecutorKind {
             OperationKind::CreateSandbox => Some(Self::Create),
             OperationKind::WakeSandbox
             | OperationKind::ResumeSandbox
-            | OperationKind::StartSandbox => Some(Self::Lifecycle),
+            | OperationKind::StartSandbox
+            | OperationKind::SuspendSandbox => Some(Self::Lifecycle),
             _ => None,
         }
     }

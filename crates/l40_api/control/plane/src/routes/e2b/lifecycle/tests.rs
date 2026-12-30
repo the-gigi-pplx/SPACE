@@ -244,7 +244,7 @@ mod delete {
 
     use super::*;
     use crate::public_operations::{
-        ClaimLimits, ClaimPublicOperations, CompleteClaimedPublicOperation,
+        ApiProduct, ClaimLimits, ClaimPublicOperations, CompleteClaimedPublicOperation,
     };
 
     // Long enough to observe a queued row a few times, short enough that a
@@ -280,6 +280,7 @@ mod delete {
         .into_json();
         match store
             .create_or_join_active_sandbox_delete(
+                ApiProduct::Native,
                 OrgId::from_uuid(SEED_ORG_ID),
                 &sandbox_id.to_string(),
                 payload,
@@ -352,7 +353,7 @@ mod delete {
         use crate::public_operation_driver::{
             OperationExecutionConfig, OperationExecutor, drive_claimed_operation,
         };
-        use crate::public_operations::{ApiProduct, CreatePublicOperation};
+        use crate::public_operations::CreatePublicOperation;
         use crate::public_sandbox_operations::SandboxLifecycleOperationExecutor;
         use pplx_space_accounts::UserId;
         use pplx_space_db_test_fixtures::{
@@ -426,7 +427,13 @@ mod delete {
         assert_eq!(report.retried, 1, "the native delete waits on the upload");
 
         let joined = store
-            .create_or_join_active_sandbox_delete(org_id, &target_id, payload, None)
+            .create_or_join_active_sandbox_delete(
+                ApiProduct::Native,
+                org_id,
+                &target_id,
+                payload,
+                None,
+            )
             .await?;
         assert!(
             matches!(joined, CreatePublicOperationResult::Existing(id) if id == native),
@@ -471,6 +478,7 @@ mod delete {
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
         let error = PublicOperationStore::new(pool)
             .create_or_join_active_sandbox_delete(
+                ApiProduct::Native,
                 OrgId::from_uuid(SEED_ORG_ID),
                 &PublicSandboxId::new().to_string(),
                 serde_json::json!({}),

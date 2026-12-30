@@ -485,12 +485,13 @@ async fn connect_resume_reports_applied_receipt() -> TestResult {
     )));
     let (_guard, events) = capture_applied_receipt(&worker.state, "resume_completed");
     controller
-        .connect_wake(
+        .resume_paused_in_place(
             &Db::from(db.pool.clone()),
             &sandbox,
             SandboxApiMetricIdentity::native("connect"),
-            Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
             ActivationClient::Native,
+            crate::controllers::sandbox::IfResidentGone::Wake,
+            true,
             std::time::Instant::now(),
         )
         .await?;

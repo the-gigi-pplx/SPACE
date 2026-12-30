@@ -35,6 +35,7 @@ use crate::{
     },
 };
 
+mod admission;
 pub(crate) mod auth;
 mod constants;
 mod fork;
@@ -45,6 +46,7 @@ mod template_build;
 mod translate;
 mod types;
 
+use admission::*;
 use auth::*;
 use constants::*;
 use fork::*;

@@ -95,6 +95,7 @@ fn an_open_operation_makes_every_request_busy_unless_done_or_gone() {
                     lifecycle: Some(*lifecycle),
                     open: Some(*open),
                     held: false,
+                    settling: false,
                 };
                 let resting = admit(*request, &Facts::resting(*lifecycle));
                 let want = match resting {
@@ -121,6 +122,7 @@ fn a_hold_makes_every_request_busy_unless_done_or_gone() {
                     lifecycle: Some(*lifecycle),
                     open,
                     held: true,
+                    settling: false,
                 };
                 let resting = admit(*request, &Facts::resting(*lifecycle));
                 let want = match resting {
@@ -232,7 +234,11 @@ enum X {
     R,
     /// Needs a restore.
     W,
-    /// Not running.
+    /// Converging: an operation bringing it up is in flight.
+    C,
+    /// Transitioning through an operation the access doesn't wait on.
+    T,
+    /// At rest where the access can't run.
     N,
     /// Invalid.
     I,
@@ -243,22 +249,22 @@ enum X {
 /// What each access answers on each lifecycle. Columns: exec, connect,
 /// files, ports, snapshot.
 const ACCESS: &[(L, [X; 5])] = {
-    use X::{A, G, I, N, R, W};
+    use X::{A, C, G, I, N, R, T, W};
     &[
         (L::Created, [I, I, I, I, I]),
-        (L::Creating, [N, N, N, N, N]),
-        (L::Starting, [N, N, N, N, N]),
+        (L::Creating, [T, T, T, T, T]),
+        (L::Starting, [C, C, C, C, C]),
         (L::Started, [A, A, A, A, A]),
-        (L::Restoring, [W, W, W, W, N]),
-        (L::Pausing, [N, N, N, N, N]),
+        (L::Restoring, [C, C, C, C, C]),
+        (L::Pausing, [R, R, R, R, T]),
         (L::Paused, [R, R, R, R, A]),
-        (L::Resuming, [N, N, N, N, N]),
-        (L::Suspending, [W, W, W, W, N]),
+        (L::Resuming, [C, C, C, C, C]),
+        (L::Suspending, [W, W, W, W, T]),
         (L::Suspended, [W, W, W, W, N]),
-        (L::Stopping, [N, N, N, N, N]),
+        (L::Stopping, [T, T, T, T, T]),
         (L::Stopped, [N, N, N, N, N]),
         (L::Deleting, [G, G, G, G, G]),
-        (L::Checkpointing, [N, N, N, N, N]),
+        (L::Checkpointing, [T, T, T, T, T]),
         (L::Quarantined, [N, N, N, N, N]),
         (L::Failed, [N, N, N, N, N]),
     ]
@@ -274,7 +280,9 @@ fn every_access_on_every_lifecycle_answers_its_table_cell() {
                 X::A => AccessAdmission::Allowed,
                 X::R => AccessAdmission::Wake(K::Resume),
                 X::W => AccessAdmission::Wake(K::Restore),
-                X::N => AccessAdmission::NotRunning,
+                X::C => AccessAdmission::Converging(*lifecycle),
+                X::T => AccessAdmission::Transitioning(*lifecycle),
+                X::N => AccessAdmission::AtRest(*lifecycle),
                 X::I => AccessAdmission::Invalid,
                 X::G => AccessAdmission::Gone,
             };
@@ -285,6 +293,7 @@ fn every_access_on_every_lifecycle_answers_its_table_cell() {
                     lifecycle: Some(*lifecycle),
                     open,
                     held,
+                    settling: false,
                 };
                 assert_eq!(
                     admit_access(*access, &facts),
@@ -297,18 +306,45 @@ fn every_access_on_every_lifecycle_answers_its_table_cell() {
                 lifecycle: Some(*lifecycle),
                 open: Some(K::Delete),
                 held: false,
+                settling: false,
             };
             assert_eq!(admit_access(*access, &deleting), AccessAdmission::Gone);
         }
     }
 }
 
+/// The wake an access needs is the one a wake admits where the row rests
+/// or is landing: a pause in flight lands paused, a suspend suspended.
 #[test]
 fn an_access_that_wakes_names_the_operation_a_wake_admits() {
     for lifecycle in LIFECYCLES {
         if let AccessAdmission::Wake(kind) = admit_access(Access::Exec, &Facts::resting(*lifecycle))
         {
-            assert_eq!(kind, Request::Wake.operation(*lifecycle), "{lifecycle:?}");
+            let landing = match lifecycle {
+                L::Pausing => L::Paused,
+                L::Suspending => L::Suspended,
+                other => *other,
+            };
+            assert_eq!(kind, Request::Wake.operation(landing), "{lifecycle:?}");
+        }
+    }
+}
+
+/// A start the guest is still settling from is converging for every
+/// access; a settling flag on any other lifecycle changes nothing.
+#[test]
+fn a_settling_start_is_converging() {
+    for access in Access::ALL {
+        for lifecycle in LIFECYCLES {
+            let settling = Facts {
+                settling: true,
+                ..Facts::resting(*lifecycle)
+            };
+            let want = match lifecycle {
+                L::Started => AccessAdmission::Converging(L::Started),
+                other => admit_access(*access, &Facts::resting(*other)),
+            };
+            assert_eq!(admit_access(*access, &settling), want, "{lifecycle:?}");
         }
     }
 }
