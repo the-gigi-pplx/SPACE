@@ -102,7 +102,11 @@ pub struct DueClaimed {
 /// sandbox can start beside its old execution; otherwise the
 /// earliest-requested one if it is due; otherwise the earliest due
 /// unconditional delete with no create requested before it, so it is not
-/// stuck behind work in retry backoff but never overtakes a create. Only sandboxes with
+/// stuck behind work in retry backoff but never overtakes a create. A wake
+/// (`$18`) with only suspends (`$19`) running under a live claim ahead of it
+/// starts beside them: the lifecycle gate hands it a suspend whose capture
+/// landed and answers busy to one still capturing, which the wake retries,
+/// so a wake never waits out a suspend's upload. Only sandboxes with
 /// more than one active operation can hold anything back, so the window
 /// pass reads just those, in one sort. Kinds outside a sandbox's queue
 /// (`$8`, `outside_queue_kinds`) stay outside the key.
@@ -169,6 +173,8 @@ where
                     requested_at,
                     kind,
                     kind = $9 AND NOT (op.payload_json ? 'delete_if_idle') AS free_delete,
+                    kind = $18 AS wake,
+                    kind = $19 AS suspend,
                     next_attempt_at <= NOW() AS due,
                     state = $5 AND claim_token <> ''
                         AND claimed_at > NOW() - make_interval(secs => $2::BIGINT) AS live,
@@ -194,7 +200,11 @@ where
                         AND due
                         AND NOT COALESCE(BOOL_OR(kind = $10) OVER earlier, FALSE)
                         AND NOT COALESCE(BOOL_OR(free_delete AND due) OVER earlier, FALSE)
-                        AS first_free_delete
+                        AS first_free_delete,
+                    wake
+                        AND NOT live
+                        AND COALESCE(BOOL_AND(suspend AND live) OVER earlier, FALSE)
+                        AS over_suspend
              FROM active
              WINDOW queue AS (
                         PARTITION BY org_id, target_id ORDER BY requested_at, operation_id
@@ -205,10 +215,10 @@ where
          blocked AS (
              SELECT operation_id
              FROM ranked
-             WHERE sandbox_live
+             WHERE NOT over_suspend AND (sandbox_live
                 OR (sandbox_stale AND NOT first_stale)
                 OR (NOT sandbox_stale AND head_due AND position > 1)
-                OR (NOT sandbox_stale AND NOT head_due AND NOT first_free_delete)
+                OR (NOT sandbox_stale AND NOT head_due AND NOT first_free_delete))
          ),
          org_live AS (
              SELECT org_id, COUNT(*) AS live
@@ -410,6 +420,8 @@ where
     .bind(claim.per_org_non_teardown)
     .bind(claim.per_org_headroom)
     .bind(claim.admission_claim_token_prefix)
+    .bind(OperationKind::WakeSandbox.as_str())
+    .bind(OperationKind::SuspendSandbox.as_str())
     .fetch_all(conn.into_sqlx())
     .await?;
 

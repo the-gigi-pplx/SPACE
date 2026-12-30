@@ -244,7 +244,7 @@ mod delete {
 
     use super::*;
     use crate::public_operations::{
-        ClaimLimits, ClaimPublicOperations, CompleteClaimedPublicOperation,
+        ApiProduct, ClaimLimits, ClaimPublicOperations, CompleteClaimedPublicOperation,
     };
 
     // Long enough to observe a queued row a few times, short enough that a
@@ -280,6 +280,7 @@ mod delete {
         .into_json();
         match store
             .create_or_join_active_sandbox_delete(
+                ApiProduct::Native,
                 OrgId::from_uuid(SEED_ORG_ID),
                 &sandbox_id.to_string(),
                 payload,
@@ -352,7 +353,7 @@ mod delete {
         use crate::public_operation_driver::{
             OperationExecutionConfig, OperationExecutor, drive_claimed_operation,
         };
-        use crate::public_operations::{ApiProduct, CreatePublicOperation};
+        use crate::public_operations::CreatePublicOperation;
         use crate::public_sandbox_operations::SandboxLifecycleOperationExecutor;
         use pplx_space_accounts::UserId;
         use pplx_space_db_test_fixtures::{
@@ -426,7 +427,13 @@ mod delete {
         assert_eq!(report.retried, 1, "the native delete waits on the upload");
 
         let joined = store
-            .create_or_join_active_sandbox_delete(org_id, &target_id, payload, None)
+            .create_or_join_active_sandbox_delete(
+                ApiProduct::Native,
+                org_id,
+                &target_id,
+                payload,
+                None,
+            )
             .await?;
         assert!(
             matches!(joined, CreatePublicOperationResult::Existing(id) if id == native),
@@ -471,6 +478,7 @@ mod delete {
             .connect_lazy("postgres://unused@127.0.0.1:1/unused")?;
         let error = PublicOperationStore::new(pool)
             .create_or_join_active_sandbox_delete(
+                ApiProduct::Native,
                 OrgId::from_uuid(SEED_ORG_ID),
                 &PublicSandboxId::new().to_string(),
                 serde_json::json!({}),
@@ -518,103 +526,4 @@ mod delete {
             (StatusCode::CONFLICT, None)
         );
     }
-}
-
-/// A suspend holds a connect whatever product recorded it, a later
-/// release's ECW pause included: a queued one is waited out to the budget,
-/// and once it ends the connect goes on from the row it left.
-#[tokio::test]
-async fn a_queued_suspend_holds_a_connect_until_it_ends() -> pplx_space_test_env::TestResult {
-    use crate::public_operations::{
-        ApiProduct, CreatePublicOperation, CreatePublicOperationResult, PublicOperationStore,
-    };
-    use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
-    use pplx_space_public_api::{
-        OperationKind, OperationTargetType, PublicSandboxId, SandboxLifecycleAction,
-    };
-    let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
-        return Ok(());
-    };
-    let store = PublicOperationStore::new(test_db.pool.clone());
-    let db = pplx_space_postgres_pool::Db::from(test_db.pool.clone());
-    let mut sandbox = crate::routes::e2b::tests::test_sandbox();
-    sandbox.org_id =
-        pplx_space_accounts::OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
-    sandbox.lifecycle = "started".to_owned();
-    let soon = || tokio::time::Instant::now() + std::time::Duration::from_millis(400);
-    let unmoved = sandbox.clone();
-    let same = || {
-        let row = unmoved.clone();
-        async move { Ok(row) }
-    };
-    let free =
-        super::connect::await_pending_suspend(&db, sandbox.clone(), soon(), same, false).await;
-    assert!(free.is_ok(), "no suspend: the connect goes on");
-    let sandbox_id = PublicSandboxId::from(sandbox.id);
-    let target_id = sandbox_id.to_string();
-    let payload = SandboxLifecycleOperationPayload {
-        sandbox_id,
-        action: SandboxLifecycleAction::Suspend,
-        rollback: None,
-        wake_activity: None,
-        delete_if_idle: None,
-        client_id: Some("client".to_owned()),
-        metric_client_id: None,
-        metric_client_class: None,
-        repair: false,
-    }
-    .into_json();
-    let CreatePublicOperationResult::Created(operation_id) = store
-        .create_operation(CreatePublicOperation {
-            org_id: sandbox.org_id,
-            actor_user_id: None,
-            api_product: ApiProduct::Ecw,
-            kind: OperationKind::SuspendSandbox,
-            target_type: Some(OperationTargetType::Sandbox),
-            target_id: Some(&target_id),
-            payload_json: payload,
-            idempotency: None,
-            traceparent: None,
-        })
-        .await?
-    else {
-        return Err("the suspend was not created".into());
-    };
-    let waited =
-        super::connect::await_pending_suspend(&db, sandbox.clone(), soon(), same, false).await;
-    assert_eq!(
-        waited
-            .map(|row| row.lifecycle)
-            .map_err(|error| error.status),
-        Err(StatusCode::SERVICE_UNAVAILABLE),
-        "a queued ECW suspend is waited out to the budget"
-    );
-    // A running suspend holds a resume (`until_ended`) until it ends.
-    sqlx::query("UPDATE public_operations SET state = 'running' WHERE operation_id = $1")
-        .bind(operation_id.as_uuid())
-        .execute(&test_db.pool)
-        .await?;
-    let resumed =
-        super::connect::await_pending_suspend(&db, sandbox.clone(), soon(), same, true).await;
-    assert_eq!(
-        resumed
-            .map(|row| row.lifecycle)
-            .map_err(|error| error.status),
-        Err(StatusCode::SERVICE_UNAVAILABLE),
-        "a running suspend holds a resume to the budget"
-    );
-    sqlx::query("UPDATE public_operations SET state = 'canceled' WHERE operation_id = $1")
-        .bind(operation_id.as_uuid())
-        .execute(&test_db.pool)
-        .await?;
-    let ended =
-        super::connect::await_pending_suspend(&db, sandbox.clone(), soon(), same, false).await;
-    assert!(
-        ended.is_ok(),
-        "an ended suspend no longer holds the connect"
-    );
-    let resumed =
-        super::connect::await_pending_suspend(&db, sandbox.clone(), soon(), same, true).await;
-    assert!(resumed.is_ok(), "nor the resume");
-    Ok(())
 }

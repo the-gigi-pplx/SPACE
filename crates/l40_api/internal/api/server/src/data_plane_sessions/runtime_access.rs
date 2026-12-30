@@ -39,13 +39,7 @@ pub(super) async fn fetch_sandbox_runtime_access_row(
 pub(super) fn sandbox_runtime_access_from_row(
     row: SandboxRuntimeAccessRow,
 ) -> SandboxRuntimeAccess {
-    let lifecycle = row
-        .lifecycle
-        .trim()
-        .to_ascii_lowercase()
-        .parse::<SandboxLifecycle>()
-        .ok();
-    let decision = sandbox_runtime_access_decision(lifecycle, row.lifecycle_changed_recently);
+    let decision = runtime_access_decision(&row);
     SandboxRuntimeAccess {
         decision: decision as i32,
         retry_after_ms: if decision == SandboxRuntimeAccessDecision::RetryableConverging {
@@ -56,34 +50,42 @@ pub(super) fn sandbox_runtime_access_from_row(
     }
 }
 
-pub(super) fn sandbox_runtime_access_decision(
-    lifecycle: Option<SandboxLifecycle>,
-    lifecycle_changed_recently: bool,
+/// The data plane's decision for a file or process access, from what the
+/// shared admission gate answers the row: a lifecycle this release can't
+/// read is unknown; a sandbox at rest where nothing runs is unavailable; one
+/// a wake brings up, or one coming up or settling from a start, is worth a
+/// retry; anything else, a `deleting` or legacy `created` row included,
+/// lets the runtime's own answer through. A delete the lease shows accepted
+/// makes the sandbox gone, so it never asks for a retry: what would have
+/// been one lets the runtime's answer through, as `deleting` does, and a
+/// sandbox at rest stays unavailable.
+pub(super) fn runtime_access_decision(
+    row: &SandboxRuntimeAccessRow,
 ) -> SandboxRuntimeAccessDecision {
-    match lifecycle {
-        Some(
-            SandboxLifecycle::Failed | SandboxLifecycle::Quarantined | SandboxLifecycle::Stopped,
-        ) => SandboxRuntimeAccessDecision::TerminalUnavailable,
-        Some(
-            SandboxLifecycle::Suspended
-            | SandboxLifecycle::Suspending
-            | SandboxLifecycle::Pausing
-            | SandboxLifecycle::Paused
-            | SandboxLifecycle::Restoring
-            | SandboxLifecycle::Resuming
-            | SandboxLifecycle::Starting,
-        ) => SandboxRuntimeAccessDecision::RetryableConverging,
-        Some(SandboxLifecycle::Started) if lifecycle_changed_recently => {
-            SandboxRuntimeAccessDecision::RetryableConverging
-        }
-        Some(
-            SandboxLifecycle::Created
-            | SandboxLifecycle::Creating
-            | SandboxLifecycle::Started
-            | SandboxLifecycle::Stopping
-            | SandboxLifecycle::Deleting
-            | SandboxLifecycle::Checkpointing,
-        ) => SandboxRuntimeAccessDecision::Ready,
-        None => SandboxRuntimeAccessDecision::Unknown,
+    use SandboxRuntimeAccessDecision as D;
+    let Ok(lifecycle) = row
+        .lifecycle
+        .trim()
+        .to_ascii_lowercase()
+        .parse::<SandboxLifecycle>()
+    else {
+        return D::Unknown;
+    };
+    let settling = row.lifecycle_changed_recently;
+    let decision = match data_plane_admission(lifecycle, settling, false) {
+        AccessAdmission::AtRest(_) => D::TerminalUnavailable,
+        AccessAdmission::Wake(_) | AccessAdmission::Converging(_) => D::RetryableConverging,
+        AccessAdmission::Allowed
+        | AccessAdmission::Transitioning(_)
+        | AccessAdmission::Invalid
+        | AccessAdmission::Gone => D::Ready,
+    };
+    let open_delete = row.op_kind.as_deref() == Some("delete");
+    if decision == D::RetryableConverging
+        && data_plane_admission(lifecycle, settling, open_delete) == AccessAdmission::Gone
+    {
+        D::Ready
+    } else {
+        decision
     }
 }
