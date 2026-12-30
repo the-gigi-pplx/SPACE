@@ -225,104 +225,165 @@ impl SandboxController {
             .await
     }
 
-    pub(crate) async fn connect_wake(
+    /// A wake or resume run through the golden gate on the budget left from
+    /// `started`: it supersedes a suspend whose capture
+    /// landed and answers busy to one still capturing. A resume here is the
+    /// resident one, fenced to the row's execution generation, for a VM the
+    /// node proved paused in place.
+    async fn gated_wake(
         &self,
         db: &Db,
         sandbox: &Sandbox,
         identity: SandboxApiMetricIdentity,
-        in_place: Option<pplx_space_sbx_mgr_client::proto::SandboxLifecycleState>,
+        action: SandboxAction,
         client: ActivationClient,
+        started: std::time::Instant,
+    ) -> Result<(), ControllerError> {
+        let gate = &self.golden_lifecycle;
+        let stored = stored_lifecycle(Some(sandbox));
+        let tracked = self.lifecycle.tracked_action(
+            db,
+            sandbox,
+            identity,
+            action,
+            (None, client),
+            Some(started),
+            std::time::Duration::ZERO,
+        );
+        // A join waits only as long as the connect's own budget has left.
+        let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
+        // The tracked action already spends from `started`.
+        let seen = sandbox.seen_lease(sandbox.id);
+        let kind = gate.operation_for(action, stored);
+        let joined = move || joined_wake_body(sandbox.id, action);
+        let wake = move |_| Box::pin(tracked);
+        if gate.supersedes(action) {
+            gate.guard_waking_seen(
+                db,
+                sandbox.id,
+                seen,
+                kind,
+                join_key(action, true),
+                wake,
+                within,
+                joined,
+            )
+            .await
+            .map(drop)
+        } else {
+            gate.guard_joining_seen(
+                db,
+                sandbox.id,
+                seen,
+                kind,
+                join_key(action, true),
+                wake,
+                within,
+                joined,
+            )
+            .await
+            .map(drop)
+        }
+    }
+
+    /// Resumes a VM a wake's suspend proof found paused in place on its
+    /// pod: the resident, generation-fenced resume, for any product's wake,
+    /// on the budget left from `started`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the resume's caller, budget and fallback"
+    )]
+    pub(crate) async fn resume_paused_in_place(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        identity: SandboxApiMetricIdentity,
+        client: ActivationClient,
+        if_gone: IfResidentGone,
+        reports_reconnect: bool,
         started: std::time::Instant,
     ) -> Result<(), ControllerError> {
         use crate::metrics::sandbox::api::{
             ReconnectOutcome as Outcome, ReconnectReason as Reason, ReconnectTerminalPhase as Phase,
         };
-        use AutoLifecycleTouchOutcome::{AlreadyCurrent, Applied, Disabled};
-        use pplx_space_sbx_mgr_client::proto::SandboxLifecycleState;
-        let lifecycle = &self.lifecycle;
-        let args = (None, client);
-        let gate = &self.golden_lifecycle;
-        let stored = stored_lifecycle(Some(sandbox));
-        admit_entry(sandbox.id, Some(sandbox), identity, SandboxAction::Wake)?;
-        let run = |action| {
-            let tracked = lifecycle.tracked_action(
-                db,
-                sandbox,
-                identity,
-                action,
-                args,
-                Some(started),
-                std::time::Duration::ZERO,
-            );
-            // A join waits only as long as the connect's own budget has
-            // left.
-            let within = super::DEFAULT_BLOCKING_WAIT_TIMEOUT.saturating_sub(started.elapsed());
-            // The connect's tracked action already spends from `started`.
-            let seen = sandbox.seen_lease(sandbox.id);
-            let kind = gate.operation_for(action, stored);
-            let joined = move || joined_wake_body(sandbox.id, action);
-            let wake = move |_| Box::pin(tracked);
-            async move {
-                if gate.supersedes(action) {
-                    gate.guard_waking_seen(
-                        db,
-                        sandbox.id,
-                        seen,
-                        kind,
-                        join_key(action, true),
-                        wake,
-                        within,
-                        joined,
-                    )
-                    .await
-                } else {
-                    gate.guard_joining_seen(
-                        db,
-                        sandbox.id,
-                        seen,
-                        kind,
-                        join_key(action, true),
-                        wake,
-                        within,
-                        joined,
-                    )
-                    .await
-                }
-            }
-        };
-        let now = std::time::SystemTime::now();
-        let result = match in_place {
-            Some(SandboxLifecycleState::Started) => self
-                .touch_auto_lifecycle_access_if_started(sandbox, now.into())
-                .await
-                .and_then(|outcome| match outcome {
-                    Applied | AlreadyCurrent | Disabled => Ok(()),
-                    _ => Err(ControllerError::service_unavailable(
-                        "resident keepalive failed",
-                    )),
-                }),
-            // The resume opens its operation before its node calls, so the
-            // connect's budget isn't a timeout around the gate, which would
-            // drop the gate after the open and leave the operation open
-            // until its deadline. It bounds the gate's reads (`within`
-            // above), the open's wait for the row's lock and the node calls
-            // (the resume's own arm), and the gate closes what opened.
-            Some(SandboxLifecycleState::Paused) => {
-                Box::pin(run(SandboxAction::Resume)).await.map(drop)
-            }
-            _ => return Box::pin(run(SandboxAction::Wake)).await.map(drop),
-        };
-        let (outcome, phase, reason) = if result.is_err() {
-            (Outcome::WakeFailed, Phase::Api, Reason::Unavailable)
-        } else if in_place == Some(SandboxLifecycleState::Started) {
-            (Outcome::Connected, Phase::NoWake, Reason::NoWakeNeeded)
-        } else {
-            (Outcome::WakeSubmitted, Phase::Ready, Reason::Ok)
-        };
-        use super::record_reconnect_attempt as record;
-        let initial = &sandbox.lifecycle;
-        record(identity, initial, outcome, phase, reason, started);
+        let resumed = self.resume_or_wake(db, sandbox, identity, client, started, if_gone);
+        let (result, reported) = Box::pin(resumed).await;
+        // A wake's resident resume is its reconnect, reported as the
+        // connect's own resident arm reports it, unless a fallback wake
+        // already reported it.
+        if reports_reconnect && !reported {
+            let (outcome, phase, reason) = if result.is_err() {
+                (Outcome::WakeFailed, Phase::Api, Reason::Unavailable)
+            } else {
+                (Outcome::WakeSubmitted, Phase::Ready, Reason::Ok)
+            };
+            let initial = &sandbox.lifecycle;
+            super::record_reconnect_attempt(identity, initial, outcome, phase, reason, started);
+        }
         result
+    }
+
+    /// The resident resume of a VM proven paused in place, or, when the
+    /// proof went stale before the resume reached it (its suspend went on
+    /// to finish and retired the pod, or a peer's wake moved the row on), a
+    /// wake of the row as it now is, as `if_gone` allows: never for a
+    /// resume, which only ever reaches a resident. The resident is gone only
+    /// on the row's word: a suspend finalizes the row in the transaction
+    /// that retires its pod, so a pod it retired has always moved the row
+    /// on first. Neither an error's text nor a failed dial is proof; the
+    /// resume's error answers then, and a retry resumes the resident.
+    /// Also answers whether a fallback wake ran, which reports its own
+    /// reconnect, so the caller doesn't report the attempt twice.
+    async fn resume_or_wake(
+        &self,
+        db: &Db,
+        sandbox: &Sandbox,
+        identity: SandboxApiMetricIdentity,
+        client: ActivationClient,
+        started: std::time::Instant,
+        if_gone: IfResidentGone,
+    ) -> (Result<(), ControllerError>, bool) {
+        let resume = self.gated_wake(
+            db,
+            sandbox,
+            identity,
+            SandboxAction::Resume,
+            client.clone(),
+            started,
+        );
+        let Err(err) = Box::pin(resume).await else {
+            return (Ok(()), false);
+        };
+        if if_gone == IfResidentGone::Fail {
+            return (Err(err), false);
+        }
+        // The look is held to what is left of the connect's budget, like
+        // the resume was: a pool that can't hand out a connection answers
+        // the resume's error, not the pool's longer acquire timeout.
+        let left = pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT
+            .saturating_sub(started.elapsed());
+        let look = async {
+            let fresh = super::fetch_sandbox(db, sandbox.id).await.ok().flatten()?;
+            row_moved_on(sandbox, &fresh).then_some(fresh)
+        };
+        let Ok(Some(fresh)) = tokio::time::timeout(left, look).await else {
+            return (Err(err), false);
+        };
+        tracing::info!(
+            sandbox_id = %sandbox.id,
+            %err,
+            "a resident proven paused was gone by its resume; waking the row as it now is"
+        );
+        // The row as it now is is admitted again, as the wake it falls back
+        // to: a row stopped or torn down meanwhile is refused as such.
+        if let Some(action) = if_gone.admitted_as()
+            && let Err(refused) =
+                crate::golden_lifecycle::admission::admit_entry(fresh.id, Some(&fresh), action)
+        {
+            return (Err(refused), false);
+        }
+        let wake = self.gated_wake(db, &fresh, identity, SandboxAction::Wake, client, started);
+        (Box::pin(wake).await, true)
     }
 
     /// Forwards to `LifecycleController::stats`.
@@ -535,4 +596,46 @@ fn within_left(
 
 fn joined_wake_body(id: SandboxId, action: SandboxAction) -> serde_json::Value {
     serde_json::json!({"ok": true, "action": action.as_str(), "sandbox_id": id.to_string()})
+}
+
+/// Whether `fresh` is no longer the row `proven` was: its lifecycle or its
+/// execution (generation, pod) changed, so evidence about `proven`'s
+/// resident no longer speaks for it.
+pub(super) fn row_moved_on(proven: &Sandbox, fresh: &Sandbox) -> bool {
+    fresh.lifecycle != proven.lifecycle
+        || fresh.active_execution_generation != proven.active_execution_generation
+        || fresh.active_pod_uid != proven.active_pod_uid
+}
+
+/// What a resident resume does when the resident it was proven to have is
+/// gone by the time the resume reaches it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IfResidentGone {
+    /// Answer the resume's error: an explicit resume never starts or
+    /// restores.
+    Fail,
+    /// Wake the row as it now is, as shared admission admits a wake of it:
+    /// a row stopped or torn down meanwhile is refused as a connect refuses
+    /// it.
+    Wake,
+}
+
+impl IfResidentGone {
+    /// The action a fallback wake of the row as it now is is admitted as:
+    /// the wake it dispatches.
+    pub(crate) fn admitted_as(self) -> Option<SandboxAction> {
+        match self {
+            Self::Fail => None,
+            Self::Wake => Some(SandboxAction::Wake),
+        }
+    }
+
+    /// The fallback a lifecycle operation's resident resume takes: a wake
+    /// keeps waking; a resume stays a resume.
+    pub(crate) fn for_action(action: pplx_space_public_api::SandboxLifecycleAction) -> Self {
+        match action {
+            pplx_space_public_api::SandboxLifecycleAction::Wake => Self::Wake,
+            _ => Self::Fail,
+        }
+    }
 }

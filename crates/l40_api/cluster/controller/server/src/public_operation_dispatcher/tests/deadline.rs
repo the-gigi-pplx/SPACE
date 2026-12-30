@@ -359,8 +359,115 @@ async fn queued_work_past_its_deadline_expires_though_nothing_claims_it() -> Tes
     Ok(())
 }
 
-/// The dispatcher claims and runs an `ecw` operation the next release's ECW
-/// routes record, in the same tick as a native one, under the tenant
+/// A Native backlog larger than the sweep's limit doesn't starve overdue
+/// ECW work: each tenant product gets its share of the limit.
+#[tokio::test]
+async fn a_native_expiry_backlog_leaves_ecw_its_share_of_the_sweep() -> TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let mut native = Vec::new();
+    for target_id in ["sbx_native_a", "sbx_native_b", "sbx_native_c"] {
+        native.push(
+            create_backed_off_operation(
+                &store,
+                org_id,
+                ApiProduct::Native,
+                OperationKind::PauseSandbox,
+                target_id,
+                Duration::from_secs(3600),
+                false,
+            )
+            .await?,
+        );
+    }
+    let ecw = create_backed_off_operation(
+        &store,
+        org_id,
+        ApiProduct::Ecw,
+        OperationKind::PauseSandbox,
+        "sbx_ecw",
+        Duration::from_secs(3600),
+        false,
+    )
+    .await?;
+    let mut all = native.clone();
+    all.push(ecw);
+    backdate_operations(&db.pool, &all).await?;
+
+    let expired =
+        expire_overdue_queued_operations(&store, OperationExecutionConfig::default(), 2).await?;
+
+    assert_eq!(expired, 2);
+    assert_expired(&store, &db.pool, org_id, ecw).await?;
+    let mut native_expired = 0;
+    for operation_id in native {
+        if operation_state(&db.pool, operation_id).await? == OperationState::Expired.as_str() {
+            native_expired += 1;
+        }
+    }
+    assert_eq!(native_expired, 1);
+    Ok(())
+}
+
+/// At a limit smaller than the number of tenant products, the sweeps take
+/// turns: a Native backlog still leaves an overdue ECW operation its sweep.
+#[tokio::test]
+async fn a_sweep_limit_of_one_still_reaches_ecw_behind_a_native_backlog() -> TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let mut all = Vec::new();
+    for target_id in ["sbx_native_one_a", "sbx_native_one_b"] {
+        all.push(
+            create_backed_off_operation(
+                &store,
+                org_id,
+                ApiProduct::Native,
+                OperationKind::PauseSandbox,
+                target_id,
+                Duration::from_secs(3600),
+                false,
+            )
+            .await?,
+        );
+    }
+    let ecw = create_backed_off_operation(
+        &store,
+        org_id,
+        ApiProduct::Ecw,
+        OperationKind::PauseSandbox,
+        "sbx_ecw_one",
+        Duration::from_secs(3600),
+        false,
+    )
+    .await?;
+    all.push(ecw);
+    backdate_operations(&db.pool, &all).await?;
+
+    // Two consecutive turns, given explicitly so concurrent sweeps elsewhere
+    // in the process can't advance the shared rotation between them.
+    for turn in 0..2 {
+        let expired = pplx_space_public_operation_engine::public_operation_driver::expire_overdue_queued_operations_from(
+            &store,
+            OperationExecutionConfig::default(),
+            1,
+            turn,
+        )
+        .await?;
+        assert_eq!(expired, 1);
+    }
+
+    assert_expired(&store, &db.pool, org_id, ecw).await?;
+    Ok(())
+}
+
+/// The dispatcher claims and runs an `ecw` operation the ECW routes record,
+/// in the same tick as a native one, under the tenant
 /// deadline: an overdue ECW pause expires unrun and an ECW delete runs.
 #[tokio::test]
 async fn ecw_operations_are_claimed_and_run_under_the_tenant_deadline() -> TestResult {
@@ -371,10 +478,26 @@ async fn ecw_operations_are_claimed_and_run_under_the_tenant_deadline() -> TestR
     let store = PublicOperationStore::new(db.pool.clone());
     let mut created = Vec::new();
     for (product, kind, target_id) in [
-        (ApiProduct::Native, OperationKind::WakeSandbox, "sbx_reader_native"),
-        (ApiProduct::Ecw, OperationKind::WakeSandbox, "sbx_reader_ecw_wake"),
-        (ApiProduct::Ecw, OperationKind::PauseSandbox, "sbx_reader_ecw_pause"),
-        (ApiProduct::Ecw, OperationKind::DeleteSandbox, "sbx_reader_ecw_delete"),
+        (
+            ApiProduct::Native,
+            OperationKind::WakeSandbox,
+            "sbx_reader_native",
+        ),
+        (
+            ApiProduct::Ecw,
+            OperationKind::WakeSandbox,
+            "sbx_reader_ecw_wake",
+        ),
+        (
+            ApiProduct::Ecw,
+            OperationKind::PauseSandbox,
+            "sbx_reader_ecw_pause",
+        ),
+        (
+            ApiProduct::Ecw,
+            OperationKind::DeleteSandbox,
+            "sbx_reader_ecw_delete",
+        ),
     ] {
         created.push(create_queued_operation(&store, org_id, product, kind, target_id).await?);
     }

@@ -1198,6 +1198,13 @@ fn is_failed_terminal_restore_conflict(status: StatusCode, message: &str) -> boo
         && message.eq_ignore_ascii_case("sandbox cannot be restored while lifecycle is failed")
 }
 
+/// A controller failure the SDK recovers from as a sandbox timeout, kept
+/// so whether the request or a lifecycle operation saw it.
+pub(super) fn is_sdk_recoverable_lifecycle_failure(status: StatusCode, message: &str) -> bool {
+    is_sandbox_not_running_error(status, message)
+        || is_sandbox_wake_failed_precondition_error(status, message)
+}
+
 fn is_sandbox_not_running_error(status: StatusCode, message: &str) -> bool {
     status == StatusCode::CONFLICT && message.eq_ignore_ascii_case("sandbox is not running")
 }

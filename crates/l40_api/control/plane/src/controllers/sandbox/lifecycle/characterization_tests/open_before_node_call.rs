@@ -364,12 +364,13 @@ async fn connect_with_left(
         ));
     };
     controller
-        .connect_wake(
+        .resume_paused_in_place(
             db,
             sandbox,
             SandboxApiMetricIdentity::native("connect"),
-            Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
             crate::controllers::substrate::ActivationClient::Native,
+            crate::controllers::sandbox::IfResidentGone::Wake,
+            true,
             started,
         )
         .await

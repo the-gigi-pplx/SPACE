@@ -7,13 +7,15 @@ use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use pplx_space_sql_locator::sql;
 
-/// The row's lifecycle and whether it changed within the caller's grace
-/// window, by the database clock.
+/// The row's lifecycle, whether it changed within the caller's grace
+/// window by the database clock, and the kind of the operation open on it.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct RuntimeAccessRecord {
     /// Raw `sandboxes.lifecycle`; the caller parses it.
     pub lifecycle: String,
     pub lifecycle_changed_recently: bool,
+    /// Raw `sandboxes.op_kind`: the operation open on the row, if any.
+    pub op_kind: Option<String>,
 }
 
 /// The sandbox's [`RuntimeAccessRecord`], with "recently" meaning less than
@@ -26,7 +28,8 @@ pub async fn runtime_access(
     Ok(sqlx::query_as::<_, RuntimeAccessRecord>(sql!(
         "SELECT lifecycle,
                 lifecycle_changed_at > NOW() - make_interval(secs => $2)
-                    AS lifecycle_changed_recently
+                    AS lifecycle_changed_recently,
+                op_kind
          FROM sandboxes
          WHERE id = $1"
     ))

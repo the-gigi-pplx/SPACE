@@ -1405,3 +1405,84 @@ async fn a_create_released_while_its_delete_commits_ends_canceled() -> TestResul
     assert_superseded(&store, org_id, create, delete).await?;
     Ok(())
 }
+
+/// Blocks a suspend until released; a wake succeeds at once.
+#[derive(Clone, Default)]
+struct SuspendBlockingExecutor {
+    suspend_started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl PublicOperationExecutor for SuspendBlockingExecutor {
+    fn supported_kinds(&self) -> &'static [OperationKind] {
+        &[OperationKind::SuspendSandbox, OperationKind::WakeSandbox]
+    }
+
+    async fn execute(
+        &self,
+        _claim_token: &str,
+        operation: ClaimedPublicOperation,
+    ) -> OperationExecutionResult {
+        if operation.kind == OperationKind::SuspendSandbox {
+            self.suspend_started.notify_one();
+            self.release.notified().await;
+        }
+        OperationExecutionResult {
+            state: OperationState::Succeeded,
+            progress_message: "completed".to_string(),
+            result_json: Some(serde_json::json!({})),
+            terminal_error_code: None,
+            terminal_error_json: None,
+            retry_after: None,
+            requeue_reason: PublicOperationRequeueReason::TransientFailure,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wake_executes_beside_its_sandboxs_running_suspend() -> TestResult {
+    let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db_with_max_connections(8).await?
+    else {
+        return Ok(());
+    };
+    let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
+    let store = PublicOperationStore::new(db.pool.clone());
+    let suspend = create_op(&store, org_id, OperationKind::SuspendSandbox, "sbx_beside").await?;
+    let executor = SuspendBlockingExecutor::default();
+    let shutdown = CancellationToken::new();
+    let dispatcher = tokio::spawn(run(
+        fast_loop_config(4),
+        store.clone(),
+        executor.clone(),
+        shutdown.clone(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), executor.suspend_started.notified()).await?;
+    let wake = create_op(&store, org_id, OperationKind::WakeSandbox, "sbx_beside").await?;
+    // The claim admits the wake over the running suspend, and this
+    // dispatcher runs it there rather than handing it back every second.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stored_operation(&db.pool, wake).await?.state != "succeeded" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<(), sqlx::Error>(())
+    })
+    .await??;
+    let requeued = operation_events(&db.pool, wake)
+        .await?
+        .iter()
+        .any(|event| event.event_type == PublicOperationEventType::Requeued.as_str());
+    assert!(!requeued, "the wake was handed back");
+    assert_eq!(stored_operation(&db.pool, suspend).await?.state, "running");
+    executor.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while stored_operation(&db.pool, suspend).await?.state != "succeeded" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<(), sqlx::Error>(())
+    })
+    .await??;
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(5), dispatcher).await??;
+    Ok(())
+}

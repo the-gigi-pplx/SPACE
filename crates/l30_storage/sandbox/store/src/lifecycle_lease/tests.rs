@@ -1444,6 +1444,7 @@ fn an_unreadable_open_kind_reads_as_none_open() {
             lifecycle: Some(L::Deleting),
             open: None,
             held: false,
+            settling: false,
         })
     );
     assert_eq!(
@@ -1452,6 +1453,7 @@ fn an_unreadable_open_kind_reads_as_none_open() {
             lifecycle: Some(L::Started),
             open: None,
             held: true,
+            settling: false,
         })
     );
     assert_eq!(facts("teleporting", false), None);

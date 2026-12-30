@@ -1109,10 +1109,26 @@ async fn until_joining(id: SandboxId) {
     .await;
 }
 
+/// Waits for `count` joiners of `id` to reach the lease.
+async fn until_joining_count(id: SandboxId, count: usize) {
+    within("the joiners reaching the lease", async {
+        let joined = || {
+            let joining = super::JOINING.lock().expect("joining");
+            joining.iter().filter(|joining| **joining == id).count()
+        };
+        while joined() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
 /// Concurrent connects converge on one wake with every caller answered: a
-/// second wake of the same kind waits for the open one instead of failing
+/// second wake under the same key waits for the open one instead of failing
 /// with `409`, answers once it lands without running the wake again, and
-/// opens no epoch of its own. For each wake kind, from its origin.
+/// opens no epoch of its own. For each wake kind, from its origin, and for
+/// a joiner whose own read of the row resolved its wake to another kind (it
+/// read the row before or after another wake landed).
 #[tokio::test]
 async fn a_wake_joins_the_same_wake_open_and_answers_when_it_lands() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -1120,13 +1136,15 @@ async fn a_wake_joins_the_same_wake_open_and_answers_when_it_lands() -> TestResu
     };
     let db = Db::from(test_db.pool.clone());
     let gate = gate(Duration::from_secs(60));
-    for (kind, origin) in [
-        (OperationKind::Start, "stopped"),
-        (OperationKind::Restore, "suspended"),
+    for (kind, joining, origin) in [
+        (OperationKind::Start, OperationKind::Start, "stopped"),
+        (OperationKind::Restore, OperationKind::Restore, "suspended"),
+        (OperationKind::Restore, OperationKind::Start, "suspended"),
+        (OperationKind::Start, OperationKind::Restore, "stopped"),
     ] {
         let id = insert_sandbox(&test_db.pool, origin).await?;
         let (release, first) = open_wake(&gate, &test_db.pool, id, kind, true).await;
-        let (second_ran, second) = joiner(&gate, &db, id, kind);
+        let (second_ran, second) = joiner(&gate, &db, id, joining);
         until_joining(id).await;
         assert!(!second.is_finished(), "{kind:?}: the second wake waits");
         assert!(!second_ran.load(Ordering::SeqCst), "{kind:?}");
@@ -1240,8 +1258,9 @@ async fn a_wake_doesnt_join_one_that_opened_with_another_key() -> TestResult {
 }
 
 /// A wake that already ran and lost its open to a racing opener is
-/// answered by that opener only by the rule a waiting caller joins by: the
-/// same wake, opened with the same key, and landing. Once it has closed,
+/// answered by that opener only by the rule a waiting caller joins by: a
+/// wake opened with the same key, landing, whichever kind the caller's own
+/// read of the row resolved to. Once it has closed,
 /// the key it opened with still answers, and only while it's the last
 /// operation that opened and started the sandbox; a different key, an open
 /// since, or a winner that failed, answers nothing, and a background write's
@@ -1266,7 +1285,8 @@ async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult
     .await;
     for (kind, key) in [
         (OperationKind::Restore, "start"),
-        (OperationKind::Start, "restore"),
+        (OperationKind::Start, "start"),
+        (OperationKind::Stop, "restore"),
     ] {
         assert!(
             !within(
@@ -1284,12 +1304,24 @@ async fn a_raced_wake_is_answered_only_by_the_same_wake_that_won() -> TestResult
                 .await
         }
     });
-    until_joining(id).await;
+    // A caller that read the row after another restore landed resolves its
+    // wake to a start: the key it asked under still joins the open restore.
+    let stale_kind = tokio::spawn({
+        let db = db.clone();
+        async move {
+            super::answered_by_winner(&db, id, OperationKind::Start, Some("restore"), until()).await
+        }
+    });
+    until_joining_count(id, 2).await;
     let _ = release.send(());
     within("the first wake", first).await??;
     assert!(
         within("the same wake", answered).await?,
         "the same restore is answered once it lands"
+    );
+    assert!(
+        within("a wake read under another kind", stale_kind).await?,
+        "a start asked under the restore's key is answered once it lands"
     );
     assert!(
         within(
