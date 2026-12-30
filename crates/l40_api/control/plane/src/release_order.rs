@@ -7,17 +7,13 @@
 //! at startup and latches: a replica that started keeps running whatever
 //! starts after it, so a straggler can't take live replicas out of service.
 //!
-//! This release, N+1, starts only once no session of a release before N
-//! remains: those can't parse an `ecw` operation. Its API also waits while
-//! an older cluster controller is connected: an `ecw` operation an N+1 API
-//! queues must be dispatched by an N+1 executor, which records the typed
-//! refusal its waiter answers a `429` from. Every controller polls, so a
-//! running one is always connected; with none connected (a fresh install,
-//! whose bring-up starts the controller after the API is ready) the API
-//! starts. Release N's
-//! cluster controller, started under N+1 (a rollback), waits until no N+1
-//! API replica remains and the wakes, resumes and `ecw` operations N+1 left
-//! drain; N+1 itself, started under a newer release, doesn't wait.
+//! This release, N, starts beside any earlier release. Its cluster
+//! controller, started under a newer release (a rollback), waits until no
+//! newer API replica remains and no wake or resume, of any product, and no
+//! `ecw` operation is queued or running: N's executor doesn't settle a
+//! pending suspend before a wake as the shared core does, and with every
+//! `ecw` operation drained, rolling back past N is safe too. While it waits,
+//! the newer controller it replaces keeps leading and drains them.
 
 use std::fmt;
 use std::time::Duration;
@@ -40,19 +36,19 @@ const LOG_EVERY: Duration = Duration::from_secs(30);
 pub(crate) struct Rules {
     /// The lowest level any SPACE session may run at.
     oldest_peer: u32,
-    /// The level every connected cluster controller must run at before an
-    /// API replica starts.
+    /// The level every cluster controller must run at, with at least one
+    /// present, before an API replica starts.
     api_needs_controller_at: Option<u32>,
     /// Whether a cluster controller started under a newer release waits for
     /// the newer API to go and for [`PendingRollbackWork`] to drain.
     controller_rollback_drains: bool,
 }
 
-/// Release N+1's rules.
+/// Release N's rules.
 const RULES: Rules = Rules {
-    oldest_peer: 2,
-    api_needs_controller_at: Some(release::READER_LEVEL),
-    controller_rollback_drains: false,
+    oldest_peer: release::UNSTAMPED_LEVEL,
+    api_needs_controller_at: None,
+    controller_rollback_drains: true,
 };
 
 /// Which service a replica starting is.
@@ -67,6 +63,8 @@ pub enum Role {
 pub(crate) enum Hold {
     /// A session of a release this one can't run beside.
     OlderPeer(Session),
+    /// No cluster controller of the required level is connected.
+    NoCurrentController { level: u32 },
     /// A cluster controller below the required level is still connected.
     OlderController(Session),
     /// A newer API replica, under which this controller can't run.
@@ -80,6 +78,7 @@ impl Hold {
     const fn reason(&self) -> &'static str {
         match self {
             Self::OlderPeer(_) => "older_peer",
+            Self::NoCurrentController { .. } => "no_current_controller",
             Self::OlderController(_) => "older_controller",
             Self::NewerApi(_) => "newer_api",
             Self::RollbackWork(_) => "rollback_work",
@@ -95,6 +94,9 @@ impl fmt::Display for Hold {
                 "{}@{} runs a release this one can't run beside",
                 session.service, session.level
             ),
+            Self::NoCurrentController { level } => {
+                write!(f, "no {}@{level} is connected", release::CLUSTER_CONTROLLER)
+            }
             Self::OlderController(session) => write!(
                 f,
                 "{}@{} still runs; the API starts once every controller is upgraded",
@@ -140,13 +142,21 @@ fn holds(
     if role == Role::Api
         && let Some(controller_level) = rules.api_needs_controller_at
     {
+        let controllers = sessions
+            .iter()
+            .filter(|session| session.is_cluster_controller());
+        if !controllers
+            .clone()
+            .any(|session| session.level >= controller_level)
+        {
+            holds.push(Hold::NoCurrentController {
+                level: controller_level,
+            });
+        }
         holds.extend(
-            sessions
-                .iter()
+            controllers
                 .filter(|session| {
-                    session.is_cluster_controller()
-                        && session.level < controller_level
-                        && session.level >= rules.oldest_peer
+                    session.level < controller_level && session.level >= rules.oldest_peer
                 })
                 .cloned()
                 .map(Hold::OlderController),

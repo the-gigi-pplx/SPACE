@@ -234,33 +234,6 @@ impl AppState {
         }
     }
 
-    /// An inline runner over this state's controller, as a process with a
-    /// route-signing authority has one. A test process has none, so nothing
-    /// would run inline and the ECW verbs, which have no dispatcher there,
-    /// would wait out their budgets. Native inline stays off, as its env
-    /// leaves it. Call it again after replacing `sandbox_controller`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn use_test_inline_lifecycle(&mut self) {
-        self.inline_lifecycle = crate::public_sandbox_operations::inline::with_native_executors(
-            crate::inline_operations::InlineOperations::new(
-                crate::inline_operations::InlineOperationsConfig::default(),
-                self.task_tracker.clone(),
-                self.drain_signal.clone(),
-                crate::public_operation_driver::OperationExecutionConfig::default(),
-                true,
-            ),
-            crate::public_sandbox_operations::CreateSandboxOperationExecutor::new(
-                self.pool.clone(),
-                self.sandbox_controller.clone(),
-            ),
-            crate::public_sandbox_operations::SandboxLifecycleOperationExecutor::new(
-                self.pool.clone(),
-                self.sandbox_controller.clone(),
-            ),
-            self.feature_flags.clone(),
-        );
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub async fn from_shared_credentials_pool(
         credentials_pool: pplx_space_postgres_pool::CredentialsPool,
@@ -269,7 +242,7 @@ impl AppState {
             pplx_space_api_route::ed25519::SpaceApiRouteEd25519Authority::load_from_env()?
                 .map(std::sync::Arc::new);
         let db = credentials_pool.db();
-        let mut state = Self::from_pools_with_lifecycle(
+        Self::from_pools_with_lifecycle(
             db,
             credentials_pool,
             pplx_space_service_lifecycle::DrainSignal::new(),
@@ -278,9 +251,7 @@ impl AppState {
             route_ed25519_authority,
             None,
         )
-        .await?;
-        state.use_test_inline_lifecycle();
-        Ok(state)
+        .await
     }
 
     pub async fn from_pools_with_lifecycle(

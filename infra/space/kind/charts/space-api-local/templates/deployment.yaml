@@ -174,6 +174,10 @@ spec:
             # with this on; see `drainV2` in values.yaml.
             - name: SPACE_DRAIN_V2_ENABLED
               value: {{ .Values.drainV2.enabled | quote }}
+            # A wake's supersede of a captured suspend; see
+            # `durableSuspendSupersede` in values.yaml.
+            - name: SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED
+              value: {{ .Values.durableSuspendSupersede.enabled | quote }}
             {{- with .Values.firewallRules }}
             {{- if and (not (kindIs "invalid" .enrollmentEnabled)) (not (empty (toString .enrollmentEnabled))) }}
             - name: SPACE_FIREWALL_RULES_ENROLLMENT_ENABLED

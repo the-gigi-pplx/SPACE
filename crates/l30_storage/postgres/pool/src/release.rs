@@ -15,15 +15,28 @@ use pplx_space_sql_locator::sql;
 
 use crate::{DbError, Executor};
 
-/// The reader level of this release: 3 for release N+1, the shared core.
-/// Release N, which reads everything the shared core writes, is 2.
-pub const READER_LEVEL: u32 = 3;
+/// The reader level of this release: 2 for release N, which reads
+/// everything the shared core writes.
+pub const READER_LEVEL: u32 = 2;
 
 /// The level a bare service name, from a release before the stamp, reads as.
 pub const UNSTAMPED_LEVEL: u32 = 1;
 
 /// The cluster controller's service name.
 pub const CLUSTER_CONTROLLER: &str = "space-cluster-controller";
+
+/// The services the release pair's order is between: the public, admin and
+/// internal APIs, which queue lifecycle operations and roll together, and
+/// the cluster controller, which runs them. A pool a service opens under a
+/// longer name (`space-cluster-api-visibility`) counts as that service.
+/// Every other service's sessions are left out: they don't read or queue
+/// these operations, and they roll on their own schedule.
+pub const PAIR_SERVICES: [&str; 4] = [
+    "space-api",
+    "space-admin-api",
+    "space-cluster-api",
+    CLUSTER_CONTROLLER,
+];
 
 /// `application_name` for `service` at this release's level.
 pub(crate) fn stamped(service: &str) -> String {
@@ -66,10 +79,20 @@ impl Session {
     pub fn is_cluster_controller(&self) -> bool {
         self.service == CLUSTER_CONTROLLER
     }
+
+    /// Whether the session is one of [`PAIR_SERVICES`].
+    #[must_use]
+    pub fn is_pair_service(&self) -> bool {
+        PAIR_SERVICES.iter().any(|service| {
+            self.service
+                .strip_prefix(service)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('-'))
+        })
+    }
 }
 
-/// The distinct SPACE sessions open on this database under the caller's
-/// login, the caller's own included.
+/// The distinct [`PAIR_SERVICES`] sessions open on this database under the
+/// caller's login, the caller's own included.
 pub async fn space_sessions(executor: impl Executor<'_>) -> Result<Vec<Session>, DbError> {
     let names = sqlx::query_scalar::<_, String>(sql!(
         "SELECT DISTINCT application_name
@@ -80,7 +103,11 @@ pub async fn space_sessions(executor: impl Executor<'_>) -> Result<Vec<Session>,
     ))
     .fetch_all(executor.into_sqlx())
     .await?;
-    let mut sessions: Vec<Session> = names.iter().map(|name| Session::parse(name)).collect();
+    let mut sessions: Vec<Session> = names
+        .iter()
+        .map(|name| Session::parse(name))
+        .filter(Session::is_pair_service)
+        .collect();
     sessions.sort();
     sessions.dedup();
     Ok(sessions)

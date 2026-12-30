@@ -2226,8 +2226,6 @@ This section is the behavior with the supersede switch on
 (`SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED=true`). It's off by default, and
 off, a wake behind an open suspend answers as it did before G12; see
 [Mixed versions](#mixed-versions).
-G7's release N+1 retires the switch and runs the supersede always
-(`docs/transmuter/g7-shared-core/README.md`, "Supersede always on").
 
 A wake that finds a suspend open is answered by where the suspend is:
 
