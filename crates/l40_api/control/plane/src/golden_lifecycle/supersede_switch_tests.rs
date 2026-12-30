@@ -159,7 +159,7 @@ fn assert_refused_as_before(error: &ControllerError) {
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         "{error}"
     );
-    assert!(error.is_refused_by_open_suspend(), "{error}");
+    assert!(error.is_refused_behind_lifecycle_operation(), "{error}");
 }
 
 /// Opens a keyed suspend on a started sandbox, moves it to `suspending` and

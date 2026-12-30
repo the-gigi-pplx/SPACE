@@ -583,7 +583,7 @@ async fn a_pause_or_a_resume_is_refused_before_its_node_call_by_the_callers_row(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "{kind:?}"
                 );
-                assert!(refused.is_refused_by_open_suspend(), "{kind:?}");
+                assert!(refused.is_refused_behind_lifecycle_operation(), "{kind:?}");
             } else {
                 assert_eq!(refused.status(), StatusCode::CONFLICT, "{kind:?}");
             }

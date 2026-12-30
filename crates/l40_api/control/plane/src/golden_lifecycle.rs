@@ -1573,19 +1573,30 @@ fn by_open_suspend(
         && error.retry_after_cause()
             == Some(crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen)
     {
-        error.refused_by_open_suspend(before_dispatch)
+        error.refused_behind_lifecycle_operation(before_dispatch)
     } else {
         error
     }
 }
 
+/// A suspend's `503` for a wake requested ahead of it still in flight,
+/// refused before any runtime call: the durable executor waits the wake
+/// out from the queue.
+pub(crate) fn wake_in_flight(sandbox_id: SandboxId) -> ControllerError {
+    ControllerError::service_unavailable(format!(
+        "sandbox {sandbox_id} has a wake in flight ahead of this suspend"
+    ))
+    .with_retry_after_header(BUSY_RETRY_AFTER)
+    .refused_behind_lifecycle_operation(true)
+}
+
 /// A wake's `503` for a suspend in flight; `before_dispatch` as
-/// [`ControllerError::refused_by_open_suspend`] takes it.
+/// [`ControllerError::refused_behind_lifecycle_operation`] takes it.
 pub(crate) fn suspend_in_flight(sandbox_id: SandboxId, before_dispatch: bool) -> ControllerError {
     ControllerError::from(
         crate::controllers::substrate::SubstrateError::suspend_in_flight(sandbox_id),
     )
-    .refused_by_open_suspend(before_dispatch)
+    .refused_behind_lifecycle_operation(before_dispatch)
 }
 
 #[cfg(test)]

@@ -81,14 +81,16 @@ enum ControllerErrorKind {
     /// A suspend failed after its capture without recording it
     /// ([`crate::SubstrateError::SuspendCaptureUnrecorded`]).
     SuspendCaptureUnrecorded,
-    /// The golden lifecycle refused a wake because a suspend is open on the
-    /// sandbox, with the supersede off. The answer stays the `503` with the
-    /// restore-in-flight `Retry-After` that a wake finding the suspend
-    /// finalizing has always had, so synchronous surfaces are unchanged; the
-    /// async dispatcher reads the kind to wait for the suspend as busy,
-    /// without spending its retry budget. `before_dispatch`: refused before
-    /// any runtime call, so the attempt reached no node.
-    RefusedByOpenSuspend {
+    /// Work refused behind a lifecycle operation it must land after: a wake
+    /// the golden lifecycle refused because a suspend is open on the
+    /// sandbox, with the supersede off, or a wake or suspend the executor
+    /// found requested behind the other kind still in flight. A wake's
+    /// answer stays the `503` with the restore-in-flight `Retry-After` that
+    /// a wake finding the suspend finalizing has always had, so synchronous
+    /// surfaces are unchanged; the async dispatcher reads the kind to wait
+    /// as busy, without spending its retry budget. `before_dispatch`:
+    /// refused before any runtime call, so the attempt reached no node.
+    RefusedBehindLifecycleOperation {
         before_dispatch: bool,
     },
     /// Work refused because the sandbox is at rest and its wake policy does
@@ -546,24 +548,27 @@ impl ControllerError {
         matches!(self.kind, ControllerErrorKind::SuspendCaptureUnrecorded)
     }
 
-    /// Marks this error as a wake the golden lifecycle refused for an open
-    /// suspend; its status and `Retry-After` are unchanged.
+    /// Marks this error as work refused behind a lifecycle operation; its
+    /// status and `Retry-After` are unchanged.
     #[must_use]
-    pub fn refused_by_open_suspend(mut self, before_dispatch: bool) -> Self {
-        self.kind = ControllerErrorKind::RefusedByOpenSuspend { before_dispatch };
+    pub fn refused_behind_lifecycle_operation(mut self, before_dispatch: bool) -> Self {
+        self.kind = ControllerErrorKind::RefusedBehindLifecycleOperation { before_dispatch };
         self
     }
 
-    /// Whether the golden lifecycle refused this wake for an open suspend.
-    pub const fn is_refused_by_open_suspend(&self) -> bool {
-        matches!(self.kind, ControllerErrorKind::RefusedByOpenSuspend { .. })
+    /// Whether this work was refused behind a lifecycle operation.
+    pub const fn is_refused_behind_lifecycle_operation(&self) -> bool {
+        matches!(
+            self.kind,
+            ControllerErrorKind::RefusedBehindLifecycleOperation { .. }
+        )
     }
 
     /// Whether that refusal came before any runtime call.
-    pub const fn is_refused_by_open_suspend_before_dispatch(&self) -> bool {
+    pub const fn is_refused_behind_lifecycle_operation_before_dispatch(&self) -> bool {
         matches!(
             self.kind,
-            ControllerErrorKind::RefusedByOpenSuspend {
+            ControllerErrorKind::RefusedBehindLifecycleOperation {
                 before_dispatch: true
             }
         )

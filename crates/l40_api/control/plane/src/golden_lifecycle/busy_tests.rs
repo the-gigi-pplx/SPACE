@@ -360,7 +360,7 @@ async fn a_wake_behind_an_uncaptured_suspend_is_refused() -> TestResult {
                     Some(ControllerRetryAfterCause::RestoreInFlight),
                     "{case}"
                 );
-                assert!(error.is_refused_by_open_suspend(), "{case}");
+                assert!(error.is_refused_behind_lifecycle_operation(), "{case}");
             }
             assert_eq!(snapshot(pool, id).await?, before, "{case}");
         }

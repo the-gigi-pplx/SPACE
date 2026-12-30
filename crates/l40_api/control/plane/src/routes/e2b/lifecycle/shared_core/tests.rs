@@ -238,13 +238,13 @@ fn an_expired_operation_answers_in_progress_whatever_it_carried() {
 /// nothing.
 #[tokio::test]
 async fn a_wake_refused_for_an_open_suspend_records_no_timeout() {
-    use crate::public_sandbox_operations::SUSPEND_WAIT_CAUSE;
-    for (before_dispatch, expected) in [(false, None), (true, Some(SUSPEND_WAIT_CAUSE))] {
+    use crate::public_sandbox_operations::LIFECYCLE_WAIT_CAUSE;
+    for (before_dispatch, expected) in [(false, None), (true, Some(LIFECYCLE_WAIT_CAUSE))] {
         let refused = crate::golden_lifecycle::suspend_in_flight(
             pplx_space_sandbox_model::SandboxId::new(),
             before_dispatch,
         );
-        assert!(refused.is_refused_by_open_suspend());
+        assert!(refused.is_refused_behind_lifecycle_operation());
         let stored = crate::public_sandbox_operations::ecw_wake_answer_for_test(refused)
             .await
             .result;
@@ -539,7 +539,7 @@ fn a_refusal_after_an_ambiguous_attempt_is_not_ended() {
     let limited = serde_json::json!({ "cause": "rate_limited", "refused_before_dispatch": true });
     let bare_limited = serde_json::json!({ "cause": "rate_limited" });
     let suspend_wait =
-        serde_json::json!({ "cause": "suspend_wait", "refused_before_dispatch": true });
+        serde_json::json!({ "cause": "lifecycle_wait", "refused_before_dispatch": true });
     let timeout = serde_json::json!({ "cause": "node_rpc_timeout" });
     let none = serde_json::json!({});
     let history = |events: &[(

@@ -1773,7 +1773,7 @@ fn a_busy_refusal_carries_its_cause() {
     let by_suspend = ControllerError::conflict("a suspend is open")
         .with_retry_after_header(std::time::Duration::from_secs(1))
         .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
-        .refused_by_open_suspend(false);
+        .refused_behind_lifecycle_operation(false);
     let waited = controller_error_result(&op, by_suspend);
     assert_eq!(waited.state, OperationState::Queued);
     assert!(
@@ -1838,7 +1838,7 @@ fn a_start_refused_for_an_open_suspend_waits_as_busy() {
     let recorded = result.terminal_error_json.as_ref();
     assert_eq!(
         recorded.and_then(|json| json.get("cause")),
-        Some(&serde_json::json!(SUSPEND_WAIT_CAUSE))
+        Some(&serde_json::json!(LIFECYCLE_WAIT_CAUSE))
     );
     assert_eq!(
         recorded.and_then(|json| json.get("refused_before_dispatch")),
@@ -2659,7 +2659,9 @@ async fn a_started_rows_wake_repairs_on_request_and_waits_for_an_unopened_suspen
 /// it waits out a suspend that committed the row `suspended` without
 /// recording its outcome (its redelivery would undo a restore), one not yet
 /// open on a row another suspend holds, and one requested ahead of it that
-/// went back to the queue, but not a suspend requested after it.
+/// went back to the queue, but not a suspend requested after it. A
+/// suspend, alike, waits out a wake requested ahead of it, but not one
+/// requested after it, so the order holds with the keyed claim off too.
 #[tokio::test]
 async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestResult {
     let db = pg_test_db().await?;
@@ -2706,13 +2708,16 @@ async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestR
             }
         }
     };
-    let wake = |sandbox_id: SandboxId, id: OperationId| -> TestResult<ClaimedPublicOperation> {
+    let run = |sandbox_id: SandboxId,
+               id: OperationId,
+               action: SandboxLifecycleAction|
+     -> TestResult<ClaimedPublicOperation> {
         Ok(ClaimedPublicOperation {
             id,
-            kind: OperationKind::WakeSandbox,
+            kind: action.operation_kind(),
             payload: serde_json::to_value(SandboxLifecycleOperationPayload {
                 sandbox_id: PublicSandboxId::from(sandbox_id),
-                action: SandboxLifecycleAction::Wake,
+                action,
                 rollback: None,
                 wake_activity: None,
                 delete_if_idle: None,
@@ -2724,6 +2729,7 @@ async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestR
             ..claimed_delete_operation(sandbox_id, org_id, Some(user_id), ApiProduct::Ecw)
         })
     };
+    let wake = |sandbox_id, id| run(sandbox_id, id, SandboxLifecycleAction::Wake);
     let waits = |result: &PublicOperationExecutionResult| {
         result.state == OperationState::Queued && result.requeue_reason.preserves_retry_budget()
     };
@@ -2771,6 +2777,32 @@ async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestR
     let woken = record(id, OperationKind::WakeSandbox).await?;
     record(id, OperationKind::SuspendSandbox).await?;
     let answered = executor.execute(&wake(id, woken)?).await;
+    assert_eq!(answered.state, OperationState::Succeeded, "{answered:?}");
+
+    // A suspend behind a queued wake waits for it, and records that it
+    // dispatched nothing; one ahead of the wake answers the row.
+    let id = seed(SandboxLifecycle::Suspended).await?;
+    record(id, OperationKind::WakeSandbox).await?;
+    let suspend = record(id, OperationKind::SuspendSandbox).await?;
+    let waited = executor
+        .execute(&run(id, suspend, SandboxLifecycleAction::Suspend)?)
+        .await;
+    assert!(waits(&waited), "{waited:?}");
+    let recorded = waited.terminal_error_json.as_ref();
+    assert_eq!(
+        recorded.and_then(|json| json.get("cause")),
+        Some(&serde_json::json!(LIFECYCLE_WAIT_CAUSE))
+    );
+    assert_eq!(
+        recorded.and_then(|json| json.get("refused_before_dispatch")),
+        Some(&serde_json::json!(true))
+    );
+    let id = seed(SandboxLifecycle::Suspended).await?;
+    let suspend = record(id, OperationKind::SuspendSandbox).await?;
+    record(id, OperationKind::WakeSandbox).await?;
+    let answered = executor
+        .execute(&run(id, suspend, SandboxLifecycleAction::Suspend)?)
+        .await;
     assert_eq!(answered.state, OperationState::Succeeded, "{answered:?}");
     Ok(())
 }

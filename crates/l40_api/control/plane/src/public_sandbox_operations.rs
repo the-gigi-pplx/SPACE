@@ -994,6 +994,20 @@ impl SandboxLifecycleOperationExecutor {
         // row, so a suspend that opened after the first read shows in the
         // fresh row, and one whose open rolled back between the reads shows
         // in the second queue read or in the lifecycle epoch.
+        // A suspend, alike, lands after every wake requested before it,
+        // which the claim queue orders only while its keyed claim is on.
+        if payload.action == SandboxLifecycleAction::Suspend
+            && let Some(target_id) = operation.target_id.as_deref()
+            && pplx_space_sandbox_store::lifecycle_lease::supersede::wakes_ahead(
+                &self.pool,
+                operation.org_id,
+                target_id,
+                operation.id.as_uuid(),
+            )
+            .await?
+        {
+            return Err(crate::golden_lifecycle::wake_in_flight(sandbox.id).into());
+        }
         let fresh;
         let (sandbox, admitted) = if payload.action == SandboxLifecycleAction::Wake
             && let Some(target_id) = operation.target_id.as_deref()
@@ -2037,10 +2051,11 @@ pub(crate) use pplx_space_public_operation_engine::public_operations::REFUSED_BE
 /// did.
 pub(crate) const LIFECYCLE_BUSY_CAUSE: &str = "lifecycle_busy";
 
-/// The cause a result records when a wake waits out a suspend that refused
-/// it before any runtime call: it answers nothing, and only tells a waiter
-/// that the attempt dispatched nothing.
-pub(crate) const SUSPEND_WAIT_CAUSE: &str = "suspend_wait";
+/// The cause a result records when a wake or a suspend waits out the other
+/// kind, requested ahead of it, that refused it before any runtime call: it
+/// answers nothing, and only tells a waiter that the attempt dispatched
+/// nothing.
+pub(crate) const LIFECYCLE_WAIT_CAUSE: &str = "lifecycle_wait";
 
 /// The cause a result records when the controller's error was contention
 /// on its own database rows: a retry is waited out, and one the retries
@@ -2069,7 +2084,7 @@ fn controller_error_result(
     // it: its retry wakes from the outcome.
     let waits = !error.is_lock_contention()
         && error.retry_after_cause() != Some(ControllerRetryAfterCause::SuspendFinalizing)
-        && !error.is_refused_by_open_suspend()
+        && !error.is_refused_behind_lifecycle_operation()
         && !crate::retry_deferral::current().is_some_and(|deferral| deferral.deferred());
     // As the in-request translation tells them apart: a timeout with a
     // retry hint is the cluster's, a bare 408 or 504 the node's.
@@ -2088,7 +2103,7 @@ fn controller_error_result(
     // suspend's own refusal is, not a refusal before dispatch.
     let busy = error.status() == StatusCode::CONFLICT
         && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
-        && !error.is_refused_by_open_suspend();
+        && !error.is_refused_behind_lifecycle_operation();
     let unavailable = error.status() == StatusCode::SERVICE_UNAVAILABLE;
     let internal =
         error.status().is_server_error() && is_non_retryable_create_controller_error(&error);
@@ -2096,9 +2111,9 @@ fn controller_error_result(
     // busy answer, admission and the live cap, or a backend's own refused
     // before start. A bare 429 (a node's `ResourceExhausted`) may have
     // landed, so it carries its cause but not this proof.
-    let suspend_wait = error.is_refused_by_open_suspend_before_dispatch();
+    let waits_behind = error.is_refused_behind_lifecycle_operation_before_dispatch();
     let refused_before_dispatch = busy
-        || suspend_wait
+        || waits_behind
         || (rate_limited
             && (error.is_cluster_admission_rejection()
                 || error.is_live_cap_refusal()
@@ -2109,8 +2124,8 @@ fn controller_error_result(
         Some(RATE_LIMITED_CAUSE)
     } else if busy {
         Some(LIFECYCLE_BUSY_CAUSE)
-    } else if suspend_wait {
-        Some(SUSPEND_WAIT_CAUSE)
+    } else if waits_behind {
+        Some(LIFECYCLE_WAIT_CAUSE)
     } else if contended {
         Some(LOCK_CONTENDED_CAUSE)
     } else if converging {
@@ -2164,7 +2179,7 @@ fn controller_error_outcome(
     }
     if let Some(retry_after) = error.retry_after_header()
         && (error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
-            || error.is_refused_by_open_suspend())
+            || error.is_refused_behind_lifecycle_operation())
     {
         // An operation refused as busy by an open one waits for it to close,
         // which usually comes long before a delete's header counts down, so

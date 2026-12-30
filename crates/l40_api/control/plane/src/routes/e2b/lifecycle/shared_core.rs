@@ -525,7 +525,7 @@ impl Attempts {
         event: &serde_json::Value,
     ) {
         use crate::public_sandbox_operations::{
-            LIFECYCLE_BUSY_CAUSE, RATE_LIMITED_CAUSE, SUSPEND_WAIT_CAUSE,
+            LIFECYCLE_BUSY_CAUSE, LIFECYCLE_WAIT_CAUSE, RATE_LIMITED_CAUSE,
         };
         use pplx_space_public_api::PublicOperationEventType;
         match event_type {
@@ -539,7 +539,7 @@ impl Attempts {
                 // a suspend that refused the attempt first included.
                 let refused = matches!(
                     event.get("cause").and_then(serde_json::Value::as_str),
-                    Some(RATE_LIMITED_CAUSE | LIFECYCLE_BUSY_CAUSE | SUSPEND_WAIT_CAUSE)
+                    Some(RATE_LIMITED_CAUSE | LIFECYCLE_BUSY_CAUSE | LIFECYCLE_WAIT_CAUSE)
                 ) && event
                     .get(crate::public_sandbox_operations::REFUSED_BEFORE_DISPATCH)
                     .and_then(serde_json::Value::as_bool)

@@ -99,8 +99,14 @@ Create has no row to admit. Removed: `connect_may_wake`,
   waiting owner cancel the operation rather than wait to its budget. A
   wake requeued to wait out a suspend that refused it before any runtime
   call (the executor's check, or the lease's acquire) records it too,
-  under the `suspend_wait` cause, which answers nothing: the wait stays a
+  under the `lifecycle_wait` cause, which answers nothing: the wait stays a
   wait, and a later typed refusal can still end the operation.
+- A suspend, any product's, lands after every wake requested before it, as
+  a wake lands after every suspend requested before it: the executor
+  requeues it (`lifecycle_wait`) while such a wake is queued or running
+  (`wakes_ahead`). The keyed claim queue already orders them; the check
+  keeps the order with `SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED`
+  off.
 - A connect lands after every pause recorded before it, whatever product
   recorded it. Connect is a read-or-wake verb native doesn't have: it reads
   the row to decide whether to wake, so before that read it holds, within
@@ -388,12 +394,12 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 419 | +31002/−11595 (net +19407) |
-| base `907b1f03d0` | 53 | +3561/−762 (net +2799) |
-| release N `9cf337a499` | 48 | +3431/−956 (net +2475) |
-| the switch-free head `10d6a17617` | 22 | +375/−997 (net −622) |
+| main `a229e69e8f` | 419 | +31065/−11595 (net +19470) |
+| base `907b1f03d0` | 53 | +3634/−772 (net +2862) |
+| release N `9cf337a499` | 48 | +3504/−966 (net +2538) |
+| the switch-free head `10d6a17617` | 22 | +449/−1008 (net −559) |
 
-Moving supersede into the engine is a net reduction of 622 production lines
+Moving supersede into the engine is a net reduction of 559 production lines
 against the switch-free head: it deletes the in-request connect wake, the
 controller's `connect_wake` and `settle_connect_suspend`,
 `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload

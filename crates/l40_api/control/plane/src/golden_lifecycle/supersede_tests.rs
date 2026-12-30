@@ -255,7 +255,7 @@ async fn a_wake_before_the_capture_is_busy() -> TestResult {
         .expect_err("the wake was refused");
     assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
     assert!(error.retry_after_header().is_some(), "{error}");
-    assert!(error.is_refused_by_open_suspend(), "{error}");
+    assert!(error.is_refused_behind_lifecycle_operation(), "{error}");
     assert_eq!(row(pool, id).await?, before);
 
     let (captured, _) = suspending(&db, pool, true).await?;
