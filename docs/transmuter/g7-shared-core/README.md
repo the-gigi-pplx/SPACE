@@ -275,13 +275,20 @@ Evidence is kept outside this repository, grouped as follows:
   fix, and the full gate (fmt, clippy, the arch check, workspace nextest and
   Bazel).
 - `codex/`: Codex review rounds against the base, each finding fixed or
-  answered.
+  answered. The last round (`round125.txt`, at `7a425e3538`) raises one
+  finding: that N+1 gate its `ecw` writes until compatible readers are
+  deployed. The release pair answers it with the deploy order (N
+  everywhere before N+1) rather than a runtime gate.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
-- `gates/g7-full-run25-88604b.out`: the full gate with the switches
-  retired.
-- `kind/devbox/88604b-final/`: the KinD matrix (`matrix-88604b.out`: the
+- `gates/g7-full-7a425e3538.out`: the full gate at the N+1 head, and
+  `gates/g7-full-run25-88604b.out` with the switches retired.
+- `kind/devbox/7a425e3538-pair/`: the release pair on KinD (`all11.out` at
+  the N+1 head `7a425e3538`, `all10-9283.out` at `92837914d0`, with
+  per-step logs): the uniform N+1 matrix, the wake/delete/suspend scenario
+  suite and the mixed-version run base → N → N+1 → N.
+- `kind/devbox/88604b-final/`: the earlier KinD matrix (`matrix-88604b.out`: the
   three ECW smokes, the seven files/exec smokes, `test-ecw-sandbox.py` and
   the reconnect-restore loop with supersede on and off) and the
   mixed-version run both ways (`mixed-88604b.out` with its per-step logs).
@@ -340,7 +347,14 @@ KinD numbers are relative, never capacity evidence.
 
 ### KinD runs at the final head
 
-With the switches gone, supersede on and off each ran the three ECW smokes,
+At the N+1 head `7a425e3538` (`kind/devbox/7a425e3538-pair/all11.out`; the
+commit after it edits docs) the stack came up clean, the wake, delete and
+suspend scenario suite (native and ECW, wake during suspend included)
+passed 32/32 with supersede on and off, and supersede on and off each
+passed the three ECW smokes, the seven files/exec smokes, the SDK suite and
+the reconnect-restore loop. `92837914d0` (`all10-9283.out`) passed the same.
+
+Earlier, with the switches gone, supersede on and off each ran the three ECW smokes,
 seven files/exec smokes (command round trip, filesystem mutations, timeout
 update, refresh keepalive, native file operations on the data plane, a
 command on a stopped sandbox, and access that wakes an idle suspended
@@ -371,7 +385,23 @@ measured rather than as an ECW regression.
 
 ### Mixed versions
 
-Both directions ran on KinD with supersede on, the base images being
+The release pair ran on KinD with supersede on
+(`kind/devbox/7a425e3538-pair/`): base `907b1f03d0` prepared sandboxes and
+N `9cf337a499` used them; N prepared and the N+1 controller, then N+1
+everywhere, used them; N+1 prepared and the rollback (API to N, a drain
+until no wake or resume was queued or running, then the controller to N)
+used them. Every cross-row step passed at both N+1 cuts, and so did the
+SDK suite at each step (base under N, N controller first, N, N+1
+controller, N+1, N API over the N+1 controller, N). N+1 wrote `ecw`
+deletes, suspends and wakes, and N read them; the drain took one 5 s poll,
+and no replica logged a reader error. The reconnect loop passed on every
+N+1 step. At `7a425e3538` its second iteration on N after the rollback
+(both N API steps) got the `503` "sandbox runtime is not currently
+reachable" that the base's in-request connect gets in the earlier
+switch-off runs; N keeps that path, and `92837914d0`'s identical N steps
+passed.
+
+Before the pair split, both directions ran with the base images being
 `907b1f03d0` (`kind/devbox/88604b-final/mixed-88604b.out`,
 `mixed2b-88604b.out`):
 
@@ -433,7 +463,7 @@ base are +3977/−615.
 - The joined stamp is best-effort: `SKIP LOCKED` plus a teardown fence
   within 2 s.
 - The full gate (fmt, clippy, the arch check and both Bazel targets pass;
-  12222 of 12230 nextest tests pass) has 8 nextest failures, all node-side
+  12230 of 12238 nextest tests pass) has 8 nextest failures, all node-side
   tests that need a host this devbox lacks (7 `cloud_hypervisor` socket
   tests and `ext4_rootfs_grows_without_a_block_device`); no G7 crate is among them.
 - Requeues from executors older than N+1 lack `refused_before_dispatch`,
