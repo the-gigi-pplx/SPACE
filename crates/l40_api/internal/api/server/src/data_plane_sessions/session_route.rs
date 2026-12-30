@@ -60,14 +60,12 @@ pub(crate) async fn resolve_session_route(
             }
         };
         let result = async {
-            refuse_restoring_route(row.sandbox_lifecycle)
-                .map_err(not_ready(SessionRouteNotReadyReason::Restoring))?;
-            if matches!(
-                row.kind.parse::<SessionKind>(),
-                Ok(SessionKind::Port | SessionKind::Protocol)
-            ) {
-                require_started_ingress(row.sandbox_lifecycle)?;
-            }
+            refuse_route(row.sandbox_lifecycle, ingress).map_err(|refusal| match refusal {
+                RouteRefusal::Restoring(status) => {
+                    not_ready(SessionRouteNotReadyReason::Restoring)(status)
+                }
+                RouteRefusal::NotStarted(status) => status,
+            })?;
             let current_node_id = row
                 .sandbox_active_node_id
                 .ok_or_else(|| {

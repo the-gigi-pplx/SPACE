@@ -61,23 +61,18 @@ pub(super) async fn row(pool: &PgPool, id: SandboxId) -> TestResult<Row> {
     .await?)
 }
 
-/// A gate with the supersede switch (`supersede`) as given and the rest of
-/// its configuration at the defaults.
-pub(super) fn gate(supersede: bool) -> super::Gate {
-    super::Gate::new(super::Config {
-        supersede_captured_suspends: supersede,
-        ..super::Config::default()
-    })
+/// A gate with its configuration at the defaults.
+pub(super) fn gate() -> super::Gate {
+    super::Gate::new(super::Config::default())
 }
 
 /// Runs `wake` as a wake that may supersede a captured suspend
-/// ([`super::Gate::guard_waking_seen`]), as a restore of a `suspending` row,
-/// with the supersede on.
+/// ([`super::Gate::guard_waking_seen`]), as a restore of a `suspending` row.
 async fn waking<F>(db: &Db, id: SandboxId, wake: F) -> Result<(), ControllerError>
 where
     F: std::future::Future<Output = Result<(), ControllerError>>,
 {
-    gate(true)
+    gate()
         .guard_waking_seen(
             db,
             id,
@@ -240,7 +235,7 @@ async fn a_wake_refused_before_it_opens_leaves_the_suspend() -> TestResult {
 /// A wake of a suspend that hasn't recorded its capture is refused by its
 /// first write's open: the typed busy answer, and the suspend as it was.
 /// So is a start or an explicit restore of a captured one, which doesn't
-/// supersede even with the supersede on.
+/// supersede.
 #[tokio::test]
 async fn a_wake_before_the_capture_is_busy() -> TestResult {
     let Some(test_db) = try_pg_test_db().await? else {
@@ -255,11 +250,12 @@ async fn a_wake_before_the_capture_is_busy() -> TestResult {
         .expect_err("the wake was refused");
     assert_eq!(error.status(), axum::http::StatusCode::CONFLICT);
     assert!(error.retry_after_header().is_some(), "{error}");
+    assert!(error.is_refused_behind_lifecycle_operation(), "{error}");
     assert_eq!(row(pool, id).await?, before);
 
     let (captured, _) = suspending(&db, pool, true).await?;
     let before = row(pool, captured).await?;
-    let error = gate(true)
+    let error = gate()
         .guard_joining_seen(
             &db,
             captured,
@@ -458,9 +454,9 @@ async fn an_unrecorded_capture_taken_over_fails_for_good() -> TestResult {
 /// A redelivery of a suspend's durable operation after a wake superseded
 /// it and the wake's restore closed finds the lease free, but its key is
 /// the superseded suspend's: its first write, the suspend claim that opens
-/// the lease, is refused, and the suspend fails for good (a `409` without a
-/// `Retry-After`) instead of suspending the woken sandbox. A suspend with
-/// another key still opens.
+/// the lease or an open committed on its own, is refused, and the suspend
+/// fails for good (a `409` without a `Retry-After`) instead of suspending
+/// the woken sandbox. A suspend with another key still opens.
 #[tokio::test]
 async fn a_superseded_suspends_redelivery_never_runs_again() -> TestResult {
     const SUSPEND_KEY: &str = "suspend-operation";
@@ -469,91 +465,106 @@ async fn a_superseded_suspends_redelivery_never_runs_again() -> TestResult {
     };
     let pool = &test_db.pool;
     let db = Db::from(pool.clone());
-    let id = insert_sandbox(pool, "started").await?;
-    run_execution(pool, id).await?;
-    let Acquired::Opened { epoch: suspend, .. } = lease::acquire(
-        &db,
-        id,
-        OperationKind::Suspend,
-        "suspender",
-        Some(SUSPEND_KEY),
-        MINUTE,
-    )
-    .await?
-    else {
-        return Err("the suspend didn't open".into());
-    };
-    assert!(lease::write_lifecycle_fenced(&db, id, suspend, L::Started, L::Suspending).await?);
-    let step = lease::fenced(id, suspend, lease::record_captured(&db, id, None)).await?;
-    assert_eq!(step, CapturedStep::Recorded);
-    let restore = lease::supersede::supersede_captured_suspend(
-        &db,
-        id,
-        "waker",
-        Some("wake-operation"),
-        MINUTE,
-        None,
-    )
-    .await?
-    .ok_or("the supersede didn't open")?;
-    assert!(lease::write_lifecycle_fenced(&db, id, restore, L::Suspending, L::Started).await?);
-    assert!(lease::close(&db, id, restore, Outcome::Completed).await?);
-
-    let claimed = Arc::new(AtomicBool::new(false));
-    let seen = claimed.clone();
-    let claimer = db.clone();
-    let error = pplx_space_fencing_token::claimant_scope(
-        Some(SUSPEND_KEY.to_owned()),
-        super::Gate::new(super::Config::default()).guard(
-            &db,
-            id,
-            Some(OperationKind::Suspend),
-            async move {
-                let flipped = pplx_space_sandbox_store::suspend::claim_from(
-                    &claimer,
-                    id,
-                    ExecutionGeneration::new(1)
-                        .map_err(|error| ControllerError::internal(error.to_string()))?,
-                    &PodUid::parse("uid-1")
-                        .map_err(|error| ControllerError::internal(error.to_string()))?,
-                    &[L::Started, L::Paused],
-                )
-                .await
-                .map_err(|error| ControllerError::internal(error.to_string()))?;
-                seen.store(flipped, Ordering::SeqCst);
-                Ok::<(), ControllerError>(())
-            },
-        ),
-    )
-    .await
-    .expect_err("the redelivered suspend is refused");
-    assert_eq!(error.status(), axum::http::StatusCode::CONFLICT, "{error}");
-    assert!(error.retry_after_header().is_none(), "{error}");
-    assert!(
-        !claimed.load(Ordering::SeqCst),
-        "the claim didn't flip the row"
-    );
-    assert_eq!(
-        row(pool, id).await?,
-        Row {
-            lifecycle: "started".into(),
-            lifecycle_epoch: restore.get(),
-            op_kind: None,
-            hold_reason: None,
-            last_outcome: Some("completed".into()),
-        }
-    );
-    assert!(matches!(
-        lease::acquire(
+    // The suspend's first write is the claim, or, as Direct's suspend opens
+    // before its node call, an open committed on its own.
+    for standalone in [false, true] {
+        let id = insert_sandbox(pool, "started").await?;
+        run_execution(pool, id).await?;
+        let Acquired::Opened { epoch: suspend, .. } = lease::acquire(
             &db,
             id,
             OperationKind::Suspend,
             "suspender",
-            Some("another"),
-            MINUTE
+            Some(SUSPEND_KEY),
+            MINUTE,
         )
-        .await?,
-        Acquired::Opened { .. }
-    ));
+        .await?
+        else {
+            return Err("the suspend didn't open".into());
+        };
+        assert!(lease::write_lifecycle_fenced(&db, id, suspend, L::Started, L::Suspending).await?);
+        let step = lease::fenced(id, suspend, lease::record_captured(&db, id, None)).await?;
+        assert_eq!(step, CapturedStep::Recorded);
+        let restore = lease::supersede::supersede_captured_suspend(
+            &db,
+            id,
+            "waker",
+            Some("wake-operation"),
+            MINUTE,
+            None,
+        )
+        .await?
+        .ok_or("the supersede didn't open")?;
+        assert!(lease::write_lifecycle_fenced(&db, id, restore, L::Suspending, L::Started).await?);
+        assert!(lease::close(&db, id, restore, Outcome::Completed).await?);
+
+        let claimed = Arc::new(AtomicBool::new(false));
+        let seen = claimed.clone();
+        let claimer = db.clone();
+        let error = pplx_space_fencing_token::claimant_scope(
+            Some(SUSPEND_KEY.to_owned()),
+            super::Gate::new(super::Config::default()).guard(
+                &db,
+                id,
+                Some(OperationKind::Suspend),
+                async move {
+                    if standalone {
+                        lease::open_pending_now(&claimer, id)
+                            .await
+                            .map_err(|error| ControllerError::internal(error.to_string()))?;
+                        seen.store(true, Ordering::SeqCst);
+                        return Ok::<(), ControllerError>(());
+                    }
+                    let flipped = pplx_space_sandbox_store::suspend::claim_from(
+                        &claimer,
+                        id,
+                        ExecutionGeneration::new(1)
+                            .map_err(|error| ControllerError::internal(error.to_string()))?,
+                        &PodUid::parse("uid-1")
+                            .map_err(|error| ControllerError::internal(error.to_string()))?,
+                        &[L::Started, L::Paused],
+                    )
+                    .await
+                    .map_err(|error| ControllerError::internal(error.to_string()))?;
+                    seen.store(flipped, Ordering::SeqCst);
+                    Ok::<(), ControllerError>(())
+                },
+            ),
+        )
+        .await
+        .expect_err("the redelivered suspend is refused");
+        assert_eq!(
+            error.status(),
+            axum::http::StatusCode::CONFLICT,
+            "{error} standalone: {standalone}"
+        );
+        assert!(error.retry_after_header().is_none(), "{error}");
+        assert!(
+            !claimed.load(Ordering::SeqCst),
+            "the first write didn't land, standalone: {standalone}"
+        );
+        assert_eq!(
+            row(pool, id).await?,
+            Row {
+                lifecycle: "started".into(),
+                lifecycle_epoch: restore.get(),
+                op_kind: None,
+                hold_reason: None,
+                last_outcome: Some("completed".into()),
+            }
+        );
+        assert!(matches!(
+            lease::acquire(
+                &db,
+                id,
+                OperationKind::Suspend,
+                "suspender",
+                Some("another"),
+                MINUTE
+            )
+            .await?,
+            Acquired::Opened { .. }
+        ));
+    }
     Ok(())
 }

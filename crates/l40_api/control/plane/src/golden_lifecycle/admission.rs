@@ -73,6 +73,13 @@ pub(crate) fn seen_facts(sandbox: &Sandbox) -> Option<Facts> {
     facts_seen(&sandbox.lifecycle, sandbox.lease.as_ref())
 }
 
+/// What admission reads of a sandbox's view rendered as `lifecycle`: the
+/// lifecycle alone. A view carries no lease, so a surface that admits the
+/// sandbox where its view renders it sees no open operation or hold.
+pub(crate) fn view_facts(lifecycle: &str) -> Option<Facts> {
+    facts_seen(lifecycle, None)
+}
+
 /// [`seen_facts`] from a stored lifecycle and lease columns.
 fn facts_seen(lifecycle: &str, columns: Option<&lease::LeaseColumns>) -> Option<Facts> {
     match columns {
@@ -192,9 +199,11 @@ fn access_admission(access: AccessAdmission) -> Admission {
     match access {
         AccessAdmission::Gone => Admission::Gone,
         AccessAdmission::Invalid => Admission::Invalid,
-        AccessAdmission::Allowed | AccessAdmission::Wake(_) | AccessAdmission::NotRunning => {
-            Admission::Allowed
-        }
+        AccessAdmission::Allowed
+        | AccessAdmission::Wake(_)
+        | AccessAdmission::Converging(_)
+        | AccessAdmission::Transitioning(_)
+        | AccessAdmission::AtRest(_) => Admission::Allowed,
     }
 }
 

@@ -73,8 +73,8 @@ pub(super) async fn answered_by_closed_winner(
 }
 
 /// Whether the operation that won the open over a wake that already ran
-/// did that wake's work: it's still open, it's the same wake with the same
-/// join key (the rule a waiting caller joins by, [`joins`]), and [`join`]
+/// did that wake's work: it's still open, it's a wake with the same join
+/// key (the rule a waiting caller joins by, [`joins`]), and [`join`]
 /// at its epoch sees it start the sandbox. A winner that already closed
 /// answers as [`answered_by_closed_winner`] says; a different operation
 /// leaves the refusal standing.

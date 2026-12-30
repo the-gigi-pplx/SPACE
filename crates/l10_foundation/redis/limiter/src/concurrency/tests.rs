@@ -154,3 +154,29 @@ async fn concurrent_acquires_cannot_overspend_the_cap() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_shorter_key_ttl_never_expires_a_longer_held_slot() -> TestResult {
+    let Some((_node, store)) = try_store().await? else {
+        return Ok(());
+    };
+    let key = unique_key();
+    let long = Duration::from_secs(600);
+    store
+        .acquire(&key, 2, long, long, &Uuid::now_v7().to_string(), false)
+        .await?;
+    // A short-hold acquisition on the same key may not shorten its expiry.
+    let short = Duration::from_secs(2);
+    store
+        .acquire(&key, 2, short, short, &Uuid::now_v7().to_string(), false)
+        .await?;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let after = store
+        .acquire(&key, 1, HOLD, KEY_TTL, &Uuid::now_v7().to_string(), false)
+        .await?;
+    assert!(
+        after.over_cap && !after.added && after.count == 1,
+        "the long-held slot must survive the short key TTL"
+    );
+    Ok(())
+}

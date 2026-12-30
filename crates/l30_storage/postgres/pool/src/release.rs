@@ -15,9 +15,9 @@ use pplx_space_sql_locator::sql;
 
 use crate::{DbError, Executor};
 
-/// The reader level of this release: 2 for release N, which reads
-/// everything the shared core writes.
-pub const READER_LEVEL: u32 = 2;
+/// The reader level of this release: 3 for release N+1, the shared core.
+/// Release N, which reads everything the shared core writes, is 2.
+pub const READER_LEVEL: u32 = 3;
 
 /// The level a bare service name, from a release before the stamp, reads as.
 pub const UNSTAMPED_LEVEL: u32 = 1;
