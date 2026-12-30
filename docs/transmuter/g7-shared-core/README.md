@@ -96,7 +96,11 @@ Create has no row to admit. Removed: `connect_may_wake`,
   or a 429 that is a cluster admission rejection, live cap refusal or
   refused-before-start) records `refused_before_dispatch`. Only such a
   refusal, with no earlier attempt that may have dispatched, lets the
-  waiting owner cancel the operation rather than wait to its budget.
+  waiting owner cancel the operation rather than wait to its budget. A
+  wake requeued to wait out a suspend that refused it before any runtime
+  call (the executor's check, or the lease's acquire) records it too,
+  under the `suspend_wait` cause, which answers nothing: the wait stays a
+  wait, and a later typed refusal can still end the operation.
 - A connect lands after every pause recorded before it, whatever product
   recorded it. Connect is a read-or-wake verb native doesn't have: it reads
   the row to decide whether to wake, so before that read it holds, within
@@ -384,12 +388,12 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 405 | +30376/−11004 (net +19372) |
-| base `907b1f03d0` | 53 | +3518/−753 (net +2765) |
-| release N `9cf337a499` | 48 | +3388/−947 (net +2441) |
-| the switch-free head `10d6a17617` | 21 | +329/−985 (net −656) |
+| main `a229e69e8f` | 419 | +31002/−11595 (net +19407) |
+| base `907b1f03d0` | 53 | +3561/−762 (net +2799) |
+| release N `9cf337a499` | 48 | +3431/−956 (net +2475) |
+| the switch-free head `10d6a17617` | 22 | +375/−997 (net −622) |
 
-Moving supersede into the engine is a net reduction of 656 production lines
+Moving supersede into the engine is a net reduction of 622 production lines
 against the switch-free head: it deletes the in-request connect wake, the
 controller's `connect_wake` and `settle_connect_suspend`,
 `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload

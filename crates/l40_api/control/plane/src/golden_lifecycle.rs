@@ -917,7 +917,7 @@ impl Gate {
                     kind: OperationKind::Suspend,
                     ..
                 }) if is_wake(kind) && !self.supersedes_captured_suspends() => {
-                    return Err(suspend_in_flight(sandbox_id));
+                    return Err(suspend_in_flight(sandbox_id, true));
                 }
                 Ok(Acquired::Busy {
                     kind: open, epoch, ..
@@ -1007,6 +1007,7 @@ impl Gate {
         Err(by_open_suspend(
             refused(db, sandbox_id, kind, held, refusal, caller_until).await,
             by_suspend,
+            true,
         ))
     }
 
@@ -1089,7 +1090,7 @@ impl Gate {
                 kind: OperationKind::Suspend,
                 ..
             })) if is_wake(kind) && !self.supersedes_captured_suspends() => {
-                Err(suspend_in_flight(sandbox_id))
+                Err(suspend_in_flight(sandbox_id, false))
             }
             Ok(lease::Peeked::Refused(Acquired::Busy {
                 kind: OperationKind::Suspend,
@@ -1108,6 +1109,7 @@ impl Gate {
                 )
                 .unwrap_or_else(ControllerError::lock_contention),
                 true,
+                false,
             )),
             // As every operation an accepted delete refuses answers.
             Ok(lease::Peeked::Refused(Acquired::Busy {
@@ -1561,22 +1563,29 @@ pub(crate) fn delete_retry_after(
 /// refused by it: the durable executor waits the suspend out from the queue
 /// rather than read the answer as a refusal before dispatch, which its
 /// waiter would cancel. The wire answer is unchanged.
-fn by_open_suspend(error: ControllerError, by_suspend: bool) -> ControllerError {
+/// `before_dispatch`: the gate refused it before any runtime call.
+fn by_open_suspend(
+    error: ControllerError,
+    by_suspend: bool,
+    before_dispatch: bool,
+) -> ControllerError {
     if by_suspend
         && error.retry_after_cause()
             == Some(crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen)
     {
-        error.refused_by_open_suspend()
+        error.refused_by_open_suspend(before_dispatch)
     } else {
         error
     }
 }
 
-pub(crate) fn suspend_in_flight(sandbox_id: SandboxId) -> ControllerError {
+/// A wake's `503` for a suspend in flight; `before_dispatch` as
+/// [`ControllerError::refused_by_open_suspend`] takes it.
+pub(crate) fn suspend_in_flight(sandbox_id: SandboxId, before_dispatch: bool) -> ControllerError {
     ControllerError::from(
         crate::controllers::substrate::SubstrateError::suspend_in_flight(sandbox_id),
     )
-    .refused_by_open_suspend()
+    .refused_by_open_suspend(before_dispatch)
 }
 
 #[cfg(test)]

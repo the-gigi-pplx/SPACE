@@ -1773,7 +1773,7 @@ fn a_busy_refusal_carries_its_cause() {
     let by_suspend = ControllerError::conflict("a suspend is open")
         .with_retry_after_header(std::time::Duration::from_secs(1))
         .with_retry_after_cause(ControllerRetryAfterCause::LifecycleOperationOpen)
-        .refused_by_open_suspend();
+        .refused_by_open_suspend(false);
     let waited = controller_error_result(&op, by_suspend);
     assert_eq!(waited.state, OperationState::Queued);
     assert!(
@@ -1832,9 +1832,18 @@ fn a_start_refused_for_an_open_suspend_waits_as_busy() {
     let sandbox_id = SandboxId::new();
     let mut op = claimed_delete_operation(sandbox_id, OrgId::new(), None, ApiProduct::Native);
     op.kind = OperationKind::StartSandbox;
-    let refused = crate::golden_lifecycle::suspend_in_flight(sandbox_id);
+    let refused = crate::golden_lifecycle::suspend_in_flight(sandbox_id, true);
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     let result = controller_error_result(&op, refused);
+    let recorded = result.terminal_error_json.as_ref();
+    assert_eq!(
+        recorded.and_then(|json| json.get("cause")),
+        Some(&serde_json::json!(SUSPEND_WAIT_CAUSE))
+    );
+    assert_eq!(
+        recorded.and_then(|json| json.get("refused_before_dispatch")),
+        Some(&serde_json::json!(true))
+    );
     assert_eq!(result.state, OperationState::Queued);
     assert_eq!(
         result.requeue_reason,

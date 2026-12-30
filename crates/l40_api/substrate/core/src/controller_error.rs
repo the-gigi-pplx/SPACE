@@ -86,8 +86,11 @@ enum ControllerErrorKind {
     /// restore-in-flight `Retry-After` that a wake finding the suspend
     /// finalizing has always had, so synchronous surfaces are unchanged; the
     /// async dispatcher reads the kind to wait for the suspend as busy,
-    /// without spending its retry budget.
-    RefusedByOpenSuspend,
+    /// without spending its retry budget. `before_dispatch`: refused before
+    /// any runtime call, so the attempt reached no node.
+    RefusedByOpenSuspend {
+        before_dispatch: bool,
+    },
     /// Work refused because the sandbox is at rest and its wake policy does
     /// not let this request wake it. Carried so the Native translators can
     /// answer with the details `createCommand` gives the same refusal. Boxed
@@ -546,14 +549,24 @@ impl ControllerError {
     /// Marks this error as a wake the golden lifecycle refused for an open
     /// suspend; its status and `Retry-After` are unchanged.
     #[must_use]
-    pub fn refused_by_open_suspend(mut self) -> Self {
-        self.kind = ControllerErrorKind::RefusedByOpenSuspend;
+    pub fn refused_by_open_suspend(mut self, before_dispatch: bool) -> Self {
+        self.kind = ControllerErrorKind::RefusedByOpenSuspend { before_dispatch };
         self
     }
 
     /// Whether the golden lifecycle refused this wake for an open suspend.
     pub const fn is_refused_by_open_suspend(&self) -> bool {
-        matches!(self.kind, ControllerErrorKind::RefusedByOpenSuspend)
+        matches!(self.kind, ControllerErrorKind::RefusedByOpenSuspend { .. })
+    }
+
+    /// Whether that refusal came before any runtime call.
+    pub const fn is_refused_by_open_suspend_before_dispatch(&self) -> bool {
+        matches!(
+            self.kind,
+            ControllerErrorKind::RefusedByOpenSuspend {
+                before_dispatch: true
+            }
+        )
     }
 }
 

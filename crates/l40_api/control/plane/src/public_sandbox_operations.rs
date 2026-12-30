@@ -1022,7 +1022,7 @@ impl SandboxLifecycleOperationExecutor {
                 || epoch != epoch_after
                 || (!held_open && (running || still_running))
             {
-                return Err(crate::golden_lifecycle::suspend_in_flight(sandbox.id).into());
+                return Err(crate::golden_lifecycle::suspend_in_flight(sandbox.id, true).into());
             }
             let admitted = native_admission(payload.action, &fresh);
             if admitted == Admission::Gone {
@@ -2037,6 +2037,11 @@ pub(crate) use pplx_space_public_operation_engine::public_operations::REFUSED_BE
 /// did.
 pub(crate) const LIFECYCLE_BUSY_CAUSE: &str = "lifecycle_busy";
 
+/// The cause a result records when a wake waits out a suspend that refused
+/// it before any runtime call: it answers nothing, and only tells a waiter
+/// that the attempt dispatched nothing.
+pub(crate) const SUSPEND_WAIT_CAUSE: &str = "suspend_wait";
+
 /// The cause a result records when the controller's error was contention
 /// on its own database rows: a retry is waited out, and one the retries
 /// ended answers the retryable contention it was, not an internal error.
@@ -2091,7 +2096,9 @@ fn controller_error_result(
     // busy answer, admission and the live cap, or a backend's own refused
     // before start. A bare 429 (a node's `ResourceExhausted`) may have
     // landed, so it carries its cause but not this proof.
+    let suspend_wait = error.is_refused_by_open_suspend_before_dispatch();
     let refused_before_dispatch = busy
+        || suspend_wait
         || (rate_limited
             && (error.is_cluster_admission_rejection()
                 || error.is_live_cap_refusal()
@@ -2102,6 +2109,8 @@ fn controller_error_result(
         Some(RATE_LIMITED_CAUSE)
     } else if busy {
         Some(LIFECYCLE_BUSY_CAUSE)
+    } else if suspend_wait {
+        Some(SUSPEND_WAIT_CAUSE)
     } else if contended {
         Some(LOCK_CONTENDED_CAUSE)
     } else if converging {
