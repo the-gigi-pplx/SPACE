@@ -2,8 +2,8 @@ use pplx_space_auto_lifecycle::AutoLifecyclePolicy;
 use pplx_space_sandbox_model::SandboxLifecycle;
 
 use super::{
-    AutoLifecycleTouchOutcome, Sandbox, SandboxResponse, SandboxStateE2b, e2b_policy_for_refresh,
-    teardown_lifecycle_connect_error, translate_lifecycle_state, translate_sandbox_state,
+    AutoLifecycleTouchOutcome, E2bApiError, Sandbox, SandboxResponse, SandboxStateE2b,
+    e2b_policy_for_refresh, translate_lifecycle_state, translate_sandbox_state,
 };
 
 /// Outcome of a best-effort ECW keepalive activity touch on a sandbox the API believed was
@@ -91,6 +91,34 @@ fn legacy_connect_should_touch(
     requested_timeout_secs: Option<u32>,
 ) -> bool {
     requested_timeout_secs.is_some() || e2b_policy_for_refresh(current_policy).is_some()
+}
+
+pub(in crate::routes::e2b) fn teardown_lifecycle_connect_error(
+    sandbox: &Sandbox,
+) -> Option<E2bApiError> {
+    use pplx_space_golden_lifecycle::admission::{Access, AccessAdmission, admit_access};
+    let facts = crate::golden_lifecycle::admission::seen_facts(sandbox)?;
+    match admit_access(Access::Connect, &facts) {
+        // Gone, or a `deleting` row whose delete was accepted: not found,
+        // as a tombstone.
+        AccessAdmission::Gone => Some(E2bApiError::not_found("Sandbox")),
+        // A legacy `created` row is a create that never finished: connect
+        // neither wakes it nor touches whatever pod it may still have.
+        AccessAdmission::Invalid => Some(E2bApiError::new(
+            axum::http::StatusCode::PRECONDITION_FAILED,
+            crate::golden_lifecycle::admission::UNFINISHED_CREATE_MESSAGE,
+        )),
+        // The ones connect doesn't wake, as E2B answers them.
+        AccessAdmission::NotRunning => match facts.lifecycle? {
+            SandboxLifecycle::Failed | SandboxLifecycle::Quarantined => {
+                Some(E2bApiError::failed_to_place_sandbox())
+            }
+            SandboxLifecycle::Stopped => Some(E2bApiError::not_found("Sandbox")),
+            SandboxLifecycle::Stopping => Some(E2bApiError::sandbox_not_ready()),
+            _ => None,
+        },
+        AccessAdmission::Allowed | AccessAdmission::Wake(_) => None,
+    }
 }
 
 fn connect_recovery_lifecycle_allows_wake(sandbox: &Sandbox) -> bool {

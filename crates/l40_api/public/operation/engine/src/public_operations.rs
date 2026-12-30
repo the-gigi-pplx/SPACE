@@ -44,9 +44,9 @@ pub use sandbox_quota::{
 /// The API surface that recorded an operation.
 ///
 /// Readers parse every product before any writer records a new one: an
-/// executor that can't parse a row's product can't run it. `Ecw` is written
-/// by the ECW routes of the first release that reads it, so its dispatcher
-/// deploys before its API.
+/// executor that can't parse a row's product can't run it. This release
+/// reads `Ecw` and writes none; the next one's ECW routes write it, so it
+/// deploys only once every reader runs this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApiProduct {
     Native,
@@ -539,14 +539,12 @@ impl PublicOperationStore {
     /// without a partial index, which repository migration policy forbids.
     pub async fn create_or_join_active_sandbox_delete(
         &self,
-        api_product: ApiProduct,
         org_id: OrgId,
         target_id: &str,
         payload_json: serde_json::Value,
         traceparent: Option<String>,
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
         self.create_or_join_active_sandbox_operation(
-            api_product,
             org_id,
             OperationKind::DeleteSandbox,
             target_id,
@@ -572,7 +570,6 @@ impl PublicOperationStore {
         traceparent: Option<String>,
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
         self.create_or_join_active_sandbox_operation(
-            ApiProduct::Native,
             org_id,
             OperationKind::WakeSandbox,
             target_id,
@@ -597,41 +594,9 @@ impl PublicOperationStore {
         traceparent: Option<String>,
         offer: InlineClaimOffer<impl FnOnce() -> Option<P>>,
     ) -> Result<CreateInlinePublicOperationResult<P>, PublicOperationStoreError> {
-        self.create_or_join_active_sandbox_operation_claimed_if_sole_active(
-            ApiProduct::Native,
-            org_id,
-            OperationKind::WakeSandbox,
-            target_id,
-            payload_json,
-            traceparent,
-            offer,
-        )
-        .await
-    }
-
-    /// The actorless operation of `kind` that `api_product` records on a
-    /// sandbox, joining one already queued or running as
-    /// [`Self::create_or_join_active_sandbox_wake`] does, and claiming one it
-    /// creates for the caller to execute when nothing else for the sandbox is
-    /// queued or running and `offer` allows it. A joined operation is never
-    /// claimed: whoever created it, or the dispatcher, runs it.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the operation's identity, payload and inline offer; bundling them only moves the list"
-    )]
-    pub async fn create_or_join_active_sandbox_operation_claimed_if_sole_active<P>(
-        &self,
-        api_product: ApiProduct,
-        org_id: OrgId,
-        kind: OperationKind,
-        target_id: &str,
-        payload_json: serde_json::Value,
-        traceparent: Option<String>,
-        offer: InlineClaimOffer<impl FnOnce() -> Option<P>>,
-    ) -> Result<CreateInlinePublicOperationResult<P>, PublicOperationStoreError> {
+        let kind = OperationKind::WakeSandbox;
         let (mut tx, result, superseded) = match self
             .join_or_insert_active_sandbox_operation(
-                api_product,
                 org_id,
                 kind,
                 target_id,
@@ -653,7 +618,7 @@ impl PublicOperationStore {
         };
         let creation = CreationRecord {
             superseded,
-            api_product,
+            api_product: ApiProduct::Native,
             kind,
             target_type: Some(OperationTargetType::Sandbox),
         };
@@ -674,7 +639,6 @@ impl PublicOperationStore {
     /// dispatcher orders them.
     async fn create_or_join_active_sandbox_operation(
         &self,
-        api_product: ApiProduct,
         org_id: OrgId,
         kind: OperationKind,
         target_id: &str,
@@ -683,7 +647,6 @@ impl PublicOperationStore {
     ) -> Result<CreatePublicOperationResult, PublicOperationStoreError> {
         match self
             .join_or_insert_active_sandbox_operation(
-                api_product,
                 org_id,
                 kind,
                 target_id,
@@ -704,7 +667,7 @@ impl PublicOperationStore {
                 superseded.record();
                 if matches!(result, CreatePublicOperationResult::Created(_)) {
                     crate::metrics::operations::created(
-                        api_product.as_str(),
+                        ApiProduct::Native.as_str(),
                         kind.as_str(),
                         OperationTargetType::Sandbox.as_str(),
                     );
@@ -719,7 +682,6 @@ impl PublicOperationStore {
     /// the sandbox's locks, for the caller to claim or commit.
     async fn join_or_insert_active_sandbox_operation(
         &self,
-        api_product: ApiProduct,
         org_id: OrgId,
         kind: OperationKind,
         target_id: &str,
@@ -734,24 +696,9 @@ impl PublicOperationStore {
             )
             .await?
         } else {
-            // It records no actor, so it joins only its own product's
-            // operation: a system wake keeps its policy check and an ECW
-            // connect its explicit caller. An activation joins only one for
-            // the same activation client, whose admission it shares.
-            let client = payload_json
-                .get("client_id")
-                .and_then(serde_json::Value::as_str);
-            joinable_active_sandbox_operation(
-                &mut tx,
-                org_id,
-                kind,
-                target_id,
-                None,
-                Some(api_product),
-                activates(kind).then_some(client),
-            )
-            .await?
-            .map(|joinable| joinable.operation_id)
+            joinable_active_sandbox_operation(&mut tx, org_id, kind, target_id, None)
+                .await?
+                .map(|joinable| joinable.operation_id)
         };
         if let Some(operation_id) = existing {
             tx.commit().await?;
@@ -763,10 +710,10 @@ impl PublicOperationStore {
             &mut tx,
             CreatePublicOperation {
                 org_id,
-                // The system's operations and ECW's have no user actor; the
-                // product says which surface recorded it.
+                // The lifecycle executor tells an ECW delete apart by this
+                // missing actor; it keeps the snapshot-upload 409 for them.
                 actor_user_id: None,
-                api_product,
+                api_product: ApiProduct::Native,
                 kind,
                 target_type: Some(OperationTargetType::Sandbox),
                 target_id: Some(target_id),
@@ -995,61 +942,6 @@ impl PublicOperationStore {
         input: ReleaseClaimedPublicOperation,
     ) -> Result<(ReleasedClaim, Option<f64>), PublicOperationStoreError> {
         release_claimed_operation(&self.db, input).await
-    }
-
-    /// Cancel `operation_id` of `org_id` with `code` and `error` if it is
-    /// still queued and unclaimed and `last_sequence` is still its latest
-    /// event, for a waiter that owns the operation and answers its caller
-    /// from that event, so nothing runs it after the caller was told it
-    /// didn't. `false` when a claim, a later attempt or an outcome got there
-    /// first: the operation's own record answers then.
-    pub async fn cancel_unclaimed_operation(
-        &self,
-        org_id: OrgId,
-        operation_id: OperationId,
-        last_sequence: i64,
-        progress_message: &str,
-        code: PublicErrorCode,
-        error: serde_json::Value,
-    ) -> Result<bool, PublicOperationStoreError> {
-        let mut tx = self.db.begin().await?;
-        let Some((api_product, kind, duration_ms)) = operation_store::operations::cancel_unclaimed(
-            &mut tx,
-            org_id,
-            operation_id,
-            last_sequence,
-            progress_message,
-            code.as_str(),
-            error.clone(),
-        )
-        .await?
-        else {
-            return Ok(false);
-        };
-        operation_store::events::append(
-            &mut tx,
-            operation_id,
-            PublicOperationEventType::Canceled,
-            serde_json::json!({
-                "state": OperationState::Canceled.as_str(),
-                "code": code.as_str(),
-                "error": error,
-            }),
-        )
-        .await?;
-        tx.commit().await?;
-        crate::metrics::operations::completed(
-            &api_product,
-            &kind,
-            OperationState::Canceled.as_str(),
-        );
-        crate::metrics::operations::duration(
-            &api_product,
-            &kind,
-            OperationState::Canceled.as_str(),
-            duration_ms,
-        );
-        Ok(true)
     }
 
     pub async fn update_claimed_payload(
@@ -1787,8 +1679,6 @@ impl PublicOperationAdmission {
             input.kind,
             target_id,
             Some(actor_user_id),
-            None,
-            None,
         )
         .await?
         else {
@@ -2141,11 +2031,6 @@ pub struct OverdueQueuedPublicOperation {
     pub progress_message: String,
     pub duration_ms: f64,
 }
-
-/// The field a carried error sets, beside its `cause`, when the executor
-/// proved its attempt reached nothing that can still land (a typed refusal
-/// before any node call). A requeue's event carries it with the cause.
-pub const REFUSED_BEFORE_DISPATCH: &str = "refused_before_dispatch";
 
 #[derive(Debug, Clone)]
 pub struct ReleaseClaimedPublicOperation {
@@ -2627,8 +2512,8 @@ where
 /// that instead. Only committed operations are seen: other kinds never take
 /// this lock, so a `:suspend` still uncommitted here is missed, the new
 /// request joins the earlier wake, and the suspend then sorts after it, so a
-/// command finds the sandbox at rest. An actorless creator (`joiner` `None`)
-/// joins any such operation of its own `api_product`. A caller joins only a native one: their own, or the
+/// command finds the sandbox at rest. The system (`joiner` `None`) joins any
+/// such operation. A caller joins only a native one: their own, or the
 /// system's while it is still queued (see
 /// [`PublicOperationAdmission::create_or_join_active_wake`]).
 async fn joinable_active_sandbox_operation(
@@ -2637,51 +2522,16 @@ async fn joinable_active_sandbox_operation(
     kind: OperationKind,
     target_id: &str,
     joiner: Option<UserId>,
-    api_product: Option<ApiProduct>,
-    activating_client: Option<Option<&str>>,
 ) -> Result<Option<JoinableOperation>, DbError> {
-    // A suspend a restore superseded is refused at its open, so a new
-    // suspend joining it would answer that refusal instead of suspending
-    // the sandbox the restore left running: it queues behind it instead.
-    let superseded = if kind == OperationKind::SuspendSandbox
-        && let Ok(sandbox) = target_id.parse::<pplx_space_public_api::PublicSandboxId>()
-    {
-        pplx_space_sandbox_store::lifecycle_lease::supersede::superseded_keys(
-            &mut *tx,
-            SandboxId::from(sandbox),
-        )
-        .await?
-        .iter()
-        .filter_map(|key| key.parse::<OperationId>().ok())
-        .map(OperationId::as_uuid)
-        .collect()
-    } else {
-        Vec::new()
-    };
     operation_store::operations::joinable_on_sandbox(
         &mut *tx,
         org_id,
         kind,
         target_id,
         joiner,
-        api_product.map(ApiProduct::as_str),
-        activating_client,
         OUTSIDE_SANDBOX_QUEUE_KINDS,
-        &superseded,
     )
     .await
-}
-
-/// The kinds that activate a sandbox, which admission counts against the
-/// activation client their payload names.
-fn activates(kind: OperationKind) -> bool {
-    matches!(
-        kind,
-        OperationKind::WakeSandbox
-            | OperationKind::StartSandbox
-            | OperationKind::ResumeSandbox
-            | OperationKind::RestoreSandbox
-    )
 }
 
 fn new_claim_token() -> String {
@@ -3036,39 +2886,14 @@ async fn release_claimed_operation(
     .await?;
 
     if updated {
-        let mut event = serde_json::json!({
-            "state": OperationState::Queued.as_str(),
-            "retry_after_secs": duration_secs_i64(input.retry_after),
-        });
-        // The cause the executor recorded, with this requeue's message, so
-        // a waiter that didn't run the attempt learns why it was requeued
-        // even once a later attempt moved the operation's progress on.
-        if let Some(cause) = input
-            .carried_error
-            .as_ref()
-            .and_then(|error| error.get("cause"))
-            .filter(|cause| cause.is_string())
-            && let Some(fields) = event.as_object_mut()
-        {
-            fields.insert("cause".to_owned(), cause.clone());
-            fields.insert(
-                "message".to_owned(),
-                serde_json::Value::String(input.progress_message.clone()),
-            );
-            if let Some(refused) = input
-                .carried_error
-                .as_ref()
-                .and_then(|error| error.get(REFUSED_BEFORE_DISPATCH))
-                .filter(|refused| refused.is_boolean())
-            {
-                fields.insert(REFUSED_BEFORE_DISPATCH.to_owned(), refused.clone());
-            }
-        }
         operation_store::events::append(
             &mut tx,
             input.operation_id,
             PublicOperationEventType::Requeued,
-            event,
+            serde_json::json!({
+                "state": OperationState::Queued.as_str(),
+                "retry_after_secs": duration_secs_i64(input.retry_after),
+            }),
         )
         .await?;
     }

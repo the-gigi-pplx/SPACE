@@ -6,123 +6,54 @@ fn stored_counter_conversion_rejects_negative_values() {
     revocation_state(-1, "active", OffsetDateTime::UNIX_EPOCH, None, 0).unwrap_err();
 }
 
-/// The decision main's table gave a lifecycle, kept here as the reference
-/// the admission-derived decision must reproduce cell for cell.
-fn main_runtime_access_decision(
-    lifecycle: Option<SandboxLifecycle>,
-    lifecycle_changed_recently: bool,
-) -> SandboxRuntimeAccessDecision {
-    use SandboxLifecycle as L;
-    use SandboxRuntimeAccessDecision as D;
-    match lifecycle {
-        Some(L::Failed | L::Quarantined | L::Stopped) => D::TerminalUnavailable,
-        Some(
-            L::Suspended
-            | L::Suspending
-            | L::Pausing
-            | L::Paused
-            | L::Restoring
-            | L::Resuming
-            | L::Starting,
-        ) => D::RetryableConverging,
-        Some(L::Started) if lifecycle_changed_recently => D::RetryableConverging,
-        Some(
-            L::Created | L::Creating | L::Started | L::Stopping | L::Deleting | L::Checkpointing,
-        ) => D::Ready,
-        None => D::Unknown,
-    }
-}
-
-fn runtime_row(lifecycle: &str, recently: bool, op_kind: Option<&str>) -> SandboxRuntimeAccessRow {
-    SandboxRuntimeAccessRow {
-        lifecycle: lifecycle.to_owned(),
-        lifecycle_changed_recently: recently,
-        op_kind: op_kind.map(ToOwned::to_owned),
-    }
-}
-
-/// Every lifecycle, grace flag and open operation answers what main's table
-/// answered, unreadable lifecycles and tombstones included, except that an
-/// accepted delete answers as a `deleting` row does: the runtime's own
-/// answer, never a retry.
 #[test]
-fn runtime_access_matches_main_but_reads_an_accepted_delete() {
-    let mut lifecycles: Vec<String> = SandboxLifecycle::all()
-        .iter()
-        .map(|lifecycle| lifecycle.to_string())
-        .collect();
-    lifecycles.extend(["deleted", "teleporting", " Started "].map(str::to_owned));
-    for lifecycle in &lifecycles {
-        let parsed = lifecycle.trim().to_ascii_lowercase().parse().ok();
-        for recently in [false, true] {
-            for op_kind in [None, Some("delete"), Some("suspend"), Some("teleport")] {
-                let main = main_runtime_access_decision(parsed, recently);
-                let expected = if op_kind == Some("delete")
-                    && main == SandboxRuntimeAccessDecision::RetryableConverging
-                {
-                    SandboxRuntimeAccessDecision::Ready
-                } else {
-                    main
-                };
-                assert_eq!(
-                    runtime_access_decision(&runtime_row(lifecycle, recently, op_kind)),
-                    expected,
-                    "{lifecycle} recently={recently} op={op_kind:?}"
-                );
-            }
-        }
-    }
+fn sandbox_runtime_access_marks_terminal_lifecycles_unavailable() {
+    assert_eq!(
+        sandbox_runtime_access_decision(Some(SandboxLifecycle::Stopped), false),
+        SandboxRuntimeAccessDecision::TerminalUnavailable
+    );
+    assert_eq!(
+        sandbox_runtime_access_decision(Some(SandboxLifecycle::Failed), false),
+        SandboxRuntimeAccessDecision::TerminalUnavailable
+    );
 }
 
-/// The route refusal main's two helpers gave, as the reference.
-fn main_route_refusal(lifecycle: SandboxLifecycle, ingress: bool) -> Option<Code> {
-    if lifecycle == SandboxLifecycle::Restoring {
-        Some(Code::Unavailable)
-    } else if ingress && lifecycle != SandboxLifecycle::Started {
-        Some(Code::FailedPrecondition)
-    } else {
-        None
-    }
-}
-
-/// Every lifecycle, ingress or not, refuses a route as main did, with the
-/// same code, message and retryable mark.
 #[test]
-fn route_refusal_matches_main_for_every_lifecycle() {
-    for lifecycle in SandboxLifecycle::all() {
-        for ingress in [false, true] {
-            let refused = refuse_route(*lifecycle, ingress).err();
-            assert_eq!(
-                refused.as_ref().map(|refusal| match refusal {
-                    RouteRefusal::Restoring(status) | RouteRefusal::NotStarted(status) =>
-                        status.code(),
-                }),
-                main_route_refusal(*lifecycle, ingress),
-                "{lifecycle} ingress={ingress}"
-            );
-            match refused {
-                Some(RouteRefusal::Restoring(status)) => {
-                    assert_eq!(*lifecycle, SandboxLifecycle::Restoring);
-                    assert!(
-                        RetryableNotReady::from_status(&status).is_some(),
-                        "{lifecycle}"
-                    );
-                    assert_eq!(
-                        status.message(),
-                        "sandbox is restoring; retry once the restore completes"
-                    );
-                }
-                Some(RouteRefusal::NotStarted(status)) => {
-                    assert!(
-                        RetryableNotReady::from_status(&status).is_none(),
-                        "{lifecycle}"
-                    );
-                    assert_eq!(status.message(), "sandbox execution is not started");
-                }
-                None => {}
-            }
-        }
+fn sandbox_runtime_access_marks_wake_paths_retryable() {
+    for lifecycle in [
+        SandboxLifecycle::Suspended,
+        SandboxLifecycle::Suspending,
+        SandboxLifecycle::Pausing,
+        SandboxLifecycle::Paused,
+        SandboxLifecycle::Restoring,
+        SandboxLifecycle::Resuming,
+        SandboxLifecycle::Starting,
+    ] {
+        assert_eq!(
+            sandbox_runtime_access_decision(Some(lifecycle), false),
+            SandboxRuntimeAccessDecision::RetryableConverging
+        );
     }
+    assert_eq!(
+        sandbox_runtime_access_decision(Some(SandboxLifecycle::Started), true),
+        SandboxRuntimeAccessDecision::RetryableConverging
+    );
+}
+
+#[test]
+fn sandbox_runtime_access_marks_stable_or_unknown_lifecycles_without_ecw_policy() {
+    assert_eq!(
+        sandbox_runtime_access_decision(Some(SandboxLifecycle::Started), false),
+        SandboxRuntimeAccessDecision::Ready
+    );
+    assert_eq!(
+        sandbox_runtime_access_decision(Some(SandboxLifecycle::Created), false),
+        SandboxRuntimeAccessDecision::Ready
+    );
+    assert_eq!(
+        sandbox_runtime_access_decision(None, false),
+        SandboxRuntimeAccessDecision::Unknown
+    );
 }
 
 #[test]

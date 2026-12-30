@@ -60,15 +60,9 @@ Create has no row to admit. Removed: `connect_may_wake`,
   `SPACE_DURABLE_SUSPEND_SUPERSEDE_ENABLED` on, the wake supersedes a
   suspend that recorded its capture; off, or before the capture, the wake
   is refused as the suspend in flight and requeued without spending its
-  retry budget, so it waits out the suspend from the queue (the busy answer
-  is marked refused by the open suspend, so the waiter doesn't read it as
-  a refusal before dispatch). The wake runs
-  beside a suspend only on a row a suspend ahead of it holds open
-  (`suspending` under its key, every running one opened):
-  a suspend requested ahead of it that went back to the queue, or one
-  running on any other row (not yet opened, or committed without its
-  outcome recorded, whose redelivery would undo a restore), still holds
-  the wake (`suspends_ahead`); a suspend requested after it never does. Native `:wake` and ECW connect take the same
+  retry budget, so it waits out the suspend from the queue. A suspend that
+  is queued, or running without having opened its lease, still holds the
+  wake (`suspends_ahead`). Native `:wake` and ECW connect take the same
   path; admission allows the wake over a running suspend instead of
   answering busy.
 - A wake of a `started` row whose runtime the caller found unreachable or
@@ -88,10 +82,9 @@ Create has no row to admit. Removed: `connect_may_wake`,
   (`settle_finalizing_suspend`) or the queue, not in the request.
 - A wake still waiting out a suspend at the request's budget answers 503
   in progress with `Retry-After: 1` (the operation keeps running and a
-  retry joins it), not 502, when a suspend still holds the sandbox
-  (`under_suspend`, within 500 ms: the row is suspending, a started or
-  paused row's suspend upload is still pending, or a suspend requested
-  ahead of the wake is queued or unopened; an unread row counts as held).
+  retry joins it), not 502: the waiter tells a wake requeued only to wait
+  (`waited_out`) from one that ran, and reads the row (`under_suspend`,
+  within 500 ms) to confirm a suspend still holds it.
 - Refused operations are typed. A controller refusal before dispatch (busy,
   or a 429 that is a cluster admission rejection, live cap refusal or
   refused-before-start) records `refused_before_dispatch`. Only such a
@@ -165,61 +158,38 @@ and `refused_before_dispatch`.
 
 ## Release pair
 
-The branch is two releases, deployed in order. History is linear and
-fast-forward only, so each release is a commit whose tree is that release:
+The branch is two releases, deployed in order:
 
-| Release | Commit | Tree |
-|---|---|---|
-| N | `ac7a33ac34` | the base plus readers; it records nothing new |
-| N+1 | the branch head | the shared core |
-
-Earlier commits on the branch are superseded cuts of the same pair
-(`7d2e5f16c5` and `58d76a0ef2`, then `ae6905fb1d` and `0a0ca9280f`, then
-`3961710798` and `c3c0971ef9`), before review added N's caller
-attribution, its connect and resume holds and its repair wake; deploy the
-two above.
-
-N reads and runs everything N+1 writes:
-
-- `ApiProduct::Ecw` parses (`ecw`), so a dispatcher's claim, the backlog
-  and the admin list read `ecw` rows.
-- The lifecycle payload reads `client_id`, `metric_client_id`,
-  `metric_client_class` and `repair`; absent keys re-encode
-  byte-identically.
-- A `repair` wake runs the controller's wake on a `started` row, which
-  brings its runtime back, as N+1's does.
-- The executor runs an `ecw` operation as N+1 does: activated for the
-  caller's `X-Client-ID`, reported under ECW's metric identity, and under
-  the tenant deadlines.
-- `in_owner_scope` excludes `ecw` operations from native owner-scoped
-  reads.
-- ECW connect, still in the request, holds while a suspend on the sandbox
-  is queued or unopened, and ECW resume until none is queued or running,
-  as N+1's do, so both land after a pause N+1 queued.
-
-N+1 is the shared core: ECW routes record `ecw` operations with the new
-payload keys, and wakes run beside running suspends.
+- N (`READERS_SHA`) reads everything N+1 writes and writes nothing new. It
+  is the base's behavior plus readers: `ApiProduct::Ecw` parses (`ecw`), so
+  a dispatcher's claim and an admin list read `ecw` rows; the lifecycle
+  payload reads `client_id`, `metric_client_id`, `metric_client_class` and
+  `repair` (absent keys re-encode byte-identically), and a `repair` wake
+  runs the controller's wake on a `started` row as N+1's executor does;
+  tenant deadlines cover
+  `ecw` operations; and `in_owner_scope` excludes them from native
+  owner-scoped reads. ECW pause and connect still run in the request; a
+  pause holds while a wake on the sandbox is queued or running, so it lands
+  after a connect N+1 queued.
+- N+1 (`WRITERS_SHA`) is the shared core: ECW routes record `ecw`
+  operations with the new payload keys, and wakes run beside running
+  suspends.
 
 Deploy order: N everywhere (cluster controller and every API replica),
 then N+1. N+1's API may start only once no replica of the base or earlier
 remains, because those can't parse an `ecw` row: an old dispatcher's claim
 fails, and rolls back the whole tick, when any claimed row is `ecw`, and an
-old executor's `deny_unknown_fields` rejects the new payload keys. Within
-N the order of controller and API doesn't matter. N+1 goes to the cluster
-controller first, then the API: an `ecw` operation an N+1 API queues is
-then dispatched only by an N+1 executor, which records the typed refusal
-(`refused_before_dispatch`) the N+1 waiter needs to answer an admission
-`429` as the `429`, not a wait-budget error.
+old executor's `deny_unknown_fields` rejects the new payload keys.
+Within each release the order of controller and API doesn't matter.
 
-Rollback: N+1 to N at any time, API first, then the cluster controller,
-for the same reason. N runs the
+Rollback: N+1 to N at any time, in any order of components. N runs the
 `ecw` operations N+1 left queued or running (a `repair` wake repairs the
-runtime there too), owner scope keeps hiding them, and N's
-in-request ECW paths take over new requests behind any queued pause.
-Rolling back past N, to the base, needs no `ecw` operation queued or
-running first (queued work and deferred retries can live up to the
-operation age deadline, 1800 s by default) and retained `ecw` rows aged out
-of an admin list page.
+runtime there too), owner scope keeps hiding
+them, and N's in-request ECW paths take over new requests. Rolling back
+past N, to the base, needs no `ecw` operation queued or running first
+(queued work and deferred retries can live up to the operation age
+deadline, 1800 s by default) and retained `ecw` rows aged out of an admin
+list page.
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
@@ -232,8 +202,7 @@ The kill switch for ECW's inline claims is the native one:
 `SPACE_NATIVE_INLINE_MAX_CONCURRENT=0` on every API replica stops every
 inline claim, ECW's included, and leaves the operations to the dispatcher.
 
-The upgrade base → N → N+1 (controller first) and the rollback N+1 → N
-(API first) ran on KinD; see
+The upgrade base → N → N+1 and the rollback N+1 → N ran on KinD; see
 [Mixed versions](#mixed-versions).
 
 ## ECW-only rules that remain
@@ -377,26 +346,22 @@ check), so they ran on the uniform stacks only.
 
 ## Size
 
-Production code at N+1 (tests, docs and snapshots excluded):
+Production code (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 405 | +30379/−11004 (net +19375) |
-| base `907b1f03d0` | 53 | +3521/−753 (net +2768) |
-| release N `ac7a33ac34` | 48 | +3394/−885 (net +2509) |
-| the switch-free head `10d6a17617` | 20 | +329/−982 (net −653) |
+| main `a229e69e8f` | 403 | +30956/−10928 (net +20028) |
+| base `907b1f03d0` | 50 | +4080/−659 (net +3421) |
+| switch-on state `ce55d2d370` | 14 | +119/−848 (net −729) |
 
-Moving supersede into the engine is a net reduction of 653 production lines
-against the switch-free head: it deletes the in-request connect wake, the
-controller's `connect_wake` and `settle_connect_suspend`,
-`SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload
-settle, and adds the engine's claim rule beside a running suspend and the dispatcher's
-matching key exception, the
-`repair` flag and the waiter's in-progress answer under a suspend. Release
-N is +271/−12 production lines over the base (net +259: the readers,
-the ecw caller attribution, the connect and resume holds and the repair
-wake). Tests against the base
-are +3977/−615.
+Retiring the switches is a net reduction of 729 production lines against
+the switch-on state (+4817/−667 against the base there). It deletes the
+legacy in-request pause and its pending-wake wait, the kept client slot
+with its marks and renewal, the active and joinable ECW wake queries and
+the switch plumbing. Tests, docs and snapshots against the base are
++3823/−562. The remaining growth against the base is the shared path's
+typed refusals, joiner waits, the pending-suspend hold and the
+pinned-upload settle, which the in-request ECW path didn't model.
 
 ## Residuals
 
@@ -417,9 +382,8 @@ are +3977/−615.
   12222 of 12230 nextest tests pass) has 8 nextest failures, all node-side
   tests that need a host this devbox lacks (7 `cloud_hypervisor` socket
   tests and `ext4_rootfs_grows_without_a_block_device`); no G7 crate is among them.
-- Requeues from executors older than N+1 lack `refused_before_dispatch`,
-  so they are never cancelled by the owner and are observed to the end;
-  the component order above keeps them from an N+1 waiter. An ambiguous
+- Requeues from older executors lack `refused_before_dispatch`, so they are
+  never cancelled by the owner and are observed to the end. An ambiguous
   bare 429 waits to the budget.
 - A wake joins an open wake of either kind.
 - A gone resident is decided on the row's word.

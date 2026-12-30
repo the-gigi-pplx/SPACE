@@ -87,8 +87,7 @@ fn reconnect_timeout_phase_and_reason(
     )
 }
 
-/// The reconnect outcome a substrate error reports.
-pub fn reconnect_error_outcome(
+fn reconnect_error_outcome(
     initial_lifecycle: &str,
     err: &SubstrateError,
 ) -> (ReconnectOutcome, ReconnectTerminalPhase, ReconnectReason) {
