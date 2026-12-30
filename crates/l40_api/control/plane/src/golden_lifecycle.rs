@@ -6,8 +6,8 @@
 //! (start, stop, pause, resume, suspend, restore and wake, delete) runs
 //! under it, but the gate commits nothing of its own: it reads the lease,
 //! and an operation open or a hold set fails the request with `409
-//! Conflict` before the operation starts, except that a wake that finds the
-//! same wake open joins it instead (see [`joins`]), and answers once it
+//! Conflict` before the operation starts, except that a wake that finds a
+//! wake open under its own join key joins it instead (see [`joins`]), and answers once it
 //! lands without running again ([`Gate::guard_joining`]). Otherwise the
 //! operation runs with its open deferred to its first write
 //! (`lifecycle_lease::deferred`): the transaction of a claim, an execution
@@ -695,6 +695,7 @@ impl Gate {
             seen.map(|(columns, lifecycle)| lease::peeked_from(sandbox_id, columns, lifecycle));
         // Whether the refusal is a hold's, which no wait clears.
         let mut held = false;
+        let mut by_suspend = false;
         let refusal = loop {
             // A pause or a resume opens on its own before its node call, and
             // that open refuses it when another operation is open or a hold
@@ -921,6 +922,7 @@ impl Gate {
                 Ok(Acquired::Busy {
                     kind: open, epoch, ..
                 }) => {
+                    by_suspend = is_wake(kind) && open == OperationKind::Suspend;
                     format!("sandbox {sandbox_id} has a {open} operation open at epoch {epoch}")
                 }
                 Ok(Acquired::Held { reason }) => {
@@ -1002,7 +1004,10 @@ impl Gate {
             %sandbox_id, op = kind.as_str(), refusal = %refusal,
             "golden lifecycle: lease refused"
         );
-        Err(refused(db, sandbox_id, kind, held, refusal, caller_until).await)
+        Err(by_open_suspend(
+            refused(db, sandbox_id, kind, held, refusal, caller_until).await,
+            by_suspend,
+        ))
     }
 
     /// The retry bound an open of `kind` runs under
@@ -1090,13 +1095,20 @@ impl Gate {
                 kind: OperationKind::Suspend,
                 epoch,
                 ..
-            })) if is_wake(kind) => Err(admission::answer(
-                sandbox_id,
-                Admission::Busy(Blocker::Operation(OperationKind::Suspend)),
-                || format!("sandbox {sandbox_id} has a suspend operation open at epoch {epoch}"),
-                BUSY_RETRY_AFTER,
-            )
-            .unwrap_or_else(ControllerError::lock_contention)),
+            })) if is_wake(kind) => Err(by_open_suspend(
+                admission::answer(
+                    sandbox_id,
+                    Admission::Busy(Blocker::Operation(OperationKind::Suspend)),
+                    || {
+                        format!(
+                            "sandbox {sandbox_id} has a suspend operation open at epoch {epoch}"
+                        )
+                    },
+                    BUSY_RETRY_AFTER,
+                )
+                .unwrap_or_else(ControllerError::lock_contention),
+                true,
+            )),
             // As every operation an accepted delete refuses answers.
             Ok(lease::Peeked::Refused(Acquired::Busy {
                 kind: OperationKind::Delete,
@@ -1405,17 +1417,23 @@ pub(crate) fn is_wake(kind: OperationKind) -> bool {
 }
 
 /// Whether a `kind` that finds `open` in flight joins it instead of being
-/// refused: a wake that finds the same wake open, opened with the same join
-/// key. Concurrent connects to one sandbox converge on one restore (or
-/// start) with every caller answered; refusing all but one would turn the
-/// race into errors.
+/// refused: a wake that finds a wake open, opened with the same join key.
+/// Concurrent connects to one sandbox converge on one restore (or start)
+/// with every caller answered; refusing all but one would turn the race
+/// into errors. The key names what the caller asked for (its action, and
+/// whether it waits for readiness), which is what its answer depends on.
+/// A wake's kind is only what the row it last read resolves to, so two
+/// callers that read the row on either side of a landed restore (one sees
+/// it `restoring`, the other `started`) ask for the same wake under
+/// different kinds; [`join`] still answers only once the joined operation
+/// leaves the sandbox started.
 fn joins(
     kind: OperationKind,
     open: OperationKind,
     key: Option<&str>,
     open_key: Option<&str>,
 ) -> bool {
-    kind == open && is_wake(kind) && key.is_some() && key == open_key
+    is_wake(kind) && is_wake(open) && key.is_some() && key == open_key
 }
 
 const CONTENDED_RETRIES: u32 = 3;
@@ -1539,6 +1557,21 @@ pub(crate) fn delete_retry_after(
 /// supersede off: the `503` a wake that found the suspend finalizing always
 /// has, so it retries shortly. It's marked as the lease's refusal, so a
 /// queued wake waits for the suspend without spending its retry budget.
+/// A wake's busy answer for an open suspend (`by_suspend`), marked
+/// refused by it: the durable executor waits the suspend out from the queue
+/// rather than read the answer as a refusal before dispatch, which its
+/// waiter would cancel. The wire answer is unchanged.
+fn by_open_suspend(error: ControllerError, by_suspend: bool) -> ControllerError {
+    if by_suspend
+        && error.retry_after_cause()
+            == Some(crate::controllers::ControllerRetryAfterCause::LifecycleOperationOpen)
+    {
+        error.refused_by_open_suspend()
+    } else {
+        error
+    }
+}
+
 pub(crate) fn suspend_in_flight(sandbox_id: SandboxId) -> ControllerError {
     ControllerError::from(
         crate::controllers::substrate::SubstrateError::suspend_in_flight(sandbox_id),
