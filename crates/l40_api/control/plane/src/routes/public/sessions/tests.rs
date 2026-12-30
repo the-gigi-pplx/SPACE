@@ -1638,14 +1638,7 @@ mod not_running {
         InlineOperations::new(
             InlineOperationsConfig {
                 enabled: true,
-                // The kinds a deployment names for native callers: a native
-                // `:suspend` stays queued for the dispatcher, which is the
-                // work these wakes queue behind.
-                kinds: INLINE_CAPABLE_KINDS
-                    .iter()
-                    .copied()
-                    .filter(|kind| *kind != OperationKind::SuspendSandbox)
-                    .collect(),
+                kinds: INLINE_CAPABLE_KINDS.to_vec(),
                 max_concurrent,
                 ..Default::default()
             },

@@ -9,6 +9,7 @@ use pplx_space_public_api::{
     SandboxLifecycleAction as PublicSandboxLifecycleAction,
 };
 use pplx_space_public_api_http::metrics::{ResponseKind, ResponseOrigin};
+use pplx_space_sandbox_model::SandboxLifecycle;
 use tracing::Instrument as _;
 
 use crate::controllers::sandbox::lifecycle::user_admission::{
@@ -21,19 +22,21 @@ use crate::public_sandbox_operations::SandboxLifecycleOperationPayload;
 
 mod connect;
 mod connect_routing;
-pub(crate) mod shared_core;
+mod suspend_fence;
 
 pub(super) use connect::{connect_sandbox, connect_sandbox_v2};
 #[cfg(test)]
 pub(super) use connect::{connect_sandbox_inner, validate_connect_request};
 pub(super) use connect_routing::{
     ConnectTouchRecovery, LiveKeepaliveTouchOutcome, classify_touch, connect_touch_recovery,
-    should_touch_on_connect, should_wake_on_connect,
+    should_touch_on_connect, should_wake_on_connect, teardown_lifecycle_connect_error,
 };
 #[cfg(test)]
 pub(super) use connect_routing::{
     can_retry_unreachable_connect_touch, should_ensure_usable_pod_on_connect,
 };
+#[cfg(all(test, feature = "kubernetes"))]
+pub(super) use suspend_fence::FENCE_ENTERED;
 
 const DELETE_OPERATION_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const DELETE_OPERATION_POLL: std::time::Duration = std::time::Duration::from_millis(100);
@@ -103,6 +106,10 @@ pub(super) fn client_slot_result(
             Err(E2bApiError::too_many_client_operations().with_retry_after(retry_after))
         }
     }
+}
+
+pub(super) fn e2b_native_pause_action() -> SandboxAction {
+    SandboxAction::Suspend
 }
 
 pub(super) fn e2b_native_resume_action() -> SandboxAction {
@@ -539,7 +546,6 @@ pub(super) async fn delete_sandbox(
         // The scope check above authorizes the caller; the store anchors and
         // coalesces the operation under the sandbox's owning organization.
         .create_or_join_active_sandbox_delete(
-            crate::public_operations::ApiProduct::Ecw,
             sandbox.org_id,
             &target_id,
             payload,
@@ -739,24 +745,16 @@ pub(super) async fn pause_sandbox_e2b(
     body: Option<crate::e2b::E2bJson<SandboxPauseRequestE2b>>,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     validate_pause_request(body.map(|crate::e2b::E2bJson(request)| request))?;
-    let client_id = request_client_id(&headers);
-    let started = std::time::Instant::now();
-    let scope = ecw_access_scope(&org, &federated);
-    let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    shared_core::run_lifecycle(
-        &state,
-        sandbox.org_id,
-        sandbox.id,
-        PublicSandboxLifecycleAction::Suspend,
-        client_id.as_deref(),
-        SandboxApiMetricIdentity::ecw("pause")
-            .with_client_class(state.client_classification.classify(client_id.as_deref()))
-            .with_client_id(state.client_concurrency.client_id_tag(client_id.as_deref())),
-        shared_core::wait_deadline(started),
-        false,
+    action_sandbox_e2b(
+        state,
+        ecw_access_scope(&org, &federated),
+        sandbox_id,
+        e2b_native_pause_action(),
+        SandboxApiMetricIdentity::ecw("pause"),
+        Some(ecw_host_pair.host),
+        request_activation_client(request_client_id(&headers).as_deref()),
     )
-    .await?;
-    render_sandbox_e2b(&state, &scope, &sandbox_id, Some(ecw_host_pair.host)).await
+    .await
 }
 
 pub(super) fn validate_pause_request(
@@ -779,7 +777,6 @@ pub(super) async fn resume_sandbox_e2b(
     headers: HeaderMap,
     body: Option<crate::e2b::E2bJson<SandboxResumeRequestE2b>>,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
-    let started = std::time::Instant::now();
     let request = body.map(|crate::e2b::E2bJson(request)| request);
     validate_resume_request(request)?;
     // A resume restores the sandbox, so it takes a per-client concurrency
@@ -805,20 +802,21 @@ pub(super) async fn resume_sandbox_e2b(
         None
     };
     let scope = ecw_access_scope(&org, &federated);
-    // A resume lands after any ECW pause recorded before it has ended, so a
-    // pause whose waiter gave up, or whose executor died after committing,
-    // can't run later and undo the restore.
+    // A resume lands after any pause recorded before it has ended, including
+    // the ones a later release's ECW pause records, so a pause still queued
+    // or running can't run later and undo the restore.
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
-    shared_core::await_ended_suspends(
-        &state.pool,
-        sandbox,
-        shared_core::wait_deadline(started),
-        || fetch_scoped_sandbox(&state, &scope, &sandbox_id),
-    )
-    .await?;
-    // The budget the hold left is taken before the policy is written, so a
-    // resume answered in progress for want of it changes nothing.
-    let activation = shared_core::remaining_activation(started)?;
+    if teardown_lifecycle_connect_error(&sandbox).is_none() {
+        connect::await_pending_suspend(
+            &state.pool,
+            sandbox,
+            tokio::time::Instant::now()
+                + pplx_space_sandbox_lifecycle::DEFAULT_BLOCKING_WAIT_TIMEOUT,
+            || fetch_scoped_sandbox(&state, &scope, &sandbox_id),
+            true,
+        )
+        .await?;
+    }
     if let Some(request) = request
         && (request.timeout.is_some() || request.auto_pause.is_some())
     {
@@ -832,7 +830,7 @@ pub(super) async fn resume_sandbox_e2b(
         e2b_native_resume_action(),
         SandboxApiMetricIdentity::ecw("resume"),
         Some(ecw_host_pair.host),
-        (request_activation_client(client_id.as_deref()), activation),
+        request_activation_client(client_id.as_deref()),
     )
     .await
 }
@@ -844,8 +842,8 @@ async fn update_resuming_sandbox_policy(
     request: SandboxResumeRequestE2b,
 ) -> Result<(), E2bApiError> {
     let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
-    if let Some(err) = bring_up_error(&sandbox) {
-        return Err(err);
+    if sandbox.lifecycle.eq_ignore_ascii_case("failed") {
+        return Err(E2bApiError::failed_to_place_sandbox());
     }
     if let Some(policy) =
         e2b_policy_for_resume_update(&sandbox.auto_lifecycle, request.timeout, request.auto_pause)
@@ -877,17 +875,12 @@ pub(super) async fn action_sandbox_e2b(
     action: SandboxAction,
     metric_identity: SandboxApiMetricIdentity,
     domain: Option<String>,
-    (activating_client, activation): (
-        ActivationClient,
-        Option<pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest>,
-    ),
+    activating_client: ActivationClient,
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
 
-    if action == SandboxAction::Restore
-        && let Some(err) = bring_up_error(&sandbox)
-    {
-        return Err(err);
+    if action == SandboxAction::Restore && sandbox.lifecycle.eq_ignore_ascii_case("failed") {
+        return Err(E2bApiError::failed_to_place_sandbox());
     }
 
     if matches!(
@@ -905,7 +898,7 @@ pub(super) async fn action_sandbox_e2b(
             Some(&sandbox),
             metric_identity,
             action,
-            activation,
+            None,
             activating_client,
         )
         .await
@@ -918,22 +911,16 @@ pub(super) async fn action_sandbox_e2b(
         Err(err) if action == SandboxAction::Restore => return Err(restore_controller_error(err)),
         Err(err) => return Err(controller_error(err)),
     }
-    render_sandbox_e2b(&state, &scope, &sandbox_id, domain).await
-}
 
-/// The sandbox as the E2B wire shows it after a lifecycle action.
-async fn render_sandbox_e2b(
-    state: &AppState,
-    scope: &SandboxAccessScope,
-    sandbox_id: &str,
-    domain: Option<String>,
-) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
-    let sandbox = fetch_scoped_sandbox(state, scope, sandbox_id).await?;
-    let native = state
+    let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
+    let native = match state
         .sandbox_controller
         .tracked_response(&state.pool, sandbox.clone())
         .await
-        .map_err(controller_error)?;
+    {
+        Ok(native) => native,
+        Err(err) => return Err(controller_error(err)),
+    };
     let template_id = native
         .template
         .clone()
@@ -947,6 +934,38 @@ async fn render_sandbox_e2b(
         domain,
         sandbox.ecw_credential_epoch,
     )))
+}
+
+/// Record external activation intent before dispatching an E2B connect wake.
+///
+/// Cold wakes (`Stopped`, `Suspended`, `Paused`) fail closed so a transient DB
+/// error aborts before transitioning the sandbox. When the sandbox is already
+/// `Restoring`, callers are joining an in-flight restore, so treat a transient
+/// stamp failure as best-effort instead of refusing the join.
+pub(super) async fn record_e2b_connect_activation(
+    db: &pplx_space_postgres_pool::Db,
+    sandbox_id: pplx_space_sandbox_model::SandboxId,
+    lifecycle: &str,
+) -> Result<(), E2bApiError> {
+    if matches!(
+        lifecycle.parse::<SandboxLifecycle>(),
+        Ok(SandboxLifecycle::Restoring)
+    ) {
+        if let Err(error) =
+            pplx_space_sandbox_store::external_lifecycle_timestamps::record_external_activated(
+                db, sandbox_id,
+            )
+            .await
+        {
+            tracing::warn!(
+                sandbox_id = %sandbox_id,
+                %error,
+                "failed to record external sandbox activation timestamp while joining in-flight restore"
+            );
+        }
+        return Ok(());
+    }
+    record_e2b_external_activation(db, sandbox_id).await
 }
 
 async fn record_e2b_external_activation(
@@ -997,8 +1016,8 @@ pub(super) async fn timeout_sandbox(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
-    if let Some(err) = observed_access_error(&native) {
-        return Err(err);
+    if translate_sandbox_state(&native).is_none() {
+        return Err(terminal_sandbox_error(&native));
     }
     let observed_at = touch_observed_at_now()?;
     let deadline = tokio::time::Instant::now() + crate::controllers::substrate::NODE_RPC_TIMEOUT;
@@ -1035,10 +1054,10 @@ pub(super) async fn refresh_sandbox(
         .tracked_response(&state.pool, sandbox.clone())
         .await
         .map_err(controller_error)?;
-    if let Some(err) = observed_access_error(&native) {
-        return Err(err);
+    if translate_sandbox_state(&native).is_none() {
+        return Err(terminal_sandbox_error(&native));
     }
-    // After admission, so a renewal error cannot preempt its answer.
+    // After the terminal check, so a renewal error cannot preempt its answer.
     persist_request_grant(
         &state,
         &sandbox,

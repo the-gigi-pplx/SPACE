@@ -71,10 +71,5 @@
     "delete_if_idle": {
       "idle_since": "2026-01-02T03:04:05Z"
     }
-  },
-  {
-    "sandbox_id": "sbx_01930000-0000-7000-8000-000000000021",
-    "action": "wake",
-    "repair": true
   }
 ]

@@ -45,10 +45,6 @@ pub struct Facts {
     pub open: Option<OperationKind>,
     /// Whether an operator hold is set.
     pub held: bool,
-    /// Whether the row reached `started` so recently that its guest may
-    /// still be bringing its listeners back up, which only a data-plane
-    /// access reads: an access then waits for it as for a start in flight.
-    pub settling: bool,
 }
 
 impl Facts {
@@ -58,7 +54,6 @@ impl Facts {
             lifecycle: Some(lifecycle),
             open: None,
             held: false,
-            settling: false,
         }
     }
 }
@@ -281,25 +276,15 @@ impl Access {
 pub enum AccessAdmission {
     /// The guest runs where the access needs it.
     Allowed,
-    /// The access runs once a wake of this kind brings the sandbox up from
-    /// where it rests or is landing (a pause or a suspend in flight); the
+    /// The access runs once a wake of this kind brings the sandbox up; the
     /// wake is admitted as [`Request::Wake`] is, and the surface's wake
     /// policy decides whether it may wake at all.
     Wake(OperationKind),
-    /// An operation that brings the sandbox up is in flight (a start, a
-    /// resume, a restore), or a start the guest is still settling from: a
-    /// retry runs once it lands. Carries the lifecycle, since a restore can
-    /// still roll back.
-    Converging(SandboxLifecycle),
-    /// An operation the access neither waits for nor wakes from moves the
-    /// row (a create, a stop, a checkpoint, or for an access that doesn't
-    /// wake a pause or a suspend): the surface's own path answers.
-    Transitioning(SandboxLifecycle),
-    /// The sandbox rests where the access can't run and no operation brings
-    /// it up on its own: stopped, failed or quarantined (and suspended, for
-    /// an access that doesn't wake). The surface's own path answers (a
-    /// stopped sandbox's dormant start, say, or its not-running refusal).
-    AtRest(SandboxLifecycle),
+    /// The sandbox isn't running, and the access doesn't wake it from
+    /// where it is by a lifecycle operation: the surface's own path answers
+    /// (a stopped sandbox's dormant start, say, or its not-running
+    /// refusal).
+    NotRunning,
     /// A legacy `created` row: a create that never finished, which no
     /// access may bring up.
     Invalid,
@@ -307,10 +292,9 @@ pub enum AccessAdmission {
 }
 
 /// The per-state table of what an access answers on a sandbox whose row
-/// shows `facts`. Only the lifecycle, a start still settling and an
-/// accepted delete decide it: an access doesn't open an operation, so an
-/// open one or a hold doesn't refuse it here (a wake it needs is admitted,
-/// and refused, as a wake).
+/// shows `facts`. Only the lifecycle and an accepted delete decide it: an
+/// access doesn't open an operation, so an open one or a hold doesn't
+/// refuse it here (a wake it needs is admitted, and refused, as a wake).
 pub fn admit_access(access: Access, facts: &Facts) -> AccessAdmission {
     use SandboxLifecycle as L;
     let Some(lifecycle) = facts.lifecycle else {
@@ -320,21 +304,25 @@ pub fn admit_access(access: Access, facts: &Facts) -> AccessAdmission {
         return AccessAdmission::Gone;
     }
     match lifecycle {
-        L::Started if facts.settling => AccessAdmission::Converging(lifecycle),
         L::Started => AccessAdmission::Allowed,
         L::Paused if access.runs_paused() => AccessAdmission::Allowed,
-        L::Pausing | L::Paused if access.wakes() => AccessAdmission::Wake(OperationKind::Resume),
-        L::Suspending | L::Suspended if access.wakes() => {
-            AccessAdmission::Wake(OperationKind::Restore)
+        L::Paused | L::Suspended | L::Restoring | L::Suspending if access.wakes() => {
+            AccessAdmission::Wake(Request::Wake.operation(lifecycle))
         }
-        L::Starting | L::Resuming | L::Restoring => AccessAdmission::Converging(lifecycle),
         L::Created => AccessAdmission::Invalid,
-        L::Creating | L::Pausing | L::Suspending | L::Stopping | L::Checkpointing => {
-            AccessAdmission::Transitioning(lifecycle)
-        }
-        L::Paused | L::Suspended | L::Stopped | L::Quarantined | L::Failed => {
-            AccessAdmission::AtRest(lifecycle)
-        }
-        L::Deleting => AccessAdmission::Gone,
+        L::Paused
+        | L::Suspended
+        | L::Restoring
+        | L::Suspending
+        | L::Creating
+        | L::Starting
+        | L::Pausing
+        | L::Resuming
+        | L::Stopping
+        | L::Stopped
+        | L::Checkpointing
+        | L::Quarantined
+        | L::Failed
+        | L::Deleting => AccessAdmission::NotRunning,
     }
 }

@@ -54,7 +54,10 @@ pub(crate) async fn unstable_resolve_sandbox_service_route(
         let restoring = matches!(lifecycle, Ok(SandboxLifecycle::Restoring));
         let result = async {
             let lifecycle = lifecycle?;
-            refuse_route(lifecycle, ingress)?;
+            refuse_restoring_route(lifecycle)?;
+            if transport == SandboxServiceRouteTransport::ServicePortIngress {
+                require_started_ingress(lifecycle)?;
+            }
             let current_node_id = row.active_node_id.ok_or_else(|| {
                 sandbox_service_route_not_ready_status(
                     Code::FailedPrecondition,
