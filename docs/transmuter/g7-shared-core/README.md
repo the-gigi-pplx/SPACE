@@ -157,15 +157,16 @@ row.
   only once no `ecw` operation is queued or running (every ECW verb waits
   for its operation, so that takes at most the longest action budget after
   the last new API replica is gone).
-- An old API reading a retained `ecw` row by id (an operation fetch, an
-  event stream) answers 500, and an old admin list whose page holds one
-  answers 500 too. Retained `ecw` rows age out with operation retention;
-  deleting them first makes those reads a 404 and a full page. The old
-  owner check lacks the ECW exclusion, but an old reader fails on the row
-  before it could show it to a native owner.
+- An old admin list whose page holds an `ecw` row answers 500 (it parses
+  the product). Retained `ecw` rows age out with operation retention;
+  deleting them first gives a full page.
+- An old API's operation fetch and event stream don't parse the product,
+  so they read retained `ecw` rows as they read any other row.
 - `ecw` writes aren't staged behind a switch or a reader-first release:
-  rollback is the release, by decision. The cost is the floor above and
-  the deploy order; a reader-first release would remove both.
+  rollback is the release, by decision. The cost is the floor above, the
+  deploy order and old readers' handling of `ecw` rows; a reader-first
+  release (the product parse, the claim's tolerance and the owner exclusion
+  first) would remove all three.
 - During the API rollout an old replica's in-request pause can race a new
   replica's shared connect-wake on the same sandbox. The row's lifecycle
   lease orders them, as two concurrent pause and connect calls race on
@@ -211,13 +212,14 @@ Evidence is kept outside this repository, grouped as follows:
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
-- `gates/g7-full-run24.out`: the full gate at the final head.
-- `kind/devbox/c4a7-final/`: the KinD matrix at the final head
-  (`matrix-c4a7.out`: the three ECW smokes, the seven files/exec smokes,
-  `test-ecw-sandbox.py` and the reconnect-restore loop for every switch and
-  supersede combination) and the mixed-version run (`mixed-c4a7.out` with
-  its per-step logs). `kind/devbox/` keeps the earlier runs and k6 profile
-  06; `kind/` keeps the scripts.
+- `gates/g7-full-run25-88604b.out`: the full gate with the switches
+  retired.
+- `kind/devbox/88604b-final/`: the KinD matrix (`matrix-88604b.out`: the
+  three ECW smokes, the seven files/exec smokes, `test-ecw-sandbox.py` and
+  the reconnect-restore loop with supersede on and off) and the
+  mixed-version run both ways (`mixed-88604b.out` with its per-step logs).
+  `kind/devbox/c4a7-final/` is the switch-on matrix; `kind/devbox/` keeps
+  the earlier runs and k6 profile 06; `kind/` keeps the scripts.
 
 The ECW scenarios `ecw_pause_connect`, `ecw_pause_connect_race` and
 `ecw_pause_timeout_requires_connect`, the E2B SDK-facing tests and the wire
@@ -228,8 +230,8 @@ snapshots are unchanged.
 This A/B was measured at `ce55d2d370`, the switch-on state this release
 makes the only path; it isn't rerun here (an all-verbs run against main
 follows separately). A is the base `907b1f03d0`, B is `ce55d2d370` with every
-switch on (and supersede on in both arms); ten interleaved ABAB pairs of 30 sandboxes on one
-KinD devbox, 4 workers (`perf/perf-run-12292031/`). Green means within
+switch on (and supersede on in both arms); ten interleaved ABAB pairs of
+30 sandboxes on one KinD devbox, 4 workers (`perf/perf-run-12292031/`). Green means within
 max(x1.10, +50 ms) of A.
 
 | Verb | n A/B | p50 A → B (ms) | p95 A → B (ms) | p99 A → B (ms) | Errors A → B | 429 / >60 s (B) | Verdict |
@@ -271,25 +273,23 @@ KinD numbers are relative, never capacity evidence.
 
 ### KinD runs at the final head
 
-Every combination of the three G7 switches (all on or all off) and
-supersede ran the three ECW smokes, seven files/exec smokes (command round
-trip, filesystem mutations, timeout update, refresh keepalive, native file
-operations on the data plane, a command on a stopped sandbox, and access
-that wakes an idle suspended sandbox), `test-ecw-sandbox.py` and the
-reconnect-restore loop (3 iterations, 20 concurrent connects):
+With the switches gone, supersede on and off each ran the three ECW smokes,
+seven files/exec smokes (command round trip, filesystem mutations, timeout
+update, refresh keepalive, native file operations on the data plane, a
+command on a stopped sandbox, and access that wakes an idle suspended
+sandbox), `test-ecw-sandbox.py` and the reconnect-restore loop (3
+iterations, 20 concurrent connects), at `88604bafd6` (`kind/devbox/88604b-final/`; the
+commits after it remove dead code and edit docs):
 
-| Switches / supersede | ECW smokes | Files/exec smokes | SDK suite | Reconnect loop |
+| Supersede | ECW smokes | Files/exec smokes | SDK suite | Reconnect loop |
 |---|---|---|---|---|
-| on / on | 3/3 | 7/7 | pass | 3/3 |
-| on / off | 3/3 | 7/7 | pass | 3/3 |
-| off / on | 3/3 | 7/7 | pass | 3/3 |
-| off / off | 3/3 | 7/7 | pass | 3/3 |
+| on | 3/3 | 7/7 | pass | 3/3 |
+| off | 3/3 | 7/7 | pass | 3/3 |
 
 The SDK suite talks to the stack through a host-routing proxy. The stock
 SDK's `Sandbox.connect()` builds its envd client without the
-`E2b-Sandbox-Id` header, which the proxy routed by, so the first run's
-post-connect command reached the API's fallback 404; the proxy now falls
-back to the last sandbox the API path named, and every combination passed.
+`E2b-Sandbox-Id` header, which the proxy routed by, so the proxy falls back
+to the last sandbox the API path named.
 
 ### k6 profile 06
 
@@ -304,24 +304,48 @@ measured rather than as an ECW regression.
 
 ### Mixed versions
 
-This release wrote rows with the switches on, then off. The base images
-(`907b1f03d0`) of the API, admin API and internal API then ran over this
-release's controller and those rows (84 `ecw` operation rows), once per
-switch setting. Both times the SDK suite, the reconnect loop and the three
-native files/exec smokes passed, and no API, admin API or controller logged
-a reader error. The typed ECW smokes refuse to run on a mixed stack (their
-image-provenance check), so they ran on the uniform stacks only.
+Both directions ran on KinD with supersede on, the base images being
+`907b1f03d0` (`kind/devbox/88604b-final/mixed-88604b.out`,
+`mixed2b-88604b.out`):
+
+- Old API over new rows. This release wrote rows (121 `ecw` operation
+  rows by the end) and prepared sandboxes: two paused, one running, one
+  deleted. The base API, admin API and internal API then ran over this
+  release's controller and those rows. They reconnected, read, ran
+  commands in, paused, reconnected and killed every prepared sandbox,
+  answered the deleted one not found, and passed the SDK suite, the
+  reconnect loop and the three native files/exec smokes. No API, admin API
+  or controller logged a reader error.
+- New API over old rows. The base wrote rows and prepared sandboxes the
+  same way; the controller went to this release first (the deploy order),
+  where the SDK suite, the reconnect loop and the native smokes passed
+  under the base API, and then the API did. This release then used every
+  prepared sandbox the same way. In the first run the running sandbox's
+  300 s timeout expired during the intermediate tests, as designed, so the
+  cross-row check was rerun with the tests between prep and use left out
+  and a 1800 s timeout (`mixed2b-88604b.out`), and passed.
+
+The typed ECW smokes refuse to run on a mixed stack (their image-provenance
+check), so they ran on the uniform stacks only.
 
 ## Size
 
-Against `907b1f03d0`: 82 files, +8959/−1168. Production code (52 files) is
-+4817/−667; tests, docs and snapshots are +4142/−501. `suspend_fence.rs`
-(−191) is deleted, and so are ECW's own refusal checks (`connect_may_wake`,
-`holds_for_pending_suspend`, the executor's connect-only stopped check).
-The net growth is real: the shared path carries typed refusals, joiner
-waits, the pending-suspend hold, the pinned-upload settle, the supersede
-switch and the kept client slot, which the in-request ECW path didn't
-model.
+Production code (tests, docs and snapshots excluded):
+
+| Against | Files | Lines |
+|---|---|---|
+| main `a229e69e8f` | 403 | +30956/−10928 (net +20028) |
+| base `907b1f03d0` | 50 | +4080/−659 (net +3421) |
+| switch-on state `ce55d2d370` | 14 | +119/−848 (net −729) |
+
+Retiring the switches is a net reduction of 729 production lines against
+the switch-on state (+4817/−667 against the base there). It deletes the
+legacy in-request pause and its pending-wake wait, the kept client slot
+with its marks and renewal, the active and joinable ECW wake queries and
+the switch plumbing. Tests, docs and snapshots against the base are
++3823/−562. The remaining growth against the base is the shared path's
+typed refusals, joiner waits, the pending-suspend hold and the
+pinned-upload settle, which the in-request ECW path didn't model.
 
 ## Residuals
 
@@ -335,7 +359,7 @@ model.
 - The joined stamp is best-effort: `SKIP LOCKED` plus a teardown fence
   within 2 s.
 - The full gate (fmt, clippy, the arch check and both Bazel targets pass;
-  12230 of 12238 nextest tests pass) has 8 nextest failures, all node-side
+  12222 of 12230 nextest tests pass) has 8 nextest failures, all node-side
   tests that need a host this devbox lacks (7 `cloud_hypervisor` socket
   tests and `ext4_rootfs_grows_without_a_block_device`); no G7 crate is among them.
 - Requeues from older executors lack `refused_before_dispatch`, so they are
