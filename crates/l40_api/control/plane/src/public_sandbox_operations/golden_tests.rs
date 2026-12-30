@@ -262,20 +262,6 @@ fn lifecycle_payload_fixture_decodes_and_re_encodes() -> TestResult {
             repair: false,
         },
     ));
-    cases.push((
-        "repair wake",
-        SandboxLifecycleOperationPayload {
-            sandbox_id: SANDBOX,
-            action: SandboxLifecycleAction::Wake,
-            rollback: None,
-            wake_activity: None,
-            delete_if_idle: None,
-            client_id: None,
-            metric_client_id: None,
-            metric_client_class: None,
-            repair: true,
-        },
-    ));
     assert_payload_fixture(
         "sandbox-lifecycle.json",
         include_str!("fixtures/sandbox-lifecycle.json"),
@@ -376,10 +362,10 @@ fn update_payload_fixture_decodes_and_re_encodes() -> TestResult {
     )
 }
 
-/// The keys ECW routes write are read back, and an absent
+/// The keys the next release's ECW routes write are read here, and an absent
 /// key re-encodes byte-identically, so this release runs either payload.
 #[test]
-fn lifecycle_payload_reads_the_ecw_keys() -> TestResult {
+fn lifecycle_payload_reads_the_next_releases_ecw_keys() -> TestResult {
     let json = r#"{"sandbox_id":"sbx_01930000-0000-7000-8000-000000000021","action":"wake","client_id":"c","metric_client_id":"m","metric_client_class":"k","repair":true}"#;
     let payload: SandboxLifecycleOperationPayload = serde_json::from_str(json)?;
     assert_eq!(payload.client_id.as_deref(), Some("c"));

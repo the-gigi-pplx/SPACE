@@ -51,7 +51,7 @@ pub(super) async fn update_route_row(
     // A suspend and a restore may have committed since the caller's first
     // read, and the refreshed identity is then the restoring replacement's.
     // Dropping the transaction rolls the route change back.
-    refuse_route(row.sandbox_lifecycle, false)?;
+    refuse_restoring_route(row.sandbox_lifecycle)?;
     tx.commit()
         .await
         .map_err(|error| Status::internal(format!("update data-plane session route: {error}")))?;

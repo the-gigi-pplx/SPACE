@@ -205,29 +205,23 @@ pub struct SandboxLifecycleOperationPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_if_idle: Option<DeleteIfIdle>,
     /// The `X-Client-ID` an ECW caller sent, which the executor activates
-    /// the sandbox for (`ActivationClient::Client`). Only an
-    /// [`ApiProduct::Ecw`] operation carries it, so a reader that parses
-    /// the product also reads the field.
+    /// the sandbox for. This release reads it and never writes it: under the
+    /// same mixed-version rule as `wake_activity`, every executor reads the
+    /// key before the next release's ECW routes set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// The `client_id` metric tag the ECW caller's route resolved against
-    /// the limiter's allowlist, so its detached execution reports the same
-    /// tag and never a caller-chosen ID: absent for an unlisted caller. Only
-    /// an ECW operation carries it, under the same rule as `client_id`.
+    /// The `client_id` metric tag the ECW caller's route resolved, read as
+    /// `client_id` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric_client_id: Option<String>,
-    /// The `client_class` its route resolved from `SPACE_API_CLIENT_CLASSES`
-    /// in its own process, so a detached execution reports the class the
-    /// route did without the map: absent reads as `other`. Only an ECW
-    /// operation carries it, under the same rule as `client_id`.
+    /// The `client_class` the ECW caller's route resolved, read as
+    /// `client_id` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric_client_class: Option<String>,
     /// A wake whose caller found the `started` sandbox's runtime
-    /// unreachable or not started: it runs the controller's wake, which
-    /// repairs the runtime, instead of answering the sandbox already
-    /// running. Absent (false) serializes byte-identically to the payload
-    /// older producers emit; under the same rule as `client_id`, every
-    /// executor reads it before any producer sets it.
+    /// unreachable or not started, read as `client_id` is: it runs the
+    /// controller's wake, which repairs the runtime, instead of answering
+    /// the sandbox already running.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repair: bool,
 }
@@ -764,9 +758,8 @@ impl SandboxLifecycleOperationExecutor {
     /// conflict would leave a caller's cleanup delete failed for the key's
     /// lifetime. ECW deletes carry no key, so an ECW caller can retry after
     /// the 409. Admin force-deletes keep the 409 for the operator to act on.
-    /// Only a native delete with an actor waits: an ECW delete is recorded
-    /// as [`ApiProduct::Ecw`], or, by an API from before that product, as
-    /// an actorless native one.
+    /// An ECW delete is told apart by its missing actor
+    /// ([`crate::public_operations::PublicOperationStore::create_or_join_active_sandbox_delete`]).
     /// `actor_user_id` is cleared if the user row is deleted, so a native
     /// delete whose user is deleted while it waits fails at its next check.
     ///
@@ -841,17 +834,6 @@ impl SandboxLifecycleOperationExecutor {
         let payload: SandboxLifecycleOperationPayload =
             serde_json::from_value(operation.payload.clone())
                 .map_err(SandboxLifecycleExecutionError::InvalidPayload)?;
-        // A detached execution restores its caller's metric client, as a
-        // create's does, so requested-size metrics keep the attribution.
-        let client_id = persisted_client_id_tag(payload.metric_client_id.as_deref());
-        scope_request_client_id(client_id, self.execute_payload(operation, payload)).await
-    }
-
-    async fn execute_payload(
-        &self,
-        operation: &ClaimedPublicOperation,
-        payload: SandboxLifecycleOperationPayload,
-    ) -> Result<PublicOperationExecutionResult, SandboxLifecycleExecutionError> {
         let target_id = operation
             .target_id
             .as_deref()
@@ -982,101 +964,11 @@ impl SandboxLifecycleOperationExecutor {
         if admitted == Admission::Gone {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         }
-        // A wake claimed beside a suspend (the claim queue starts a wake
-        // with only suspends running ahead of it) runs only on a row a
-        // suspend ahead of it holds open (`suspending` under its key, every
-        // running one opened), where the gate supersedes it or answers busy. Any other row reads as it did before the suspend
-        // landed or after it committed without recording its outcome, and
-        // a wake answered or restored from it would be undone by the
-        // suspend, or by its redelivery; so is one answered while a suspend
-        // ahead of it went back to the queue. Both wait the suspend out.
-        // The row is read again after the queue, and the queue after the
-        // row, so a suspend that opened after the first read shows in the
-        // fresh row, and one whose open rolled back between the reads shows
-        // in the second queue read or in the lifecycle epoch.
-        let fresh;
-        let (sandbox, admitted) = if payload.action == SandboxLifecycleAction::Wake
-            && let Some(target_id) = operation.target_id.as_deref()
-        {
-            let ahead = || {
-                pplx_space_sandbox_store::lifecycle_lease::supersede::suspends_ahead(
-                    &self.pool,
-                    sandbox.id,
-                    operation.org_id,
-                    target_id,
-                    pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
-                    Some(operation.id.as_uuid()),
-                )
-            };
-            let (queued, unopened, running, epoch) = ahead().await?;
-            fresh = fetch_sandbox(&self.pool, sandbox_uuid.into())
-                .await?
-                .ok_or(SandboxLifecycleExecutionError::SandboxNotFound)?;
-            let (still_queued, still_unopened, still_running, epoch_after) = ahead().await?;
-            // Held open by a suspend ahead of the wake, not by another's.
-            let held_open = fresh.lifecycle == SandboxLifecycle::Suspending.as_str()
-                && !unopened
-                && !still_unopened;
-            if queued
-                || still_queued
-                || epoch != epoch_after
-                || (!held_open && (running || still_running))
-            {
-                return Err(crate::golden_lifecycle::suspend_in_flight(sandbox.id).into());
-            }
-            let admitted = native_admission(payload.action, &fresh);
-            if admitted == Admission::Gone {
-                return Err(SandboxLifecycleExecutionError::SandboxNotFound);
-            }
-            (&fresh, admitted)
-        } else {
-            (sandbox, admitted)
-        };
-        let caller = OperationCaller::of(operation, &payload);
-        // A `started` row whose suspend is still uploading isn't running:
-        // a user's wake or resume that settles (see
-        // [`OperationCaller::settles_pending_suspend`]) waits for the row to
-        // move on, resumes a VM it left paused in place on its pod, or finds
-        // it proven running, instead of answering it already running.
-        let settled = if caller.settles_pending_suspend(payload.action) {
-            // A wake, which never starts a sandbox (admission refuses a
-            // wake of a stopped one), also waits out a paused row's upload:
-            // a drain that began while the wake was queued may tear the VM
-            // down before its snapshot is durable.
-            let paused_too = payload.action == SandboxLifecycleAction::Wake;
-            // A wake that restores first raises the priority of the upload
-            // it restores from, unwaited.
-            if paused_too && matches!(sandbox.lifecycle.as_str(), "suspended" | "restoring") {
-                self.controller
-                    .promote_committed_suspend(&self.pool, sandbox.id)
-                    .await;
-            }
-            self.controller
-                .settle_pending_suspend(&self.pool, sandbox, paused_too)
-                .await?
-        } else {
-            None
-        };
-        let paused_in_place = settled.as_ref().is_some_and(|(_, proof)| {
-            *proof == Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused)
-        });
-        let sandbox = settled.as_ref().map_or(sandbox, |(fresh, _)| fresh);
-        // The gate answers again from the row the settle handed back: a
-        // delete accepted while it waited is not found, and a row it moved
-        // is admitted where it now rests.
-        let admitted = if settled.is_some() {
-            native_admission(payload.action, sandbox)
-        } else {
-            admitted
-        };
-        if admitted == Admission::Gone {
-            return Err(SandboxLifecycleExecutionError::SandboxNotFound);
-        }
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
         // A repair of a `started` row whose runtime its caller couldn't
         // reach runs the wake, which brings the runtime back.
         let repairs = payload.repair && sandbox.lifecycle == SandboxLifecycle::Started.as_str();
-        if admitted == Admission::Done && !paused_in_place && !repairs {
+        if admitted == Admission::Done && !repairs {
             record_external_lifecycle_timestamp(
                 &self.pool,
                 sandbox_uuid.into(),
@@ -1172,78 +1064,49 @@ impl SandboxLifecycleOperationExecutor {
                 "sandbox rollback completed",
             ));
         }
-        // The system's wake answers to the sandbox's wake policy whichever
-        // runtime call it makes, a resident resume included.
-        let implicit = if caller == OperationCaller::System {
+        // A system wake acts for the sandbox's recorded client; an ECW
+        // caller's for the `X-Client-ID` it sent; a caller's own native
+        // operation is native.
+        let (controller_action, activating_client) = if operation.api_product == ApiProduct::Ecw {
+            (
+                sandbox_action(payload.action)?,
+                pplx_space_substrate::ActivationClient::Client(
+                    pplx_space_accounts::ClientId::from_header(payload.client_id.as_deref()),
+                ),
+            )
+        } else if is_implicit_wake(operation, payload.action) {
             let activity = implicit_wake_activity(payload.wake_activity);
             if !activity.allows_implicit_wake(&sandbox.auto_lifecycle) {
                 return Err(SandboxLifecycleExecutionError::ImplicitWakeNotAllowed);
             }
-            Some(activity)
+            (
+                SandboxAction::ImplicitWake(activity),
+                pplx_space_substrate::ActivationClient::Inherit,
+            )
         } else {
-            None
-        };
-        let controller_action = if let Some(activity) = implicit {
-            SandboxAction::ImplicitWake(activity)
-        } else {
-            sandbox_action(payload.action)?
+            (
+                sandbox_action(payload.action)?,
+                pplx_space_substrate::ActivationClient::Native,
+            )
         };
         let timestamp = external_lifecycle_timestamp_for_action(payload.action, None);
         if timestamp == Some(ExternalLifecycleTimestamp::Activated) {
             // Record activation intent before dispatching Start/Wake/Restore so
             // a transient DB failure aborts before transitioning the sandbox.
-            // A wake that joins a restore already in flight only warns on
-            // a failed stamp: the restore it joins recorded its own.
-            let stamped =
-                record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp)
-                    .await;
-            match stamped {
-                Err(error) if sandbox.lifecycle == SandboxLifecycle::Restoring.as_str() => {
-                    tracing::warn!(
-                        sandbox_id = %sandbox_uuid,
-                        %error,
-                        "failed to record external sandbox activation timestamp while joining in-flight restore"
-                    );
-                }
-                stamped => stamped?,
-            }
+            record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp).await?;
         }
-        let body = if paused_in_place {
-            // The resident resume a connect runs, fenced to the row's
-            // execution generation, not a fresh activation.
-            self.controller
-                .resume_paused_in_place(
-                    &self.pool,
-                    sandbox,
-                    caller.metric_identity(payload.action),
-                    caller.activation_client(),
-                    crate::controllers::sandbox::IfResidentGone::for_action(payload.action),
-                    matches!(
-                        controller_action,
-                        SandboxAction::Wake | SandboxAction::ImplicitWake(_)
-                    ),
-                    std::time::Instant::now(),
-                )
-                .await?;
-            serde_json::json!({
-                "ok": true,
-                "action": payload.action.as_str(),
-                "sandbox_id": payload.sandbox_id.to_string(),
-                "resumed_in_place": true,
-            })
-        } else {
-            self.controller
-                .action(
-                    &self.pool,
-                    sandbox_uuid.into(),
-                    Some(sandbox),
-                    caller.metric_identity(payload.action),
-                    controller_action,
-                    None,
-                    caller.activation_client(),
-                )
-                .await?
-        };
+        let body = self
+            .controller
+            .action(
+                &self.pool,
+                sandbox_uuid.into(),
+                Some(sandbox),
+                lifecycle_metric_identity(operation, &payload),
+                controller_action,
+                None,
+                activating_client,
+            )
+            .await?;
         if timestamp == Some(ExternalLifecycleTimestamp::Stopped) {
             record_external_lifecycle_timestamp(&self.pool, sandbox_uuid.into(), timestamp).await?;
         }
@@ -1579,88 +1442,31 @@ fn implicit_wake_activity(recorded: Option<ImplicitWakeActivity>) -> ExecutionAc
     recorded.map_or(ExecutionActivityKind::Command, ExecutionActivityKind::from)
 }
 
-/// Whom a lifecycle operation acts for, read from the surface that recorded
-/// it: the activation it charges and the metric identity it reports under.
-/// The one place a product changes how the shared executor runs an action.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum OperationCaller {
-    /// A caller's native operation, or an operator's.
-    Native,
-    /// An ECW caller's, with the `X-Client-ID` it sent (its activation
-    /// client) and the metric tags its route resolved for it.
-    Ecw {
-        client_id: Option<String>,
-        metric_client_id: Option<String>,
-        metric_client_class: Option<String>,
-    },
-    /// The system's wake for a session ([`is_implicit_wake`]), which acts
-    /// for the sandbox's recorded client.
-    System,
-}
-
-impl OperationCaller {
-    fn of(operation: &ClaimedPublicOperation, payload: &SandboxLifecycleOperationPayload) -> Self {
-        match operation.api_product {
-            ApiProduct::Ecw => Self::Ecw {
-                client_id: payload.client_id.clone(),
-                metric_client_id: payload.metric_client_id.clone(),
-                metric_client_class: payload.metric_client_class.clone(),
-            },
-            _ if is_implicit_wake(operation, payload.action) => Self::System,
-            ApiProduct::Native | ApiProduct::Admin => Self::Native,
-        }
+/// The metric identity a lifecycle operation reports under. An ECW
+/// caller's names its verbs as the E2B wire does (a suspend is its `pause`
+/// and a wake its `connect`) and carries the client tags its route
+/// resolved: the class (`other` when absent) and the allowlisted, bounded
+/// ID (`unknown` for any other caller).
+fn lifecycle_metric_identity(
+    operation: &ClaimedPublicOperation,
+    payload: &SandboxLifecycleOperationPayload,
+) -> SandboxApiMetricIdentity {
+    if operation.api_product != ApiProduct::Ecw {
+        return SandboxApiMetricIdentity::native(payload.action.as_str());
     }
-
-    /// Whether this caller's `action` waits out a `started` row's pending
-    /// suspend before it runs: a user's wake or resume does, whichever
-    /// product recorded it. The system's implicit wake keeps its own
-    /// runtime call.
-    fn settles_pending_suspend(&self, action: SandboxLifecycleAction) -> bool {
-        matches!(
-            action,
-            SandboxLifecycleAction::Wake | SandboxLifecycleAction::Resume
-        ) && *self != Self::System
-    }
-
-    fn activation_client(&self) -> pplx_space_substrate::ActivationClient {
-        match self {
-            Self::Native => pplx_space_substrate::ActivationClient::Native,
-            Self::System => pplx_space_substrate::ActivationClient::Inherit,
-            Self::Ecw { client_id, .. } => pplx_space_substrate::ActivationClient::Client(
-                pplx_space_accounts::ClientId::from_header(client_id.as_deref()),
-            ),
-        }
-    }
-
-    /// ECW names its verbs as the E2B wire does: a suspend is its `pause`
-    /// and a wake its `connect`.
-    ///
-    /// An ECW caller's identity carries the client tags its route stamped
-    /// on the same series, as the route resolved them: the class
-    /// `SPACE_API_CLIENT_CLASSES` maps its `X-Client-ID` to (`other` when
-    /// absent), and the allowlisted, bounded ID (`unknown` for any other
-    /// caller).
-    fn metric_identity(&self, action: SandboxLifecycleAction) -> SandboxApiMetricIdentity {
-        match self {
-            Self::Ecw {
-                metric_client_id,
-                metric_client_class,
-                ..
-            } => SandboxApiMetricIdentity::ecw(match action {
-                SandboxLifecycleAction::Suspend => "pause",
-                SandboxLifecycleAction::Wake => "connect",
-                action => action.as_str(),
-            })
-            .with_client_class(
-                metric_client_class
-                    .as_deref()
-                    .and_then(|class| class.parse().ok())
-                    .unwrap_or(crate::metrics::sandbox::api::ClientClass::Other),
-            )
-            .with_client_id(persisted_client_id_tag(metric_client_id.as_deref())),
-            Self::Native | Self::System => SandboxApiMetricIdentity::native(action.as_str()),
-        }
-    }
+    SandboxApiMetricIdentity::ecw(match payload.action {
+        SandboxLifecycleAction::Suspend => "pause",
+        SandboxLifecycleAction::Wake => "connect",
+        action => action.as_str(),
+    })
+    .with_client_class(
+        payload
+            .metric_client_class
+            .as_deref()
+            .and_then(|class| class.parse().ok())
+            .unwrap_or(crate::metrics::sandbox::api::ClientClass::Other),
+    )
+    .with_client_id(persisted_client_id_tag(payload.metric_client_id.as_deref()))
 }
 
 fn sandbox_action(
@@ -1850,12 +1656,7 @@ impl SandboxLifecycleExecutionError {
                     terminal_error_json(operation, error.to_string()),
                 )
             }
-            Self::Controller(error) => {
-                // An ECW request waiting inline answers the error as its
-                // in-request path did.
-                crate::inline_operations::record_inline_cause(std::sync::Arc::new(error.clone()));
-                controller_error_result(operation, error)
-            }
+            Self::Controller(error) => controller_error_result(operation, error),
         }
     }
 }
@@ -2009,140 +1810,7 @@ pub(crate) const TEMPLATE_HAS_NO_RELEASE_REASON: &str = "template_has_no_release
 /// and runtime. `terminal_error.message` names what matched nothing.
 pub(crate) const TEMPLATE_RELEASE_NOT_FOUND_REASON: &str = "template_release_not_found";
 
-/// The cause a result records when the controller's error was a bare node
-/// RPC timeout (408, 504): a reader that speaks another wire (ECW answers it
-/// as the SDK's retryable timeout, from the node) translates it from the
-/// stored result, whoever ran the operation.
-pub(crate) const NODE_RPC_TIMEOUT_CAUSE: &str = "node_rpc_timeout";
-
-/// The cause a result records when the controller's timeout carried a retry
-/// hint (a budget-exhausted node RPC, a convergence wait): the same reader
-/// answers the SDK's retryable timeout, from the cluster, as the in-request
-/// path classified it.
-pub(crate) const CONVERGENCE_TIMEOUT_CAUSE: &str = "convergence_timeout";
-
-/// The cause a result records when the controller refused with a 429 (a
-/// client's live cap, cluster activation admission): the same reader answers
-/// it as its 429, with the requeue's `Retry-After`.
-pub(crate) const RATE_LIMITED_CAUSE: &str = "rate_limited";
-
-/// The field a result records, beside its cause, when the controller's
-/// refusal proves the attempt reached no node: a waiter may end such an
-/// operation without a mutation left to land.
-pub(crate) use pplx_space_public_operation_engine::public_operations::REFUSED_BEFORE_DISPATCH;
-
-/// The cause a result records when the golden gate refused it as busy
-/// behind an open lifecycle operation: the dispatcher polls it as progress,
-/// and an ECW waiter answers the gate's typed `409` as the in-request path
-/// did.
-pub(crate) const LIFECYCLE_BUSY_CAUSE: &str = "lifecycle_busy";
-
-/// The cause a result records when the controller's error was contention
-/// on its own database rows: a retry is waited out, and one the retries
-/// ended answers the retryable contention it was, not an internal error.
-pub(crate) const LOCK_CONTENDED_CAUSE: &str = "lock_contended";
-
-/// The cause a result records when the controller answered a plain 503 (an
-/// outage it expects to pass): retried as before, and one the retries ended
-/// still answers its retryable 503 on a wire that speaks it, not an
-/// internal error.
-pub(crate) const UNAVAILABLE_CAUSE: &str = "unavailable";
-
-/// The cause a result records when the controller's 500 was kept as a
-/// failed precondition (a snapshot that can't load): its stored message is
-/// the controller's own diagnostics, which a wire that answered the 500
-/// generically still redacts.
-pub(crate) const INTERNAL_CAUSE: &str = "internal";
-
 fn controller_error_result(
-    operation: &ClaimedPublicOperation,
-    error: ControllerError,
-) -> PublicOperationExecutionResult {
-    // A suspend still finalizing, a wake refused for an open suspend, or a
-    // wait a step handed back to the dispatcher (`retry_deferral`), is
-    // waited out, not a timeout, whatever disposition the substrate gave
-    // it: its retry wakes from the outcome.
-    let waits = !error.is_lock_contention()
-        && error.retry_after_cause() != Some(ControllerRetryAfterCause::SuspendFinalizing)
-        && !error.is_refused_by_open_suspend()
-        && !crate::retry_deferral::current().is_some_and(|deferral| deferral.deferred());
-    // As the in-request translation tells them apart: a timeout with a
-    // retry hint is the cluster's, a bare 408 or 504 the node's.
-    let converging = waits && error.retry_after().is_some();
-    let timed_out = waits
-        && !converging
-        && matches!(
-            error.status(),
-            StatusCode::REQUEST_TIMEOUT | StatusCode::GATEWAY_TIMEOUT
-        );
-    // A 429 is a rate limit whatever hint it carries; its `Retry-After` is
-    // the limit's, so it doesn't make it a timeout.
-    let rate_limited = error.status() == StatusCode::TOO_MANY_REQUESTS;
-    let contended = error.is_lock_contention();
-    // A wake's busy answer for an open suspend is waited out, as the
-    // suspend's own refusal is, not a refusal before dispatch.
-    let busy = error.status() == StatusCode::CONFLICT
-        && error.retry_after_cause() == Some(ControllerRetryAfterCause::LifecycleOperationOpen)
-        && !error.is_refused_by_open_suspend();
-    let unavailable = error.status() == StatusCode::SERVICE_UNAVAILABLE;
-    let internal =
-        error.status().is_server_error() && is_non_retryable_create_controller_error(&error);
-    // Only a typed refusal proves the attempt reached no node: the gate's
-    // busy answer, admission and the live cap, or a backend's own refused
-    // before start. A bare 429 (a node's `ResourceExhausted`) may have
-    // landed, so it carries its cause but not this proof.
-    let refused_before_dispatch = busy
-        || (rate_limited
-            && (error.is_cluster_admission_rejection()
-                || error.is_live_cap_refusal()
-                || error.is_refused_before_start()));
-    let retry_after = error.retry_after_header();
-    let mut result = controller_error_outcome(operation, error);
-    let cause = if rate_limited {
-        Some(RATE_LIMITED_CAUSE)
-    } else if busy {
-        Some(LIFECYCLE_BUSY_CAUSE)
-    } else if contended {
-        Some(LOCK_CONTENDED_CAUSE)
-    } else if converging {
-        Some(CONVERGENCE_TIMEOUT_CAUSE)
-    } else if timed_out {
-        Some(NODE_RPC_TIMEOUT_CAUSE)
-    } else if internal {
-        Some(INTERNAL_CAUSE)
-    } else if unavailable && waits {
-        Some(UNAVAILABLE_CAUSE)
-    } else {
-        None
-    };
-    if let Some(cause) = cause {
-        let terminal_error = result.terminal_error_json.get_or_insert_with(|| {
-            serde_json::json!({
-                "operation_id": operation.id.to_string(),
-                "kind": operation.kind.as_str(),
-                "message": result.progress_message.clone(),
-            })
-        });
-        if let Some(fields) = terminal_error.as_object_mut() {
-            fields.entry("cause").or_insert_with(|| cause.into());
-            if refused_before_dispatch {
-                fields.insert(REFUSED_BEFORE_DISPATCH.to_owned(), true.into());
-            }
-            // A retry the budget ends terminalizes with this record, so a
-            // rate limit keeps its hint for the reader that answers it.
-            if (rate_limited || cause == UNAVAILABLE_CAUSE)
-                && let Some(retry_after) = retry_after
-            {
-                fields
-                    .entry("retry_after_secs")
-                    .or_insert_with(|| retry_after.as_secs().max(1).into());
-            }
-        }
-    }
-    result
-}
-
-fn controller_error_outcome(
     operation: &ClaimedPublicOperation,
     error: ControllerError,
 ) -> PublicOperationExecutionResult {
@@ -2181,34 +1849,24 @@ fn controller_error_outcome(
     // A wait for the drain to make the sandbox durable routinely outlasts the
     // attempt budget, so it is deferred: it spends no attempt and is bounded
     // instead by the driver's deferral window, and by the kind's age deadline
-    // where it has one. A wait for the node's undrain spends the budget. A
-    // wait for a suspend to finalize is deferred the same way: its commit or
-    // rollback bounds it, and the in-request connect it stands for waited it
-    // out on its budget, never on a count of tries.
-    let deferred_wait = match error.retry_after_cause() {
-        Some(ControllerRetryAfterCause::NodeDrain) => Some((
-            PublicOperationRequeueReason::RetryDeferred,
-            Some(NODE_DRAINING_V2_CAUSE),
-        )),
-        Some(ControllerRetryAfterCause::NodeDrainUntilUndrained) => Some((
-            PublicOperationRequeueReason::TransientFailure,
-            Some(NODE_DRAINING_V2_CAUSE),
-        )),
-        Some(ControllerRetryAfterCause::SuspendFinalizing) => {
-            Some((PublicOperationRequeueReason::RetryDeferred, None))
+    // where it has one. A wait for the node's undrain spends the budget.
+    let node_drain_requeue = match error.retry_after_cause() {
+        Some(ControllerRetryAfterCause::NodeDrain) => {
+            Some(PublicOperationRequeueReason::RetryDeferred)
+        }
+        Some(ControllerRetryAfterCause::NodeDrainUntilUndrained) => {
+            Some(PublicOperationRequeueReason::TransientFailure)
         }
         _ => None,
     };
     if let Some(retry_after) = error.retry_after_header()
-        && let Some((requeue_reason, cause)) = deferred_wait
+        && let Some(requeue_reason) = node_drain_requeue
     {
-        // Whichever bound ends the wait records the wait's error, a
-        // retryable 503, rather than `internal`.
+        // Whichever bound ends the wait records the drain's error rather
+        // than `internal`.
         let mut terminal_error = terminal_error_json(operation, error.to_string());
-        if let Some(cause) = cause
-            && let Some(fields) = terminal_error.as_object_mut()
-        {
-            fields.insert("cause".into(), cause.into());
+        if let Some(fields) = terminal_error.as_object_mut() {
+            fields.insert("cause".into(), NODE_DRAINING_V2_CAUSE.into());
         }
         return PublicOperationExecutionResult {
             terminal_error_code: Some(PublicErrorCode::ServiceUnavailable),
@@ -2318,47 +1976,6 @@ fn terminal_error_json(operation: &ClaimedPublicOperation, message: String) -> s
         "kind": operation.kind.as_str(),
         "message": message,
     })
-}
-
-/// What an ECW wake's inline execution answers its waiter for a controller
-/// `error`, through the executor's own conversion, for the route's tests.
-#[cfg(test)]
-pub(crate) async fn ecw_wake_answer_for_test(
-    error: ControllerError,
-) -> crate::inline_operations::InlineAnswer {
-    let sandbox_id = PublicSandboxId::from(SandboxId::new());
-    let payload = SandboxLifecycleOperationPayload {
-        sandbox_id,
-        action: SandboxLifecycleAction::Wake,
-        rollback: None,
-        wake_activity: None,
-        delete_if_idle: None,
-        client_id: None,
-        metric_client_id: None,
-        metric_client_class: None,
-        repair: false,
-    };
-    let operation = ClaimedPublicOperation {
-        id: pplx_space_public_api::OperationId::new(),
-        org_id: OrgId::new(),
-        actor_user_id: None,
-        api_product: crate::public_operations::ApiProduct::Ecw,
-        kind: OperationKind::WakeSandbox,
-        target_type: Some(pplx_space_public_api::OperationTargetType::Sandbox),
-        target_id: Some(sandbox_id.to_string()),
-        payload: payload.into_json(),
-        attempts: 1,
-        claim_generation: 1,
-        traceparent: None,
-        age_at_first_claim_secs: None,
-    };
-    let converted =
-        async { SandboxLifecycleExecutionError::Controller(error).into_result(&operation) };
-    let (result, cause) = crate::inline_operations::with_inline_cause(converted).await;
-    crate::inline_operations::InlineAnswer {
-        result: result.into(),
-        cause,
-    }
 }
 
 pub(crate) mod inline;

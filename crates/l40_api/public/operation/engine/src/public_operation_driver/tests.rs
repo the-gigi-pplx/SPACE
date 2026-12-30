@@ -406,22 +406,3 @@ async fn a_busy_wait_spends_no_attempt_and_ends_at_the_deadline() -> TestDbResul
     }
     Ok(())
 }
-
-/// A tenant's pause, suspend and wake expire unrun past the Native deadline,
-/// from ECW as from native; the operator's admin surface keeps its own.
-#[test]
-fn ecw_lifecycle_kinds_share_the_tenant_deadline() {
-    for kind in [
-        OperationKind::PauseSandbox,
-        OperationKind::SuspendSandbox,
-        OperationKind::WakeSandbox,
-        OperationKind::DeleteSandbox,
-    ] {
-        assert!(has_native_deadline(ApiProduct::Ecw, kind), "{kind:?}");
-        assert!(!has_native_deadline(ApiProduct::Admin, kind), "{kind:?}");
-    }
-    assert!(!has_native_deadline(
-        ApiProduct::Ecw,
-        OperationKind::StopSandbox
-    ));
-}

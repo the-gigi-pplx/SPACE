@@ -248,8 +248,6 @@ metric_vocabulary!(
         /// The wake the system queues for a command, process session or
         /// attach on a sandbox at rest.
         ImplicitWake => "implicit_wake",
-        /// An ECW pause or connect wake, which the request waits on.
-        EcwLifecycle => "ecw_lifecycle",
     }
 );
 

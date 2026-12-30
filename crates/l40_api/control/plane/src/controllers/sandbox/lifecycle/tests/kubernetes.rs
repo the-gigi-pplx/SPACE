@@ -228,13 +228,12 @@ async fn resume_uses_resolved_runtime_without_async_observation() -> TestResult 
             // Both callers observed the pause before the first resume.
             for _ in 0..2 {
                 controller
-                    .resume_paused_in_place(
+                    .connect_wake(
                         &Db::from(db.pool.clone()),
                         &row,
                         SandboxApiMetricIdentity::ecw("connect"),
+                        Some(pplx_space_sbx_mgr_client::proto::SandboxLifecycleState::Paused),
                         ActivationClient::Native,
-                        crate::controllers::sandbox::IfResidentGone::Wake,
-                        true,
                         std::time::Instant::now(),
                     )
                     .await?;
