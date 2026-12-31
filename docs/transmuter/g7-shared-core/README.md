@@ -178,20 +178,23 @@ and `refused_before_dispatch`.
 
 ## Release pair
 
-The branch is two releases, deployed in order. History is linear and
-fast-forward only, so each release is a commit whose tree is that release:
+The pair is two releases, deployed in order. Each branch's history is
+linear and fast-forward only, and each release is a commit whose tree is
+that release. N moved to its own branch, `transmuter/g7-release-n`, when
+review changed it after N+1 had built on it, so N is no longer an
+ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `3cf86e7f75` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
-| N+1 | the branch head | the shared core |
+| N | `759836f234`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
 (`7d2e5f16c5` and `58d76a0ef2`, then `ae6905fb1d` and `0a0ca9280f`, then
 `3961710798` and `c3c0971ef9`, then `ac7a33ac34` and `7db02b1106`, then
 `9cf337a499` and `72e9b4b885`, then `acbd13632c` and `40f6df4f47`, then
 the N+1 cut `83a42be937` over the N above, then N `ee27a27fb4` under
-`5d38893cf5`),
+`5d38893cf5`, then N `3cf86e7f75` and `ae27f352ff` beside `9d40a14ff6`),
 before review added N's caller attribution, its connect, resume and pause
 holds, its repair wake and the startup order gate and narrowed the gate to
 the pair's services; deploy the two above.
@@ -280,7 +283,7 @@ reconciler), it waits while:
 | N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FILTER (WHERE requires_level > 2), count(*) FILTER (WHERE api_product = 'ecw') FROM public_operations WHERE state IN ('queued', 'running')` reads anything but 0, 0 |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`3cf86e7f75`) deployed everywhere first, because N is its rollback floor.
+(`759836f234`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -648,20 +651,21 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 432 | +32261/−11731 (net +20530) |
-| base `907b1f03d0` | 76 | +5013/−1081 (net +3932) |
-| release N `3cf86e7f75` | 61 | +4116/−1413 (net +2703) |
-| the previous N+1 head `5d38893cf5` | 18 | +673/−156 (net +517) |
+| main `a229e69e8f` | 432 | +32329/−11732 (net +20597) |
+| base `907b1f03d0` | 76 | +5081/−1082 (net +3999) |
+| release N `759836f234` | 61 | +4161/−1433 (net +2728) |
+| the previous N+1 head `9d40a14ff6` | 5 | +97/−30 (net +67) |
 
-Against the previous N+1 head, the durable rollback marker and claim
-filter, the fence record that decides 502 against 503, the transactional
-fused first writes and the pod evidence for the order gate add 517
-production lines, and tests +413/−164. Release N `3cf86e7f75` is
-+1247/−18 production lines over the base (net +1229: the readers, the ecw
+Against the previous N+1 head, ending an attempt whose claim fence
+refuses its fence record, recording the fence only on a row no suspend
+holds open, marking an older release's system wake when a user's wake
+adopts it, and bounding and ordering the order gate's reads add 67
+production lines, and tests +133/−16. Release N `759836f234` is
++1289/−18 production lines over the base (net +1271: the readers, the ecw
 caller attribution, the connect, resume and pause holds, the repair wake,
 the two new columns, the claim filter and the startup order gate with its
-pod evidence) and +477/−40 over the previous N `ee27a27fb4`. Tests
-against the base are +972/−2. The charts count as production lines here.
+pod evidence) and +519/−40 over the previous N `ee27a27fb4`. Tests
+against the base are +1008/−2. The charts count as production lines here.
 
 Moving supersede into the engine was a net reduction of 535 production
 lines against the switch-free head: it deletes the in-request connect wake, the

@@ -1102,11 +1102,13 @@ impl SandboxLifecycleOperationExecutor {
         // waiter whose budget ends answers from that record whether the
         // wake is converging (the recoverable timeout) or still held by a
         // suspend (in progress), not from what the row looks like then. A
-        // write that fails leaves the waiter answering in progress, which a
-        // retry joins.
-        if payload.action == SandboxLifecycleAction::Wake
-            && caller.settles_pending_suspend(payload.action)
-        {
+        // row still `suspending` has not let the wake past: it runs beside
+        // the open suspend, which may yet hold it, so nothing is recorded
+        // and the waiter answers in progress. A write that fails leaves the
+        // waiter answering in progress too, which a retry joins. A write the
+        // claim fence refuses means another claimant owns the operation, so
+        // this attempt stops before any side effect.
+        if past_suspend_fence(payload.action, &caller, &sandbox.lifecycle) {
             match pplx_space_public_operation_store::operations::record_fence_passed(
                 &self.pool,
                 operation.id.as_uuid(),
@@ -1115,10 +1117,7 @@ impl SandboxLifecycleOperationExecutor {
             .await
             {
                 Ok(true) => {}
-                Ok(false) => tracing::warn!(
-                    operation_id = %operation.id,
-                    "wake passed the suspend fence under a claim no longer its own"
-                ),
+                Ok(false) => return Err(SandboxLifecycleExecutionError::ClaimLost),
                 Err(error) => tracing::warn!(
                     operation_id = %operation.id,
                     %error,
@@ -1717,6 +1716,20 @@ impl OperationCaller {
     }
 }
 
+/// Whether an attempt of `action` from `caller`, admitted on a row in
+/// `lifecycle` once every pending suspend it settles has settled, is past the
+/// suspend fence: a user's wake on a row no suspend still holds open. One
+/// beside an open suspend (`suspending`) may yet wait on it.
+fn past_suspend_fence(
+    action: SandboxLifecycleAction,
+    caller: &OperationCaller,
+    lifecycle: &str,
+) -> bool {
+    action == SandboxLifecycleAction::Wake
+        && caller.settles_pending_suspend(action)
+        && lifecycle != SandboxLifecycle::Suspending.as_str()
+}
+
 fn sandbox_action(
     action: SandboxLifecycleAction,
 ) -> Result<SandboxAction, SandboxLifecycleExecutionError> {
@@ -1832,6 +1845,8 @@ enum SandboxLifecycleExecutionError {
     },
     #[error("unknown sandbox lifecycle: {0}")]
     UnknownLifecycle(#[from] SandboxLifecycleParseError),
+    #[error("the operation's claim passed to another claimant")]
+    ClaimLost,
     #[error("database error: {0}")]
     Sql(#[from] DbError),
     #[error("sandbox lifecycle action failed: {0}")]
@@ -1895,6 +1910,12 @@ impl SandboxLifecycleExecutionError {
                     CREATE_RETRY_AFTER,
                 )
             }
+            // Recorded under a claim no longer this attempt's, so the
+            // driver's write is fenced off and the new claimant's stands.
+            Self::ClaimLost => PublicOperationExecutionResult::retry(
+                "sandbox lifecycle operation claim passed to another claimant",
+                CREATE_RETRY_AFTER,
+            ),
             // An action the row's lifecycle doesn't run from, whether the
             // admission gate refuses it or its guarded open loses a race.
             Self::Controller(error) if error.status() == StatusCode::PRECONDITION_FAILED => {

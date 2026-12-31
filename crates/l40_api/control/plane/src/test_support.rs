@@ -764,3 +764,47 @@ pub(crate) fn policy_with_egress_forward_rule() -> pplx_space_net_common::Networ
     }))
     .expect("a valid forward-rule policy")
 }
+
+/// `operation` as the driver hands it to its executor: recorded and
+/// `running` under its claim generation, so the attempt's claim-fenced
+/// writes land as they do in production.
+pub(crate) async fn running(
+    pool: &PgPool,
+    operation: crate::public_operations::ClaimedPublicOperation,
+) -> pplx_space_test_env::TestResult<crate::public_operations::ClaimedPublicOperation> {
+    let recorded = sqlx::query_scalar::<_, bool>(pplx_space_sql_locator::sql!(
+        "SELECT EXISTS (SELECT 1 FROM public_operations WHERE operation_id = $1)"
+    ))
+    .bind(operation.id.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    if !recorded {
+        pplx_space_public_operation_store::operations::insert(
+            pool,
+            pplx_space_public_operation_store::operations::NewOperation {
+                operation_id: operation.id,
+                org_id: operation.org_id,
+                actor_user_id: operation.actor_user_id,
+                api_product: operation.api_product.as_str(),
+                kind: operation.kind,
+                target_type: operation.target_type.as_ref(),
+                target_id: operation.target_id.as_deref(),
+                payload_json: operation.payload.clone(),
+                gc_after_days: 7,
+                traceparent: None,
+            },
+        )
+        .await?;
+    }
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "UPDATE public_operations
+            SET state = 'running', claim_generation = $2,
+                claim_token = COALESCE(claim_token, 'test'), claimed_at = NOW()
+          WHERE operation_id = $1"
+    ))
+    .bind(operation.id.as_uuid())
+    .bind(operation.claim_generation)
+    .execute(pool)
+    .await?;
+    Ok(operation)
+}

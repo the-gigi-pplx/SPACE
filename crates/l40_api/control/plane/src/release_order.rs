@@ -109,7 +109,7 @@ pub(crate) struct Rules {
 
 /// Release N+1's rules: the deploy gate.
 ///
-/// `oldest_peer: 2` requires release N (`3cf86e7f75`, reader level 2) to be
+/// `oldest_peer: 2` requires release N (`759836f234`, reader level 2) to be
 /// deployed everywhere before any N+1 replica starts; N is N+1's rollback
 /// floor. N ships and is confirmed deployed as a separate release before
 /// N+1, as the release-pair process requires (AGENTS.md, "Do not remove
@@ -256,6 +256,8 @@ impl fmt::Display for ReadError {
     }
 }
 
+impl std::error::Error for ReadError {}
+
 impl From<pplx_space_postgres_pool::DbError> for ReadError {
     fn from(error: pplx_space_postgres_pool::DbError) -> Self {
         Self::Db(error)
@@ -332,31 +334,32 @@ struct Snapshot {
     database_started: i64,
 }
 
-/// What this replica waits on now. Every fact is read on one connection,
-/// so all of them come from the server whose start the snapshot carries:
-/// a connection doesn't survive a database restart, and a restart between
-/// the reads fails the read rather than pairing one server's start with
-/// another's sessions.
-/// The pods, when they are evidence, are read after the rows, so a pod
-/// that started before the rows were read is listed.
+/// What this replica waits on now. The evidence of which releases run is
+/// read before the rows those releases write (here none: N+1's rules hold
+/// on no rows), as release N's controller must, so a writer missing from
+/// the evidence has exited before the rows are read. The database facts are
+/// read on one connection, so all of them come from the server whose start
+/// the snapshot carries: a connection doesn't survive a database restart,
+/// and a restart between the reads fails the read rather than pairing one
+/// server's start with another's sessions.
 async fn read(
     db: &Db,
     role: Role,
     timing: Timing,
     evidence: &mut Evidence,
 ) -> Result<Snapshot, ReadError> {
+    let mut sessions = evidence.pod_sessions(role).await.map_err(ReadError::Pods)?;
     let mut conn = db.acquire().await?;
     let start = release::database_start(&mut conn).await?;
-    let mut sessions = release::space_sessions(&mut conn).await?;
+    sessions.extend(release::space_sessions(&mut conn).await?);
+    sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
+    sessions.dedup();
     let work = if controller_drains(RULES, role) {
         Some(operations::pending_rollback_work(&mut conn, release::READER_LEVEL).await?)
     } else {
         None
     };
     drop(conn);
-    sessions.extend(evidence.pod_sessions(role).await.map_err(ReadError::Pods)?);
-    sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
-    sessions.dedup();
     let mut found: Vec<Hold> = restart_hold(start.up, timing.restart_window)
         .into_iter()
         .collect();
@@ -440,7 +443,11 @@ pub(crate) async fn await_with(
     let mut logged: Option<(Instant, Vec<Hold>)> = None;
     let mut confirm = Confirm::default();
     loop {
-        match read(db, role, timing, evidence).await {
+        let outcome = tokio::select! {
+            () = shutdown.cancelled() => return false,
+            outcome = read(db, role, timing, evidence) => outcome,
+        };
+        match outcome {
             Ok(snapshot) => {
                 let clean = snapshot.holds.is_empty();
                 match confirm.observe(

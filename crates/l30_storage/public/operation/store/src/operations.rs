@@ -1381,14 +1381,29 @@ pub async fn set_active_fork_payload(
 /// Make `actor_user_id` the actor of the system's operation `operation_id`
 /// while it is still queued with no actor. `false` means it had an actor or
 /// had left the queue, and nothing changed.
+///
+/// The same statement raises the row to the level its kind requires of an
+/// executor ([`requires_level`]): a system wake an older release queued
+/// unmarked becomes a user's wake here, and only an executor that settles a
+/// user's wake as this release does may claim it.
 pub async fn hand_over_queued_system_operation(
     executor: impl Executor<'_>,
     operation_id: Uuid,
     actor_user_id: UserId,
 ) -> Result<bool, DbError> {
+    let level = i32::try_from(release::READER_LEVEL).unwrap_or(i32::MAX);
+    let marked_kinds: Vec<&str> = OperationKind::ALL
+        .iter()
+        .filter(|kind| requires_level(**kind).is_some())
+        .map(|kind| kind.as_str())
+        .collect();
     let handed_over = sqlx::query_scalar::<_, Uuid>(sql!(
         "UPDATE public_operations
-                    SET actor_user_id = $2, updated_at = NOW()
+                    SET actor_user_id = $2,
+                        requires_level = CASE WHEN kind = ANY($3)
+                            THEN GREATEST(COALESCE(requires_level, 0), $4)
+                            ELSE requires_level END,
+                        updated_at = NOW()
                   WHERE operation_id = $1
                     AND actor_user_id IS NULL
                     AND state = 'queued'
@@ -1396,6 +1411,8 @@ pub async fn hand_over_queued_system_operation(
     ))
     .bind(operation_id)
     .bind(actor_user_id)
+    .bind(&marked_kinds)
+    .bind(level)
     .fetch_optional(executor.into_sqlx())
     .await?;
     Ok(handed_over.is_some())

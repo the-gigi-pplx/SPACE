@@ -380,7 +380,25 @@ async fn an_operation_with_an_actor_is_not_handed_over() -> TestResult {
         },
     )
     .await?;
+    // An older release queued the system's wake unmarked; the handover
+    // marks it in the same statement.
+    sqlx::query(sql!(
+        "UPDATE public_operations SET requires_level = NULL WHERE operation_id = $1"
+    ))
+    .bind(system.as_uuid())
+    .execute(pool)
+    .await?;
     assert!(operations::hand_over_queued_system_operation(pool, system.as_uuid(), actor).await?);
+    let marked = sqlx::query_scalar::<_, Option<i32>>(sql!(
+        "SELECT requires_level FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(system.as_uuid())
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(
+        marked,
+        operations::requires_level(OperationKind::WakeSandbox)
+    );
     Ok(())
 }
 

@@ -1798,20 +1798,24 @@ async fn a_system_wake_operation_runs_only_while_the_policy_allows_its_activity(
     }
     .into_json();
     let case = format!("{actor:?} {wake_on:?} {recorded:?}");
-    let operation = ClaimedPublicOperation {
-        id: OperationId::new(),
-        org_id,
-        actor_user_id: actor.then(system_wake_caller),
-        api_product: ApiProduct::Native,
-        kind: OperationKind::WakeSandbox,
-        target_type: None,
-        target_id: Some(PublicSandboxId::from(sandbox_id).to_string()),
-        payload,
-        attempts: 1,
-        claim_generation: 1,
-        traceparent: None,
-        age_at_first_claim_secs: None,
-    };
+    let operation = crate::test_support::running(
+        pool,
+        ClaimedPublicOperation {
+            id: OperationId::new(),
+            org_id,
+            actor_user_id: actor.then(system_wake_caller),
+            api_product: ApiProduct::Native,
+            kind: OperationKind::WakeSandbox,
+            target_type: None,
+            target_id: Some(PublicSandboxId::from(sandbox_id).to_string()),
+            payload,
+            attempts: 1,
+            claim_generation: 1,
+            traceparent: None,
+            age_at_first_claim_secs: None,
+        },
+    )
+    .await?;
 
     let result = executor.execute(&operation).await;
 

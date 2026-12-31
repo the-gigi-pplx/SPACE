@@ -2615,10 +2615,14 @@ async fn a_started_rows_wake_repairs_on_request_and_waits_for_an_unopened_suspen
     };
 
     let id = started().await?;
-    let answered = executor.execute(&wake(id, false)?).await;
+    let answered = executor
+        .execute(&crate::test_support::running(&db.pool, wake(id, false)?).await?)
+        .await;
     assert_eq!(answered.state, OperationState::Succeeded, "{answered:?}");
     assert!(already_running(&answered), "{answered:?}");
-    let repaired = executor.execute(&wake(id, true)?).await;
+    let repaired = executor
+        .execute(&crate::test_support::running(&db.pool, wake(id, true)?).await?)
+        .await;
     assert!(!already_running(&repaired), "{repaired:?}");
 
     let id = started().await?;
@@ -2649,7 +2653,9 @@ async fn a_started_rows_wake_repairs_on_request_and_waits_for_an_unopened_suspen
         .await?;
     assert_eq!(claim.operations.len(), 1);
     assert_eq!(claim.operations[0].id, suspend);
-    let waited = executor.execute(&wake(id, false)?).await;
+    let waited = executor
+        .execute(&crate::test_support::running(&db.pool, wake(id, false)?).await?)
+        .await;
     assert_eq!(waited.state, OperationState::Queued, "{waited:?}");
     assert!(waited.requeue_reason.preserves_retry_budget(), "{waited:?}");
     Ok(())
@@ -2746,7 +2752,9 @@ async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestR
         .await?;
     assert!(claim.operations.iter().any(|op| op.id == suspend));
     let woken = record(id, OperationKind::WakeSandbox).await?;
-    let waited = executor.execute(&wake(id, woken)?).await;
+    let waited = executor
+        .execute(&crate::test_support::running(&db.pool, wake(id, woken)?).await?)
+        .await;
     assert!(waits(&waited), "{waited:?}");
 
     // `suspending` under no suspend of the queue (another's), while the
@@ -2762,21 +2770,27 @@ async fn a_wake_waits_for_a_committed_or_requeued_suspend_ahead_of_it() -> TestR
         .await?;
     assert!(claim.operations.iter().any(|op| op.id == suspend));
     let woken = record(id, OperationKind::WakeSandbox).await?;
-    let waited = executor.execute(&wake(id, woken)?).await;
+    let waited = executor
+        .execute(&crate::test_support::running(&db.pool, wake(id, woken)?).await?)
+        .await;
     assert!(waits(&waited), "{waited:?}");
 
     // Requested ahead of the wake and back in the queue.
     let id = seed(SandboxLifecycle::Started).await?;
     record(id, OperationKind::SuspendSandbox).await?;
     let woken = record(id, OperationKind::WakeSandbox).await?;
-    let waited = executor.execute(&wake(id, woken)?).await;
+    let waited = executor
+        .execute(&crate::test_support::running(&db.pool, wake(id, woken)?).await?)
+        .await;
     assert!(waits(&waited), "{waited:?}");
 
     // Requested after the wake: the wake answers the row.
     let id = seed(SandboxLifecycle::Started).await?;
     let woken = record(id, OperationKind::WakeSandbox).await?;
     record(id, OperationKind::SuspendSandbox).await?;
-    let answered = executor.execute(&wake(id, woken)?).await;
+    let answered = executor
+        .execute(&crate::test_support::running(&db.pool, wake(id, woken)?).await?)
+        .await;
     assert_eq!(answered.state, OperationState::Succeeded, "{answered:?}");
 
     // A suspend behind a queued wake waits for it, and records that it
@@ -2922,7 +2936,10 @@ async fn already_completed_external_lifecycle_actions_stamp_only_stop_and_activa
         )
         .await?;
         let res = executor
-            .execute(&make_op(running_id, api_product, action)?)
+            .execute(
+                &crate::test_support::running(&db.pool, make_op(running_id, api_product, action)?)
+                    .await?,
+            )
             .await;
         assert_eq!(res.state, OperationState::Succeeded, "{action:?}: {res:?}");
         let row = pplx_space_sandbox_store::get(&db.pool, running_id)
@@ -3172,12 +3189,18 @@ async fn external_lifecycle_executor_stamps_stop_and_activation_while_internal_c
     // last_external_activated_at.
     tokio::time::sleep(Duration::from_millis(5)).await;
     let wake_res = executor
-        .execute(&make_op(
-            lifecycle_id,
-            ApiProduct::Admin,
-            SandboxLifecycleAction::Wake,
-            None,
-        )?)
+        .execute(
+            &crate::test_support::running(
+                &db.pool,
+                make_op(
+                    lifecycle_id,
+                    ApiProduct::Admin,
+                    SandboxLifecycleAction::Wake,
+                    None,
+                )?,
+            )
+            .await?,
+        )
         .await;
     assert_eq!(wake_res.state, OperationState::Succeeded, "{wake_res:?}");
     let after_wake = pplx_space_sandbox_store::get(&db.pool, lifecycle_id)
@@ -3670,10 +3693,45 @@ async fn a_repair_wake_on_a_started_sandbox_runs_the_wake() -> TestResult {
             .and_then(|json| json.pointer("/controller_response/already_completed"))
             .is_some_and(|value| value == true)
     };
-    let plain = executor.execute(&wake(false)?).await;
+    let plain = executor
+        .execute(&crate::test_support::running(&db.pool, wake(false)?).await?)
+        .await;
     assert!(already_completed(&plain), "{plain:?}");
     // The repair reaches the controller's wake instead of the gate's answer.
-    let repair = executor.execute(&wake(true)?).await;
+    let repair = executor
+        .execute(&crate::test_support::running(&db.pool, wake(true)?).await?)
+        .await;
     assert!(!already_completed(&repair), "{repair:?}");
     Ok(())
+}
+
+/// A user's wake is past the suspend fence only on a row no suspend holds
+/// open: one admitted beside an open suspend (`suspending`) may yet wait on
+/// it, so its waiter must answer in progress rather than the readiness
+/// timeout. The system's wake, which settles nothing, never records it.
+#[test]
+fn only_a_users_wake_on_a_row_no_suspend_holds_open_is_past_the_fence() {
+    let user = OperationCaller::Native;
+    for (lifecycle, past) in [
+        (SandboxLifecycle::Suspending, false),
+        (SandboxLifecycle::Suspended, true),
+        (SandboxLifecycle::Started, true),
+        (SandboxLifecycle::Restoring, true),
+    ] {
+        assert_eq!(
+            past_suspend_fence(SandboxLifecycleAction::Wake, &user, lifecycle.as_str()),
+            past,
+            "{lifecycle:?}"
+        );
+    }
+    assert!(!past_suspend_fence(
+        SandboxLifecycleAction::Resume,
+        &user,
+        SandboxLifecycle::Started.as_str()
+    ));
+    assert!(!past_suspend_fence(
+        SandboxLifecycleAction::Wake,
+        &OperationCaller::System,
+        SandboxLifecycle::Started.as_str()
+    ));
 }

@@ -37,6 +37,28 @@ pub(crate) const CONTROLLER_PODS_ENV: &str = "SPACE_RELEASE_ORDER_CONTROLLER_POD
 /// This replica's pod name (the downward API's `metadata.name`).
 pub(crate) const POD_NAME_ENV: &str = "SPACE_K8S_POD_NAME";
 
+/// How long one apiserver call of the read may take before the read fails
+/// (and the replica holds and reads again): the kube client sets no read
+/// timeout, so an apiserver that accepts and never answers would otherwise
+/// stall the gate.
+#[cfg(feature = "kubernetes")]
+const CALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// One apiserver call, bounded by [`CALL_BUDGET`].
+#[cfg(feature = "kubernetes")]
+async fn bounded<T>(
+    call: impl std::future::Future<Output = Result<T, kube::Error>>,
+) -> Result<T, PodsError> {
+    match tokio::time::timeout(CALL_BUDGET, call).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(PodsError::List(error.to_string())),
+        Err(_) => Err(PodsError::List(format!(
+            "no answer within {}s",
+            CALL_BUDGET.as_secs()
+        ))),
+    }
+}
+
 /// The pod label naming which service a pod runs.
 #[cfg(feature = "kubernetes")]
 const NAME_LABEL: &str = "app.kubernetes.io/name";
@@ -190,9 +212,7 @@ impl PairPods {
         let api_selector = required(API_PODS_ENV)?;
         let controller_selector = required(CONTROLLER_PODS_ENV)?;
         let own = required(POD_NAME_ENV)?;
-        let client = kube::Client::try_default()
-            .await
-            .map_err(|error| PodsError::List(error.to_string()))?;
+        let client = bounded(kube::Client::try_default()).await?;
         let pods = kube::Api::default_namespaced(client);
         Ok(Self {
             pods,
@@ -232,11 +252,11 @@ impl PairPods {
 
     #[cfg(feature = "kubernetes")]
     async fn list(&self, selector: &str) -> Result<Vec<PairPod>, PodsError> {
-        let listed = self
-            .pods
-            .list(&kube::api::ListParams::default().labels(selector))
-            .await
-            .map_err(|error| PodsError::List(error.to_string()))?;
+        let listed = bounded(
+            self.pods
+                .list(&kube::api::ListParams::default().labels(selector)),
+        )
+        .await?;
         Ok(listed
             .items
             .into_iter()
