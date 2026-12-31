@@ -23,6 +23,13 @@ exports_files(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+# The control plane's release-order test holds the deployers' order to
+# the one its gate derives.
+exports_files(
+    ["release_order.json"],
+    visibility = ["//crates/l40_api/control/plane:__pkg__"],
+)
+
 filegroup(
     name = "kind_tools",
     srcs = [
@@ -90,7 +97,10 @@ space_py_test(
 py_library(
     name = "deploy",
     srcs = ["deploy.py"],
-    data = ["verify-stack.sh"],
+    data = [
+        "release_order.json",
+        "verify-stack.sh",
+    ],
     imports = ["."],
     deps = [":releases"],
 )

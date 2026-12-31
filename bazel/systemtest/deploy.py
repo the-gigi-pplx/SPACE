@@ -199,26 +199,32 @@ def stage_seed(cas: Future[None]) -> None:
     shell("stage-seed-on-infra.sh")
 
 
-# The chart each release-ordered service of
-# infra/space/kind/release-order.json ships in.
+# The release pair's deploy order, which a control-plane unit test holds to
+# the order this release's startup gate derives.
+RELEASE_ORDER = Path("bazel/systemtest/release_order.json")
+
+# The chart each service of the release order ships in.
 RELEASE_ORDER_CHARTS = {
     "space-cluster-controller": "space-cluster-controller-local",
     "space-api": "space-api-local",
     "space-admin-api": "space-api-local",
+    "space-internal-api": "space-internal-api-local",
 }
 
 
 def charts_ahead_of_the_api() -> list[str]:
-    """The charts of the release-ordered services that roll before the API,
-    in the order this release's startup gate derives (release-order.json,
-    held to the gate by a control-plane unit test)."""
-    waves = json.loads((KIND / "release-order.json").read_text())["waves"]
+    """The charts of the upgrade phases before the API's, in order. The
+    launcher rolls the API's phase (its serving, admin and internal APIs)
+    once these are ready."""
+    phases = json.loads(RELEASE_ORDER.read_text())["upgrade"]
     ahead: list[str] = []
-    for wave in waves:
-        if "space-api" in wave:
+    for phase in phases:
+        if "space-api" in phase:
+            if not {"space-admin-api", "space-internal-api"} <= set(phase):
+                raise ValueError(f"{RELEASE_ORDER} splits the API phase: {phase}")
             return ahead
-        ahead.extend(RELEASE_ORDER_CHARTS[name] for name in wave)
-    raise ValueError("release-order.json does not roll space-api")
+        ahead.extend(RELEASE_ORDER_CHARTS[name] for name in phase)
+    raise ValueError(f"{RELEASE_ORDER} does not roll space-api")
 
 
 def deploy(
@@ -279,7 +285,23 @@ def deploy(
         with stage("migrate"):
             apply(migration, imports)
             job("space-db-migrate")
-        internal_ready = pool.submit(launch, "internal-api", internal)
+
+        def ahead_launch() -> None:
+            infrastructure.result()
+            for helper in helpers:
+                helper.result()
+            # Each API replica waits on its startup gate for the services
+            # the release order puts ahead of it (the cluster controller).
+            for chart, objects in ahead.items():
+                launch(chart, objects)
+
+        ahead_ready = pool.submit(ahead_launch)
+
+        def internal_launch() -> None:
+            ahead_ready.result()
+            launch("internal-api", internal)
+
+        internal_ready = pool.submit(internal_launch)
 
         def publish() -> None:
             staged.result()
@@ -298,11 +320,7 @@ def deploy(
         infrastructure.result()
         for helper in helpers:
             helper.result()
-        # A replica of the API waits on its startup gate for the services
-        # its release orders ahead of it (the cluster controller), so they
-        # roll out first.
-        for future in [pool.submit(launch, c, o) for c, o in ahead.items()]:
-            future.result()
+        ahead_ready.result()
         launch("serving-rollout", serving)
         console = pool.submit(shell, "provision-local-console.sh")
         # Keep Tilt's API readiness gates. Only the data plane needs both

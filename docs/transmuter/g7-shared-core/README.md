@@ -236,16 +236,20 @@ then dispatched only by an N+1 executor, which records the typed refusal
 `429` as the `429`, not a wait-budget error.
 
 The deployers take that order from the code, not from this page:
-`infra/space/kind/release-order.json` lists the waves the gated services
-roll in (the cluster controller, then `space-api` and `space-admin-api`),
-the Tiltfile builds those resources' `resource_deps` from it, and the
-system-test launcher (`bazel/systemtest/deploy.py`) rolls the charts it
-puts ahead of the API before the API. A control-plane unit test
-(`the_deployers_roll_in_the_order_the_rules_derive`) derives the waves
+`bazel/systemtest/release_order.json` lists the phases the pair's
+services roll in on an upgrade (the cluster controller, then
+`space-api`, `space-admin-api` and `space-internal-api`) and on a
+rollback (the reverse). The Tiltfile builds those resources'
+`resource_deps` from its upgrade order, and the system-test launcher
+(`bazel/systemtest/deploy.py`) rolls the charts it puts ahead of the
+API's phase before that phase. A control-plane unit test
+(`the_deployers_roll_in_the_order_the_rules_derive`) derives both orders
 from this release's gate rules and fails if the file differs, and
 `deploy_test.py` checks the launcher's order, so an upgrade over N can't
 roll the API into a gate that waits on a controller the deployer starts
-only after it.
+only after it. The file has the shape the release-compat spec's
+`deploy_order` derives (robustness-mechanisms `c9ef50f5c`), so the
+spec's own drift test reads the same file.
 
 Rollback: N+1 to N at any time, API first, then the cluster controller,
 for the same reason. The controller goes back only once no wake or

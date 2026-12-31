@@ -909,15 +909,15 @@ k8s_resource(
 SPACE_API_DEPS = ["space-postgres", "label-kind-workers", "label-kind-infra",
                   "install-space-shim", "internal-rpc-tls", "space-sandbox-network-policy",
                   "space-db-migrate", "space-redis", "space-object-store"]
-# The release-ordered services roll a wave at a time, in the order this
-# release's startup gate derives (infra/space/kind/release-order.json, held
-# to the gate by a control-plane unit test): each waits for the services of
-# the waves before it, so no replica waits on its gate for one Tilt hasn't
-# rolled yet.
+# The release pair's services roll a phase at a time, in the upgrade order
+# of bazel/systemtest/release_order.json (held by a control-plane unit test
+# to the order this release's startup gate derives): each waits for the
+# services of the phases before it, so no replica waits on its gate for
+# one Tilt hasn't rolled yet.
 def _release_order_deps():
     deps = {}
     ahead = []
-    for wave in read_json("infra/space/kind/release-order.json")["waves"]:
+    for wave in read_json("bazel/systemtest/release_order.json")["upgrade"]:
         for name in wave:
             deps[name] = list(ahead)
         ahead = ahead + wave
@@ -997,7 +997,8 @@ deploy_yaml(helm(
 k8s_resource(
     "space-internal-api",
     labels = ["control-plane"],
-    resource_deps = ["space-db-migrate", "label-kind-infra", "internal-rpc-tls"],
+    resource_deps = ["space-db-migrate", "label-kind-infra", "internal-rpc-tls"] +
+                    RELEASE_ORDER_DEPS["space-internal-api"],
 )
 
 # Control-plane credential-manager authority: owns the credential tables and

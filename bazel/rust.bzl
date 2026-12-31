@@ -1068,6 +1068,13 @@ def space_rust_test(name, nonroot_firecracker = False, nonroot_install_root = Fa
         fail("doc_test_deps and doc_test_extra_deps apply only to unit_test")
     kwargs = _with_test_hooks_binary(test_hooks_binary, kwargs)
     kwargs = _with_test_timeout(_with_test_hooks_deps(_with_lint_config(kwargs)))
+
+    # Cargo's test profile builds the largest crates at opt-level 1
+    # (`[profile.test.package.*]` in Cargo.toml), and Bazel's fastbuild at 0,
+    # whose frames let a lifecycle future a test blocks on outgrow libtest's
+    # 2 MiB thread stack. Every test thread, and every test child process
+    # that inherits the environment, gets the main thread's 8 MiB instead.
+    kwargs["env"] = dict({"RUST_MIN_STACK": "8388608"}, **(kwargs.get("env") or {}))
     tags = list(kwargs.get("tags") or [])
     needs_pg = "service-postgres" in tags
     needs_redis = "service-redis" in tags

@@ -427,25 +427,28 @@ fn a_running_pod_holds_whether_or_not_it_is_connected() {
     );
 }
 
-/// The deployers' order, `infra/space/kind/release-order.json`, which the
-/// Tiltfile and the system-test launcher read.
+/// The release pair's deploy order, `bazel/systemtest/release_order.json`,
+/// which the Tiltfile and the system-test launcher read.
 const DEPLOY_ORDER: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../../infra/space/kind/release-order.json"
+    "/../../../../bazel/systemtest/release_order.json"
 ));
 
-/// The waves `rules` let the release-ordered services roll in, from a
-/// fleet of the release before: a service another's gate waits on rolls
-/// first. An API that needs the controller at this release waits for it,
-/// so the controller rolls first; otherwise the controller, which holds
-/// beside a newer API, rolls after the API.
-fn deploy_waves(rules: Rules) -> Vec<Vec<&'static str>> {
-    let api = vec![API, "space-admin-api"];
+/// The phases `rules` let the pair's services roll in from a fleet of the
+/// release before (`upgrade`), and back to it (`rollback`): a service
+/// another's gate waits on rolls first. An API that needs the controller
+/// at this release waits for it, so an upgrade rolls the controller first
+/// and a rollback the APIs first; otherwise the reverse. Every API of the
+/// pair (serving, admin and internal) rolls in one phase.
+fn deploy_phases(rules: Rules) -> (Vec<Vec<&'static str>>, Vec<Vec<&'static str>>) {
+    let api = vec![API, "space-admin-api", "space-internal-api"];
     let controller = vec![CONTROLLER];
+    let controller_first = vec![controller.clone(), api.clone()];
+    let api_first = vec![api, controller];
     if rules.api_needs_controller_at.is_some() {
-        vec![controller, api]
+        (controller_first, api_first)
     } else {
-        vec![api, controller]
+        (api_first, controller_first)
     }
 }
 
@@ -454,7 +457,9 @@ fn deploy_waves(rules: Rules) -> Vec<Vec<&'static str>> {
 #[test]
 fn the_deployers_roll_in_the_order_the_rules_derive() -> TestResult {
     let order: serde_json::Value = serde_json::from_str(DEPLOY_ORDER)?;
-    let waves: Vec<Vec<String>> = serde_json::from_value(order["waves"].clone())?;
-    assert_eq!(waves, deploy_waves(RULES));
+    let phases = |key: &str| serde_json::from_value::<Vec<Vec<String>>>(order[key].clone());
+    let (upgrade, rollback) = deploy_phases(RULES);
+    assert_eq!(phases("upgrade")?, upgrade);
+    assert_eq!(phases("rollback")?, rollback);
     Ok(())
 }
