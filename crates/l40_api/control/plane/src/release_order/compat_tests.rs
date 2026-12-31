@@ -52,19 +52,42 @@ const DEPLOY_PY: &str = include_str!(concat!(
 
 /// The deployers' order file, which the Tiltfile and deploy.py read and
 /// `release_order::tests` holds to this release's gate.
-const RELEASE_ORDER_PATH: &str = "infra/space/kind/release-order.json";
+const RELEASE_ORDER_PATH: &str = "bazel/systemtest/release_order.json";
 const RELEASE_ORDER_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../../infra/space/kind/release-order.json"
+    "/../../../../bazel/systemtest/release_order.json"
 ));
 
-/// The order file's waves: every unit of a wave rolls after every unit of
-/// the waves before it.
-fn waves() -> Vec<Vec<String>> {
+/// The order file's phases for `direction` (`upgrade` or `rollback`):
+/// every unit of a phase rolls after every unit of the phases before it.
+fn phases(direction: &str) -> Vec<Vec<String>> {
     let file: serde_json::Value =
         serde_json::from_str(RELEASE_ORDER_JSON).expect("the order file is JSON");
-    serde_json::from_value(file["waves"].clone())
-        .unwrap_or_else(|e| panic!("{RELEASE_ORDER_PATH}: waves: {e}"))
+    serde_json::from_value(file[direction].clone())
+        .unwrap_or_else(|e| panic!("{RELEASE_ORDER_PATH}: {direction}: {e}"))
+}
+
+/// The upgrade phases, which the deployers roll.
+fn waves() -> Vec<Vec<String>> {
+    phases("upgrade")
+}
+
+/// A direction's phases as services, a run of one service at a time.
+fn services_of(direction: &str) -> Vec<Service> {
+    let mut services: Vec<Service> = Vec::new();
+    for wave in phases(direction) {
+        let kinds: Vec<Service> = wave.iter().map(|u| service_of(u)).collect();
+        assert!(
+            kinds.windows(2).all(|w| w[0] == w[1]),
+            "{RELEASE_ORDER_PATH}: a {direction} phase mixes services: {wave:?}"
+        );
+        if let Some(&kind) = kinds.first()
+            && services.last() != Some(&kind)
+        {
+            services.push(kind);
+        }
+    }
+    services
 }
 
 fn service_of(unit: &str) -> Service {
@@ -184,7 +207,7 @@ fn tilt_plan() -> Vec<Unit> {
 /// followers, the cluster controller among them.
 fn launcher_plan() -> Vec<Unit> {
     let deploy = DEPLOY_PY;
-    if deploy.contains("charts_ahead_of_the_api()") && deploy.contains("release-order.json") {
+    if deploy.contains("charts_ahead_of_the_api()") && deploy.contains(RELEASE_ORDER_PATH) {
         let api_after: Vec<&'static str> = ahead_of("space-api").iter().map(|u| leak(u)).collect();
         let controller_after: Vec<&'static str> =
             ahead_of(CONTROLLER).iter().map(|u| leak(u)).collect();
@@ -328,22 +351,15 @@ fn an_upgrade_over_n_completes_under_every_shipped_plan() {
 #[test]
 fn the_deployers_order_file_is_the_specs() {
     let order = deploy_order(&SPEC, release::READER_LEVEL);
-    let mut services: Vec<Service> = Vec::new();
-    for wave in waves() {
-        let kinds: Vec<Service> = wave.iter().map(|u| service_of(u)).collect();
-        assert!(
-            kinds.windows(2).all(|w| w[0] == w[1]),
-            "{RELEASE_ORDER_PATH}: a wave mixes services: {wave:?}"
-        );
-        if let Some(&kind) = kinds.first()
-            && services.last() != Some(&kind)
-        {
-            services.push(kind);
-        }
-    }
     assert_eq!(
-        services, order.upgrade,
+        services_of("upgrade"),
+        order.upgrade,
         "{RELEASE_ORDER_PATH} drifted from the spec's upgrade order"
+    );
+    assert_eq!(
+        services_of("rollback"),
+        order.rollback,
+        "{RELEASE_ORDER_PATH} drifted from the spec's rollback order"
     );
 }
 
@@ -364,24 +380,16 @@ fn the_specs_deploy_order_completes_fresh_and_over_n() {
 fn the_deployers_read_the_order_file() {
     for (name, source) in [("Tiltfile", TILTFILE), ("deploy.py", DEPLOY_PY)] {
         assert!(
-            source.contains("release-order.json"),
+            source.contains(RELEASE_ORDER_PATH),
             "{name} no longer reads {RELEASE_ORDER_PATH}"
         );
     }
 }
 
-/// #15, the session-only model: an N+1 API goes ready beside an N
-/// controller that runs but whose session is missing, because sessions
-/// alone read an absent session as no replica. This models the gate's
-/// `Evidence::Sessions` path, which a replica outside a pod still takes;
-/// the pod path is pinned by `pod_evidence_holds_*` below. It flips when no
-/// shipped replica decides on sessions alone; then assert `None`.
-#[test]
-fn open_an_api_starts_beside_a_disconnected_older_controller() {
-    let plan = controller_first_plan();
-    // The controller rolled but an N replica of it lingers, disconnected:
-    // model it as an extra unit at level 2 the plan doesn't roll.
-    let mut before = Fleet::uniform(&plan, 2);
+/// A controller-first rollout over N that leaves an N controller replica
+/// running but disconnected: an extra unit at level 2 the plan doesn't roll.
+fn fleet_with_a_disconnected_straggler(plan: &[Unit]) -> Fleet {
+    let mut before = Fleet::uniform(plan, 2);
     before
         .replicas
         .push(pplx_space_release_compat::plan::Replica {
@@ -391,11 +399,51 @@ fn open_an_api_starts_beside_a_disconnected_older_controller() {
             connected: false,
             ready: true,
         });
-    let run = roll(&plan, &before);
+    before
+}
+
+/// #15 on the pod path, closed: when the gate reads the pair's pods (every
+/// shipped chart, `pod_evidence_holds_in_the_shipped_charts`), a running N
+/// controller counts whether or not it has a session, so an N+1 API holds
+/// through the whole rollout.
+#[test]
+fn an_api_holds_beside_a_disconnected_older_controller_pod() {
+    let plan = controller_first_plan();
+    let before = fleet_with_a_disconnected_straggler(&plan);
+    let running: Vec<(Service, u32)> = before
+        .replicas
+        .iter()
+        .filter(|replica| !replica.connected)
+        .map(|replica| (replica.service, replica.level))
+        .collect();
+    let run = simulate(
+        &plan,
+        &before,
+        release::READER_LEVEL,
+        |service, level, sessions| {
+            let mut seen = sessions.to_vec();
+            seen.extend(running.iter().copied());
+            gate(service, level, &seen)
+        },
+    );
+    let rules = rules_for(&SPEC, release::READER_LEVEL);
+    assert_eq!(first_forbidden(&run, rules, release::READER_LEVEL), None);
+}
+
+/// Open, #15's sessions-only residual: a replica outside a pod reads
+/// sessions only (`Evidence::for_role`). Since 1f6862477d it holds with no
+/// connected controller at its level, but once an N+1 controller connects
+/// it can't see an N controller that runs without a session, so the API
+/// starts beside it. Flip to `None` if the sessions path stops starting
+/// the API beside an unseen straggler.
+#[test]
+fn open_sessions_only_an_api_starts_beside_a_disconnected_straggler() {
+    let plan = controller_first_plan();
+    let run = roll(&plan, &fleet_with_a_disconnected_straggler(&plan));
     let rules = rules_for(&SPEC, release::READER_LEVEL);
     assert!(
         first_forbidden(&run, rules, release::READER_LEVEL).is_some(),
-        "the API no longer starts beside the straggler: assert None instead"
+        "the sessions path no longer starts beside the straggler: assert None instead"
     );
 }
 
@@ -480,13 +528,12 @@ async fn a_brief_disconnect_of_an_older_peer_does_not_start_the_gate() -> TestRe
     Ok(())
 }
 
-/// Open, #15 on Postgres: on sessions alone (`Evidence::Sessions`), an N
-/// controller that runs disconnected for longer than the confirm gap lets
-/// an N+1 API start. The pod path holds (`pod_evidence_holds_*`); this
-/// flips when the sessions path fails closed too. Then assert the API
-/// doesn't start.
+/// #15 on Postgres, closed at 1f6862477d: on sessions alone
+/// (`Evidence::Sessions`), an N controller that runs disconnected for
+/// longer than the confirm gap doesn't let an N+1 API start: the API waits
+/// for a connected controller at its own level.
 #[tokio::test]
-async fn open_a_long_disconnect_of_an_older_controller_starts_the_api() -> TestResult {
+async fn a_long_disconnect_of_an_older_controller_holds_the_api() -> TestResult {
     let started = starts_in_a_disconnect(
         &format!("{CONTROLLER}@2"),
         Role::Api,
@@ -496,8 +543,8 @@ async fn open_a_long_disconnect_of_an_older_controller_starts_the_api() -> TestR
     )
     .await?;
     assert!(
-        started,
-        "the API waits out a long disconnect now: assert it doesn't start instead"
+        !started,
+        "#15: an N+1 API started in a long disconnect of an N controller"
     );
     Ok(())
 }
