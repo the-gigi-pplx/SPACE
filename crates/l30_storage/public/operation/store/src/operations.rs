@@ -1421,6 +1421,54 @@ pub async fn hand_over_queued_system_operation(
     Ok(handed_over.is_some())
 }
 
+/// Whether a request of this release may join the active operation
+/// `operation_id`, raising it to this release's level first if it must be.
+///
+/// A row whose kind or product this release marks ([`requires_level`])
+/// carries the semantics of the release that settles it, so a join answers
+/// with this release's only if the row already requires this level, or
+/// while it is still queued: the same statement then raises it, so no older
+/// executor claims it afterwards. One an older release already runs can't
+/// be joined; the caller queues its own, marked, behind it. Unmarked kinds
+/// settle alike in every release and always join.
+pub async fn raise_for_join(
+    executor: impl Executor<'_>,
+    operation_id: Uuid,
+) -> Result<bool, DbError> {
+    let level = i32::try_from(release::READER_LEVEL).unwrap_or(i32::MAX);
+    let marked_kinds: Vec<&str> = OperationKind::ALL
+        .iter()
+        .filter(|kind| requires_level("native", **kind).is_some())
+        .map(|kind| kind.as_str())
+        .collect();
+    let joinable = sqlx::query_scalar::<_, bool>(sql!(
+        "WITH raised AS (
+             UPDATE public_operations
+                SET requires_level = $2,
+                    updated_at = NOW()
+              WHERE operation_id = $1
+                AND state = 'queued'
+                AND (kind = ANY($3) OR api_product = 'ecw')
+                AND COALESCE(requires_level, 0) < $2
+          RETURNING operation_id
+         )
+         SELECT EXISTS (SELECT 1 FROM raised)
+             OR EXISTS (
+                 SELECT 1
+                   FROM public_operations
+                  WHERE operation_id = $1
+                    AND (NOT (kind = ANY($3) OR api_product = 'ecw')
+                         OR COALESCE(requires_level, 0) >= $2)
+             )"
+    ))
+    .bind(operation_id)
+    .bind(level)
+    .bind(&marked_kinds)
+    .fetch_one(executor.into_sqlx())
+    .await?;
+    Ok(joinable)
+}
+
 /// The count [`inline_org_at_limit`] runs.
 ///
 /// Cost: the organization's running operations, however claimed, through

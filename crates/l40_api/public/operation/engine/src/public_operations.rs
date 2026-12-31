@@ -2670,7 +2670,17 @@ async fn joinable_active_sandbox_operation(
         {
             continue;
         }
-        return Ok(joinable);
+        // A row an older release recorded joins only on this release's
+        // terms: raised while it is still queued, else queued behind.
+        return match joinable {
+            Some(found)
+                if !operation_store::operations::raise_for_join(&mut *tx, found.operation_id)
+                    .await? =>
+            {
+                Ok(None)
+            }
+            joinable => Ok(joinable),
+        };
     }
 }
 

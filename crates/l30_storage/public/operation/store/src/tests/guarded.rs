@@ -402,6 +402,55 @@ async fn an_operation_with_an_actor_is_not_handed_over() -> TestResult {
     Ok(())
 }
 
+/// A join answers on this release's terms: a marked row an older release
+/// recorded is raised while still queued and refused once that release
+/// runs it; a marked row at this level, and an unmarked kind, always join.
+#[tokio::test(flavor = "current_thread")]
+async fn a_join_takes_an_older_releases_row_only_while_it_is_queued() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let level = operations::requires_level("native", OperationKind::WakeSandbox);
+    let set = |state: &'static str, level: Option<i32>, id: OperationId| async move {
+        sqlx::query(sql!(
+            "UPDATE public_operations SET state = $2, requires_level = $3
+              WHERE operation_id = $1"
+        ))
+        .bind(id.as_uuid())
+        .bind(state)
+        .bind(level)
+        .execute(pool)
+        .await
+    };
+    let level_of = |id: OperationId| async move {
+        sqlx::query_scalar::<_, Option<i32>>(sql!(
+            "SELECT requires_level FROM public_operations WHERE operation_id = $1"
+        ))
+        .bind(id.as_uuid())
+        .fetch_one(pool)
+        .await
+    };
+
+    let older_queued = insert_queued(pool, OperationKind::WakeSandbox, &sandbox_target()).await?;
+    set("queued", None, older_queued).await?;
+    assert!(operations::raise_for_join(pool, older_queued.as_uuid()).await?);
+    assert_eq!(level_of(older_queued).await?, level);
+
+    let older_running = insert_queued(pool, OperationKind::WakeSandbox, &sandbox_target()).await?;
+    set("running", None, older_running).await?;
+    let before = operation_row(pool, older_running).await?;
+    assert!(!operations::raise_for_join(pool, older_running.as_uuid()).await?);
+    assert_eq!(operation_row(pool, older_running).await?, before);
+
+    let running = insert_queued(pool, OperationKind::WakeSandbox, &sandbox_target()).await?;
+    set("running", level, running).await?;
+    assert!(operations::raise_for_join(pool, running.as_uuid()).await?);
+
+    let unmarked = insert_queued(pool, OperationKind::SuspendSandbox, &sandbox_target()).await?;
+    set("running", None, unmarked).await?;
+    assert!(operations::raise_for_join(pool, unmarked.as_uuid()).await?);
+    Ok(())
+}
+
 /// A queued native create whose payload records a federated grant issued at
 /// `issued_at`.
 async fn queued_federated_create(pool: &PgPool, issued_at: i64) -> TestResult<OperationId> {

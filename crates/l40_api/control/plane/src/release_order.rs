@@ -29,9 +29,10 @@
 //! an older cluster controller runs: an `ecw` operation an N+1 API queues
 //! must be dispatched by an N+1 executor, which records the typed refusal
 //! its waiter answers a `429` from. It starts only on positive evidence
-//! that a controller at its level runs: with none (a fresh install rolls
-//! the controller first, see `bazel/systemtest/release_order.json`) it
-//! holds, so absence never reads as compatible. Release N's cluster
+//! that a controller at its level runs, a connected session (a pod that is
+//! pending or crash-loops isn't one): with none (a fresh install rolls the
+//! controller first, see `bazel/systemtest/release_order.json`) it holds,
+//! so absence never reads as compatible. Release N's cluster
 //! controller waits, whenever it starts, until no N+1 API replica remains
 //! and no operation an N+1 API recorded that N can't run (a wake, a
 //! resume or an `ecw` operation, each marked `requires_level`) is queued
@@ -285,21 +286,13 @@ fn holds(
     if role == Role::Api
         && let Some(controller_level) = rules.api_needs_controller_at
     {
-        let controllers = sessions
-            .iter()
-            .filter(|session| session.is_cluster_controller());
-        if !controllers
-            .clone()
-            .any(|session| session.level >= controller_level)
-        {
-            holds.push(Hold::NoCurrentController {
-                level: controller_level,
-            });
-        }
         holds.extend(
-            controllers
+            sessions
+                .iter()
                 .filter(|session| {
-                    session.level < controller_level && session.level >= rules.oldest_peer
+                    session.is_cluster_controller()
+                        && session.level < controller_level
+                        && session.level >= rules.oldest_peer
                 })
                 .cloned()
                 .map(Hold::OlderController),
@@ -318,6 +311,21 @@ fn holds(
         }
     }
     holds
+}
+
+/// The [`Hold::NoCurrentController`] a `role` replica waits on given the
+/// `connected` sessions alone: only a controller connected to the database
+/// is a running one, so a controller pod that is pending, can't pull its
+/// image or crash-loops, or no controller at all, can't start the API.
+/// Pods stay evidence for every other hold, as releases that may run.
+fn current_controller_hold(rules: Rules, role: Role, connected: &[Session]) -> Option<Hold> {
+    let level = rules
+        .api_needs_controller_at
+        .filter(|_| role == Role::Api)?;
+    (!connected
+        .iter()
+        .any(|session| session.is_cluster_controller() && session.level >= level))
+    .then_some(Hold::NoCurrentController { level })
 }
 
 /// The [`Hold::DatabaseRestarted`] a database up for `up` adds.
@@ -362,7 +370,8 @@ async fn read(
     let mut sessions = evidence.pod_sessions(role).await.map_err(ReadError::Pods)?;
     let mut conn = db.acquire().await?;
     let start = release::database_start(&mut conn).await?;
-    sessions.extend(release::space_sessions(&mut conn).await?);
+    let connected = release::space_sessions(&mut conn).await?;
+    sessions.extend(connected.iter().cloned());
     sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
     sessions.dedup();
     let work = if controller_drains(RULES, role) {
@@ -374,6 +383,7 @@ async fn read(
     let mut found: Vec<Hold> = restart_hold(start.up, timing.restart_window)
         .into_iter()
         .collect();
+    found.extend(current_controller_hold(RULES, role, &connected));
     found.extend(holds(RULES, role, release::READER_LEVEL, &sessions, work));
     Ok(Snapshot {
         holds: found,

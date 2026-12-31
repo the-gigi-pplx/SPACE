@@ -124,10 +124,7 @@ fn an_n_plus_1_api_waits_until_every_controller_is_upgraded() {
     let n_controller = [at(API, 2), at(CONTROLLER, 2)];
     assert_eq!(
         holds(RULES, Role::Api, 3, &n_controller, None),
-        vec![
-            Hold::NoCurrentController { level: 3 },
-            Hold::OlderController(at(CONTROLLER, 2))
-        ]
+        vec![Hold::OlderController(at(CONTROLLER, 2))]
     );
     let mid_rollout = [at(API, 2), at(CONTROLLER, 2), at(CONTROLLER, 3)];
     assert_eq!(
@@ -136,20 +133,18 @@ fn an_n_plus_1_api_waits_until_every_controller_is_upgraded() {
     );
     let upgraded = [at(API, 2), at(CONTROLLER, 3)];
     assert_eq!(holds(RULES, Role::Api, 3, &upgraded, None), vec![]);
-    // No controller at this level runs: absence is no evidence, so the API
-    // holds until the controller, which rolls first, is up.
-    assert_eq!(
-        holds(RULES, Role::Api, 3, &[], None),
-        vec![Hold::NoCurrentController { level: 3 }]
-    );
+    // No controller at this level is connected: absence is no evidence, so
+    // the API holds until the controller, which rolls first, is up.
+    let none = Some(Hold::NoCurrentController { level: 3 });
+    assert_eq!(current_controller_hold(RULES, Role::Api, &[]), none);
     let only_older = [at(API, 2), at(CONTROLLER, 2)];
+    assert_eq!(current_controller_hold(RULES, Role::Api, &only_older), none);
+    assert_eq!(current_controller_hold(RULES, Role::Api, &upgraded), None);
     assert_eq!(
-        holds(RULES, Role::Api, 3, &only_older, None),
-        vec![
-            Hold::NoCurrentController { level: 3 },
-            Hold::OlderController(at(CONTROLLER, 2))
-        ]
+        current_controller_hold(RULES, Role::ClusterController, &[]),
+        None
     );
+    assert_eq!(current_controller_hold(N_RULES, Role::Api, &[]), None);
     assert_eq!(
         holds(RULES, Role::ClusterController, 3, &upgraded, None),
         vec![]
@@ -425,15 +420,21 @@ fn a_running_pod_holds_whether_or_not_it_is_connected() {
         holds(RULES, Role::Api, 3, &sessions, None),
         vec![
             Hold::OlderPeer(at(CONTROLLER, 1)),
-            Hold::NoCurrentController { level: 3 },
             Hold::OlderController(at(CONTROLLER, 2))
         ]
     );
-    // No controller pod yet: the API holds until one at its level runs.
-    let sessions = pods::pair_sessions(Role::Api, "me", 3, &api, &[]).expect("found");
+    // A controller pod at this level that isn't connected (pending, or
+    // crash-looping) is no running controller: the API holds until one is.
+    let controllers = [pod("new", CONTROLLER, Some("3"))];
+    let sessions = pods::pair_sessions(Role::Api, "me", 3, &api, &controllers).expect("found");
+    assert_eq!(holds(RULES, Role::Api, 3, &sessions, None), vec![]);
     assert_eq!(
-        holds(RULES, Role::Api, 3, &sessions, None),
-        vec![Hold::NoCurrentController { level: 3 }]
+        current_controller_hold(RULES, Role::Api, &[]),
+        Some(Hold::NoCurrentController { level: 3 })
+    );
+    assert_eq!(
+        current_controller_hold(RULES, Role::Api, &[at(CONTROLLER, 3)]),
+        None
     );
     // N's controller, rolled back to, holds on a terminating N+1 API pod.
     let api = [pod("new", API, Some("3")), pod("n-api", API, Some("2"))];

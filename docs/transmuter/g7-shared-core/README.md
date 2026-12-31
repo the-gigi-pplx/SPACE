@@ -256,7 +256,11 @@ for the same reason. N+1 marks every operation N's executor can't run
 correctly with its level (`requires_level`): a wake or resume, of any
 product, since N doesn't settle a pending suspend before a user's wake
 or resume, and every `ecw` operation, since N doesn't record the typed
-refusal N+1's waiter answers from. N's dispatchers leave marked rows
+refusal N+1's waiter answers from. A request N+1 admits joins a row N
+recorded only on N+1's terms: one still queued is raised to N+1's level
+in the same statement, and one N already runs isn't joined, so the
+request queues its own marked operation behind it
+(`operations::raise_for_join`). N's dispatchers leave marked rows
 unclaimed, and an N controller waits before it contends for the lease
 until no N+1 API runs and no marked row is queued or running. The chart
 rolls the controller with its old replicas leading (`maxUnavailable: 0`),
