@@ -93,6 +93,12 @@ pub struct DueClaim<'a> {
     /// `$16`: how the claim token of an operation claimed as it was created
     /// begins.
     pub admission_claim_token_prefix: &'a str,
+    /// `$19`: the release level of the executor the claim runs on. It
+    /// takes only operations that level may run
+    /// ([`requires_level`](crate::operations::requires_level)); the rest
+    /// stay queued, holding their place in their sandbox's queue, for a
+    /// newer executor.
+    pub executor_level: u32,
 }
 
 /// An operation [`claim_due`] claimed.
@@ -275,6 +281,7 @@ where
                    OR candidate.claimed_at <= NOW() - make_interval(secs => $2::BIGINT)
                )
                AND candidate.operation_id NOT IN (SELECT operation_id FROM blocked)
+               AND COALESCE(candidate.requires_level, 0) <= $19
          ),
          due_orgs AS (
              SELECT org_id, COUNT(*) AS due
@@ -373,6 +380,7 @@ where
                    OR candidate.claimed_at <= NOW() - make_interval(secs => $2::BIGINT)
                )
                AND candidate.operation_id NOT IN (SELECT operation_id FROM blocked)
+               AND COALESCE(candidate.requires_level, 0) <= $19
              ORDER BY candidate.next_attempt_at ASC, candidate.requested_at ASC, candidate.operation_id ASC
              LIMIT CASE WHEN EXISTS (SELECT 1 FROM picked_other) THEN $12 ELSE $1 END
              FOR UPDATE OF candidate SKIP LOCKED
@@ -446,6 +454,7 @@ where
     .bind(claim.admission_claim_token_prefix)
     .bind(OperationKind::WakeSandbox.as_str())
     .bind(OperationKind::SuspendSandbox.as_str())
+    .bind(i32::try_from(claim.executor_level).unwrap_or(i32::MAX))
     .fetch_all(conn.into_sqlx())
     .await?;
 

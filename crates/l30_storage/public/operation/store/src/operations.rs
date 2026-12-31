@@ -13,7 +13,7 @@
 use std::sync::LazyLock;
 
 use pplx_space_accounts::{OrgId, UserId};
-use pplx_space_postgres_pool::{DbError, Executor};
+use pplx_space_postgres_pool::{DbError, Executor, release};
 use pplx_space_public_api::{
     OperationId, OperationKind, OperationState, OperationTargetType, PublicOperationEventType,
     PublicSandboxId,
@@ -238,39 +238,87 @@ pub async fn fetch(
     )
 }
 
-/// What a cluster controller rolled back under a newer release waits on:
-/// the wakes and resumes, of any product, and the `ecw` operations still
-/// queued or running.
+/// What a cluster controller rolled back below a newer release waits on:
+/// the operations queued or running that require a newer executor than its
+/// own ([`requires_level`]), and the `ecw` operations, which only a newer
+/// API records. Both are read from the rows, not from which processes are
+/// connected, so a newer controller that went away before they drained
+/// still holds the older one back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingRollbackWork {
-    pub wakes_and_resumes: i64,
+    pub newer: i64,
     pub ecw: i64,
 }
 
 impl PendingRollbackWork {
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.wakes_and_resumes == 0 && self.ecw == 0
+        self.newer == 0 && self.ecw == 0
     }
 }
 
-/// [`PendingRollbackWork`] now, in one read.
+/// [`PendingRollbackWork`] now for an executor at `level`, in one read.
 pub async fn pending_rollback_work(
     executor: impl Executor<'_>,
+    level: u32,
 ) -> Result<PendingRollbackWork, DbError> {
-    let (wakes_and_resumes, ecw) = sqlx::query_as::<_, (i64, i64)>(sql!(
+    let (newer, ecw) = sqlx::query_as::<_, (i64, i64)>(sql!(
         "SELECT
-             COUNT(*) FILTER (WHERE kind IN ('wake_sandbox', 'resume_sandbox')),
+             COUNT(*) FILTER (WHERE requires_level > $1),
              COUNT(*) FILTER (WHERE api_product = 'ecw')
          FROM public_operations
          WHERE state IN ('queued', 'running')"
     ))
+    .bind(i32::try_from(level).unwrap_or(i32::MAX))
     .fetch_one(executor.into_sqlx())
     .await?;
-    Ok(PendingRollbackWork {
-        wakes_and_resumes,
-        ecw,
-    })
+    Ok(PendingRollbackWork { newer, ecw })
+}
+
+/// Record that the attempt `claim_generation` of `operation_id`, still
+/// running under that claim, passed the suspend fence: it settled any
+/// pending suspend and goes on to the runtime. Returns whether it was
+/// recorded; a claim taken over since records nothing.
+pub async fn record_fence_passed(
+    executor: impl Executor<'_>,
+    operation_id: Uuid,
+    claim_generation: i64,
+) -> Result<bool, DbError> {
+    let recorded = sqlx::query(sql!(
+        "UPDATE public_operations
+         SET fence_passed_generation = $2
+         WHERE operation_id = $1
+           AND claim_generation = $2
+           AND state = 'running'"
+    ))
+    .bind(operation_id)
+    .bind(claim_generation)
+    .execute(executor.into_sqlx())
+    .await?;
+    Ok(recorded.rows_affected() == 1)
+}
+
+/// Whether `operation_id` of `org_id` runs now in an attempt that passed the
+/// suspend fence ([`record_fence_passed`]). An attempt requeued, or taken
+/// over by a new claim, reads as not passed until it passes again.
+pub async fn passed_fence(
+    executor: impl Executor<'_>,
+    org_id: OrgId,
+    operation_id: Uuid,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar::<_, bool>(sql!(
+        "SELECT EXISTS (
+             SELECT 1 FROM public_operations
+             WHERE operation_id = $1
+               AND org_id = $2
+               AND state = 'running'
+               AND fence_passed_generation = claim_generation
+         )"
+    ))
+    .bind(operation_id)
+    .bind(org_id)
+    .fetch_one(executor.into_sqlx())
+    .await?)
 }
 
 /// Whether `operation_id` of `org_id` is in the owner scope of `subject_id`:
@@ -835,8 +883,23 @@ pub struct NewOperation<'a> {
     pub traceparent: Option<&'a str>,
 }
 
+/// The release level `kind`'s operations this release records require of
+/// their executor (the `requires_level` column): a wake or resume needs an
+/// executor that settles a pending suspend before it runs, which release N
+/// (level 2) doesn't, so it needs this release's level. Any level runs every
+/// other kind.
+#[must_use]
+pub fn requires_level(kind: OperationKind) -> Option<i32> {
+    matches!(
+        kind,
+        OperationKind::WakeSandbox | OperationKind::ResumeSandbox
+    )
+    .then(|| i32::try_from(release::READER_LEVEL).unwrap_or(i32::MAX))
+}
+
 /// Record `operation`, queued, requested at the statement's clock time
-/// rather than the transaction's start.
+/// rather than the transaction's start, with the level its kind requires
+/// of an executor ([`requires_level`]).
 pub async fn insert(
     executor: impl Executor<'_>,
     operation: NewOperation<'_>,
@@ -853,12 +916,14 @@ pub async fn insert(
              payload_json,
              gc_after,
              traceparent,
+             requires_level,
              requested_at
          )
          VALUES (
              $1, $2, $3, $4, $5, $6, $7, $8,
              NOW() + ($9::TEXT || ' days')::INTERVAL,
              $10,
+             $11,
              clock_timestamp()
          )"
     ))
@@ -872,6 +937,7 @@ pub async fn insert(
     .bind(Json(operation.payload_json))
     .bind(operation.gc_after_days.to_string())
     .bind(operation.traceparent)
+    .bind(requires_level(operation.kind))
     .execute(executor.into_sqlx())
     .await?;
     Ok(())

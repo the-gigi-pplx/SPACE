@@ -25,7 +25,7 @@
 //! opened and closed in between left.
 
 use pplx_space_golden_lifecycle::lease::Epoch;
-use pplx_space_postgres_pool::{Conn, DbError, Executor};
+use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryAs;
@@ -245,32 +245,16 @@ impl FirstOpen {
         }
     }
 
-    /// [`Self::resolve_in`] for a fused write that ran as a statement of its
-    /// own on `conn` ([`Db::acquire`](pplx_space_postgres_pool::Db::acquire), taken before [`Self::bind`] so the
-    /// deadline it binds isn't spent waiting for a connection). That
-    /// statement committed when it returned, so the open records no
-    /// transaction for its later writes to check.
-    pub async fn resolve_on(
-        self,
-        conn: &mut Conn,
-        sandbox_id: SandboxId,
-        opened: Result<Option<(i64, Option<String>)>, DbError>,
-        from: Option<&[&str]>,
-    ) -> Result<Resolved, DbError> {
-        let opened = opened.map(|row| row.map(|(epoch, _)| (epoch, None)));
-        let missed = match self.landed(sandbox_id, opened)? {
-            Ok(resolved) => return Ok(resolved),
-            Err(missed) => missed,
-        };
-        let peeked = peek_lifecycle(&mut *conn, sandbox_id).await;
-        match missed.classify(sandbox_id, peeked, from)? {
-            Miss::Resolved(resolved) => Ok(resolved),
-            Miss::Refuse => refuse(sandbox_id),
-        }
-    }
-
     /// The open landed (`Ok(Ok)`), or the write missed and `Ok(Err(self))`
     /// is left to classify; a failed write leaves the open pending.
+    ///
+    /// An open that landed after the gate went away or past the caller's
+    /// deadline is refused here, as the standalone open refuses it, and the
+    /// refusal rolls back the transaction the write ran in. The statement's
+    /// own deadline test ([`open_guard!`](crate::open_guard)) can't stand
+    /// in for this: Postgres re-evaluates it after a lock wait only when the
+    /// holder changed the row, so a write that waited on a lock the holder
+    /// released unchanged lands on the test it passed before the wait.
     fn landed(
         mut self,
         sandbox_id: SandboxId,
@@ -279,6 +263,26 @@ impl FirstOpen {
         let Some((epoch, opened_in)) = opened? else {
             return Ok(Err(self));
         };
+        let ended = self
+            .deferral
+            .ended
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if ended
+            || self
+                .pending()
+                .open_by
+                .is_some_and(|by| std::time::Instant::now() >= by)
+        {
+            if !ended {
+                self.deferral
+                    .late
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let Miss::Refuse = self.refused(None) else {
+                unreachable!("a refusal refuses");
+            };
+            return refuse(sandbox_id);
+        }
         let epoch = Epoch::new(epoch);
         if let Ok(value) = u64::try_from(epoch.get()) {
             pplx_space_fencing_token::set(pplx_space_fencing_token::Token::new(

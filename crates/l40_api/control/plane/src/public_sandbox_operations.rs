@@ -1098,6 +1098,34 @@ impl SandboxLifecycleOperationExecutor {
         if admitted == Admission::Gone {
             return Err(SandboxLifecycleExecutionError::SandboxNotFound);
         }
+        // A user's wake past the fence records so on this attempt, so a
+        // waiter whose budget ends answers from that record whether the
+        // wake is converging (the recoverable timeout) or still held by a
+        // suspend (in progress), not from what the row looks like then. A
+        // write that fails leaves the waiter answering in progress, which a
+        // retry joins.
+        if payload.action == SandboxLifecycleAction::Wake
+            && caller.settles_pending_suspend(payload.action)
+        {
+            match pplx_space_public_operation_store::operations::record_fence_passed(
+                &self.pool,
+                operation.id.as_uuid(),
+                operation.claim_generation,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(
+                    operation_id = %operation.id,
+                    "wake passed the suspend fence under a claim no longer its own"
+                ),
+                Err(error) => tracing::warn!(
+                    operation_id = %operation.id,
+                    %error,
+                    "failed to record a wake past the suspend fence"
+                ),
+            }
+        }
         let current_state = public_lifecycle_state(&sandbox.lifecycle)?;
         // A repair of a `started` row whose runtime its caller couldn't
         // reach runs the wake, which brings the runtime back.

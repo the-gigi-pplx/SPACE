@@ -23,10 +23,7 @@ const FAST: Timing = Timing {
     confirm_gap: Duration::from_millis(300),
 };
 
-const WORK: PendingRollbackWork = PendingRollbackWork {
-    wakes_and_resumes: 2,
-    ecw: 1,
-};
+const WORK: PendingRollbackWork = PendingRollbackWork { newer: 2, ecw: 1 };
 
 /// The rules release N holds itself to.
 const N_RULES: Rules = Rules {
@@ -38,21 +35,43 @@ const N_RULES: Rules = Rules {
 #[test]
 fn n_starts_beside_the_base_and_itself() {
     let sessions = [at(API, 1), at(CONTROLLER, 1), at(API, 2), at(CONTROLLER, 2)];
-    for role in [Role::Api, Role::ClusterController] {
-        assert!(!controller_rolls_back(N_RULES, role, 2, &sessions));
-        assert_eq!(holds(N_RULES, role, 2, &sessions, Some(WORK)), vec![]);
-    }
+    assert!(!controller_drains(N_RULES, Role::Api));
+    assert_eq!(holds(N_RULES, Role::Api, 2, &sessions, None), vec![]);
+    // N's own work is never marked, so a controller restart beside only N
+    // reads no newer work and doesn't wait.
+    assert!(controller_drains(N_RULES, Role::ClusterController));
+    assert_eq!(
+        holds(
+            N_RULES,
+            Role::ClusterController,
+            2,
+            &sessions,
+            Some(PendingRollbackWork::default())
+        ),
+        vec![]
+    );
+}
+
+/// The drain is read from the rows, not inferred from who is connected: an
+/// N controller whose N+1 controller died mid-rollback, with the API
+/// already on N, still waits on the work only N+1 runs.
+#[test]
+fn an_n_controller_waits_on_newer_work_after_every_newer_replica_went() {
+    let sessions = [at(API, 2), at(CONTROLLER, 2)];
+    assert_eq!(
+        holds(N_RULES, Role::ClusterController, 2, &sessions, Some(WORK)),
+        vec![Hold::RollbackWork(WORK)]
+    );
+    assert_eq!(
+        holds(N_RULES, Role::ClusterController, 2, &[], Some(WORK)),
+        vec![Hold::RollbackWork(WORK)]
+    );
 }
 
 #[test]
 fn an_n_controller_under_a_newer_api_waits_for_it_and_the_drain() {
     let sessions = [at(API, 3), at(CONTROLLER, 3), at(CONTROLLER, 2)];
-    assert!(controller_rolls_back(
-        N_RULES,
-        Role::ClusterController,
-        2,
-        &sessions
-    ));
+    assert!(controller_drains(N_RULES, Role::ClusterController));
     assert_eq!(
         holds(N_RULES, Role::ClusterController, 2, &sessions, Some(WORK)),
         vec![Hold::NewerApi(at(API, 3)), Hold::RollbackWork(WORK)]
@@ -87,7 +106,7 @@ fn an_n_controller_under_a_newer_controller_waits_for_the_drain_only() {
         vec![]
     );
     // An N API rolled back under the same newer controller doesn't wait.
-    assert!(!controller_rolls_back(N_RULES, Role::Api, 2, &sessions));
+    assert!(!controller_drains(N_RULES, Role::Api));
     assert_eq!(holds(N_RULES, Role::Api, 2, &sessions, None), vec![]);
 }
 
@@ -122,12 +141,7 @@ fn an_n_plus_1_api_waits_until_every_controller_is_upgraded() {
     );
     // Started under a newer release, N+1 doesn't wait for a drain.
     let newer = [at(API, 4), at(CONTROLLER, 4)];
-    assert!(!controller_rolls_back(
-        RULES,
-        Role::ClusterController,
-        3,
-        &newer
-    ));
+    assert!(!controller_drains(RULES, Role::ClusterController));
     assert_eq!(
         holds(RULES, Role::ClusterController, 3, &newer, Some(WORK)),
         vec![]
@@ -152,7 +166,7 @@ fn every_hold_says_what_to_do() {
             "space-api@1 runs a release this one can't run beside",
             "space-cluster-controller@2 still runs; the API starts once every controller is upgraded",
             "space-api@3 is newer; roll the API back before the controller",
-            "2 wakes or resumes and 1 ecw operations are queued or running",
+            "2 operations that need a newer executor and 1 ecw operations are queued or running",
             "the database restarted recently (12s ago); waiting for every service to reconnect",
         ]
     );
@@ -227,9 +241,17 @@ async fn a_replica_holds_on_a_database_that_started_recently() -> TestResult {
     let gate = {
         let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
-        tokio::spawn(
-            async move { await_with(&gate_db, Role::Api, "test", &shutdown, timing).await },
-        )
+        tokio::spawn(async move {
+            await_with(
+                &gate_db,
+                Role::Api,
+                "test",
+                &shutdown,
+                timing,
+                &mut Evidence::Sessions,
+            )
+            .await
+        })
     };
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(
@@ -256,7 +278,15 @@ async fn a_peer_seen_between_the_two_clean_reads_holds() -> TestResult {
         let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            await_with(&gate_db, Role::ClusterController, "test", &shutdown, timing).await
+            await_with(
+                &gate_db,
+                Role::ClusterController,
+                "test",
+                &shutdown,
+                timing,
+                &mut Evidence::Sessions,
+            )
+            .await
         })
     };
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -285,7 +315,17 @@ async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
     let gate = |role| {
         let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
-        tokio::spawn(async move { await_with(&gate_db, role, "test", &shutdown, FAST).await })
+        tokio::spawn(async move {
+            await_with(
+                &gate_db,
+                role,
+                "test",
+                &shutdown,
+                FAST,
+                &mut Evidence::Sessions,
+            )
+            .await
+        })
     };
     let controller = gate(Role::ClusterController);
     let api = gate(Role::Api);
@@ -325,4 +365,61 @@ async fn a_held_replica_ends_on_shutdown() -> TestResult {
         .await
     );
     Ok(())
+}
+
+#[test]
+fn every_rule_that_reads_releases_needs_the_pods() {
+    assert!(needs_pods(RULES, Role::Api));
+    assert!(needs_pods(RULES, Role::ClusterController));
+    // N's API holds on nothing; its controller holds on newer API replicas.
+    assert!(!needs_pods(N_RULES, Role::Api));
+    assert!(needs_pods(N_RULES, Role::ClusterController));
+}
+
+#[test]
+fn pods_as_evidence_need_no_restart_window_or_confirm_gap() {
+    let timing = TIMING.with_pods();
+    assert_eq!(timing.poll, POLL);
+    assert_eq!(timing.restart_window, Duration::ZERO);
+    assert_eq!(timing.confirm_gap, Duration::ZERO);
+}
+
+fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {
+    pods::PairPod {
+        name: name.to_owned(),
+        service: Some(service.to_owned()),
+        level: level.map(str::to_owned),
+        finished: false,
+    }
+}
+
+#[test]
+fn a_running_pod_holds_whether_or_not_it_is_connected() {
+    // No session at all: the database lists nothing, the pods list the
+    // base controller (unlabelled) and an N controller.
+    let api = [pod("me", API, Some("3"))];
+    let controllers = [
+        pod("base", CONTROLLER, None),
+        pod("n", CONTROLLER, Some("2")),
+    ];
+    let sessions = pods::pair_sessions(Role::Api, "me", 3, &api, &controllers).expect("found");
+    assert_eq!(
+        holds(RULES, Role::Api, 3, &sessions, None),
+        vec![
+            Hold::OlderPeer(at(CONTROLLER, 1)),
+            Hold::OlderController(at(CONTROLLER, 2))
+        ]
+    );
+    // A fresh install: no controller pod yet, so the API starts at once.
+    let sessions = pods::pair_sessions(Role::Api, "me", 3, &api, &[]).expect("found");
+    assert_eq!(holds(RULES, Role::Api, 3, &sessions, None), vec![]);
+    // N's controller, rolled back to, holds on a terminating N+1 API pod.
+    let api = [pod("new", API, Some("3")), pod("n-api", API, Some("2"))];
+    let controllers = [pod("me", CONTROLLER, Some("2"))];
+    let sessions =
+        pods::pair_sessions(Role::ClusterController, "me", 2, &api, &controllers).expect("found");
+    assert_eq!(
+        holds(N_RULES, Role::ClusterController, 2, &sessions, None),
+        vec![Hold::NewerApi(at(API, 3))]
+    );
 }

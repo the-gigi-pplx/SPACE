@@ -1,30 +1,44 @@
 //! The release-pair deploy order, held at startup.
 //!
-//! A replica reads which releases run beside it from `pg_stat_activity`
-//! (every pool stamps `<service>@<level>`, see
-//! [`pplx_space_postgres_pool::release`]) and, before it goes ready, waits
-//! while one of them is a release it can't run beside. The check runs once
-//! at startup and latches: a replica that started keeps running whatever
-//! starts after it, so a straggler can't take live replicas out of service.
+//! A replica reads which releases run beside it and, before it goes ready,
+//! waits while one of them is a release it can't run beside. The check runs
+//! once at startup and latches: a replica that started keeps running
+//! whatever starts after it, so a straggler can't take live replicas out of
+//! service.
 //!
-//! This release, N+1, starts only once no session of a release before N
+//! Which releases run is positive evidence. In a pod it is the pair's pods
+//! ([`pods`]): every API and cluster-controller pod, running, pending or
+//! terminating, by the release label its Deployment's pod template carries,
+//! whether or not it is connected to the database; an unlabelled pod reads
+//! as the oldest release, so nothing reads as compatible by being missing.
+//! The database sessions (every pool stamps `<service>@<level>`, see
+//! [`pplx_space_postgres_pool::release`]) are read too and a hold from
+//! either source holds. A pod list that can't be read, or doesn't contain
+//! this replica at its own level, holds the replica. With pods as evidence
+//! a replica latches on its first two clean reads, a [`POLL`] apart; a
+//! database restart can't hide a running pod.
+//!
+//! Outside a pod (a developer's processes) only the sessions are seen, and
+//! a session missing from `pg_stat_activity` reads as no session, so there
+//! N+1 doesn't latch on a database that started recently (see
+//! [`RESTART_WINDOW`]) and latches only on two clean reads [`CONFIRM_GAP`]
+//! apart on the same database start.
+//!
+//! This release, N+1, starts only once no replica of a release before N
 //! remains: those can't parse an `ecw` operation. Its API also waits while
-//! an older cluster controller is connected: an `ecw` operation an N+1 API
-//! queues must be dispatched by an N+1 executor, which records the typed
-//! refusal its waiter answers a `429` from. Every controller polls, so a
-//! running one is always connected; with none connected (a fresh install,
-//! whose bring-up starts the controller after the API is ready) the API
-//! starts. Release N's
-//! cluster controller, started under N+1 (a rollback), waits until no N+1
-//! API replica remains and the wakes, resumes and `ecw` operations N+1 left
-//! drain; N+1 itself, started under a newer release, doesn't wait.
-//!
-//! A session missing from `pg_stat_activity` reads as no session, so N+1
-//! doesn't latch on a database that started recently (sessions reconnect
-//! after a restart over the following seconds; see [`RESTART_WINDOW`]),
-//! and latches only on two clean reads [`CONFIRM_GAP`] apart on the same
-//! database start. A replica of an older release that stays disconnected
-//! for longer than that, while it runs, is still not seen.
+//! an older cluster controller runs: an `ecw` operation an N+1 API queues
+//! must be dispatched by an N+1 executor, which records the typed refusal
+//! its waiter answers a `429` from. With no controller pod at all (a fresh
+//! install, whose bring-up starts the controller after the API is ready)
+//! the API starts. Release N's cluster controller waits, whenever it
+//! starts, until no N+1 API replica remains and no operation an N+1 API
+//! recorded that N can't run (a wake or resume, marked `requires_level`,
+//! or an `ecw` operation) is queued or running. That read comes from the
+//! rows, so a rollback whose N+1 controller died before that work drained
+//! still holds, and N's dispatchers leave the marked work unclaimed
+//! meanwhile. N's own work is never marked, so an N controller restarting
+//! beside only N doesn't wait. N+1 itself, started under a newer release,
+//! doesn't wait.
 
 use std::fmt;
 use std::time::Duration;
@@ -34,6 +48,8 @@ use pplx_space_postgres_pool::release::{self, Session};
 use pplx_space_public_operation_store::operations::{self, PendingRollbackWork};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+pub(crate) mod pods;
 
 /// How often a held replica reads the sessions again.
 const POLL: Duration = Duration::from_secs(2);
@@ -61,6 +77,19 @@ const TIMING: Timing = Timing {
     confirm_gap: CONFIRM_GAP,
 };
 
+impl Timing {
+    /// The clock with pods as evidence: a running pod is listed whether or
+    /// not its pool has reconnected, so there is no restart to wait out and
+    /// no gap to confirm across.
+    const fn with_pods(self) -> Self {
+        Self {
+            poll: self.poll,
+            restart_window: Duration::ZERO,
+            confirm_gap: Duration::ZERO,
+        }
+    }
+}
+
 /// How often a held replica logs what it still waits on, when that hasn't
 /// changed.
 const LOG_EVERY: Duration = Duration::from_secs(30);
@@ -73,14 +102,14 @@ pub(crate) struct Rules {
     /// The level every connected cluster controller must run at before an
     /// API replica starts.
     api_needs_controller_at: Option<u32>,
-    /// Whether a cluster controller started under a newer release waits for
-    /// the newer API to go and for [`PendingRollbackWork`] to drain.
+    /// Whether a cluster controller waits for any newer API to go and for
+    /// [`PendingRollbackWork`] above its level to drain.
     controller_rollback_drains: bool,
 }
 
 /// Release N+1's rules: the deploy gate.
 ///
-/// `oldest_peer: 2` requires release N (`ee27a27fb4`, reader level 2) to be
+/// `oldest_peer: 2` requires release N (`3cf86e7f75`, reader level 2) to be
 /// deployed everywhere before any N+1 replica starts; N is N+1's rollback
 /// floor. N ships and is confirmed deployed as a separate release before
 /// N+1, as the release-pair process requires (AGENTS.md, "Do not remove
@@ -151,8 +180,8 @@ impl fmt::Display for Hold {
             ),
             Self::RollbackWork(work) => write!(
                 f,
-                "{} wakes or resumes and {} ecw operations are queued or running",
-                work.wakes_and_resumes, work.ecw
+                "{} operations that need a newer executor and {} ecw operations are queued or running",
+                work.newer, work.ecw
             ),
             Self::DatabaseRestarted { up_secs } => write!(
                 f,
@@ -162,16 +191,79 @@ impl fmt::Display for Hold {
     }
 }
 
-/// Whether a controller starts under a newer release: a session above its
-/// own level is connected.
-fn controller_rolls_back(rules: Rules, role: Role, level: u32, sessions: &[Session]) -> bool {
-    rules.controller_rollback_drains
-        && role == Role::ClusterController
-        && sessions.iter().any(|session| session.level > level)
+/// Whether a starting `role` replica waits for a newer release's work to
+/// drain: a controller whose rules say so, whoever is connected. Which
+/// work that is comes from the rows ([`PendingRollbackWork`]), so a newer
+/// replica that went away doesn't let it start early.
+fn controller_drains(rules: Rules, role: Role) -> bool {
+    rules.controller_rollback_drains && role == Role::ClusterController
+}
+
+/// Whether a `role` replica's rules depend on which releases run beside it,
+/// so it needs the pods as evidence. One that holds on nothing but rows (or
+/// on nothing) doesn't read them.
+fn needs_pods(rules: Rules, role: Role) -> bool {
+    rules.oldest_peer > release::UNSTAMPED_LEVEL
+        || (role == Role::Api && rules.api_needs_controller_at.is_some())
+        || controller_drains(rules, role)
+}
+
+/// Where a replica reads which releases run beside it, besides the
+/// sessions.
+pub(crate) enum Evidence {
+    /// Only the sessions: outside a pod, or rules that need nothing else.
+    Sessions,
+    /// The pair's pods as well, the client built on the first read that
+    /// can.
+    Pods(Option<Box<pods::PairPods>>),
+}
+
+impl Evidence {
+    fn for_role(rules: Rules, role: Role) -> Self {
+        if pods::in_pod() && needs_pods(rules, role) {
+            Self::Pods(None)
+        } else {
+            Self::Sessions
+        }
+    }
+
+    /// The releases the pair's pods run, or none with only the sessions.
+    async fn pod_sessions(&mut self, role: Role) -> Result<Vec<Session>, pods::PodsError> {
+        let Self::Pods(pairs) = self else {
+            return Ok(Vec::new());
+        };
+        let pairs = match pairs {
+            Some(pairs) => pairs,
+            None => pairs.insert(Box::new(pods::PairPods::from_env().await?)),
+        };
+        pairs.sessions(role, release::READER_LEVEL).await
+    }
+}
+
+/// Why a read proved nothing, so the replica holds.
+#[derive(Debug)]
+enum ReadError {
+    Db(pplx_space_postgres_pool::DbError),
+    Pods(pods::PodsError),
+}
+
+impl fmt::Display for ReadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Db(error) => write!(f, "{error}"),
+            Self::Pods(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl From<pplx_space_postgres_pool::DbError> for ReadError {
+    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
+        Self::Db(error)
+    }
 }
 
 /// What a `role` replica at `level` waits on beside `sessions`, given the
-/// rollback `work` read when [`controller_rolls_back`].
+/// rollback `work` read when [`controller_drains`].
 fn holds(
     rules: Rules,
     role: Role,
@@ -200,7 +292,7 @@ fn holds(
                 .map(Hold::OlderController),
         );
     }
-    if controller_rolls_back(rules, role, level, sessions) {
+    if controller_drains(rules, role) {
         holds.extend(
             sessions
                 .iter()
@@ -245,19 +337,26 @@ struct Snapshot {
 /// a connection doesn't survive a database restart, and a restart between
 /// the reads fails the read rather than pairing one server's start with
 /// another's sessions.
+/// The pods, when they are evidence, are read after the rows, so a pod
+/// that started before the rows were read is listed.
 async fn read(
     db: &Db,
     role: Role,
     timing: Timing,
-) -> Result<Snapshot, pplx_space_postgres_pool::DbError> {
+    evidence: &mut Evidence,
+) -> Result<Snapshot, ReadError> {
     let mut conn = db.acquire().await?;
     let start = release::database_start(&mut conn).await?;
-    let sessions = release::space_sessions(&mut conn).await?;
-    let work = if controller_rolls_back(RULES, role, release::READER_LEVEL, &sessions) {
-        Some(operations::pending_rollback_work(&mut conn).await?)
+    let mut sessions = release::space_sessions(&mut conn).await?;
+    let work = if controller_drains(RULES, role) {
+        Some(operations::pending_rollback_work(&mut conn, release::READER_LEVEL).await?)
     } else {
         None
     };
+    drop(conn);
+    sessions.extend(evidence.pod_sessions(role).await.map_err(ReadError::Pods)?);
+    sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
+    sessions.dedup();
     let mut found: Vec<Hold> = restart_hold(start.up, timing.restart_window)
         .into_iter()
         .collect();
@@ -321,7 +420,12 @@ pub async fn await_release_order(
     service: &str,
     shutdown: &CancellationToken,
 ) -> bool {
-    await_with(db, role, service, shutdown, TIMING).await
+    let mut evidence = Evidence::for_role(RULES, role);
+    let timing = match evidence {
+        Evidence::Pods(_) => TIMING.with_pods(),
+        Evidence::Sessions => TIMING,
+    };
+    await_with(db, role, service, shutdown, timing, &mut evidence).await
 }
 
 pub(crate) async fn await_with(
@@ -330,12 +434,13 @@ pub(crate) async fn await_with(
     service: &str,
     shutdown: &CancellationToken,
     timing: Timing,
+    evidence: &mut Evidence,
 ) -> bool {
     let started = Instant::now();
     let mut logged: Option<(Instant, Vec<Hold>)> = None;
     let mut confirm = Confirm::default();
     loop {
-        match read(db, role, timing).await {
+        match read(db, role, timing, evidence).await {
             Ok(snapshot) => {
                 let clean = snapshot.holds.is_empty();
                 match confirm.observe(

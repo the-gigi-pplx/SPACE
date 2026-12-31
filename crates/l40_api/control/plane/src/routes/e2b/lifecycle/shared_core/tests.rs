@@ -490,7 +490,7 @@ fn a_joined_operation_answers_joined() {
     assert_eq!(Ran::of(None, false), Ran::Joined);
 }
 
-/// A wake still executing when the request's budget ends answers the SDK's
+/// A wake past the suspend fence when the request's budget ends answers the SDK's
 /// recoverable timeout, as the in-request connect's bounded readiness wait
 /// did; a queued wake, or a pause, is still in progress.
 #[test]
@@ -1054,15 +1054,17 @@ async fn a_native_pending_suspend_holds_a_connect() -> pplx_space_test_env::Test
     Ok(())
 }
 
-/// At its budget a wake is held by a suspend when one requested ahead of it
-/// is queued, or when its row's suspend upload is still pending (a drain's,
-/// with no suspend operation); not by a pause requested after it.
+/// At its budget a wake answers as converging only from its executor's
+/// record that the attempt running now passed the suspend fence: not while
+/// queued, not in an attempt that hasn't passed it, and not once a new
+/// claim or a requeue replaced the attempt that did. What the sandbox row
+/// or its snapshots look like doesn't enter into it.
 #[tokio::test]
-async fn a_wake_is_under_a_suspend_ahead_of_it_or_a_pending_upload()
+async fn a_wake_converges_only_in_the_attempt_that_passed_the_fence()
 -> pplx_space_test_env::TestResult {
     use crate::public_operations::CreatePublicOperation;
     use pplx_space_public_api::{OperationKind, OperationTargetType};
-    use pplx_space_sandbox_model::SandboxLifecycle;
+    use pplx_space_public_operation_store::operations::record_fence_passed;
     let Some(test_db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
@@ -1070,126 +1072,56 @@ async fn a_wake_is_under_a_suspend_ahead_of_it_or_a_pending_upload()
     let pool = &test_db.pool;
     let store = PublicOperationStore::new(pool.clone());
     let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
-    let user_id = pplx_space_accounts::UserId::from_uuid(pplx_space_db_test_fixtures::SEED_USER_ID);
-    let seed = |lifecycle: SandboxLifecycle| async move {
-        let id = SandboxId::new();
-        crate::test_support::seed_sandbox(
-            pool,
-            crate::test_support::SandboxSeed::new(id, user_id, org_id, lifecycle),
+    let target_id = PublicSandboxId::from(SandboxId::new()).to_string();
+    let CreatePublicOperationResult::Created(wake) = store
+        .create_operation(CreatePublicOperation {
+            org_id,
+            actor_user_id: None,
+            api_product: crate::public_operations::ApiProduct::Ecw,
+            kind: OperationKind::WakeSandbox,
+            target_type: Some(OperationTargetType::Sandbox),
+            target_id: Some(&target_id),
+            payload_json: serde_json::json!({}),
+            idempotency: None,
+            traceparent: None,
+        })
+        .await?
+    else {
+        return Err("the wake is recorded".into());
+    };
+    let claim = |generation: i64| {
+        sqlx::query(
+            "UPDATE public_operations
+             SET state = 'running', claim_token = 'test', claimed_at = NOW(),
+                 claim_generation = $2
+             WHERE operation_id = $1",
         )
+        .bind(wake.as_uuid())
+        .bind(generation)
+        .execute(pool)
+    };
+    assert!(!passed_fence(&db, org_id, wake).await, "queued");
+    assert!(!record_fence_passed(&db, wake.as_uuid(), 1).await?);
+    claim(1).await?;
+    assert!(!passed_fence(&db, org_id, wake).await, "held by a suspend");
+    assert!(!record_fence_passed(&db, wake.as_uuid(), 0).await?);
+    assert!(record_fence_passed(&db, wake.as_uuid(), 1).await?);
+    assert!(passed_fence(&db, org_id, wake).await, "past the fence");
+    assert!(
+        !passed_fence(&db, OrgId::from_uuid(uuid::Uuid::now_v7()), wake).await,
+        "another org's read"
+    );
+    claim(2).await?;
+    assert!(
+        !passed_fence(&db, org_id, wake).await,
+        "a new claim's attempt"
+    );
+    assert!(record_fence_passed(&db, wake.as_uuid(), 2).await?);
+    assert!(passed_fence(&db, org_id, wake).await);
+    sqlx::query("UPDATE public_operations SET state = 'queued' WHERE operation_id = $1")
+        .bind(wake.as_uuid())
+        .execute(pool)
         .await?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(id)
-    };
-    let record = |id: SandboxId, kind: OperationKind| {
-        let store = &store;
-        async move {
-            let target_id = PublicSandboxId::from(id).to_string();
-            match store
-                .create_operation(CreatePublicOperation {
-                    org_id,
-                    actor_user_id: None,
-                    api_product: crate::public_operations::ApiProduct::Ecw,
-                    kind,
-                    target_type: Some(OperationTargetType::Sandbox),
-                    target_id: Some(&target_id),
-                    payload_json: serde_json::json!({}),
-                    idempotency: None,
-                    traceparent: None,
-                })
-                .await?
-            {
-                CreatePublicOperationResult::Created(operation_id) => {
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(operation_id)
-                }
-                _ => Err("the operation is recorded".into()),
-            }
-        }
-    };
-
-    let id = seed(SandboxLifecycle::Started).await?;
-    let wake = record(id, OperationKind::WakeSandbox).await?;
-    assert!(
-        !under_suspend(&db, org_id, id, wake).await,
-        "nothing holds it"
-    );
-    record(id, OperationKind::SuspendSandbox).await?;
-    assert!(
-        !under_suspend(&db, org_id, id, wake).await,
-        "a pause requested after the wake doesn't hold it"
-    );
-
-    let id = seed(SandboxLifecycle::Started).await?;
-    record(id, OperationKind::SuspendSandbox).await?;
-    let wake = record(id, OperationKind::WakeSandbox).await?;
-    assert!(
-        under_suspend(&db, org_id, id, wake).await,
-        "a pause requested ahead of it does"
-    );
-
-    let id = seed(SandboxLifecycle::Paused).await?;
-    let wake = record(id, OperationKind::WakeSandbox).await?;
-    assert!(!under_suspend(&db, org_id, id, wake).await);
-    sqlx::query(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
-    )
-    .bind(id)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, artifact_kind, artifact_origin, local_artifact_id,
-             timestamp
-         )
-         VALUES ($1, $2, 'full', 'creating', 'full', 'suspend', $3, NOW() - INTERVAL '1 hour')",
-    )
-    .bind(pplx_space_snapshot_model::SnapshotId::new())
-    .bind(id)
-    .bind(uuid::Uuid::now_v7())
-    .execute(pool)
-    .await?;
-    assert!(
-        under_suspend(&db, org_id, id, wake).await,
-        "a pending upload holds it"
-    );
-
-    // A podless execution's retained backup, committed with no source node
-    // to speak for it, holds nothing, as the executor's settle lets it go.
-    let id = seed(SandboxLifecycle::Started).await?;
-    let wake = record(id, OperationKind::WakeSandbox).await?;
-    sqlx::query(
-        "UPDATE sandboxes SET lifecycle_changed_at = NOW() - INTERVAL '2 hours' WHERE id = $1",
-    )
-    .bind(id)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO snapshots (
-             id, sandbox_id, type, state, artifact_kind, artifact_origin, local_artifact_id,
-             timestamp
-         )
-         VALUES ($1, $2, 'full', 'ready', 'full', 'suspend', $3, NOW() - INTERVAL '1 hour')",
-    )
-    .bind(pplx_space_snapshot_model::SnapshotId::new())
-    .bind(id)
-    .bind(uuid::Uuid::now_v7())
-    .execute(pool)
-    .await?;
-    let sandbox = crate::controllers::sandbox::fetch_sandbox(&db, id)
-        .await?
-        .ok_or("the sandbox is seeded")?;
-    assert!(
-        pplx_space_snapshot_store::upload::reconnect_upload(
-            &db,
-            id,
-            sandbox.active_execution_generation
-        )
-        .await?
-        .is_some(),
-        "the backup reads as the row's suspend upload"
-    );
-    assert!(
-        !under_suspend(&db, org_id, id, wake).await,
-        "a retained backup doesn't hold it"
-    );
+    assert!(!passed_fence(&db, org_id, wake).await, "requeued");
     Ok(())
 }

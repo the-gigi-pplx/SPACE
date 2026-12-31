@@ -211,6 +211,7 @@ fn resume_claim(claim_stale_after_secs: i64) -> claim_queue::DueClaim<'static> {
         per_org_non_teardown: 0,
         per_org_headroom: 0,
         admission_claim_token_prefix: "test-admission:",
+        executor_level: pplx_space_postgres_pool::release::READER_LEVEL,
     }
 }
 
@@ -286,6 +287,50 @@ async fn only_an_unconditional_delete_can_pass_a_wake_in_backoff() -> TestResult
         .map(|row| row.map(|row| row.operation.operation_id))
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(taken, vec![unconditional.as_uuid()]);
+    Ok(())
+}
+
+/// An executor below the level an operation was recorded with leaves it
+/// unclaimed, and it keeps its place at the head of its sandbox's queue, so
+/// the work behind it waits too; an executor at that level claims it.
+#[tokio::test(flavor = "current_thread")]
+async fn an_older_executor_leaves_a_marked_wake_and_the_queue_behind_it() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = &db.pool;
+    let target = sandbox_target();
+    let wake = insert_queued(pool, OperationKind::WakeSandbox, &target).await?;
+    insert_queued(pool, OperationKind::SuspendSandbox, &target).await?;
+    let kinds = &[OperationKind::WakeSandbox, OperationKind::SuspendSandbox];
+    let level = pplx_space_postgres_pool::release::READER_LEVEL;
+
+    let mut tx = pool.begin().await?;
+    let older = claim_queue::claim_due(
+        &mut *tx,
+        claim_queue::DueClaim {
+            claimable_kinds: kinds,
+            executor_level: level - 1,
+            ..resume_claim(3_600)
+        },
+    )
+    .await?;
+    assert!(older.operations.is_empty());
+    tx.rollback().await?;
+
+    let mut tx = pool.begin().await?;
+    let current = claim_queue::claim_due(
+        &mut *tx,
+        claim_queue::DueClaim {
+            claimable_kinds: kinds,
+            ..resume_claim(3_600)
+        },
+    )
+    .await?;
+    let taken = current
+        .operations
+        .into_iter()
+        .map(|row| row.map(|row| row.operation.operation_id))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(taken, vec![wake.as_uuid()]);
     Ok(())
 }
 

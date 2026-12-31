@@ -132,7 +132,9 @@ pub async fn claim_from(
     };
     let mut from: Vec<&str> = previous.iter().map(String::as_str).collect();
     from.push(SandboxLifecycle::Suspending.as_str());
-    let mut conn = db.acquire().await?;
+    // In a transaction of its own, as every fused first write is, so an
+    // open the resolve refuses (late, or its gate gone) rolls back with it.
+    let mut tx = db.begin().await?;
     loop {
         let row: Result<Option<OpenedClaim>, DbError> = first
             .bind(sqlx::query_as(sqlx::AssertSqlSafe(
@@ -142,7 +144,7 @@ pub async fn claim_from(
             .bind(generation.get())
             .bind(pod_uid.as_str())
             .bind(&previous)
-            .fetch_optional((&mut conn).into_sqlx())
+            .fetch_optional((&mut tx).into_sqlx())
             .await
             .map_err(DbError::from);
         let claimed = row
@@ -151,11 +153,21 @@ pub async fn claim_from(
             .and_then(|row| row.as_ref().map(|row| row.claimed));
         let opened = row.map(|row| row.map(|row| (row.opened_epoch, row.opened_in)));
         match first
-            .resolve_on(&mut conn, sandbox_id, opened, Some(&from))
+            .resolve_in(&mut tx, sandbox_id, opened, Some(&from))
             .await?
         {
-            lifecycle_lease::first_write::Resolved::Opened => return Ok(claimed == Some(true)),
-            lifecycle_lease::first_write::Resolved::Missed => return Ok(false),
+            lifecycle_lease::first_write::Resolved::Opened => {
+                let xact = lifecycle_lease::fence_xact(sandbox_id);
+                tx.commit().await?;
+                if let Some(xact) = xact {
+                    lifecycle_lease::note_open_committed(sandbox_id, &xact);
+                }
+                return Ok(claimed == Some(true));
+            }
+            lifecycle_lease::first_write::Resolved::Missed => {
+                tx.commit().await?;
+                return Ok(false);
+            }
             lifecycle_lease::first_write::Resolved::Retry(again) => first = again,
         }
     }

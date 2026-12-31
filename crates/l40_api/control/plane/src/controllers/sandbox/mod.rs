@@ -873,7 +873,6 @@ mod upload_priority;
 pub(crate) use ingress::ingress_activation;
 pub(crate) use lifecycle_delegates::IfResidentGone;
 pub(crate) use pplx_space_sandbox_lifecycle::reconnect::record_reconnect_attempt;
-pub(crate) use upload_priority::is_retained_backup;
 mod wake_completion;
 pub use spaced::{
     SpacedFileChunkStream, SpacedFileEventStream, SpacedFileInfoStream, SpacedListOptions,

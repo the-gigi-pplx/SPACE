@@ -45,8 +45,9 @@ const OPERATION_POLL_MAX: Duration = Duration::from_millis(250);
 /// running, and a retry joins it.
 const IN_PROGRESS_RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// How long a wake past its budget looks for a suspend it is still under.
-const UNDER_SUSPEND_READ_BUDGET: Duration = Duration::from_millis(500);
+/// How long a wake past its budget reads whether it passed the suspend
+/// fence.
+const FENCE_READ_BUDGET: Duration = Duration::from_millis(500);
 
 /// The end of an ECW request's wait budget for a request that began at
 /// `started`: admission and the wait both stop there.
@@ -196,14 +197,9 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
             tracing::warn!(%sandbox_id, %operation_id, "joined wake activation stamp timed out");
         }
     }
-    // Whether the operation was last seen executing, and never sent back to
-    // wait anything out: a wake still converging when the budget ends
-    // answers as one whose readiness wait ran out.
-    let executing = std::sync::atomic::AtomicBool::new(false);
     let wait = async {
         // This process runs it: its task ends with the execution, which has
         // recorded the outcome, or handed the operation to the dispatcher.
-        executing.store(execution.is_some(), std::sync::atomic::Ordering::Relaxed);
         let recorded = match execution {
             Some(execution) => execution.await.unwrap_or_else(|error| {
                 tracing::warn!(%operation_id, %sandbox_id, %error, "inline ecw operation task ended abnormally");
@@ -250,10 +246,6 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                     in_progress()
                 })?
                 .ok_or_else(|| E2bApiError::internal("Internal server error"))?;
-            executing.store(
-                operation.state == OperationState::Running,
-                std::sync::atomic::Ordering::Relaxed,
-            );
             if let Some(error) = inline.take()
                 && operation.state == OperationState::Failed
             {
@@ -309,77 +301,42 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 action = action.as_str(),
                 "ecw operation remains in progress after the request's wait budget"
             );
-            let executing = executing.load(std::sync::atomic::Ordering::Relaxed)
-                && !under_suspend(&state.pool, sandbox_org, sandbox_id, operation_id).await;
-            Err(past_budget(action, executing))
+            let converging = matches!(action, PublicSandboxLifecycleAction::Wake)
+                && passed_fence(&state.pool, sandbox_org, operation_id).await;
+            Err(past_budget(action, converging))
         }
     }
 }
 
-/// Whether a suspend still holds the wake at its budget, read now rather
-/// than from the attempts seen: the row reads `suspending`, or its
-/// suspend's upload is still pending on a started or paused row, or a
-/// suspend on it requested ahead of the wake (`operation_id`) is queued or runs
-/// without having opened (`suspends_ahead`), or neither can be read in
-/// time; a pause requested after the wake waits behind it, so it doesn't
-/// count. A wake waiting one out, whether requeued or in an attempt, hasn't
-/// begun converging, so it answers in progress.
-async fn under_suspend(
+/// Whether the wake runs now in an attempt that passed the suspend fence,
+/// as its executor recorded on the operation
+/// ([`record_fence_passed`](pplx_space_public_operation_store::operations::record_fence_passed)):
+/// it settled any suspend ahead of it and is converging. A wake still held
+/// by a suspend, requeued, or taken over since hasn't passed it in the
+/// attempt that runs now, and a read that fails or doesn't land in time
+/// reads as not passed: each answers in progress, which a retry joins.
+async fn passed_fence(
     pool: &pplx_space_postgres_pool::Db,
     org_id: OrgId,
-    sandbox_id: SandboxId,
     operation_id: OperationId,
 ) -> bool {
-    let read = async {
-        let row = crate::controllers::sandbox::fetch_sandbox(pool, sandbox_id).await?;
-        if row.as_ref().is_some_and(|sandbox| {
-            sandbox.lifecycle == pplx_space_sandbox_model::SandboxLifecycle::Suspending.as_str()
-        }) {
-            return Ok::<_, pplx_space_postgres_pool::DbError>(true);
-        }
-        // A started or paused row whose suspend's upload is still pending
-        // (a drain's, with no suspend operation) holds the wake in the
-        // executor's settle, which answers the suspend finalizing; a
-        // retained backup there holds nothing.
-        if let Some(sandbox) = row.as_ref()
-            && matches!(sandbox.lifecycle.as_str(), "started" | "paused")
-            && let Some(upload) = pplx_space_snapshot_store::upload::reconnect_upload(
-                pool,
-                sandbox_id,
-                sandbox.active_execution_generation,
-            )
-            .await?
-        {
-            let status = pplx_space_snapshot_store::attempt::state(pool, upload.id).await?;
-            if !crate::controllers::sandbox::is_retained_backup(status.as_deref(), sandbox, &upload)
-            {
-                return Ok(true);
-            }
-        }
-        let (queued, unopened, _, _) =
-            pplx_space_sandbox_store::lifecycle_lease::supersede::suspends_ahead(
-                pool,
-                sandbox_id,
-                org_id,
-                &PublicSandboxId::from(sandbox_id).to_string(),
-                pplx_space_public_api::PUBLIC_OPERATION_ID_PREFIX,
-                Some(operation_id.as_uuid()),
-            )
-            .await?;
-        Ok(row.is_some() && (queued || unopened))
-    };
-    match tokio::time::timeout(UNDER_SUSPEND_READ_BUDGET, read).await {
-        Ok(Ok(under)) => under,
-        Ok(Err(_)) | Err(_) => true,
-    }
+    let read = pplx_space_public_operation_store::operations::passed_fence(
+        pool,
+        org_id,
+        operation_id.as_uuid(),
+    );
+    matches!(
+        tokio::time::timeout(FENCE_READ_BUDGET, read).await,
+        Ok(Ok(true))
+    )
 }
 
 /// The answer to a request whose budget ended before its operation did. A
-/// wake still executing answers as the in-request connect did when its
+/// wake past the suspend fence (`converging`) answers as the in-request connect did when its
 /// readiness wait, bounded by the same budget, ran out: the SDK's
 /// recoverable sandbox timeout. Anything else is still in progress.
-fn past_budget(action: PublicSandboxLifecycleAction, executing: bool) -> E2bApiError {
-    if executing && matches!(action, PublicSandboxLifecycleAction::Wake) {
+fn past_budget(action: PublicSandboxLifecycleAction, converging: bool) -> E2bApiError {
+    if converging && matches!(action, PublicSandboxLifecycleAction::Wake) {
         E2bApiError::sandbox_timeout()
             .with_classification(ResponseOrigin::Cluster, ResponseKind::Timeout)
     } else {

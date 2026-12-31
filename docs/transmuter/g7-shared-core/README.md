@@ -88,10 +88,14 @@ Create has no row to admit. Removed: `connect_may_wake`,
   (`settle_finalizing_suspend`) or the queue, not in the request.
 - A wake still waiting out a suspend at the request's budget answers 503
   in progress with `Retry-After: 1` (the operation keeps running and a
-  retry joins it), not 502, when a suspend still holds the sandbox
-  (`under_suspend`, within 500 ms: the row is suspending, a started or
-  paused row's suspend upload is still pending, or a suspend requested
-  ahead of the wake is queued or unopened; an unread row counts as held).
+  retry joins it), not 502, unless the operation records that its current
+  attempt passed the suspend fence: the executor stamps
+  `fence_passed_generation` with its claim generation once the pending
+  suspend settled and the row isn't gone, and the waiter reads that
+  record (within 500 ms; an unread record counts as not passed). A wake
+  past the fence that still runs at the budget answers 502, as on main;
+  progress comes from the operation's own record, not from a snapshot of
+  the row.
 - Refused operations are typed. A controller refusal before dispatch (busy,
   or a 429 that is a cluster admission rejection, live cap refusal or
   refused-before-start) records `refused_before_dispatch`. Only such a
@@ -179,14 +183,15 @@ fast-forward only, so each release is a commit whose tree is that release:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `ee27a27fb4` | the base plus readers and the startup order gate; it records nothing new |
+| N | `3cf86e7f75` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the branch head | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
 (`7d2e5f16c5` and `58d76a0ef2`, then `ae6905fb1d` and `0a0ca9280f`, then
 `3961710798` and `c3c0971ef9`, then `ac7a33ac34` and `7db02b1106`, then
 `9cf337a499` and `72e9b4b885`, then `acbd13632c` and `40f6df4f47`, then
-the N+1 cut `83a42be937` over the N above),
+the N+1 cut `83a42be937` over the N above, then N `ee27a27fb4` under
+`5d38893cf5`),
 before review added N's caller attribution, its connect, resume and pause
 holds, its repair wake and the startup order gate and narrowed the gate to
 the pair's services; deploy the two above.
@@ -240,90 +245,91 @@ running first, and retained `ecw` rows aged out of an admin list page.
 
 ### The order is enforced
 
-Both orders are held mechanically, at startup, from Postgres's own session
-tracking, with no table of its own. Every pool stamps `application_name`
-as `<service>@<level>`: N is `@2`, N+1 `@3`, and the base's bare name reads
-as level 1. API and cluster controller both connect as `space_user`, and
-every pool keeps at least one connection open (`min_connections` is never
-below 1), so each running replica is a row in `pg_stat_activity`. Before a
-replica goes ready (an API before it serves `/readyz`, a controller before
-it contends for the lease, so before it runs a reconciler), it reads the
-distinct stamps of its own login on its database, keeping the pair's
-services only: the public, admin and internal APIs (`space-api`,
-`space-admin-api`, `space-cluster-api` and its pools), which queue
-lifecycle operations and roll together as the API, and
-`space-cluster-controller`. Other services roll on their own schedule and
-don't count. It waits while:
+Both orders are held mechanically, at startup, from positive evidence of
+which releases run, and the rollback drain from the operation rows.
+
+Which releases run comes from two sources, and a hold from either holds.
+In a pod (every deployment), a replica whose rules read releases lists the
+pair's pods in its namespace (`release_order/pods.rs`): every API pod
+(`space-api`, `space-admin-api`, `space-internal-api`) and every
+`space-cluster-controller` pod, running, pending or terminating, by the
+`space.pplx.net/reader-level` label its Deployment's pod template (so its
+ReplicaSet) carries. N's charts label `"2"`, N+1's `"3"`, and a pod
+without the label, which the base is, reads as level 1, so the oldest
+release fails closed. A pod is listed for as long as it runs, connected
+to the database or not. The chart passes the two label selectors
+(`SPACE_RELEASE_ORDER_API_PODS`, `SPACE_RELEASE_ORDER_CONTROLLER_PODS`)
+and the pod's own name (`SPACE_K8S_POD_NAME`); the read-only pods Role
+both services already hold in the release namespace covers the list. A
+replica that can't list the pods, or doesn't find itself under its own
+selector carrying its own level, holds (reason `read_failed`), since then
+the list proves nothing: a selector that misses the pair, or a label that
+isn't this binary's, can't make a release read as absent. The second
+source is the database sessions: every pool stamps `application_name` as
+`<service>@<level>` (`@2`, `@3`, the base's bare name as level 1), and
+the replica reads the pair's distinct stamps from `pg_stat_activity`.
+
+Before a replica goes ready (an API before it serves `/readyz`, a
+controller before it contends for the lease, so before it runs a
+reconciler), it waits while:
 
 | Starting | Waits while |
 |---|---|
-| N+1, either service | any session is below level 2 (the base or earlier) |
-| N+1 API | any cluster controller session is below level 3 |
-| N cluster controller, with a newer session connected (a rollback) | any newer API session is connected, or `SELECT count(*) FILTER (WHERE kind IN ('wake_sandbox', 'resume_sandbox')), count(*) FILTER (WHERE api_product = 'ecw') FROM public_operations WHERE state IN ('queued', 'running')` reads anything but 0, 0 |
+| N+1, either service | any pair pod or session is below level 2 (the base or earlier) |
+| N+1 API | any cluster controller pod or session is below level 3 |
+| N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FILTER (WHERE requires_level > 2), count(*) FILTER (WHERE api_product = 'ecw') FROM public_operations WHERE state IN ('queued', 'running')` reads anything but 0, 0 |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`ee27a27fb4`) deployed everywhere first, because N is its rollback floor.
+(`3cf86e7f75`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
 bug. N ships and is confirmed deployed as its own release before N+1, as
-the release-pair process requires. This answers the review point that the
-compatible reader ship before level 2 is enforced: it does, as release N.
+the release-pair process requires.
 
-The last row covers rolling back past N too: once an N controller has
-started, no `ecw` operation is queued or running, and nothing in N queues
-one. An N+1 replica (the gate N+1 runs) also holds while the database
-started less than 60 s ago (`pg_postmaster_start_time()`; reason
-`database_restarted`), since a running replica's pool may not have
-reconnected after a restart and a missing session reads as none, and it
-latches only on two clean reads 30 s apart with the same database start
-and no held read between them. Each read takes the database start, the
-sessions and the pending work on one connection, which can't outlive a
-restart, so a read never pairs one server's start with another server's
-sessions. The check then latches. It is not a readiness probe, so a
-straggler that connects later can't take live replicas out of service.
-While a replica waits, the ones it would replace keep serving: both
-Deployments roll with `maxUnavailable: 0`, and the newer controller a
-rolled-back one replaces keeps leading and drains the work it waits on. A
-held replica logs each reason when the reasons change and at most every
-30 s while they don't, and counts each held poll in `release_order.held`
-by `service` and `reason` (`older_peer`,
+The last row reads durable state, not who is connected. N+1 marks every
+wake and resume it records `requires_level = 3`, since N's executor
+doesn't settle a pending suspend before a wake as the shared core does;
+N's own work is never marked, so an N controller restarting beside only N
+doesn't wait, and a rollback whose N+1 controller died before the marked
+work drained still holds until it drains or ages out at the operation
+deadline. N's dispatchers, and N+1's, claim only operations whose
+`requires_level` is at most their own level (`claim_queue.rs`), so marked
+work queued at any time, after N's check latched included, is never run
+by N, and the queue behind it isn't blocked. The row also covers rolling
+back past N: once an N controller has started, no `ecw` operation is
+queued or running, and nothing in N queues one.
+
+With pods as evidence a replica latches on two clean reads a poll (2 s)
+apart: a database restart can't hide a running pod, so the old 60 s
+restart window and 30 s confirmation, which made an N+1 fresh install
+hold about 90 s, are gone there. Outside a pod (a developer's processes)
+only sessions are seen, and N+1 keeps the restart window
+(`database_restarted`) and the confirmation (`confirming`). A fresh
+install has no controller pod when its API starts (KinD's Tilt bring-up
+and the Bazel system-test deployer start the controller once the API is
+ready), so the N+1 API starts at once; that is a positive read of no
+controller, not a missing session. The check then latches. It is not a
+readiness probe, so a straggler that starts later can't take live
+replicas out of service. While a replica waits, the ones it would
+replace keep serving: both Deployments roll with `maxUnavailable: 0`, and
+the newer controller a rolled-back one replaces keeps leading and drains
+the work it waits on. A held replica logs each reason when the reasons
+change and at most every 30 s while they don't, and counts each held poll
+in `release_order.held` by `service` and `reason` (`older_peer`,
 `older_controller`, `newer_api`, `rollback_work`, `database_restarted`,
-`confirming`, `read_failed`). A held API
-replica fails its startup probe after the boot budget (180 s, room for the
-60 s restart window and the 30 s confirmation) and
-restarts into the same check; a held controller has no startup probe and
-waits. A wrong order therefore stalls the rollout with the old replicas
-serving, and the rollout resumes on its own once the order is right.
+`confirming`, `read_failed`). A held API replica fails its startup probe
+after the boot budget (180 s) and restarts into the same check; a held
+controller has no startup probe and waits. A wrong order therefore stalls
+the rollout with the old replicas serving, and the rollout resumes on its
+own once the order is right.
 
-Two gaps remain, accepted. A replica of an older release that runs but
-stays disconnected for longer than the restart window plus the
-confirmation (a network partition from the database, say) is not seen, so
-an N+1 replica could start beside it; the restart window and the second
-read close the common case, a database restart that drops every session
-at once. And a base API replica holding no connection at that moment is
-invisible, so an N+1 replica could start beside it. The base
-cluster controller polls the database continuously and is always visible,
-and an invisible base API replica's failure is a bounded request error that
-heals once it connects (and is then seen) or is replaced. Retained `ecw`
-rows aged out of an admin list page before rolling back past N stay a
-runbook step.
-
-The N+1 API holds on an older controller that is connected, not on the
-absence of an N+1 one: a fresh install (KinD's Tilt bring-up and the Bazel
-system-test deployer both start the controller once the API is ready) has
-no controller session when its API starts. Every running controller polls,
-so a connected older one is always seen. With no controller running at all
-an N+1 API starts, and an N controller that starts after it holds on the
-newer API (the table's rollback row), so only a base controller, which has no
-gate, could then run beside it. The same bring-ups, rerun over a live N, roll the
-API first and so stall at the gate until the controller is rolled; the
-pair is upgraded controller first.
-
-The drain is read once, when the check latches: a wake or resume queued
-after that and still open when the newer controller hands over runs on N,
-so pausing new wakes while the controller drains, bounded by the operation
-age deadline (1800 s by default), stays the way to close that window.
+The production chart is not in this fork: it needs the same pod label,
+the two selector variables and `SPACE_K8S_POD_NAME` on the API, admin API,
+internal API and controller pods, and `list pods` in their namespace,
+before N ships. Without them an N controller and every N+1 replica hold
+unready, with the old replicas serving. Retained `ecw` rows aged out of an
+admin list page before rolling back past N stay a runbook step.
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
@@ -642,20 +648,20 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 424 | +31737/−11729 (net +20008) |
-| base `907b1f03d0` | 70 | +4470/−1060 (net +3410) |
-| release N `ee27a27fb4` | 60 | +3937/−1319 (net +2618) |
-| the previous N+1 head `72e9b4b885` | 22 | +839/−229 (net +610) |
+| main `a229e69e8f` | 432 | +32261/−11731 (net +20530) |
+| base `907b1f03d0` | 76 | +5013/−1081 (net +3932) |
+| release N `3cf86e7f75` | 61 | +4116/−1413 (net +2703) |
+| the previous N+1 head `5d38893cf5` | 18 | +673/−156 (net +517) |
 
-Against the previous N+1 head, the startup order gate (in N and carried
-into N+1), its database-restart hold, the claim lock that every claim now
-takes, and the join retry add 610 production lines, and tests +717/−160. Reverting the one-statement open
-and retiring the unkeyed claim removed 102 net production lines
-(+97/−199) against `faec8f0e2a`, with tests +91/−76. Release N is +810/−18 production lines over the base (net +792:
-the readers, the ecw caller attribution, the connect, resume and pause
-holds, the repair wake and the startup order gate) and +473/−5 over the
-previous N `9cf337a499`. Tests against the base are +4862/−1237. The charts'
-values count as production lines here.
+Against the previous N+1 head, the durable rollback marker and claim
+filter, the fence record that decides 502 against 503, the transactional
+fused first writes and the pod evidence for the order gate add 517
+production lines, and tests +413/−164. Release N `3cf86e7f75` is
++1247/−18 production lines over the base (net +1229: the readers, the ecw
+caller attribution, the connect, resume and pause holds, the repair wake,
+the two new columns, the claim filter and the startup order gate with its
+pod evidence) and +477/−40 over the previous N `ee27a27fb4`. Tests
+against the base are +972/−2. The charts count as production lines here.
 
 Moving supersede into the engine was a net reduction of 535 production
 lines against the switch-free head: it deletes the in-request connect wake, the
@@ -712,6 +718,18 @@ in-progress answer under a suspend.
   the budget.
 - An ambiguous commit (the store's answer lost) is answered as not
   accepted, and a retry joins the wake if it was recorded.
+- The production chart, outside this fork, needs the release-order pod
+  label, the two selector variables, `SPACE_K8S_POD_NAME` and `list pods`
+  in its namespace on the API, admin API, internal API and controller pods
+  before N ships; until then those replicas hold unready, the old ones
+  serving.
+- A rollback's N controller holds until N+1's marked wakes and resumes
+  drain, and only an N+1 controller runs them or ages them out (the
+  operation deadline runs in the leading controller's dispatcher). Under
+  the rolling update the old ReplicaSet recreates a killed N+1 controller
+  pod, which drains them; if every N+1 controller is removed outright, the
+  marked work stays queued, unclaimed by N, and the N controller holds
+  (the safe outcome) until an N+1 controller runs again.
 
 ## E2B answers
 

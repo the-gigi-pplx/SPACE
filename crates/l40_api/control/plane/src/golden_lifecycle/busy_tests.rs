@@ -286,6 +286,73 @@ async fn a_lone_open_that_waits_on_the_row_lock_past_its_deadline_is_late() -> T
     Ok(())
 }
 
+/// A fused first write (an open that lands in the write itself) that waits
+/// on the sandbox row, locked and released unchanged, past its caller's
+/// deadline is refused as late and lands nothing, as a lone open is: the
+/// statement's own deadline test passed before the wait, and Postgres
+/// doesn't re-run it for a row the holder left unchanged, so the deadline
+/// is checked again once the write returns. Both shapes: the suspend claim,
+/// in a transaction of its own, and the delete intent, in its caller's.
+#[tokio::test]
+async fn a_fused_open_that_waits_on_the_row_lock_past_its_deadline_is_late() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let lock = |id: SandboxId| async move {
+        let mut locker = pool.begin().await?;
+        sqlx::query("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE")
+            .bind(id.as_uuid())
+            .execute(&mut *locker)
+            .await?;
+        TestResult::Ok(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            locker.rollback().await
+        }))
+    };
+    let late = |kind| lease::PendingOpen {
+        open_by: Some(Instant::now() + Duration::from_millis(300)),
+        ..pending(kind)
+    };
+
+    let id = insert_sandbox(pool, "started").await?;
+    run_execution(pool, id).await?;
+    let before = snapshot(pool, id).await?;
+    let release = lock(id).await?;
+    let (claimed, end) = lease::deferred(id, late(OperationKind::Suspend), async {
+        pplx_space_sandbox_store::suspend::claim_from(
+            &db,
+            id,
+            ExecutionGeneration::new(1).expect("generation"),
+            &PodUid::parse("uid-1").expect("pod uid"),
+            &[L::Started, L::Paused],
+        )
+        .await
+    })
+    .await;
+    release.await??;
+    assert_busy(&claimed);
+    assert!(matches!(end, lease::DeferredEnd::Late), "{end:?}");
+    assert_eq!(snapshot(pool, id).await?, before);
+
+    let id = insert_sandbox(pool, "started").await?;
+    let before = snapshot(pool, id).await?;
+    let release = lock(id).await?;
+    let (marked, end) = lease::deferred(id, late(OperationKind::Delete), async {
+        let mut tx = db.begin().await?;
+        let marked = pplx_space_sandbox_store::delete::mark_deleting(&mut tx, id).await;
+        tx.rollback().await?;
+        TestResult::Ok(marked)
+    })
+    .await;
+    release.await??;
+    assert_busy(&marked?);
+    assert!(matches!(end, lease::DeferredEnd::Late), "{end:?}");
+    assert_eq!(snapshot(pool, id).await?, before);
+    Ok(())
+}
+
 /// Work that outlives its gate (a cancelled request's detached work) is
 /// refused as busy: nothing is left to close what it would open.
 #[tokio::test]
@@ -344,7 +411,7 @@ async fn a_delete_intent_behind_another_operation_is_busy() -> TestResult {
     Ok(())
 }
 
-/// A first write that runs as a statement of its own (the suspend claim)
+/// A first write that runs in a transaction of its own (the suspend claim)
 /// and misses on another open operation is busy, and claims nothing.
 #[tokio::test]
 async fn a_suspend_claim_behind_another_operation_is_busy() -> TestResult {
