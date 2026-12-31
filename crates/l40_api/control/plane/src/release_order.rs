@@ -222,6 +222,17 @@ fn restart_hold(up: Duration, window: Duration) -> Option<Hold> {
     })
 }
 
+/// Whether two reads hold on the same things, ignoring how long the
+/// database has been up, so a restart hold logs at the [`LOG_EVERY`] cadence
+/// rather than on every poll.
+fn same_reasons(a: &[Hold], b: &[Hold]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|pair| match pair {
+            (Hold::DatabaseRestarted { .. }, Hold::DatabaseRestarted { .. }) => true,
+            (a, b) => a == b,
+        })
+}
+
 /// One read of what this replica waits on, and the database start it was
 /// read under.
 struct Snapshot {
@@ -356,9 +367,9 @@ pub(crate) async fn await_with(
                         for hold in &holds {
                             crate::metrics::release_order::held(service, hold.reason());
                         }
-                        let due = logged
-                            .as_ref()
-                            .is_none_or(|(at, last)| *last != holds || at.elapsed() >= LOG_EVERY);
+                        let due = logged.as_ref().is_none_or(|(at, last)| {
+                            !same_reasons(last, &holds) || at.elapsed() >= LOG_EVERY
+                        });
                         if due {
                             let reasons: Vec<String> =
                                 holds.iter().map(ToString::to_string).collect();

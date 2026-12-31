@@ -172,6 +172,20 @@ fn a_recently_started_database_holds() {
 }
 
 #[test]
+fn a_restart_hold_that_only_ages_logs_at_the_throttled_cadence() {
+    let up = |up_secs| Hold::DatabaseRestarted { up_secs };
+    assert!(same_reasons(&[up(3)], &[up(9)]));
+    assert!(!same_reasons(
+        &[up(3)],
+        &[up(9), Hold::OlderPeer(at(API, 1))]
+    ));
+    assert!(!same_reasons(
+        &[Hold::OlderPeer(at(API, 1))],
+        &[Hold::OlderPeer(at(API, 2))]
+    ));
+}
+
+#[test]
 fn two_clean_reads_a_gap_apart_on_one_database_start_latch() {
     let t0 = Instant::now();
     let gap = CONFIRM_GAP;

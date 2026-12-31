@@ -180,3 +180,30 @@ async fn a_shorter_key_ttl_never_expires_a_longer_held_slot() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn an_equal_key_ttl_within_the_same_second_extends_the_key() -> TestResult {
+    let Some((_node, store)) = try_store().await? else {
+        return Ok(());
+    };
+    let key = unique_key();
+    let ttl = Duration::from_secs(2);
+    store
+        .acquire(&key, 2, ttl, ttl, &Uuid::now_v7().to_string(), false)
+        .await?;
+    // `TTL` still rounds to 2 s here; the key must be extended anyway.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    store
+        .acquire(&key, 2, ttl, ttl, &Uuid::now_v7().to_string(), false)
+        .await?;
+    // Past the first slot's deadline, before the second's.
+    tokio::time::sleep(Duration::from_millis(1850)).await;
+    let after = store
+        .acquire(&key, 1, HOLD, KEY_TTL, &Uuid::now_v7().to_string(), false)
+        .await?;
+    assert!(
+        after.over_cap && !after.added && after.count == 1,
+        "the second slot must outlive the first one's key expiry"
+    );
+    Ok(())
+}

@@ -39,9 +39,11 @@ if over_cap == 0 or force == 1 then
 end
 
 -- Only ever lengthen the key's expiry: a shorter-hold acquisition must not
--- expire a longer-held slot with the key (TTL is -1 or -2 when unset).
-if redis.call('TTL', key) < key_ttl then
-  redis.call('EXPIRE', key, key_ttl)
+-- expire a longer-held slot with the key (PTTL is -1 or -2 when unset). In
+-- milliseconds: TTL rounds to whole seconds, so a second acquisition with an
+-- equal TTL within the same second would not extend the key.
+if redis.call('PTTL', key) < key_ttl * 1000 then
+  redis.call('PEXPIRE', key, key_ttl * 1000)
 end
 
 return { over_cap, added, count }

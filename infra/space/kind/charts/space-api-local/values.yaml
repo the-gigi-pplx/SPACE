@@ -71,11 +71,14 @@ terminationGracePeriodSeconds: 180
 # replica whose reflector never completes its initial LIST stays NotReady
 # until restarted. Startup blocks up to 30 s on the node caches before serving
 # (STORE_READY_TIMEOUT, crates/l40_api/substrate/kubernetes/src/caches.rs),
-# then the LIST runs; 18 x 5 s gives that three times over before the kubelet
-# restarts the container.
+# then the LIST runs. Before any of that the release-order gate holds an API
+# up to 60 s after a database start and 30 s more to confirm
+# (crates/l40_api/control/plane/src/release_order.rs), so a fresh install that
+# starts Postgres and the API together needs about 90 s before booting; 36 x
+# 5 s covers both before the kubelet restarts the container.
 startupProbe:
   periodSeconds: 5
-  failureThreshold: 18
+  failureThreshold: 36
 
 # /readyz cadence. A failing replica leaves the entry Services after
 # failureThreshold x periodSeconds (15 s here). values-kind.yaml probes the
