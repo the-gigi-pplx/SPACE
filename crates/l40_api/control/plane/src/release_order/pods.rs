@@ -22,13 +22,11 @@
 use std::fmt;
 
 use pplx_space_postgres_pool::release::Session;
-#[cfg(any(feature = "kubernetes", test))]
 use pplx_space_postgres_pool::release::{CLUSTER_CONTROLLER, UNSTAMPED_LEVEL};
 
 use super::Role;
 
 /// The pod label every release-pair pod carries: its release's reader level.
-#[cfg(any(feature = "kubernetes", test))]
 pub(crate) const LEVEL_LABEL: &str = "space.pplx.net/reader-level";
 
 /// The label selector for the API pods (public, admin and internal API).
@@ -44,11 +42,9 @@ pub(crate) const POD_NAME_ENV: &str = "SPACE_K8S_POD_NAME";
 /// (and the replica holds and reads again): the kube client sets no read
 /// timeout, so an apiserver that accepts and never answers would otherwise
 /// stall the gate.
-#[cfg(feature = "kubernetes")]
 const CALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// One apiserver call, bounded by [`CALL_BUDGET`].
-#[cfg(feature = "kubernetes")]
 async fn bounded<T>(
     call: impl std::future::Future<Output = Result<T, kube::Error>>,
 ) -> Result<T, PodsError> {
@@ -63,7 +59,6 @@ async fn bounded<T>(
 }
 
 /// The pod label naming which service a pod runs.
-#[cfg(feature = "kubernetes")]
 const NAME_LABEL: &str = "app.kubernetes.io/name";
 
 /// Whether this process runs in a pod: the two variables the kubelet sets in
@@ -74,7 +69,6 @@ pub(crate) fn in_pod() -> bool {
         && std::env::var_os("KUBERNETES_SERVICE_PORT").is_some()
 }
 
-#[cfg(any(feature = "kubernetes", test))]
 /// One listed pod, as much of it as the order reads.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PairPod {
@@ -87,7 +81,6 @@ pub(crate) struct PairPod {
     pub(crate) finished: bool,
 }
 
-#[cfg(any(feature = "kubernetes", test))]
 impl PairPod {
     /// The release level this pod runs: its label, or [`UNSTAMPED_LEVEL`]
     /// when it has none. A label that isn't a level is an error.
@@ -107,19 +100,12 @@ impl PairPod {
 pub(crate) enum PodsError {
     /// The chart didn't set `env`.
     Unconfigured(&'static str),
-    /// This binary was built without the Kubernetes client.
-    #[cfg(not(feature = "kubernetes"))]
-    Unsupported,
-    #[cfg(any(feature = "kubernetes", test))]
     /// This replica's pod isn't under its own role's selector.
     OwnPodMissing { pod: String },
-    #[cfg(any(feature = "kubernetes", test))]
     /// This replica's pod is labelled with another release's level.
     OwnLevel { label: Option<String>, level: u32 },
-    #[cfg(any(feature = "kubernetes", test))]
     /// A pod of the pair carries a level label that isn't a level.
     UnreadableLevel { pod: String, label: String },
-    #[cfg(feature = "kubernetes")]
     /// The apiserver read failed.
     List(String),
 }
@@ -130,32 +116,23 @@ impl fmt::Display for PodsError {
             Self::Unconfigured(env) => {
                 write!(f, "{env} is unset, so the pair's pods can't be listed")
             }
-            #[cfg(not(feature = "kubernetes"))]
-            Self::Unsupported => f.write_str(
-                "built without the Kubernetes client, so the pair's pods can't be listed",
-            ),
-            #[cfg(any(feature = "kubernetes", test))]
             Self::OwnPodMissing { pod } => write!(
                 f,
                 "this pod ({pod}) isn't under its own selector, so the selectors don't reach the pair"
             ),
-            #[cfg(any(feature = "kubernetes", test))]
             Self::OwnLevel { label, level } => write!(
                 f,
                 "this pod's {LEVEL_LABEL} is {label:?}, not {level}: its chart isn't this release's"
             ),
-            #[cfg(any(feature = "kubernetes", test))]
             Self::UnreadableLevel { pod, label } => write!(
                 f,
                 "pod {pod}'s {LEVEL_LABEL} is {label:?}, not a level, so which release it runs is unknown"
             ),
-            #[cfg(feature = "kubernetes")]
             Self::List(error) => write!(f, "listing the pair's pods failed: {error}"),
         }
     }
 }
 
-#[cfg(any(feature = "kubernetes", test))]
 /// The releases the pair's pods run, as [`Session`]s (a controller pod as
 /// [`CLUSTER_CONTROLLER`], an API pod as its service name), once this
 /// replica (`own`, a `role` at `level`) has found itself among them.
@@ -202,13 +179,9 @@ pub(crate) fn pair_sessions(
 
 /// The pair's pods, read from the apiserver.
 pub(crate) struct PairPods {
-    #[cfg(feature = "kubernetes")]
     pods: kube::Api<k8s_openapi::api::core::v1::Pod>,
-    #[cfg(feature = "kubernetes")]
     api_selector: String,
-    #[cfg(feature = "kubernetes")]
     controller_selector: String,
-    #[cfg(feature = "kubernetes")]
     own: String,
 }
 
@@ -222,7 +195,6 @@ fn required(env: &'static str) -> Result<String, PodsError> {
 impl PairPods {
     /// The chart's selectors and this pod's name, and a client for this
     /// pod's namespace.
-    #[cfg(feature = "kubernetes")]
     pub(crate) async fn from_env() -> Result<Self, PodsError> {
         let api_selector = required(API_PODS_ENV)?;
         let controller_selector = required(CONTROLLER_PODS_ENV)?;
@@ -237,35 +209,14 @@ impl PairPods {
         })
     }
 
-    #[cfg(not(feature = "kubernetes"))]
-    #[expect(clippy::unused_async, reason = "the same signature as with the client")]
-    pub(crate) async fn from_env() -> Result<Self, PodsError> {
-        required(API_PODS_ENV)?;
-        required(CONTROLLER_PODS_ENV)?;
-        required(POD_NAME_ENV)?;
-        Err(PodsError::Unsupported)
-    }
-
     /// The releases the pair's pods run now, seen from a `role` replica at
     /// `level`.
-    #[cfg(feature = "kubernetes")]
     pub(crate) async fn sessions(&self, role: Role, level: u32) -> Result<Vec<Session>, PodsError> {
         let api = self.list(&self.api_selector).await?;
         let controllers = self.list(&self.controller_selector).await?;
         pair_sessions(role, &self.own, level, &api, &controllers)
     }
 
-    #[cfg(not(feature = "kubernetes"))]
-    #[expect(clippy::unused_async, reason = "the same signature as with the client")]
-    pub(crate) async fn sessions(
-        &self,
-        _role: Role,
-        _level: u32,
-    ) -> Result<Vec<Session>, PodsError> {
-        Err(PodsError::Unsupported)
-    }
-
-    #[cfg(feature = "kubernetes")]
     async fn list(&self, selector: &str) -> Result<Vec<PairPod>, PodsError> {
         let listed = bounded(
             self.pods

@@ -26,8 +26,6 @@ test-hooks = [
 # (`KubernetesSubstrate::with_seeded_caches` and its `test_fixtures`).
 test-support = ["pplx-space-substrate-kubernetes?/test-support"]
 kubernetes = [
-    "dep:kube",
-    "dep:k8s-openapi",
     "dep:pplx-space-request-rate-limits-configmap",
     "dep:pplx-space-sandbox-pod",
     "pplx-space-sandbox-lifecycle/kubernetes",
@@ -55,8 +53,8 @@ oci-spec = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 http-body-util = { workspace = true }
-k8s-openapi = { workspace = true, features = ["v1_32"], optional = true }
-kube = { workspace = true, default-features = false, features = ["aws-lc-rs", "client", "config", "rustls-tls", "runtime"], optional = true }
+k8s-openapi = { workspace = true, features = ["v1_32"] }
+kube = { workspace = true, default-features = false, features = ["aws-lc-rs", "client", "config", "rustls-tls", "runtime"] }
 log = { workspace = true }
 percent-encoding = { workspace = true }
 pplx-space-admin-audit = { workspace = true }

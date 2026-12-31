@@ -302,29 +302,47 @@ pub(in crate::routes::e2b) async fn run_lifecycle(
                 "ecw operation remains in progress after the request's wait budget"
             );
             let converging = matches!(action, PublicSandboxLifecycleAction::Wake)
-                && passed_fence(&state.pool, sandbox_org, operation_id).await;
+                && passed_fence(&state.pool, sandbox_org, sandbox_id, operation_id).await;
             Err(past_budget(action, converging))
         }
     }
 }
 
-/// Whether the wake runs now in an attempt that passed the suspend fence,
+/// Whether the wake runs now in an attempt that passed the suspend fence:
 /// as its executor recorded on the operation
-/// ([`record_fence_passed`](pplx_space_public_operation_store::operations::record_fence_passed)):
-/// it settled any suspend ahead of it and is converging. A wake still held
-/// by a suspend, requeued, or taken over since hasn't passed it in the
-/// attempt that runs now, and a read that fails or doesn't land in time
-/// reads as not passed: each answers in progress, which a retry joins.
+/// ([`record_fence_passed`](pplx_space_public_operation_store::operations::record_fence_passed)),
+/// having settled any suspend ahead of it, or as the row shows, the wake's
+/// restore having superseded the captured suspend it ran beside
+/// ([`restoring_under`](pplx_space_sandbox_store::lifecycle_lease::supersede::restoring_under)).
+/// Either way it is converging. A wake still held by a suspend, requeued,
+/// or taken over since hasn't passed it in the attempt that runs now, and a
+/// read that fails or doesn't land in time reads as not passed: each
+/// answers in progress, which a retry joins.
 async fn passed_fence(
     pool: &pplx_space_postgres_pool::Db,
     org_id: OrgId,
+    sandbox_id: SandboxId,
     operation_id: OperationId,
 ) -> bool {
-    let read = pplx_space_public_operation_store::operations::passed_fence(
-        pool,
-        org_id,
-        operation_id.as_uuid(),
-    );
+    let read = async {
+        if pplx_space_public_operation_store::operations::passed_fence(
+            pool,
+            org_id,
+            operation_id.as_uuid(),
+        )
+        .await
+        .map_err(drop)?
+        {
+            return Ok(true);
+        }
+        // The key the executor opens the wake's lease under.
+        let key = operation_id.to_string();
+        pplx_space_sandbox_store::lifecycle_lease::supersede::restoring_under(
+            pool, sandbox_id, &key,
+        )
+        .await
+        .map_err(drop)
+    };
     matches!(
         tokio::time::timeout(FENCE_READ_BUDGET, read).await,
         Ok(Ok(true))

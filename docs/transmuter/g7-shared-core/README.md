@@ -303,7 +303,10 @@ revision), which sets both. Editing only a Deployment's image leaves its
 pod template labelled for the other release, so the new pods hold with
 `read_failed` and, under `maxUnavailable: 0`, the old replicas keep
 serving until the chart's label matches. That stalls the rollout; it
-can't run a binary beside a release it doesn't support. The second
+can't run a binary beside a release it doesn't support. The pods reader is
+built into every control-plane binary, not only one with the `kubernetes`
+substrate feature: a Direct-substrate replica running in a pod reads the
+same list, so no build can hold forever for want of the reader. The second
 source is the database sessions: every pool stamps `application_name` as
 `<service>@<level>` (`@2`, `@3`, the base's bare name as level 1), and
 the replica reads the pair's distinct stamps from `pg_stat_activity`.
@@ -416,6 +419,13 @@ already open runs to its end. A memory-drop seal is an open suspend with no
 capture, so a wake of a sealed row is now the busy `409` from the gate
 (it was the `503`); the substrate's bounded wait on the seal still answers
 `503`, and E2B answers are unchanged.
+
+A wake that supersedes the suspend it ran beside records no fence passage
+of its own, so the ECW waiter also reads the row: an open `restore` whose
+captured epoch is the row's epoch, under the wake's own lease key (the
+public operation id), is past the fence. Its timeout is then the
+recoverable `502`, as for any wake that got past the fence, not the `503`
+of a wake that never did.
 
 ## Keyed claim always on
 

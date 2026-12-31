@@ -344,6 +344,30 @@ pub async fn is_superseding_restore(
     .await?)
 }
 
+/// Whether `sandbox_id`'s open operation is a restore that superseded a
+/// captured suspend ([`supersede_captured_suspend`]) under `key`: the wake
+/// whose key it is got past the suspend it ran beside, and converges.
+pub async fn restoring_under(
+    executor: impl Executor<'_>,
+    sandbox_id: SandboxId,
+    key: &str,
+) -> Result<bool, LeaseError> {
+    Ok(sqlx::query_scalar(crate::lease_sql!(
+        "SELECT EXISTS (
+             SELECT 1
+               FROM sandboxes
+              WHERE id = $1
+                AND op_kind = 'restore'
+                AND op_captured_epoch = lifecycle_epoch
+                AND op_key = $2
+         )"
+    ))
+    .bind(sandbox_id)
+    .bind(key)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// `sandbox_id`'s stored lifecycle, and whether it's a superseding wake's
 /// handoff in flight: still `suspending`, under the open restore that
 /// superseded its captured suspend ([`supersede_captured_suspend`]). Both

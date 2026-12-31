@@ -1104,7 +1104,9 @@ impl SandboxLifecycleOperationExecutor {
         // suspend (in progress), not from what the row looks like then. A
         // row still `suspending` has not let the wake past: it runs beside
         // the open suspend, which may yet hold it, so nothing is recorded
-        // and the waiter answers in progress. A write that fails leaves the
+        // here; once the wake's restore supersedes the captured suspend the
+        // row itself shows it under the wake's key, which the waiter reads
+        // as passed, and until then it answers in progress. A write that fails leaves the
         // waiter answering in progress too, which a retry joins. A write the
         // claim fence refuses means another claimant owns the operation, so
         // this attempt stops before any side effect.

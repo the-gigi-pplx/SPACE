@@ -209,6 +209,33 @@ async fn only_a_captured_suspend_is_superseded() -> TestResult {
     Ok(())
 }
 
+/// A wake's restore that superseded the captured suspend shows on the row
+/// under the wake's key alone, which the ECW waiter reads as past the fence;
+/// before the supersede, or under another key, it doesn't.
+#[tokio::test]
+async fn the_row_shows_whose_restore_superseded_the_suspend() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let (id, _) = suspending(&db, pool, true).await?;
+    assert!(!lease::supersede::restoring_under(&db, id, "op_wake").await?);
+    let opened = lease::supersede::supersede_captured_suspend(
+        &db,
+        id,
+        "waker",
+        Some("op_wake"),
+        MINUTE,
+        None,
+    )
+    .await?;
+    assert!(opened.is_some());
+    assert!(lease::supersede::restoring_under(&db, id, "op_wake").await?);
+    assert!(!lease::supersede::restoring_under(&db, id, "other").await?);
+    Ok(())
+}
+
 /// A wake refused before its first write (a drain, an admission limit)
 /// opens nothing: the suspend stays open at its epoch with its capture, and
 /// the wake answers with its own error.

@@ -1058,7 +1058,8 @@ async fn a_native_pending_suspend_holds_a_connect() -> pplx_space_test_env::Test
 /// record that the attempt running now passed the suspend fence: not while
 /// queued, not in an attempt that hasn't passed it, and not once a new
 /// claim or a requeue replaced the attempt that did. What the sandbox row
-/// or its snapshots look like doesn't enter into it.
+/// or its snapshots look like doesn't enter into it, a restore under the
+/// wake's own key aside (`the_row_shows_whose_restore_superseded_the_suspend`).
 #[tokio::test]
 async fn a_wake_converges_only_in_the_attempt_that_passed_the_fence()
 -> pplx_space_test_env::TestResult {
@@ -1072,7 +1073,8 @@ async fn a_wake_converges_only_in_the_attempt_that_passed_the_fence()
     let pool = &test_db.pool;
     let store = PublicOperationStore::new(pool.clone());
     let org_id = OrgId::from_uuid(pplx_space_db_test_fixtures::SEED_ORG_ID);
-    let target_id = PublicSandboxId::from(SandboxId::new()).to_string();
+    let sandbox = SandboxId::new();
+    let target_id = PublicSandboxId::from(sandbox).to_string();
     let CreatePublicOperationResult::Created(wake) = store
         .create_operation(CreatePublicOperation {
             org_id,
@@ -1100,28 +1102,34 @@ async fn a_wake_converges_only_in_the_attempt_that_passed_the_fence()
         .bind(generation)
         .execute(pool)
     };
-    assert!(!passed_fence(&db, org_id, wake).await, "queued");
+    assert!(!passed_fence(&db, org_id, sandbox, wake).await, "queued");
     assert!(!record_fence_passed(&db, wake.as_uuid(), 1).await?);
     claim(1).await?;
-    assert!(!passed_fence(&db, org_id, wake).await, "held by a suspend");
+    assert!(
+        !passed_fence(&db, org_id, sandbox, wake).await,
+        "held by a suspend"
+    );
     assert!(!record_fence_passed(&db, wake.as_uuid(), 0).await?);
     assert!(record_fence_passed(&db, wake.as_uuid(), 1).await?);
-    assert!(passed_fence(&db, org_id, wake).await, "past the fence");
     assert!(
-        !passed_fence(&db, OrgId::from_uuid(uuid::Uuid::now_v7()), wake).await,
+        passed_fence(&db, org_id, sandbox, wake).await,
+        "past the fence"
+    );
+    assert!(
+        !passed_fence(&db, OrgId::from_uuid(uuid::Uuid::now_v7()), sandbox, wake).await,
         "another org's read"
     );
     claim(2).await?;
     assert!(
-        !passed_fence(&db, org_id, wake).await,
+        !passed_fence(&db, org_id, sandbox, wake).await,
         "a new claim's attempt"
     );
     assert!(record_fence_passed(&db, wake.as_uuid(), 2).await?);
-    assert!(passed_fence(&db, org_id, wake).await);
+    assert!(passed_fence(&db, org_id, sandbox, wake).await);
     sqlx::query("UPDATE public_operations SET state = 'queued' WHERE operation_id = $1")
         .bind(wake.as_uuid())
         .execute(pool)
         .await?;
-    assert!(!passed_fence(&db, org_id, wake).await, "requeued");
+    assert!(!passed_fence(&db, org_id, sandbox, wake).await, "requeued");
     Ok(())
 }
