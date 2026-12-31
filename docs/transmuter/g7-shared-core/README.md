@@ -478,7 +478,13 @@ Evidence is kept outside this repository, grouped as follows:
   fix, and the full gate (fmt, clippy, the arch check, workspace nextest and
   Bazel).
 - `codex/`: Codex review rounds against the base, each finding fixed or
-  answered. `round134.txt` (at `e67e0c4923`) raised no P1 and two P2s,
+  answered. `round142.txt` (at `1f6862477d`) raised no P1 and two
+  P2s, both answered: a connect whose re-read fails answers a wake's `412`
+  as not found, as main does, and a requeued or reclaimed wake whose
+  restore already superseded the suspend reads as past the fence (both
+  answers are retryable; see Residuals). `round141.txt` raised one P1, a
+  control plane built without the `kubernetes` feature that never read the
+  pods, now fixed by building the reader into every binary. `round134.txt` (at `e67e0c4923`) raised no P1 and two P2s,
   both fixed: the restart check's facts came from separate pool
   connections (now one connection per read), and a TTL test had a 150 ms
   timing margin (it now compares the key's remaining milliseconds).
@@ -571,6 +577,19 @@ max(x1.10, +50 ms) of A.
 KinD numbers are relative, never capacity evidence.
 
 ### KinD runs at the final head
+
+At the N+1 head `1f6862477d` (`kind/devbox/1f6862477d-posev/all14.out`,
+per-step logs in `g7logs.tgz`) a fresh N+1 install started every service
+in 2 s; the stack went base → N → N+1, controller first, and the wake,
+delete and suspend scenario suite (32/32), the three ECW smokes, the
+seven files/exec smokes, the SDK suite and the reconnect-restore loop
+passed. Every wrong order held and then cleared once fixed: N+1 straight
+over the base (A), the N+1 API before its controller (B), the N controller
+beside a queued wake (C), the N+1 API inside a Postgres restart, held by
+"no space-cluster-controller@3 runs" with no connected controller session
+to prove one (D), the N controller with a marked wake queued, through a
+kill of every N+1 controller (E), a marked wake left queued on N while an
+unmarked one ran (F), and a base-labelled API pod that never connects (G).
 
 At the N+1 head `b7e960e782` (`kind/devbox/b7e960e782-order/all13b.out`;
 the stack brought up base → N → N+1, controller first) the wake, delete and
@@ -701,10 +720,10 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 437 | +32586/−11769 (net +20817) |
-| base `907b1f03d0` | 83 | +5338/−1119 (net +4219) |
-| release N `b12a56477b` | 67 | +4327/−1445 (net +2882) |
-| the previous N+1 head `0ce7f46a0b` | 14 | +298/−122 (net +176) |
+| main `a229e69e8f` | 437 | +32668/−11773 (net +20895) |
+| base `907b1f03d0` | 84 | +5420/−1123 (net +4297) |
+| release N `b12a56477b` | 69 | +4453/−1493 (net +2960) |
+| the previous N+1 head `0ce7f46a0b` | 20 | +459/−205 (net +254) |
 
 Against the previous N+1 head, the Tiltfile and launcher reading the
 spec's order file, the internal API in that order, an 8 MiB stack for
@@ -712,8 +731,11 @@ Bazel's Rust tests, one `requires_level` mark for the work an older
 executor can't run (its `ecw` operations too), holding on a release
 level that can't be read, one claimable predicate for the claim's
 scans and its lock step, the controller's rolling strategy at every
-replica count, and settling a wake from the row as it reads after its
-upload lookup add 176 production lines, and tests +242/−52. Release N
+replica count, settling a wake from the row as it reads after its
+upload lookup, the API's hold on a connected controller session at its
+level, raising a queued marked row a join takes, the pods reader in every
+build and the row's proof of a superseding wake's fence add 254
+production lines, and tests +359/−65. Release N
 `b12a56477b` is +1382/−45 production lines over the base (net +1337: the
 readers, the ecw caller attribution, the connect, resume and pause holds,
 the repair wake, the two new columns, the claim filter and the startup
@@ -787,6 +809,15 @@ in-progress answer under a suspend.
   pod, which drains them; if every N+1 controller is removed outright, the
   marked work stays queued, unclaimed by N, and the N controller holds
   (the safe outcome) until an N+1 controller runs again.
+- A wake's superseding restore is proved from the sandbox row under the
+  wake's lease key, not per claim generation, so a wake requeued or
+  reclaimed after its restore opened reads as past the fence and its
+  timeout answers the recoverable `502` rather than the in-progress `503`.
+  Both are retryable, and the restore it reads is the one the next attempt
+  continues.
+- A connect whose re-read of the row fails after a wake's `412` answers
+  not found for every `412`, as main's connect does when its fresh read
+  fails; a `412` for a missing restore context is not told apart there.
 
 ## E2B answers
 
