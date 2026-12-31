@@ -354,6 +354,8 @@ space_rust_library(
         "@crates//:hyper-1.11.1",
         "@crates//:hyper-util-0.1.20",
         "@crates//:jiff-0.2.37",
+        "@crates//:k8s-openapi-0.28.0",
+        "@crates//:kube-4.2.1",
         "@crates//:oci-spec-0.10.0",
         "@crates//:percent-encoding-2.3.2",
         "@crates//:prost-types-0.14.4",
