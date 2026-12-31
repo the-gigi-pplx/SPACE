@@ -14,8 +14,15 @@
 //! (every pool stamps `<service>@<level>`, see
 //! [`pplx_space_postgres_pool::release`]) are read too and a hold from
 //! either source holds. A pod list that can't be read, or doesn't contain
-//! this replica at its own level, holds the replica. Outside a pod only the
-//! sessions are seen.
+//! this replica at its own level, holds the replica.
+//!
+//! The sessions are never the only evidence: a session missing from
+//! `pg_stat_activity` reads as no session, so they can't prove a release
+//! absent. Outside a pod a replica whose rules read the releases beside it
+//! refuses to start ([`StartRefused::NoPodEvidence`]), unless the run is
+//! declared single-version ([`SINGLE_VERSION_ENV`]), which no chart sets:
+//! a developer's processes or a test run one release, so there is nothing
+//! to order.
 //!
 //! This release, N, starts beside any earlier release. Its cluster
 //! controller waits, whenever it starts, until no newer API replica remains
@@ -208,11 +215,76 @@ fn needs_pods(rules: Rules, role: Role) -> bool {
         || controller_drains(rules, role)
 }
 
+/// Declares a single-version run outside a pod (`true` or `1`), so a
+/// replica whose rules read the releases beside it starts without them.
+/// Never set in a chart (a chart test refuses one that does), and refused
+/// in a pod, where a rollout runs two releases.
+pub const SINGLE_VERSION_ENV: &str = "SPACE_RELEASE_ORDER_SINGLE_VERSION";
+
+/// Why a replica refuses to start rather than wait.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StartRefused {
+    /// Outside a pod, with rules that read the releases beside it.
+    #[error(
+        "this replica runs outside a pod, so it can't list the releases beside it: \
+         a mixed-version rollout needs the pair's pods as evidence. Run it under its \
+         chart, or set {SINGLE_VERSION_ENV}=true to declare a single-version run"
+    )]
+    NoPodEvidence,
+    /// [`SINGLE_VERSION_ENV`] set in a pod, where a rollout runs.
+    #[error(
+        "{SINGLE_VERSION_ENV} is set in a pod: a single-version run is declared only \
+         outside a pod, since a rollout runs two releases; remove it from the pod's env"
+    )]
+    DeclaredInPod,
+    /// [`SINGLE_VERSION_ENV`] set to something other than `true` or `false`.
+    #[error("{SINGLE_VERSION_ENV} is {0:?}; set it to true or false, or leave it unset")]
+    Unreadable(String),
+}
+
+/// How a replica proves the release order, before it starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// From the pair's pods, with the sessions as an extra hold.
+    Pods,
+    /// Its rules hold on nothing beside it, so it starts.
+    Nothing,
+    /// A declared single-version run outside a pod, so it starts.
+    SingleVersion,
+}
+
+/// How a `role` replica proves the order, given whether it runs in a pod and
+/// what [`SINGLE_VERSION_ENV`] says. Only a pod's list proves which
+/// releases run; with rules that need that and no pod, the replica refuses
+/// rather than read the sessions alone.
+pub(crate) fn gate(
+    rules: Rules,
+    role: Role,
+    in_pod: bool,
+    single_version: Option<&str>,
+) -> Result<Gate, StartRefused> {
+    let declared = match single_version.map(str::trim) {
+        None | Some("" | "false" | "0") => false,
+        Some("true" | "1") => true,
+        Some(other) => return Err(StartRefused::Unreadable(other.to_owned())),
+    };
+    if in_pod && declared {
+        return Err(StartRefused::DeclaredInPod);
+    }
+    if !needs_pods(rules, role) {
+        Ok(Gate::Nothing)
+    } else if in_pod {
+        Ok(Gate::Pods)
+    } else if declared {
+        Ok(Gate::SingleVersion)
+    } else {
+        Err(StartRefused::NoPodEvidence)
+    }
+}
+
 /// Where a replica reads which releases run beside it, besides the
 /// sessions.
 enum Evidence {
-    /// Only the sessions: outside a pod, or rules that need nothing else.
-    Sessions,
     /// The pair's pods as well, the client built on the first read that
     /// can.
     Pods(Option<Box<pods::PairPods>>),
@@ -225,18 +297,9 @@ enum Evidence {
 type ScriptedRead = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Session>> + Send>>;
 
 impl Evidence {
-    fn for_role(rules: Rules, role: Role) -> Self {
-        if pods::in_pod() && needs_pods(rules, role) {
-            Self::Pods(None)
-        } else {
-            Self::Sessions
-        }
-    }
-
-    /// The releases the pair's pods run, or none with only the sessions.
+    /// The releases the pair's pods run.
     async fn pod_sessions(&mut self, role: Role) -> Result<Vec<Session>, pods::PodsError> {
         let pairs = match self {
-            Self::Sessions => return Ok(Vec::new()),
             #[cfg(test)]
             Self::Scripted(read) => return Ok(read().await),
             Self::Pods(pairs) => pairs,
@@ -290,7 +353,10 @@ async fn read_holds(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<
 }
 
 /// Wait, before `service` goes ready, until the releases beside it are ones
-/// it can run beside. Returns `false` when `shutdown` fires first.
+/// it can run beside. Returns `false` when `shutdown` fires first, and
+/// refuses ([`StartRefused`]) when it can't prove the order: outside a pod
+/// with rules that read the releases, unless the run is declared
+/// single-version.
 ///
 /// Logs what it waits on when that changes and every [`LOG_EVERY`] while it
 /// doesn't, and counts each wait under `release_order.held` by reason.
@@ -299,8 +365,20 @@ pub async fn await_release_order(
     role: Role,
     service: &str,
     shutdown: &CancellationToken,
-) -> bool {
-    await_with(db, role, service, shutdown, Evidence::for_role(RULES, role)).await
+) -> Result<bool, StartRefused> {
+    let single_version = std::env::var(SINGLE_VERSION_ENV).ok();
+    match gate(RULES, role, pods::in_pod(), single_version.as_deref())? {
+        Gate::Pods => Ok(await_with(db, role, service, shutdown, Evidence::Pods(None)).await),
+        Gate::Nothing => Ok(true),
+        Gate::SingleVersion => {
+            tracing::warn!(
+                service,
+                level = release::READER_LEVEL,
+                "{SINGLE_VERSION_ENV} declares a single-version run; starting without the release order"
+            );
+            Ok(true)
+        }
+    }
 }
 
 /// [`await_release_order`] on the evidence `evidence` reads: the process's

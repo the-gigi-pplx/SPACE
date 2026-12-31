@@ -16,6 +16,11 @@ fn at(service: &str, level: u32) -> Session {
     }
 }
 
+/// A pod list that shows nothing, so a test holds on the sessions alone.
+fn no_pods() -> Evidence {
+    Evidence::Scripted(Box::new(|| Box::pin(async { Vec::new() })))
+}
+
 const WORK: PendingRollbackWork = PendingRollbackWork { newer: 2 };
 
 /// The rules the next release, N+1, holds itself to.
@@ -160,8 +165,8 @@ fn every_hold_says_what_to_do() {
 }
 
 /// A controller started while a newer API replica is connected holds, and
-/// starts once that replica's session ends. It reads the sessions alone,
-/// whatever host the test runs on.
+/// starts once that replica's session ends. Its pods list nothing, so the
+/// test reads the sessions as the extra hold, whatever host it runs on.
 #[tokio::test]
 async fn a_rolled_back_controller_starts_once_the_newer_api_leaves() -> TestResult {
     let db = pg_test_db().await?;
@@ -177,7 +182,7 @@ async fn a_rolled_back_controller_starts_once_the_newer_api_leaves() -> TestResu
                 Role::ClusterController,
                 CONTROLLER,
                 &shutdown,
-                Evidence::Sessions,
+                no_pods(),
             )
             .await
         }
@@ -206,7 +211,7 @@ async fn a_held_replica_ends_on_shutdown() -> TestResult {
             Role::ClusterController,
             CONTROLLER,
             &shutdown,
-            Evidence::Sessions,
+            no_pods(),
         )
         .await
     );
@@ -220,6 +225,57 @@ fn only_a_rule_that_reads_releases_needs_the_pods() {
     assert!(needs_pods(RULES, Role::ClusterController));
     assert!(needs_pods(NEXT, Role::Api));
     assert!(needs_pods(NEXT, Role::ClusterController));
+}
+
+/// Outside a pod, a controller (whose rules read newer API replicas) refuses
+/// to start rather than read the sessions alone, which can't prove a
+/// disconnected newer API absent; N's API holds on nothing, so it starts.
+#[test]
+fn outside_a_pod_a_gated_replica_refuses_to_start() {
+    assert_eq!(
+        gate(RULES, Role::ClusterController, false, None),
+        Err(StartRefused::NoPodEvidence)
+    );
+    assert_eq!(
+        gate(RULES, Role::ClusterController, false, Some("false")),
+        Err(StartRefused::NoPodEvidence)
+    );
+    assert_eq!(
+        gate(RULES, Role::ClusterController, true, None),
+        Ok(Gate::Pods)
+    );
+    assert_eq!(gate(RULES, Role::Api, false, None), Ok(Gate::Nothing));
+    assert_eq!(gate(RULES, Role::Api, true, None), Ok(Gate::Nothing));
+    assert!(
+        StartRefused::NoPodEvidence
+            .to_string()
+            .contains("a mixed-version rollout needs the pair's pods as evidence")
+    );
+}
+
+/// A single-version run is declared, never inferred: only outside a pod and
+/// only by `true`; a pod that declares one, or a value that isn't a bool,
+/// refuses.
+#[test]
+fn a_single_version_run_is_declared_outside_a_pod_only() {
+    for role in [Role::Api, Role::ClusterController] {
+        assert_eq!(
+            gate(RULES, role, true, Some("true")),
+            Err(StartRefused::DeclaredInPod)
+        );
+        assert_eq!(
+            gate(RULES, role, false, Some("yes")),
+            Err(StartRefused::Unreadable("yes".to_owned()))
+        );
+    }
+    assert_eq!(
+        gate(RULES, Role::ClusterController, false, Some("true")),
+        Ok(Gate::SingleVersion)
+    );
+    assert_eq!(
+        gate(RULES, Role::ClusterController, false, Some("1")),
+        Ok(Gate::SingleVersion)
+    );
 }
 
 fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {
