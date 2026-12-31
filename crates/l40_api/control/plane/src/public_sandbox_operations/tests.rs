@@ -3650,6 +3650,48 @@ async fn a_retained_backup_no_node_speaks_for_holds_no_wake() -> TestResult {
     Ok(())
 }
 
+/// A suspend that finalizes between the wake's read of a `started` row and
+/// its upload lookup leaves no upload that qualifies (a ready snapshot
+/// counts only on a `started` row). The settle answers from the row as it
+/// reads after the lookup, so the wake is admitted where the row now rests,
+/// not answered already running from the stale read.
+#[tokio::test(flavor = "current_thread")]
+async fn a_suspend_finalized_before_the_upload_lookup_settles_from_the_fresh_row() -> TestResult {
+    let db = pg_test_db().await?;
+    let org_id = seed_org(&db.pool).await?;
+    let user_id = seed_user(&db.pool, org_id).await?;
+    let sandbox_id = seed_sandbox(
+        &db.pool,
+        SandboxSeed {
+            org_id,
+            user_id,
+            lifecycle: SandboxLifecycle::Started,
+            placement: SeedSandboxPlacement::OnNode(NodeId::new()),
+        },
+    )
+    .await?;
+    let stale = fetch_sandbox(&db.pool, sandbox_id)
+        .await?
+        .ok_or("the seeded sandbox")?;
+    sqlx::query(sql!(
+        "UPDATE sandboxes SET lifecycle = 'suspended' WHERE id = $1"
+    ))
+    .bind(sandbox_id)
+    .execute(&db.pool)
+    .await?;
+    let pool = pplx_space_postgres_pool::Db::from(db.pool.clone());
+    let settled = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        direct_sandbox_controller(&db.pool).settle_pending_suspend(&pool, &stale, false),
+    )
+    .await
+    .map_err(|_| "the settle waited on nothing")??;
+    let (row, proof) = settled.ok_or("the settle answered from the stale read")?;
+    assert_eq!(row.lifecycle, "suspended");
+    assert_eq!(proof, None);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_repair_wake_on_a_started_sandbox_runs_the_wake() -> TestResult {
     let db = pg_test_db().await?;

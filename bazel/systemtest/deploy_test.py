@@ -95,6 +95,21 @@ class DeploymentTest(unittest.TestCase):
             events.index(("complete", "space-db-migrate")),
             events.index(("apply", "Deployment", "space-api")),
         )
+        # The API waits on its startup gate for the controller its release
+        # orders ahead of it (release-order.json), so the controller rolls
+        # out after the migration and before any API Deployment applies.
+        self.assertEqual(
+            deploy.charts_ahead_of_the_api(), ["space-cluster-controller-local"]
+        )
+        self.assertLess(
+            events.index(("complete", "space-db-migrate")),
+            events.index(("apply", "Deployment", "space-cluster-controller")),
+        )
+        for api in ("space-api", "space-admin-api"):
+            self.assertLess(
+                events.index(("ready", "deployment/space-cluster-controller")),
+                events.index(("apply", "Deployment", api)),
+            )
         for service in ("space-node-api", "space-builder-node-api"):
             self.assertLess(
                 events.index(("ready", "daemonset/" + service)),

@@ -188,7 +188,26 @@ impl SandboxController {
                     unavailable()
                 })?;
         let Some(upload) = upload else {
-            return Ok(None);
+            // No upload pending for the row as the caller read it, unless
+            // the row moved before the lookup: a suspend that finalized in
+            // between leaves a `suspended` row whose ready snapshot no
+            // longer qualifies on a `started` one. The answer comes from
+            // the row read after the lookup, settled the same way, so a
+            // caller that read it before admits the row where it now rests.
+            let fresh = super::fetch_sandbox(db, sandbox.id)
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(gone)?;
+            let unmoved = fresh.lifecycle == sandbox.lifecycle
+                && fresh.active_execution_generation == generation
+                && fresh.active_pod_uid == sandbox.active_pod_uid
+                && fresh.lease.as_ref().map(|lease| lease.epoch)
+                    == sandbox.lease.as_ref().map(|lease| lease.epoch);
+            if unmoved {
+                return Ok(None);
+            }
+            let settled = Box::pin(self.in_place_proof(db, &fresh, paused_too)).await?;
+            return Ok(settled.or(Some((fresh, None))));
         };
         #[cfg(all(test, feature = "kubernetes"))]
         super::test_signals::suspend_settle_entered(sandbox.id);

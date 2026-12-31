@@ -70,6 +70,7 @@ exports_files(
         "infra/space/kind/lib/port-forward-supervisors.sh",
         "infra/space/kind/lib/release.sh",
         "infra/space/kind/lib/rust-build.sh",
+        "infra/space/kind/release-order.json",
         "infra/space/kind/lib/shared-build-inputs.sh",
         "infra/space/kind/lib/space-images.sh",
         "infra/space/kind/lib/storage-credentials.sh",

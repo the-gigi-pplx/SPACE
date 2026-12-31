@@ -199,12 +199,35 @@ def stage_seed(cas: Future[None]) -> None:
     shell("stage-seed-on-infra.sh")
 
 
+# The chart each release-ordered service of
+# infra/space/kind/release-order.json ships in.
+RELEASE_ORDER_CHARTS = {
+    "space-cluster-controller": "space-cluster-controller-local",
+    "space-api": "space-api-local",
+    "space-admin-api": "space-api-local",
+}
+
+
+def charts_ahead_of_the_api() -> list[str]:
+    """The charts of the release-ordered services that roll before the API,
+    in the order this release's startup gate derives (release-order.json,
+    held to the gate by a control-plane unit test)."""
+    waves = json.loads((KIND / "release-order.json").read_text())["waves"]
+    ahead: list[str] = []
+    for wave in waves:
+        if "space-api" in wave:
+            return ahead
+        ahead.extend(RELEASE_ORDER_CHARTS[name] for name in wave)
+    raise ValueError("release-order.json does not roll space-api")
+
+
 def deploy(
     groups: dict[str, list[dict]],
     imports: dict[str, Future[str]],
     staged: Future[None],
 ) -> None:
     api = groups.pop("space-api-local")
+    ahead = {chart: groups.pop(chart) for chart in charts_ahead_of_the_api()}
     seed = groups.pop("space-seed-publish")
     internal = groups.pop("space-internal-api-local")
     serving = [o for o in api if o["kind"] in {"Deployment", "HorizontalPodAutoscaler"}]
@@ -275,6 +298,11 @@ def deploy(
         infrastructure.result()
         for helper in helpers:
             helper.result()
+        # A replica of the API waits on its startup gate for the services
+        # its release orders ahead of it (the cluster controller), so they
+        # roll out first.
+        for future in [pool.submit(launch, c, o) for c, o in ahead.items()]:
+            future.result()
         launch("serving-rollout", serving)
         console = pool.submit(shell, "provision-local-console.sh")
         # Keep Tilt's API readiness gates. Only the data plane needs both
@@ -292,9 +320,6 @@ def deploy(
             followers["ui"] = pool.submit(launch, "ui", ui)
         nodes_ready.result()
         direct = os.environ["SPACE_KIND_SUBSTRATE"] == "direct"
-        if not direct:
-            # Kubernetes registration is the controller's responsibility.
-            followers["space-cluster-controller-local"].result()
         with stage("node-publication"):
             if direct:
                 shell("register-direct-nodes.sh", "register")

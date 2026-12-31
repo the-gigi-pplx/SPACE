@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `759836f234`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `d2d53e7913`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -194,7 +194,8 @@ Earlier commits on the branch are superseded cuts of the same pair
 `3961710798` and `c3c0971ef9`, then `ac7a33ac34` and `7db02b1106`, then
 `9cf337a499` and `72e9b4b885`, then `acbd13632c` and `40f6df4f47`, then
 the N+1 cut `83a42be937` over the N above, then N `ee27a27fb4` under
-`5d38893cf5`, then N `3cf86e7f75` and `ae27f352ff` beside `9d40a14ff6`),
+`5d38893cf5`, then N `3cf86e7f75` and `ae27f352ff` beside `9d40a14ff6`,
+then N `759836f234` under `0ce7f46a0b`),
 before review added N's caller attribution, its connect, resume and pause
 holds, its repair wake and the startup order gate and narrowed the gate to
 the pair's services; deploy the two above.
@@ -233,6 +234,18 @@ controller first, then the API: an `ecw` operation an N+1 API queues is
 then dispatched only by an N+1 executor, which records the typed refusal
 (`refused_before_dispatch`) the N+1 waiter needs to answer an admission
 `429` as the `429`, not a wait-budget error.
+
+The deployers take that order from the code, not from this page:
+`infra/space/kind/release-order.json` lists the waves the gated services
+roll in (the cluster controller, then `space-api` and `space-admin-api`),
+the Tiltfile builds those resources' `resource_deps` from it, and the
+system-test launcher (`bazel/systemtest/deploy.py`) rolls the charts it
+puts ahead of the API before the API. A control-plane unit test
+(`the_deployers_roll_in_the_order_the_rules_derive`) derives the waves
+from this release's gate rules and fails if the file differs, and
+`deploy_test.py` checks the launcher's order, so an upgrade over N can't
+roll the API into a gate that waits on a controller the deployer starts
+only after it.
 
 Rollback: N+1 to N at any time, API first, then the cluster controller,
 for the same reason. The controller goes back only once no wake or
@@ -283,7 +296,7 @@ reconciler), it waits while:
 | N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FILTER (WHERE requires_level > 2), count(*) FILTER (WHERE api_product = 'ecw') FROM public_operations WHERE state IN ('queued', 'running')` reads anything but 0, 0 |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`759836f234`) deployed everywhere first, because N is its rollback floor.
+(`d2d53e7913`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -309,13 +322,14 @@ restart window and 30 s confirmation, which made an N+1 fresh install
 hold about 90 s, are gone there. Outside a pod (a developer's processes)
 only sessions are seen, and N+1 keeps the restart window
 (`database_restarted`) and the confirmation (`confirming`). A fresh
-install has no controller pod when its API starts (KinD's Tilt bring-up
-and the Bazel system-test deployer start the controller once the API is
-ready), so the N+1 API starts at once; that is a positive read of no
-controller, not a missing session. The check then latches. It is not a
+install rolls the controller first (the order above), so the N+1 API
+finds a controller pod at level 3 and starts at once; a positive read of
+the pods, not a missing session, decides it. The check then latches. It is not a
 readiness probe, so a straggler that starts later can't take live
 replicas out of service. While a replica waits, the ones it would
-replace keep serving: both Deployments roll with `maxUnavailable: 0`, and
+replace keep serving: both Deployments roll with `maxUnavailable: 0` at
+every replica count (a single-replica controller included, which a chart
+render test checks), and
 the newer controller a rolled-back one replaces keeps leading and drains
 the work it waits on. A held replica logs each reason when the reasons
 change and at most every 30 s while they don't, and counts each held poll
@@ -651,21 +665,21 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 432 | +32329/−11732 (net +20597) |
-| base `907b1f03d0` | 76 | +5081/−1082 (net +3999) |
-| release N `759836f234` | 61 | +4161/−1433 (net +2728) |
-| the previous N+1 head `9d40a14ff6` | 5 | +97/−30 (net +67) |
+| main `a229e69e8f` | 437 | +32495/−11766 (net +20729) |
+| base `907b1f03d0` | 82 | +5247/−1116 (net +4131) |
+| release N `d2d53e7913` | 67 | +4292/−1445 (net +2847) |
+| the previous N+1 head `0ce7f46a0b` | 10 | +126/−38 (net +88) |
 
-Against the previous N+1 head, ending an attempt whose claim fence
-refuses its fence record, recording the fence only on a row no suspend
-holds open, marking an older release's system wake when a user's wake
-adopts it, and bounding and ordering the order gate's reads add 67
-production lines, and tests +133/−16. Release N `759836f234` is
-+1289/−18 production lines over the base (net +1271: the readers, the ecw
-caller attribution, the connect, resume and pause holds, the repair wake,
-the two new columns, the claim filter and the startup order gate with its
-pod evidence) and +519/−40 over the previous N `ee27a27fb4`. Tests
-against the base are +1008/−2. The charts count as production lines here.
+Against the previous N+1 head, the deployers' order file and the
+Tiltfile and launcher reading it, one claimable predicate for the claim's
+scans and its lock step, the controller's rolling strategy at every
+replica count, and settling a wake from the row as it reads after its
+upload lookup add 88 production lines, and tests +103/−4. Release N
+`d2d53e7913` is +1329/−45 production lines over the base (net +1284: the
+readers, the ecw caller attribution, the connect, resume and pause holds,
+the repair wake, the two new columns, the claim filter and the startup
+order gate with its pod evidence) and +559/−67 over the previous N
+`ee27a27fb4`. Tests against the base are +1040/−3. The charts count as production lines here.
 
 Moving supersede into the engine was a net reduction of 535 production
 lines against the switch-free head: it deletes the in-request connect wake, the

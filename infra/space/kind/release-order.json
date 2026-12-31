@@ -1,0 +1,7 @@
+{
+  "_doc": "The order the deployers roll the release-ordered services in, a wave at a time: every service of a wave waits for the services of the waves before it. The Tiltfile and the system-test launcher (bazel/systemtest/deploy.py) read it; a control-plane unit test (release_order::tests::the_deployers_roll_in_the_order_the_rules_derive) holds it to the order this release's startup gate derives, so a deployer can't roll a replica its gate holds behind one it waits for.",
+  "waves": [
+    ["space-cluster-controller"],
+    ["space-api", "space-admin-api"]
+  ]
+}

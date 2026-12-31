@@ -772,6 +772,7 @@ space_rust_test(
         "src/public_template_operations/fixtures/delete-template.json",
         "src/routes/public_docs/compatibility/initial_openapi_baseline.json",
         "src/routes/public_docs/openapi-3.1-schema.json",
+        "//:infra/space/kind/release-order.json",
         "//templates/firecracker/recipes:srcs",
     ],
     crate_features = [

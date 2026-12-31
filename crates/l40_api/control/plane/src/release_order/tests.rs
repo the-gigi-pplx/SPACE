@@ -347,7 +347,8 @@ async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
     Ok(())
 }
 
-/// A held replica stops waiting when it is shut down.
+/// A held replica stops waiting when it is shut down. It reads the
+/// sessions alone, whatever host the test runs on.
 #[tokio::test]
 async fn a_held_replica_ends_on_shutdown() -> TestResult {
     let db = pg_test_db().await?;
@@ -356,11 +357,13 @@ async fn a_held_replica_ends_on_shutdown() -> TestResult {
     let shutdown = CancellationToken::new();
     shutdown.cancel();
     assert!(
-        !await_release_order(
+        !await_with(
             &Db::from(db.pool.clone()),
             Role::ClusterController,
             CONTROLLER,
-            &shutdown
+            &shutdown,
+            TIMING,
+            &mut Evidence::Sessions,
         )
         .await
     );
@@ -422,4 +425,36 @@ fn a_running_pod_holds_whether_or_not_it_is_connected() {
         holds(N_RULES, Role::ClusterController, 2, &sessions, None),
         vec![Hold::NewerApi(at(API, 3))]
     );
+}
+
+/// The deployers' order, `infra/space/kind/release-order.json`, which the
+/// Tiltfile and the system-test launcher read.
+const DEPLOY_ORDER: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../infra/space/kind/release-order.json"
+));
+
+/// The waves `rules` let the release-ordered services roll in, from a
+/// fleet of the release before: a service another's gate waits on rolls
+/// first. An API that needs the controller at this release waits for it,
+/// so the controller rolls first; otherwise the controller, which holds
+/// beside a newer API, rolls after the API.
+fn deploy_waves(rules: Rules) -> Vec<Vec<&'static str>> {
+    let api = vec![API, "space-admin-api"];
+    let controller = vec![CONTROLLER];
+    if rules.api_needs_controller_at.is_some() {
+        vec![controller, api]
+    } else {
+        vec![api, controller]
+    }
+}
+
+/// The deployers roll in the order this release's gate derives, so none
+/// rolls a replica its gate holds before the one it waits for.
+#[test]
+fn the_deployers_roll_in_the_order_the_rules_derive() -> TestResult {
+    let order: serde_json::Value = serde_json::from_str(DEPLOY_ORDER)?;
+    let waves: Vec<Vec<String>> = serde_json::from_value(order["waves"].clone())?;
+    assert_eq!(waves, deploy_waves(RULES));
+    Ok(())
 }

@@ -909,6 +909,20 @@ k8s_resource(
 SPACE_API_DEPS = ["space-postgres", "label-kind-workers", "label-kind-infra",
                   "install-space-shim", "internal-rpc-tls", "space-sandbox-network-policy",
                   "space-db-migrate", "space-redis", "space-object-store"]
+# The release-ordered services roll a wave at a time, in the order this
+# release's startup gate derives (infra/space/kind/release-order.json, held
+# to the gate by a control-plane unit test): each waits for the services of
+# the waves before it, so no replica waits on its gate for one Tilt hasn't
+# rolled yet.
+def _release_order_deps():
+    deps = {}
+    ahead = []
+    for wave in read_json("infra/space/kind/release-order.json")["waves"]:
+        for name in wave:
+            deps[name] = list(ahead)
+        ahead = ahead + wave
+    return deps
+RELEASE_ORDER_DEPS = _release_order_deps()
 # No port_forward: localhost:8080 is the cluster's host port mapping onto the
 # space-api-entry NodePort (kind-cluster.yaml.tmpl), which spreads connections
 # across the autoscaled replicas as a deployment's load balancer does.
@@ -923,7 +937,7 @@ deploy_yaml(helm_release("space", "infra/space/kind/charts/space-api-local",
 k8s_resource(
     "space-api",
     labels = ["control-plane"],
-    resource_deps = SPACE_API_DEPS,
+    resource_deps = SPACE_API_DEPS + RELEASE_ORDER_DEPS["space-api"],
 )
 # The control-plane migrations, once, before any API replica starts (the
 # chart's space-db-migrate Job), as a deployment runs them ahead of its
@@ -939,7 +953,7 @@ k8s_resource(
 k8s_resource(
     "space-admin-api",
     labels = ["control-plane"],
-    resource_deps = ["space-api"],
+    resource_deps = ["space-api"] + RELEASE_ORDER_DEPS["space-admin-api"],
 )
 
 # The resource metrics API the API and data-plane HorizontalPodAutoscalers
@@ -1058,7 +1072,12 @@ deploy_yaml(helm_release("space", "infra/space/kind/charts/space-cluster-control
 k8s_resource(
     "space-cluster-controller",
     labels = ["control-plane"],
-    resource_deps = ["space-api", "label-kind-infra"] + (
+    # What the controller reads at startup: the migrated schema, the
+    # infra node, the internal RPC TLS, and the Secrets the API release
+    # writes, which Tilt applies with its other non-workload objects.
+    resource_deps = ["space-db-migrate", "label-kind-infra", "internal-rpc-tls",
+                     "space-redis", "space-object-store"] +
+                    RELEASE_ORDER_DEPS["space-cluster-controller"] + (
         ["preload-space-cluster-controller-image"] if "space-cluster-controller" in PRELOAD_PREBUILT_IMAGES else []
     ),
 )
