@@ -559,4 +559,6 @@ pub(crate) async fn await_with(
 }
 
 #[cfg(test)]
+mod compat_tests;
+#[cfg(test)]
 mod tests;

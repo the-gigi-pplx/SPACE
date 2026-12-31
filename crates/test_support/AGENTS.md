@@ -18,7 +18,9 @@ goes in that area's test-fixtures crate instead.
 - Belongs: `pplx-space-db-test-fixtures` (path `db/test/fixtures`), the
   PostgreSQL and Redis setup every area's tests use;
   `pplx-space-node-api-sim` (path `node/api/sim`), an in-process node API
-  simulator. A crate here is test support by its directory, whatever its
+  simulator; `pplx-space-interleave` (path `interleave`), barriers that hold
+  a statement at a PostgreSQL lock so a test can land a write in a race's
+  gap. A crate here is test support by its directory, whatever its
   name. `pplx-space-db-test-fixtures` also holds row helpers, such as
   `insert_ready_worker_node`, `insert_suspended_sandbox` and
   `insert_uploading_snapshot`; they are there already and are not precedent

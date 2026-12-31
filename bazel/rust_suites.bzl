@@ -65,6 +65,7 @@ POSTGRES_BACKED_RUST_TESTS = [
     "//crates/test_support/db/test/fixtures:integration_nextest_postgres",
     "//crates/test_support/db/test/fixtures:integration_nextest_postgres_raw",
     "//crates/test_support/db/test/fixtures:space-nextest-postgres-setup_test",
+    "//crates/test_support/interleave:unit_test",
 ]
 
 REDIS_BACKED_RUST_TESTS = [

@@ -6195,6 +6195,7 @@ dependencies = [
  "pplx-space-guest-process",
  "pplx-space-http-server",
  "pplx-space-ingress-admission",
+ "pplx-space-interleave",
  "pplx-space-internal-api-server",
  "pplx-space-k8s-ids",
  "pplx-space-k8s-node-id",
@@ -6222,6 +6223,7 @@ dependencies = [
  "pplx-space-public-operation-store",
  "pplx-space-public-operation-test-fixtures",
  "pplx-space-rate-limit",
+ "pplx-space-release-compat",
  "pplx-space-request-rate-limits",
  "pplx-space-request-rate-limits-configmap",
  "pplx-space-rpc-auth",
@@ -7289,6 +7291,15 @@ dependencies = [
  "pplx-space-metrics-emit",
  "pplx-space-sandbox-model",
  "tonic",
+]
+
+[[package]]
+name = "pplx-space-interleave"
+version = "0.8.3"
+dependencies = [
+ "pplx-space-db-test-fixtures",
+ "sqlx",
+ "tokio",
 ]
 
 [[package]]
@@ -9141,6 +9152,10 @@ dependencies = [
  "rustix",
  "tempfile",
 ]
+
+[[package]]
+name = "pplx-space-release-compat"
+version = "0.8.3"
 
 [[package]]
 name = "pplx-space-request-id"

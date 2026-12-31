@@ -17,6 +17,12 @@ load(
     "kind_matrix_json",
 )
 
+# The control plane's release-order tests read the launcher's rollout order.
+exports_files(
+    ["deploy.py"],
+    visibility = ["//crates/l40_api/control/plane:__pkg__"],
+)
+
 # kind-node-image.sh sources this on a local registry miss; its test stubs Bazel.
 exports_files(
     ["load-kind-nodes.sh"],

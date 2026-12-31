@@ -21,6 +21,7 @@ use super::*;
 
 use pplx_space_test_env::TestResult;
 
+mod compat;
 mod earlier_create;
 #[cfg(feature = "kubernetes")]
 mod kubernetes;
