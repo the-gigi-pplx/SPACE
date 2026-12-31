@@ -371,10 +371,26 @@ async fn ecw_operations_are_claimed_and_run_under_the_tenant_deadline() -> TestR
     let store = PublicOperationStore::new(db.pool.clone());
     let mut created = Vec::new();
     for (product, kind, target_id) in [
-        (ApiProduct::Native, OperationKind::WakeSandbox, "sbx_reader_native"),
-        (ApiProduct::Ecw, OperationKind::WakeSandbox, "sbx_reader_ecw_wake"),
-        (ApiProduct::Ecw, OperationKind::PauseSandbox, "sbx_reader_ecw_pause"),
-        (ApiProduct::Ecw, OperationKind::DeleteSandbox, "sbx_reader_ecw_delete"),
+        (
+            ApiProduct::Native,
+            OperationKind::WakeSandbox,
+            "sbx_reader_native",
+        ),
+        (
+            ApiProduct::Ecw,
+            OperationKind::WakeSandbox,
+            "sbx_reader_ecw_wake",
+        ),
+        (
+            ApiProduct::Ecw,
+            OperationKind::PauseSandbox,
+            "sbx_reader_ecw_pause",
+        ),
+        (
+            ApiProduct::Ecw,
+            OperationKind::DeleteSandbox,
+            "sbx_reader_ecw_delete",
+        ),
     ] {
         created.push(create_queued_operation(&store, org_id, product, kind, target_id).await?);
     }

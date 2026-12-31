@@ -52,19 +52,25 @@ pub struct Session {
 
 impl Session {
     /// Read `application_name`: `<service>@<level>`, or a bare service name
-    /// at [`UNSTAMPED_LEVEL`]. A suffix that isn't a level is part of the
-    /// name.
-    #[must_use]
-    pub fn parse(application_name: &str) -> Self {
+    /// at [`UNSTAMPED_LEVEL`]. A stamp whose level isn't a level is an
+    /// error: it could be any release, and no level it could stand for is
+    /// safe under every rule.
+    pub fn parse(application_name: &str) -> Result<Self, UnreadableLevel> {
         match application_name.rsplit_once('@') {
-            Some((service, level)) if !service.is_empty() => match level.parse() {
-                Ok(level) => Self {
-                    service: service.to_owned(),
-                    level,
+            Some((service, level)) if !service.is_empty() => level.parse().map_or_else(
+                |_| {
+                    Err(UnreadableLevel {
+                        application_name: application_name.to_owned(),
+                    })
                 },
-                Err(_) => Self::unstamped(application_name),
-            },
-            _ => Self::unstamped(application_name),
+                |level| {
+                    Ok(Self {
+                        service: service.to_owned(),
+                        level,
+                    })
+                },
+            ),
+            _ => Ok(Self::unstamped(application_name)),
         }
     }
 
@@ -91,9 +97,27 @@ impl Session {
     }
 }
 
+/// A session stamped with a level that isn't one.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("session {application_name:?} names no level, so which release it runs is unknown")]
+pub struct UnreadableLevel {
+    pub application_name: String,
+}
+
+/// Why the sessions proved nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionsError {
+    #[error(transparent)]
+    Db(#[from] DbError),
+    /// A pair service's session carries a level that isn't one.
+    #[error(transparent)]
+    UnreadableLevel(UnreadableLevel),
+}
+
 /// The distinct [`PAIR_SERVICES`] sessions open on this database under the
-/// caller's login, the caller's own included.
-pub async fn space_sessions(executor: impl Executor<'_>) -> Result<Vec<Session>, DbError> {
+/// caller's login, the caller's own included. A pair service's session
+/// whose stamp names no level fails the read.
+pub async fn space_sessions(executor: impl Executor<'_>) -> Result<Vec<Session>, SessionsError> {
     let names = sqlx::query_scalar::<_, String>(sql!(
         "SELECT DISTINCT application_name
          FROM pg_stat_activity
@@ -102,12 +126,23 @@ pub async fn space_sessions(executor: impl Executor<'_>) -> Result<Vec<Session>,
            AND application_name LIKE 'space-%'"
     ))
     .fetch_all(executor.into_sqlx())
-    .await?;
-    let mut sessions: Vec<Session> = names
-        .iter()
-        .map(|name| Session::parse(name))
-        .filter(Session::is_pair_service)
-        .collect();
+    .await
+    .map_err(DbError::from)?;
+    let mut sessions = Vec::new();
+    for name in &names {
+        match Session::parse(name) {
+            Ok(session) if session.is_pair_service() => sessions.push(session),
+            Ok(_) => {}
+            Err(error) => {
+                let service = name
+                    .rsplit_once('@')
+                    .map_or(name.as_str(), |(service, _)| service);
+                if Session::unstamped(service).is_pair_service() {
+                    return Err(SessionsError::UnreadableLevel(error));
+                }
+            }
+        }
+    }
     sessions.sort();
     sessions.dedup();
     Ok(sessions)

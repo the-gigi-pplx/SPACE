@@ -21,9 +21,12 @@
 //! controller waits, whenever it starts, until no newer API replica remains
 //! and no operation a newer release marked as needing a newer executor
 //! (`requires_level`: the wakes and resumes N+1 records, since N's executor
-//! doesn't settle a pending suspend before a wake as the shared core does)
-//! and no `ecw` operation is queued or running; with every `ecw` operation
-//! drained, rolling back past N is safe too. That work is read from the
+//! doesn't settle a pending suspend before a wake as the shared core does,
+//! and every `ecw` operation N+1 records, since N's executor doesn't record
+//! the typed refusal N+1's waiter answers from) is queued or running; with
+//! that drained no `ecw` operation is left, so rolling back past N is safe
+//! too. This one mark is the only rule for which work N can't run: the
+//! claim filter and this wait read the same column. That work is read from the
 //! rows, not inferred from which newer processes are connected, so a
 //! rollback whose newer controller died before it drained still holds, and
 //! N's dispatchers leave the marked work unclaimed meanwhile. N records no
@@ -127,8 +130,8 @@ impl fmt::Display for Hold {
             ),
             Self::RollbackWork(work) => write!(
                 f,
-                "{} operations that need a newer executor and {} ecw operations are queued or running",
-                work.newer, work.ecw
+                "{} operations that need a newer executor are queued or running",
+                work.newer
             ),
         }
     }
@@ -247,26 +250,22 @@ impl Evidence {
 }
 
 /// Why a read proved nothing, so the replica holds.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum ReadError {
-    Db(pplx_space_postgres_pool::DbError),
+    #[error(transparent)]
+    Db(#[from] pplx_space_postgres_pool::DbError),
+    #[error("{0}")]
     Pods(pods::PodsError),
+    #[error(transparent)]
+    Level(release::UnreadableLevel),
 }
 
-impl fmt::Display for ReadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Db(error) => write!(f, "{error}"),
-            Self::Pods(error) => write!(f, "{error}"),
+impl From<release::SessionsError> for ReadError {
+    fn from(error: release::SessionsError) -> Self {
+        match error {
+            release::SessionsError::Db(error) => Self::Db(error),
+            release::SessionsError::UnreadableLevel(error) => Self::Level(error),
         }
-    }
-}
-
-impl std::error::Error for ReadError {}
-
-impl From<pplx_space_postgres_pool::DbError> for ReadError {
-    fn from(error: pplx_space_postgres_pool::DbError) -> Self {
-        Self::Db(error)
     }
 }
 

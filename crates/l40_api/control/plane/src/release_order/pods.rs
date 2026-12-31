@@ -8,7 +8,10 @@
 //! older release that is up but disconnected is still seen. A pod without
 //! the label, which a release before the label is, reads as
 //! [`UNSTAMPED_LEVEL`](pplx_space_postgres_pool::release::UNSTAMPED_LEVEL), so the oldest release fails closed rather than
-//! reading as compatible.
+//! reading as compatible. A label that is present but isn't a level says
+//! nothing about the release, so the list proves nothing and the replica
+//! holds: no level it could stand for is safe under every rule (the oldest
+//! fails open for a rollback's check for newer releases).
 //!
 //! The chart names the pods ([`API_PODS_ENV`], [`CONTROLLER_PODS_ENV`],
 //! label selectors) and this pod ([`POD_NAME_ENV`]). A replica that can't
@@ -87,12 +90,15 @@ pub(crate) struct PairPod {
 #[cfg(any(feature = "kubernetes", test))]
 impl PairPod {
     /// The release level this pod runs: its label, or [`UNSTAMPED_LEVEL`]
-    /// when the label is missing or isn't a level.
-    fn level(&self) -> u32 {
-        self.level
-            .as_deref()
-            .and_then(|level| level.parse().ok())
-            .unwrap_or(UNSTAMPED_LEVEL)
+    /// when it has none. A label that isn't a level is an error.
+    fn level(&self) -> Result<u32, PodsError> {
+        match self.level.as_deref() {
+            None => Ok(UNSTAMPED_LEVEL),
+            Some(label) => label.parse().map_err(|_| PodsError::UnreadableLevel {
+                pod: self.name.clone(),
+                label: label.to_owned(),
+            }),
+        }
     }
 }
 
@@ -111,6 +117,9 @@ pub(crate) enum PodsError {
     /// This replica's pod is labelled with another release's level.
     OwnLevel { label: Option<String>, level: u32 },
     #[cfg(any(feature = "kubernetes", test))]
+    /// A pod of the pair carries a level label that isn't a level.
+    UnreadableLevel { pod: String, label: String },
+    #[cfg(feature = "kubernetes")]
     /// The apiserver read failed.
     List(String),
 }
@@ -136,6 +145,11 @@ impl fmt::Display for PodsError {
                 "this pod's {LEVEL_LABEL} is {label:?}, not {level}: its chart isn't this release's"
             ),
             #[cfg(any(feature = "kubernetes", test))]
+            Self::UnreadableLevel { pod, label } => write!(
+                f,
+                "pod {pod}'s {LEVEL_LABEL} is {label:?}, not a level, so which release it runs is unknown"
+            ),
+            #[cfg(feature = "kubernetes")]
             Self::List(error) => write!(f, "listing the pair's pods failed: {error}"),
         }
     }
@@ -162,24 +176,25 @@ pub(crate) fn pair_sessions(
         .ok_or_else(|| PodsError::OwnPodMissing {
             pod: own.to_owned(),
         })?;
-    if me.level() != level {
+    if me.level().ok() != Some(level) {
         return Err(PodsError::OwnLevel {
             label: me.level.clone(),
             level,
         });
     }
-    let api = api.iter().filter(|pod| !pod.finished).map(|pod| Session {
-        service: pod.service.clone().unwrap_or_else(|| pod.name.clone()),
-        level: pod.level(),
+    let api = api.iter().filter(|pod| !pod.finished).map(|pod| {
+        Ok(Session {
+            service: pod.service.clone().unwrap_or_else(|| pod.name.clone()),
+            level: pod.level()?,
+        })
     });
-    let controllers = controllers
-        .iter()
-        .filter(|pod| !pod.finished)
-        .map(|pod| Session {
+    let controllers = controllers.iter().filter(|pod| !pod.finished).map(|pod| {
+        Ok(Session {
             service: CLUSTER_CONTROLLER.to_owned(),
-            level: pod.level(),
-        });
-    let mut sessions: Vec<Session> = api.chain(controllers).collect();
+            level: pod.level()?,
+        })
+    });
+    let mut sessions = api.chain(controllers).collect::<Result<Vec<_>, _>>()?;
     sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
     sessions.dedup();
     Ok(sessions)

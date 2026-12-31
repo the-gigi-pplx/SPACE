@@ -16,7 +16,7 @@ fn at(service: &str, level: u32) -> Session {
     }
 }
 
-const WORK: PendingRollbackWork = PendingRollbackWork { newer: 2, ecw: 1 };
+const WORK: PendingRollbackWork = PendingRollbackWork { newer: 2 };
 
 /// The rules the next release, N+1, holds itself to.
 const NEXT: Rules = Rules {
@@ -154,7 +154,7 @@ fn every_hold_says_what_to_do() {
             "no space-cluster-controller@3 is connected",
             "space-cluster-controller@2 still runs; the API starts once every controller is upgraded",
             "space-api@3 is newer; roll the API back before the controller",
-            "2 operations that need a newer executor and 1 ecw operations are queued or running",
+            "2 operations that need a newer executor are queued or running",
         ]
     );
 }
@@ -279,7 +279,7 @@ async fn marked_work_committed_while_the_pods_are_read_still_holds() -> TestResu
     .await?;
     assert_eq!(
         holds,
-        vec![Hold::RollbackWork(PendingRollbackWork { newer: 1, ecw: 0 })]
+        vec![Hold::RollbackWork(PendingRollbackWork { newer: 1 })]
     );
     Ok(())
 }

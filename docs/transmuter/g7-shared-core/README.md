@@ -182,14 +182,25 @@ fails, and rolls back the whole tick, when any claimed row is `ecw`, and an
 old executor's `deny_unknown_fields` rejects the new payload keys.
 Within each release the order of controller and API doesn't matter.
 
-Rollback: N+1 to N at any time, in any order of components. N runs the
-`ecw` operations N+1 left queued or running (a `repair` wake repairs the
-runtime there too), owner scope keeps hiding
-them, and N's in-request ECW paths take over new requests. Rolling back
-past N, to the base, needs no `ecw` operation queued or running first
-(queued work and deferred retries can live up to the operation age
-deadline, 1800 s by default) and retained `ecw` rows aged out of an admin
-list page.
+Rollback: N+1 to N at any time, API first, then the cluster controller,
+for the same reason. N+1 marks every operation N's executor can't run
+correctly with its level (`requires_level`): a wake or resume, of any
+product, since N doesn't settle a pending suspend before a user's wake
+or resume, and every `ecw` operation, since N doesn't record the typed
+refusal N+1's waiter answers from. N's dispatchers leave marked rows
+unclaimed, and an N controller waits before it contends for the lease
+until no N+1 API runs and no marked row is queued or running. The chart
+rolls the controller with its old replicas leading (`maxUnavailable: 0`),
+so the N+1 controller keeps leading and drains that work while the N
+replica waits, and the rollout finishes once it has. N's in-request ECW
+paths take over new requests behind any queued pause, and owner scope
+keeps hiding the `ecw` rows. If the N+1 controller is gone first (its
+pods deleted, or a rollout forced past the wait), the marked work has no
+executor and the N controller holds and says so (`rollback_work` under
+`release_order.held`): deploy the N+1 controller again, which leads and
+drains it, then roll it back. Once N runs, no `ecw` operation is queued
+or running, so rolling back past N, to the base, needs only retained
+`ecw` rows aged out of an admin list page.
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
