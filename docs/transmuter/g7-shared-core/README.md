@@ -277,7 +277,10 @@ started less than 60 s ago (`pg_postmaster_start_time()`; reason
 `database_restarted`), since a running replica's pool may not have
 reconnected after a restart and a missing session reads as none, and it
 latches only on two clean reads 30 s apart with the same database start
-and no held read between them. The check then latches. It is not a readiness probe, so a
+and no held read between them. Each read takes the database start, the
+sessions and the pending work on one connection, which can't outlive a
+restart, so a read never pairs one server's start with another server's
+sessions. The check then latches. It is not a readiness probe, so a
 straggler that connects later can't take live replicas out of service.
 While a replica waits, the ones it would replace keep serving: both
 Deployments roll with `maxUnavailable: 0`, and the newer controller a
@@ -416,7 +419,11 @@ Evidence is kept outside this repository, grouped as follows:
   fix, and the full gate (fmt, clippy, the arch check, workspace nextest and
   Bazel).
 - `codex/`: Codex review rounds against the base, each finding fixed or
-  answered. `round133.txt` (at `faec8f0e2a`) raised two P1s, both removed
+  answered. `round134.txt` (at `e67e0c4923`) raised no P1 and two P2s,
+  both fixed: the restart check's facts came from separate pool
+  connections (now one connection per read), and a TTL test had a 150 ms
+  timing margin (it now compares the key's remaining milliseconds).
+  `round133.txt` (at `faec8f0e2a`) raised two P1s, both removed
   by construction rather than patched: a one-statement lease open lost
   the deadline check its transaction made after a row-lock wait (the open
   is N's transaction again), and ECW's inline claims relied on the

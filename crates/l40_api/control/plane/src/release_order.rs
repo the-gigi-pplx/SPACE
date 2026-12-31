@@ -240,16 +240,21 @@ struct Snapshot {
     database_started: i64,
 }
 
-/// What this replica waits on now.
+/// What this replica waits on now. Every fact is read on one connection,
+/// so all of them come from the server whose start the snapshot carries:
+/// a connection doesn't survive a database restart, and a restart between
+/// the reads fails the read rather than pairing one server's start with
+/// another's sessions.
 async fn read(
     db: &Db,
     role: Role,
     timing: Timing,
 ) -> Result<Snapshot, pplx_space_postgres_pool::DbError> {
-    let start = release::database_start(db).await?;
-    let sessions = release::space_sessions(db).await?;
+    let mut conn = db.acquire().await?;
+    let start = release::database_start(&mut conn).await?;
+    let sessions = release::space_sessions(&mut conn).await?;
     let work = if controller_rolls_back(RULES, role, release::READER_LEVEL, &sessions) {
-        Some(operations::pending_rollback_work(db).await?)
+        Some(operations::pending_rollback_work(&mut conn).await?)
     } else {
         None
     };

@@ -193,17 +193,25 @@ async fn an_equal_key_ttl_within_the_same_second_extends_the_key() -> TestResult
         .await?;
     // `TTL` still rounds to 2 s here; the key must be extended anyway.
     tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = key_pttl(&store, &key).await?;
     store
         .acquire(&key, 2, ttl, ttl, &Uuid::now_v7().to_string(), false)
         .await?;
-    // Past the first slot's deadline, before the second's.
-    tokio::time::sleep(Duration::from_millis(1850)).await;
-    let after = store
-        .acquire(&key, 1, HOLD, KEY_TTL, &Uuid::now_v7().to_string(), false)
-        .await?;
+    let after = key_pttl(&store, &key).await?;
+    // Time only shortens a key that wasn't extended, so a longer one was,
+    // however late either read runs.
     assert!(
-        after.over_cap && !after.added && after.count == 1,
-        "the second slot must outlive the first one's key expiry"
+        after > before,
+        "the second acquire must extend the key: {before} ms, then {after} ms"
     );
     Ok(())
+}
+
+/// The key's remaining lifetime in milliseconds, as Redis reports it.
+async fn key_pttl(store: &RedisConcurrencyStore, key: &str) -> TestResult<i64> {
+    let mut conn = store.pool.get().await?;
+    Ok(redis::cmd("PTTL")
+        .arg(key)
+        .query_async::<i64>(&mut conn)
+        .await?)
 }
