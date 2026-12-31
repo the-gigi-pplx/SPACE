@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use pplx_space_db_test_fixtures::pg_test_db;
 use pplx_space_release_compat::plan::{Fleet, Outcome, Run, Unit, first_forbidden};
-use pplx_space_release_compat::{SPEC, Service, rules_for, simulate};
+use pplx_space_release_compat::{SPEC, Service, deploy_order, rules_for, simulate};
 use pplx_space_test_env::TestResult;
 use sqlx::ConnectOptions as _;
 use sqlx::Connection as _;
@@ -49,6 +49,58 @@ const DEPLOY_PY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../../bazel/systemtest/deploy.py"
 ));
+
+/// The spec's deploy order as the deployers read it, and where from.
+const RELEASE_ORDER_PATH: &str = "bazel/systemtest/release_order.json";
+const RELEASE_ORDER_JSON: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../bazel/systemtest/release_order.json"
+));
+
+/// The deployer units of each service of the pair.
+const API_UNITS: &[&str] = &["space-api", "space-admin-api", "space-internal-api"];
+
+fn units_of(service: Service) -> Vec<String> {
+    match service {
+        Service::Api => API_UNITS.iter().map(|&u| u.to_owned()).collect(),
+        Service::Controller => vec![CONTROLLER.to_owned()],
+    }
+}
+
+/// The phases of `direction` (`upgrade` or `rollback`) in the checked-in
+/// order file.
+fn file_phases(direction: &str) -> Vec<Vec<String>> {
+    let file: serde_json::Value =
+        serde_json::from_str(RELEASE_ORDER_JSON).expect("the order file is JSON");
+    serde_json::from_value(file[direction].clone())
+        .unwrap_or_else(|e| panic!("{RELEASE_ORDER_PATH}: {direction}: {e}"))
+}
+
+/// The plan a deployer that follows the order file's upgrade phases runs:
+/// each unit after every unit of the phase before.
+fn spec_order_plan() -> Vec<Unit> {
+    let phases = file_phases("upgrade");
+    let leak = |s: &str| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) };
+    let mut plan = Vec::new();
+    let mut before: &'static [&'static str] = &[];
+    for phase in &phases {
+        for unit in phase {
+            let service = if unit == CONTROLLER {
+                Service::Controller
+            } else {
+                Service::Api
+            };
+            plan.push(Unit {
+                name: leak(unit),
+                service,
+                after: before,
+            });
+        }
+        let names: Vec<&'static str> = phase.iter().map(|u| leak(u)).collect();
+        before = Box::leak(names.into_boxed_slice());
+    }
+    plan
+}
 
 /// The `resource_deps` of Tilt resource `name`, read from the Tiltfile.
 fn tilt_deps(tiltfile: &str, name: &str) -> Vec<String> {
@@ -226,9 +278,10 @@ fn an_upgrade_over_n_completes_controller_first() {
 /// Open: an upgrade over a uniform N deadlocks under both plans the
 /// repository ships. The Tiltfile and the launcher roll the API first, and
 /// the API holds on the N controller, which waits for the API. The upgrade
-/// order lives only in the README; a shipped plan (or the deployers' own
-/// dependency) that rolls the controller first over a live release closes
-/// it. Then assert every shipped plan completes over N.
+/// order lives only in the README and in the spec's order file
+/// (`bazel/systemtest/release_order.json`), which no deployer reads yet.
+/// Both deployers ordering by that file closes it. Then assert every
+/// shipped plan completes over N.
 #[test]
 fn open_an_upgrade_over_n_deadlocks_under_every_shipped_plan() {
     for (name, plan) in [("tilt", tilt_plan()), ("launcher", launcher_plan())] {
@@ -238,6 +291,50 @@ fn open_an_upgrade_over_n_deadlocks_under_every_shipped_plan() {
             "{name} completes over N now: the finding is fixed, assert completion instead"
         );
     }
+}
+
+/// The checked-in order file is the spec's derived deploy order for this
+/// release, so a deployer that reads it can't drift from the spec. On a
+/// mismatch, the message is the file to write.
+#[test]
+fn the_release_order_file_is_the_specs() {
+    let order = deploy_order(&SPEC, release::READER_LEVEL);
+    let phases = |services: &[Service]| -> Vec<Vec<String>> {
+        services.iter().map(|&s| units_of(s)).collect()
+    };
+    let derived = (phases(&order.upgrade), phases(&order.rollback));
+    assert_eq!(
+        (file_phases("upgrade"), file_phases("rollback")),
+        derived,
+        "{RELEASE_ORDER_PATH} drifted from the spec: write upgrade {:?}, rollback {:?}",
+        derived.0,
+        derived.1
+    );
+}
+
+/// The spec's order completes fresh and over a uniform N, and never runs
+/// a pair the spec forbids.
+#[test]
+fn the_specs_deploy_order_completes_fresh_and_over_n() {
+    let plan = spec_order_plan();
+    assert_completes("spec order, fresh", &roll(&plan, &Fleet::fresh()));
+    assert_completes(
+        "spec order, over N",
+        &roll(&plan, &Fleet::uniform(&plan, 2)),
+    );
+}
+
+/// Open (with #11): neither deployer reads the spec's order file; each
+/// hand-orders the pair, the API first. Closes when the Tiltfile and
+/// deploy.py both read it (and order by it). Then assert both read it,
+/// and flip `open_an_upgrade_over_n_deadlocks_under_every_shipped_plan`.
+#[test]
+fn open_the_deployers_do_not_read_the_specs_deploy_order() {
+    let file = RELEASE_ORDER_PATH.rsplit('/').next().expect("a file name");
+    assert!(
+        !(TILTFILE.contains(file) && DEPLOY_PY.contains(file)),
+        "both deployers read {RELEASE_ORDER_PATH} now: assert they do instead"
+    );
 }
 
 /// Open: an N+1 API goes ready beside an N controller that runs but

@@ -481,6 +481,7 @@ space_rust_test(
         "src/golden_lifecycle/admission.rs",
         "src/golden_lifecycle/admission/tests.rs",
         "src/golden_lifecycle/busy_tests.rs",
+        "src/golden_lifecycle/busy_tests/lease_invariants.rs",
         "src/golden_lifecycle/create_deadline_tests.rs",
         "src/golden_lifecycle/delete_tests.rs",
         "src/golden_lifecycle/first_write_tests.rs",

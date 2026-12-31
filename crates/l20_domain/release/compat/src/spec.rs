@@ -2,7 +2,8 @@
 //! readers only) and release N+1 (level 3, the shared core).
 
 use crate::{
-    Artifact, Assumption, Class, Drain, Release, Requirement, Service, Spec, Status, Switch,
+    Approval, Artifact, Assumption, Class, Drain, Release, Requirement, Service, Spec, Status,
+    Switch,
 };
 
 /// `SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED`: on, the
@@ -138,20 +139,28 @@ const ARTIFACTS: &[Artifact] = &[
     },
 ];
 
+/// The maintainer decision that retires every switch the pair reads:
+/// N+1 fixes each at its target behavior.
+const RETIRE_THE_SWITCHES: Approval = Approval {
+    by: "Gigi",
+    reference: "maintainer decision: \"let's retire the switches. This work is about fully \
+                transmuting SPACE\" (supersede switch retirement reported Dec 30, 2026)",
+};
+
 const SWITCHES: &[Switch] = &[
     Switch {
         env: KEYED_CLAIM,
         read_at: &[1, 2],
         default: true,
         fixed: true,
-        retirement_approved_by: None,
+        retirement: Some(RETIRE_THE_SWITCHES),
     },
     Switch {
         env: DURABLE_SUSPEND_SUPERSEDE,
         read_at: &[1, 2],
         default: false,
         fixed: true,
-        retirement_approved_by: None,
+        retirement: Some(RETIRE_THE_SWITCHES),
     },
 ];
 

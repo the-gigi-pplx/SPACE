@@ -589,3 +589,5 @@ async fn a_wake_that_joined_a_failed_wake_after_running_is_busy() -> TestResult 
     assert_eq!((open, lifecycle.as_str()), (None, "stopped"));
     Ok(())
 }
+
+mod lease_invariants;

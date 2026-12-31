@@ -19,7 +19,10 @@ load(
 
 # The control plane's release-order tests read the launcher's rollout order.
 exports_files(
-    ["deploy.py"],
+    [
+        "deploy.py",
+        "release_order.json",
+    ],
     visibility = ["//crates/l40_api/control/plane:__pkg__"],
 )
 

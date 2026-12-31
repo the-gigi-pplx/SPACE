@@ -1,5 +1,8 @@
 use crate::spec::{DURABLE_SUSPEND_SUPERSEDE, SPEC};
-use crate::{Blocker, Drain, Rules, merge_blockers, rollback_drain, rules_for, unmet_requirements};
+use crate::{
+    Blocker, DeployOrder, Drain, Rules, Service, deploy_order, merge_blockers, rollback_drain,
+    rules_for, unmet_requirements,
+};
 
 /// The gate rules each release hard-codes follow from the rows.
 #[test]
@@ -42,12 +45,39 @@ fn a_rollback_to_n_drains_ecw_work_and_every_activation() {
     assert!(rollback_drain(&SPEC, 2, 1).is_empty());
 }
 
-/// N+1 can't merge while N is only merged, nor while it retires the
-/// supersede switch (off by default under N) without approval.
+/// N+1 can't merge while N is only merged. Its retirement of the
+/// supersede switch (off by default under N) is approved, so it doesn't
+/// block.
 #[test]
-fn n_plus_1_is_blocked_until_n_is_deployed_and_the_retirement_approved() {
+fn n_plus_1_is_blocked_until_n_is_deployed() {
     assert_eq!(
         merge_blockers(&SPEC, 3),
+        vec![Blocker::PrerequisiteNotDeployed {
+            level: 2,
+            name: "release N (readers)",
+        }]
+    );
+}
+
+/// The same rows without the supersede switch's approval block N+1 on it:
+/// retiring a switch whose fixed behavior isn't its default needs one.
+#[test]
+fn an_unapproved_retirement_of_the_supersede_switch_blocks_n_plus_1() {
+    let switches: Vec<crate::Switch> = SPEC
+        .switches
+        .iter()
+        .map(|s| {
+            let mut s = *s;
+            s.retirement = None;
+            s
+        })
+        .collect();
+    let spec = crate::Spec {
+        switches: Box::leak(switches.into_boxed_slice()),
+        ..SPEC
+    };
+    assert_eq!(
+        merge_blockers(&spec, 3),
         vec![
             Blocker::PrerequisiteNotDeployed {
                 level: 2,
@@ -92,4 +122,22 @@ fn an_n_plus_1_that_can_turn_the_keyed_claim_off_fails_its_inline_claim() {
     let (unmet, _) = unmet_requirements(&spec, 3);
     assert_eq!(unmet.len(), 1, "{unmet:?}");
     assert_eq!(unmet[0].controller_level, 3);
+}
+
+/// N+1 rolls the controller first (its API needs an N+1 controller) and
+/// rolls back API first (N's controller drains N+1's work); N, whose API
+/// needs no newer controller, rolls the API first.
+#[test]
+fn the_deploy_order_follows_from_the_rows() {
+    assert_eq!(
+        deploy_order(&SPEC, 3),
+        DeployOrder {
+            upgrade: vec![Service::Controller, Service::Api],
+            rollback: vec![Service::Api, Service::Controller],
+        }
+    );
+    assert_eq!(
+        deploy_order(&SPEC, 2).upgrade,
+        vec![Service::Api, Service::Controller]
+    );
 }

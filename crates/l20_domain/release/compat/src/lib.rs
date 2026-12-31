@@ -10,6 +10,9 @@
 //!   whether its controller drains newer work when rolled back);
 //! - [`rollback_drain`]: the operations a rollback from one level to
 //!   another must see drained;
+//! - [`deploy_order`]: the order a deployer starts the pair's services in,
+//!   rolling forward and rolling back, which the deployers read from a
+//!   checked-in file the control plane's tests hold equal to it;
 //! - [`merge_blockers`]: why a release can't merge yet (a prerequisite
 //!   release not deployed, a switch retired without approval);
 //! - [`unmet_requirements`]: a written artifact whose runtime requirement
@@ -114,8 +117,16 @@ pub struct Switch {
     pub default: bool,
     /// The value a release that doesn't read it behaves as.
     pub fixed: bool,
-    /// Who approved retiring it, when a level stops reading it.
-    pub retirement_approved_by: Option<&'static str>,
+    /// The maintainer approval of retiring it, when a level stops reading
+    /// it and behaves unlike its default.
+    pub retirement: Option<Approval>,
+}
+
+/// A maintainer's recorded approval: who, and the decision it rests on.
+#[derive(Clone, Copy, Debug)]
+pub struct Approval {
+    pub by: &'static str,
+    pub reference: &'static str,
 }
 
 /// An operator precondition the spec takes as given rather than proves,
@@ -200,6 +211,37 @@ pub fn rules_for(spec: &Spec, level: u32) -> Rules {
         api_needs_controller_at,
         controller_rollback_drains,
     }
+}
+
+/// The order a deployer starts the pair's services in: each phase starts
+/// only once the one before it is ready.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeployOrder {
+    /// Rolling forward to the release, over an older one or fresh.
+    pub upgrade: Vec<Service>,
+    /// Rolling back from the release to the one below it.
+    pub rollback: Vec<Service>,
+}
+
+/// The order a deployer rolls `level` in. Forward, the controller goes
+/// first when `level`'s API needs a controller at its own level beside it
+/// (an API that went first would hold on the older controller, which a
+/// deployer rolls only after the API). Back, the API goes first when the
+/// release below's controller waits for the newer API's work to drain.
+#[must_use]
+pub fn deploy_order(spec: &Spec, level: u32) -> DeployOrder {
+    let rules = rules_for(spec, level);
+    let upgrade = if rules.api_needs_controller_at.is_some() {
+        vec![Service::Controller, Service::Api]
+    } else {
+        vec![Service::Api, Service::Controller]
+    };
+    let rollback = if rules_for(spec, level.saturating_sub(1).max(1)).controller_rollback_drains {
+        vec![Service::Api, Service::Controller]
+    } else {
+        vec![Service::Controller, Service::Api]
+    };
+    DeployOrder { upgrade, rollback }
 }
 
 /// What a rollback from `from` to `to` drains first: the drains of every
@@ -300,7 +342,7 @@ pub fn merge_blockers(spec: &Spec, level: u32) -> Vec<Blocker> {
                 s.read_at.iter().any(|&l| l < level)
                     && !s.read_at.contains(&level)
                     && s.fixed != s.default
-                    && s.retirement_approved_by.is_none()
+                    && s.retirement.is_none()
             })
             .map(|s| Blocker::SwitchRetiredWithoutApproval { env: s.env }),
     );
