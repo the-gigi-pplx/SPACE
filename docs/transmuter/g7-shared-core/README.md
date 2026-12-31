@@ -185,7 +185,8 @@ fast-forward only, so each release is a commit whose tree is that release:
 Earlier commits on the branch are superseded cuts of the same pair
 (`7d2e5f16c5` and `58d76a0ef2`, then `ae6905fb1d` and `0a0ca9280f`, then
 `3961710798` and `c3c0971ef9`, then `ac7a33ac34` and `7db02b1106`, then
-`9cf337a499` and `72e9b4b885`, then `acbd13632c` and `40f6df4f47`),
+`9cf337a499` and `72e9b4b885`, then `acbd13632c` and `40f6df4f47`, then
+the N+1 cut `83a42be937` over the N above),
 before review added N's caller attribution, its connect, resume and pause
 holds, its repair wake and the startup order gate and narrowed the gate to
 the pair's services; deploy the two above.
@@ -312,7 +313,10 @@ The kill switch for ECW's inline claims is the native one:
 inline claim, ECW's included, and leaves the operations to the dispatcher.
 
 The upgrade base → N → N+1 (controller first) and the rollback N+1 → N
-(API first) ran on KinD; see
+(API first) ran on KinD, and so did the three wrong orders (base straight
+to N+1, the N+1 API before its controller, and the N controller beside a
+live N+1 API or a queued wake): each stalled with the old replicas serving
+and resumed once the order was right; see
 [Mixed versions](#mixed-versions).
 
 ## Supersede always on
@@ -391,18 +395,26 @@ Evidence is kept outside this repository, grouped as follows:
   fix, and the full gate (fmt, clippy, the arch check, workspace nextest and
   Bazel).
 - `codex/`: Codex review rounds against the base, each finding fixed or
-  answered. The last round (`round127.txt`, at `d145c0d1f9`) raises one
-  P1: that N+1 gate its `ecw` writes until compatible readers are
-  deployed, and one P2 that's the ambiguous-commit residual below.
+  answered. The last round (`round131.txt`, at `b7e960e782`) raises two
+  P1s, both answered above: that the reader release ship and settle
+  before N+1 (it is release N, deployed first), and that a database
+  outage can hide a connected older controller from the gate (the
+  accepted absence-as-compatible gap). `round127.txt` (at `d145c0d1f9`)
+  asked that N+1 gate its `ecw` writes until compatible readers are
+  deployed; the startup order gate now enforces that order.
   `round126.txt` also asked to keep the supersede switch, which this
-  release retires by decision. The release pair answers it with the deploy order (N
-  everywhere before N+1) rather than a runtime gate.
+  release retires by decision.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
-- `gates/g7-full-supersede-on-single-open.out`: the full gate at the N+1
-  head `d145c0d1f9`; `gates/g7-full-7a425e3538.out` at the previous one, and
+- `gates/g7-full-release-order-final.out`: the full gate at the N+1 head
+  `b7e960e782`; `gates/g7-full-supersede-on-single-open.out` at
+  `d145c0d1f9`, `gates/g7-full-7a425e3538.out` before it, and
   `gates/g7-full-run25-88604b.out` with the switches retired.
+- `kind/devbox/b7e960e782-order/`: the release pair on KinD at the N+1 head
+  `b7e960e782` with N `ee27a27fb4` (`all13b.out`: the N+1 tests, the mixed
+  run and the wrong orders; `orderC.out`: the rollback case rerun; per-step
+  logs in `g7logs/`).
 - `kind/devbox/d145c0d1f9-pair/`: the release pair on KinD at the N+1 head
   `d145c0d1f9` (`all12.out`, with per-step logs in `logs.tgz`).
 - `kind/devbox/7a425e3538-pair/`: the release pair on KinD (`all11.out` at
@@ -468,7 +480,12 @@ KinD numbers are relative, never capacity evidence.
 
 ### KinD runs at the final head
 
-At the N+1 head `d145c0d1f9` (`kind/devbox/d145c0d1f9-pair/all12.out`;
+At the N+1 head `b7e960e782` (`kind/devbox/b7e960e782-order/all13b.out`;
+the stack brought up base → N → N+1, controller first) the wake, delete and
+suspend scenario suite (32/32), the three ECW smokes, the seven files/exec smokes,
+the SDK suite and the reconnect-restore loop (3/3) passed.
+
+At `d145c0d1f9` (`kind/devbox/d145c0d1f9-pair/all12.out`;
 supersede always on, no switch on any deployment) the stack came up clean,
 the wake, delete and suspend scenario suite passed 32/32, and the three ECW
 smokes, the seven files/exec smokes, the SDK suite and the
@@ -511,6 +528,30 @@ restore (p50 +335 ms); ECW is the faster side there, so it is reported as
 measured rather than as an ECW regression.
 
 ### Mixed versions
+
+At `b7e960e782` with N `ee27a27fb4` (`kind/devbox/b7e960e782-order/`) the
+sequence below ran with the startup order gate: base prepared and N used;
+N prepared and the N+1 controller, then N+1 everywhere, used; N+1 prepared
+and the rollback (API to N, a drain of one 5 s poll, then the controller to
+N) used. Every cross-row step, the SDK suite and the reconnect loop passed
+at every step, and no replica logged a reader error.
+
+The wrong orders then ran on the same stack, each with the SDK suite
+against the replicas still serving:
+
+| Wrong order | Held replicas and the logged reason | SDK while held | Fix | After the fix |
+|---|---|---|---|---|
+| base everywhere, then N+1 straight over it | the N+1 controller, API and admin API, on `space-api@1` and `space-cluster-controller@1`; base replicas serve | pass | N everywhere, then the N+1 controller, then the API | every rollout completes, SDK passes |
+| N everywhere, then the N+1 API first | the N+1 API and admin API, on `space-cluster-controller@2`; N replicas serve | pass | roll the N+1 controller | the held API replicas log "release order met" (36–42 s), SDK passes |
+| N+1 everywhere, then the N controller, with a wake queued | the N controller, on the newer `@3` API sessions; the N+1 controllers keep leading | pass | the API back to N: still held, now on "1 wakes or resumes ... queued or running"; then the wake ends | the controller starts 2 s after the wake ends, SDK passes |
+
+Held replicas logged every 30 s with the wait so far. The rollback case's
+first run (`all13b.out`) never ended its queued wake (the script's cancel
+named a malformed id), and the controller held for its full rollout
+deadline as it should; `orderC.out` is the rerun. An in-place bring-up over
+a live N, which rolls the API first, stalled the same way (seen live, not
+archived): the N+1 API kept restarting through its startup probe while
+the N replicas served.
 
 At `d145c0d1f9` (`kind/devbox/d145c0d1f9-pair/`) the same sequence ran with
 N at its default (supersede off) and N+1 always on, the flip a real rollout
@@ -568,16 +609,19 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 413 | +31006/−11595 (net +19411) |
-| base `907b1f03d0` | 61 | +3736/−933 (net +2803) |
-| release N `9cf337a499` | 56 | +3606/−1127 (net +2479) |
-| the switch-free head `10d6a17617` | 30 | +563/−1181 (net −618) |
-| the previous N+1 head `7a425e3538` | 13 | +85/−168 (net −83) |
+| main `a229e69e8f` | 422 | +31524/−11609 (net +19915) |
+| base `907b1f03d0` | 71 | +4271/−954 (net +3317) |
+| release N `ee27a27fb4` | 61 | +3705/−1180 (net +2525) |
+| the previous N+1 head `72e9b4b885` | 15 | +559/−42 (net +517) |
 
-Retiring the supersede switch and opening in one statement is a net
-reduction of 83 production lines against the previous N+1 head (and 470
-test lines removed, 74 added). The charts' switch values count as
-production lines here.
+Against the previous N+1 head, the startup order gate (in N and carried
+into N+1), the superseded-key guard on lone opens, the caller deadline on
+standalone opens and the join retry add 517 production lines, and tests
++480/−84. Release N is +810/−18 production lines over the base (net +792:
+the readers, the ecw caller attribution, the connect, resume and pause
+holds, the repair wake and the startup order gate) and +473/−5 over the
+previous N `9cf337a499`. Tests against the base are +4633/−1169. The charts'
+values count as production lines here.
 
 Moving supersede into the engine was a net reduction of 535 production
 lines against the switch-free head: it deletes the in-request connect wake, the
@@ -585,10 +629,7 @@ controller's `connect_wake` and `settle_connect_suspend`,
 `SUSPEND_FINALIZING_WAIT`, `reconnect_hold.rs` and the pinned-upload
 settle, and adds the engine's claim rule beside a running suspend and the
 dispatcher's matching key exception, the `repair` flag and the waiter's
-in-progress answer under a suspend. Release N is +337/−13 production lines
-over the base (net +324: the readers, the ecw caller attribution, the
-connect, resume and pause holds and the repair wake). Tests against the
-base are +4153/−1085.
+in-progress answer under a suspend.
 
 ## Residuals
 
@@ -606,7 +647,7 @@ base are +4153/−1085.
 - The joined stamp is best-effort: `SKIP LOCKED` plus a teardown fence
   within 2 s.
 - The full gate (fmt, clippy, the arch check and both Bazel targets pass;
-  12225 of 12233 nextest tests pass) has 8 nextest failures, all node-side
+  12239 of 12247 nextest tests pass) has 8 nextest failures, all node-side
   tests that need a host this devbox lacks (7 `cloud_hypervisor` socket
   tests and `ext4_rootfs_grows_without_a_block_device`); no G7 crate is among them.
 - Requeues from executors older than N+1 lack `refused_before_dispatch`,
