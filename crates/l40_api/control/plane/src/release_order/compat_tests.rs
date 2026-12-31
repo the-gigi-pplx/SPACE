@@ -50,53 +50,61 @@ const DEPLOY_PY: &str = include_str!(concat!(
     "/../../../../bazel/systemtest/deploy.py"
 ));
 
-/// The spec's deploy order as the deployers read it, and where from.
-const RELEASE_ORDER_PATH: &str = "bazel/systemtest/release_order.json";
+/// The deployers' order file, which the Tiltfile and deploy.py read and
+/// `release_order::tests` holds to this release's gate.
+const RELEASE_ORDER_PATH: &str = "infra/space/kind/release-order.json";
 const RELEASE_ORDER_JSON: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/../../../../bazel/systemtest/release_order.json"
+    "/../../../../infra/space/kind/release-order.json"
 ));
 
-/// The deployer units of each service of the pair.
-const API_UNITS: &[&str] = &["space-api", "space-admin-api", "space-internal-api"];
+/// The order file's waves: every unit of a wave rolls after every unit of
+/// the waves before it.
+fn waves() -> Vec<Vec<String>> {
+    let file: serde_json::Value =
+        serde_json::from_str(RELEASE_ORDER_JSON).expect("the order file is JSON");
+    serde_json::from_value(file["waves"].clone())
+        .unwrap_or_else(|e| panic!("{RELEASE_ORDER_PATH}: waves: {e}"))
+}
 
-fn units_of(service: Service) -> Vec<String> {
-    match service {
-        Service::Api => API_UNITS.iter().map(|&u| u.to_owned()).collect(),
-        Service::Controller => vec![CONTROLLER.to_owned()],
+fn service_of(unit: &str) -> Service {
+    if unit == CONTROLLER {
+        Service::Controller
+    } else {
+        Service::Api
     }
 }
 
-/// The phases of `direction` (`upgrade` or `rollback`) in the checked-in
-/// order file.
-fn file_phases(direction: &str) -> Vec<Vec<String>> {
-    let file: serde_json::Value =
-        serde_json::from_str(RELEASE_ORDER_JSON).expect("the order file is JSON");
-    serde_json::from_value(file[direction].clone())
-        .unwrap_or_else(|e| panic!("{RELEASE_ORDER_PATH}: {direction}: {e}"))
+fn leak(s: &str) -> &'static str {
+    Box::leak(s.to_owned().into_boxed_str())
 }
 
-/// The plan a deployer that follows the order file's upgrade phases runs:
-/// each unit after every unit of the phase before.
+/// The units of the waves ahead of `unit`'s in the order file.
+fn ahead_of(unit: &str) -> Vec<String> {
+    let mut ahead = Vec::new();
+    for wave in waves() {
+        if wave.iter().any(|u| u == unit) {
+            return ahead;
+        }
+        ahead.extend(wave);
+    }
+    Vec::new()
+}
+
+/// The plan a deployer that rolls the order file's waves runs.
 fn spec_order_plan() -> Vec<Unit> {
-    let phases = file_phases("upgrade");
-    let leak = |s: &str| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) };
     let mut plan = Vec::new();
     let mut before: &'static [&'static str] = &[];
-    for phase in &phases {
-        for unit in phase {
-            let service = if unit == CONTROLLER {
-                Service::Controller
-            } else {
-                Service::Api
-            };
+    for wave in waves() {
+        for unit in &wave {
             plan.push(Unit {
                 name: leak(unit),
-                service,
+                service: service_of(unit),
                 after: before,
             });
         }
-        let names: Vec<&'static str> = phase.iter().map(|u| leak(u)).collect();
+        let mut names: Vec<&'static str> = before.to_vec();
+        names.extend(wave.iter().map(|u| leak(u)));
         before = Box::leak(names.into_boxed_slice());
     }
     plan
@@ -109,14 +117,22 @@ fn tilt_deps(tiltfile: &str, name: &str) -> Vec<String> {
         .unwrap_or_else(|| panic!("no k8s_resource {name}"));
     let (block, _) = block.split_once("\n)").expect("the resource closes");
     let (_, deps) = block.split_once("resource_deps").expect("resource_deps");
-    deps.split('"')
+    let mut found: Vec<String> = deps
+        .split('"')
         .skip(1)
         .step_by(2)
         // A dependency's own name appears in the conditions that add an
-        // image preload (`if "<name>" in PRELOAD_PREBUILT_IMAGES`).
+        // image preload (`if "<name>" in PRELOAD_PREBUILT_IMAGES`) and in
+        // its `RELEASE_ORDER_DEPS["<name>"]` lookup.
         .filter(|dep| dep.starts_with("space-") && *dep != name)
         .map(str::to_owned)
-        .collect()
+        .collect();
+    // The order file's waves, as the Tiltfile's `RELEASE_ORDER_DEPS`
+    // expands them.
+    if deps.contains(&format!("RELEASE_ORDER_DEPS[\"{name}\"]")) {
+        found.extend(ahead_of(name));
+    }
+    found
 }
 
 /// The release pair's units as the Tiltfile orders them.
@@ -162,10 +178,29 @@ fn tilt_plan() -> Vec<Unit> {
     ]
 }
 
-/// The system-test launcher's order: it rolls the API (`serving-rollout`)
-/// before it starts the followers, the cluster controller among them.
+/// The system-test launcher's order. Reading the order file
+/// (`charts_ahead_of_the_api`), it rolls the waves ahead of the API first;
+/// otherwise it rolls the API (`serving-rollout`) before it starts the
+/// followers, the cluster controller among them.
 fn launcher_plan() -> Vec<Unit> {
     let deploy = DEPLOY_PY;
+    if deploy.contains("charts_ahead_of_the_api()") && deploy.contains("release-order.json") {
+        let api_after: Vec<&'static str> = ahead_of("space-api").iter().map(|u| leak(u)).collect();
+        let controller_after: Vec<&'static str> =
+            ahead_of(CONTROLLER).iter().map(|u| leak(u)).collect();
+        return vec![
+            Unit {
+                name: "space-api",
+                service: Service::Api,
+                after: Box::leak(api_after.into_boxed_slice()),
+            },
+            Unit {
+                name: CONTROLLER,
+                service: Service::Controller,
+                after: Box::leak(controller_after.into_boxed_slice()),
+            },
+        ];
+    }
     let serving = deploy
         .find("launch(\"serving-rollout\", serving)")
         .expect("the launcher rolls the API");
@@ -275,40 +310,40 @@ fn an_upgrade_over_n_completes_controller_first() {
     );
 }
 
-/// Open: an upgrade over a uniform N deadlocks under both plans the
-/// repository ships. The Tiltfile and the launcher roll the API first, and
-/// the API holds on the N controller, which waits for the API. The upgrade
-/// order lives only in the README and in the spec's order file
-/// (`bazel/systemtest/release_order.json`), which no deployer reads yet.
-/// Both deployers ordering by that file closes it. Then assert every
-/// shipped plan completes over N.
+/// #11: an upgrade over a uniform N completes under both plans the
+/// repository ships, now that both roll the order file's waves.
 #[test]
-fn open_an_upgrade_over_n_deadlocks_under_every_shipped_plan() {
+fn an_upgrade_over_n_completes_under_every_shipped_plan() {
     for (name, plan) in [("tilt", tilt_plan()), ("launcher", launcher_plan())] {
-        let run = roll(&plan, &Fleet::uniform(&plan, 2));
-        assert!(
-            matches!(run.outcome, Outcome::Deadlock { .. }),
-            "{name} completes over N now: the finding is fixed, assert completion instead"
+        assert_completes(
+            &format!("{name}, over N"),
+            &roll(&plan, &Fleet::uniform(&plan, 2)),
         );
     }
 }
 
-/// The checked-in order file is the spec's derived deploy order for this
-/// release, so a deployer that reads it can't drift from the spec. On a
-/// mismatch, the message is the file to write.
+/// The order file's waves are the spec's derived upgrade order for this
+/// release, a service at a time, so the deployers that read it can't drift
+/// from the spec (`release_order::tests` holds the same file to the gate).
 #[test]
-fn the_release_order_file_is_the_specs() {
+fn the_deployers_order_file_is_the_specs() {
     let order = deploy_order(&SPEC, release::READER_LEVEL);
-    let phases = |services: &[Service]| -> Vec<Vec<String>> {
-        services.iter().map(|&s| units_of(s)).collect()
-    };
-    let derived = (phases(&order.upgrade), phases(&order.rollback));
+    let mut services: Vec<Service> = Vec::new();
+    for wave in waves() {
+        let kinds: Vec<Service> = wave.iter().map(|u| service_of(u)).collect();
+        assert!(
+            kinds.windows(2).all(|w| w[0] == w[1]),
+            "{RELEASE_ORDER_PATH}: a wave mixes services: {wave:?}"
+        );
+        if let Some(&kind) = kinds.first()
+            && services.last() != Some(&kind)
+        {
+            services.push(kind);
+        }
+    }
     assert_eq!(
-        (file_phases("upgrade"), file_phases("rollback")),
-        derived,
-        "{RELEASE_ORDER_PATH} drifted from the spec: write upgrade {:?}, rollback {:?}",
-        derived.0,
-        derived.1
+        services, order.upgrade,
+        "{RELEASE_ORDER_PATH} drifted from the spec's upgrade order"
     );
 }
 
@@ -324,24 +359,23 @@ fn the_specs_deploy_order_completes_fresh_and_over_n() {
     );
 }
 
-/// Open (with #11): neither deployer reads the spec's order file; each
-/// hand-orders the pair, the API first. Closes when the Tiltfile and
-/// deploy.py both read it (and order by it). Then assert both read it,
-/// and flip `open_an_upgrade_over_n_deadlocks_under_every_shipped_plan`.
+/// Both deployers read the order file rather than hand-order the pair.
 #[test]
-fn open_the_deployers_do_not_read_the_specs_deploy_order() {
-    let file = RELEASE_ORDER_PATH.rsplit('/').next().expect("a file name");
-    assert!(
-        !(TILTFILE.contains(file) && DEPLOY_PY.contains(file)),
-        "both deployers read {RELEASE_ORDER_PATH} now: assert they do instead"
-    );
+fn the_deployers_read_the_order_file() {
+    for (name, source) in [("Tiltfile", TILTFILE), ("deploy.py", DEPLOY_PY)] {
+        assert!(
+            source.contains("release-order.json"),
+            "{name} no longer reads {RELEASE_ORDER_PATH}"
+        );
+    }
 }
 
-/// Open: an N+1 API goes ready beside an N controller that runs but
-/// whose session is missing. The gate reads sessions only, so an absent
-/// session reads as no replica (the module's documented blind spot).
-/// Positive evidence of what runs (the deployment's ReplicaSet labels)
-/// closes it. Then assert `first_forbidden` is `None`.
+/// #15, the session-only model: an N+1 API goes ready beside an N
+/// controller that runs but whose session is missing, because sessions
+/// alone read an absent session as no replica. This models the gate's
+/// `Evidence::Sessions` path, which a replica outside a pod still takes;
+/// the pod path is pinned by `pod_evidence_holds_*` below. It flips when no
+/// shipped replica decides on sessions alone; then assert `None`.
 #[test]
 fn open_an_api_starts_beside_a_disconnected_older_controller() {
     let plan = controller_first_plan();
@@ -382,7 +416,17 @@ async fn starts_in_a_disconnect(
     let gate = {
         let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
-        tokio::spawn(async move { await_with(&gate_db, role, "test", &shutdown, timing).await })
+        tokio::spawn(async move {
+            await_with(
+                &gate_db,
+                role,
+                "test",
+                &shutdown,
+                timing,
+                &mut Evidence::Sessions,
+            )
+            .await
+        })
     };
     tokio::time::sleep(timing.poll * 3).await;
     assert!(!gate.is_finished(), "held beside {peer}");
@@ -436,9 +480,10 @@ async fn a_brief_disconnect_of_an_older_peer_does_not_start_the_gate() -> TestRe
     Ok(())
 }
 
-/// Open, a long fault: an N controller that runs disconnected
-/// for longer than the confirm gap lets an N+1 API start. The gate confirms
-/// absence over time only; positive evidence closes it. Then assert the API
+/// Open, #15 on Postgres: on sessions alone (`Evidence::Sessions`), an N
+/// controller that runs disconnected for longer than the confirm gap lets
+/// an N+1 API start. The pod path holds (`pod_evidence_holds_*`); this
+/// flips when the sessions path fails closed too. Then assert the API
 /// doesn't start.
 #[tokio::test]
 async fn open_a_long_disconnect_of_an_older_controller_starts_the_api() -> TestResult {
@@ -521,3 +566,61 @@ fn the_switch_rows_match_what_this_release_reads() {
         );
     }
 }
+
+fn pair_pod(name: &str, service: &str, level: u32) -> pods::PairPod {
+    pods::PairPod {
+        name: name.to_owned(),
+        service: Some(service.to_owned()),
+        level: Some(level.to_string()),
+        finished: false,
+    }
+}
+
+/// #15, the positive evidence: an N+1 API that reads the pair's pods holds
+/// beside an N controller pod that runs with no session at all, as long as
+/// the pod runs.
+#[test]
+fn pod_evidence_holds_an_api_beside_a_disconnected_older_controller() {
+    let level = release::READER_LEVEL;
+    let api = [pair_pod("api-0", API, level)];
+    let controllers = [pair_pod("controller-0", CONTROLLER, level - 1)];
+    let sessions = pods::pair_sessions(Role::Api, "api-0", level, &api, &controllers)
+        .expect("the API finds itself among the pods");
+    assert!(
+        !holds(RULES, Role::Api, level, &sessions, None).is_empty(),
+        "an N+1 API starts beside a running N controller pod: {sessions:?}"
+    );
+}
+
+/// The shipped API and controller charts take the pod path: each names
+/// itself and the pair's pods, and stamps its pods with this release's
+/// level, so a running pod is evidence whether or not it is connected.
+#[test]
+fn pod_evidence_holds_in_the_shipped_charts() {
+    for (chart, deployment) in [
+        ("space-api-local", API_DEPLOYMENT),
+        ("space-cluster-controller-local", CONTROLLER_DEPLOYMENT),
+    ] {
+        for needed in [
+            pods::POD_NAME_ENV,
+            pods::API_PODS_ENV,
+            pods::CONTROLLER_PODS_ENV,
+        ] {
+            assert!(deployment.contains(needed), "{chart} doesn't set {needed}");
+        }
+        let stamp = format!("{}: \"{}\"", pods::LEVEL_LABEL, release::READER_LEVEL);
+        assert!(
+            deployment.contains(&stamp),
+            "{chart}'s pods aren't stamped {stamp}"
+        );
+    }
+}
+
+const API_DEPLOYMENT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../infra/space/kind/charts/space-api-local/templates/deployment.yaml"
+));
+const CONTROLLER_DEPLOYMENT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../infra/space/kind/charts/space-cluster-controller-local/templates/deployment.yaml"
+));

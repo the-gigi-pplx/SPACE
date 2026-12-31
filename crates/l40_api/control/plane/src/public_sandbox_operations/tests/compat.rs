@@ -112,7 +112,8 @@ async fn the_rollback_drain_counts_every_class_the_spec_derives() -> TestResult 
             })
             .await?;
         let work =
-            pplx_space_public_operation_store::operations::pending_rollback_work(&db.pool).await?;
+            pplx_space_public_operation_store::operations::pending_rollback_work(&db.pool, 2)
+                .await?;
         assert!(
             !work.is_empty(),
             "{drain:?} ({kind:?}, {api_product:?}) is not drained"
