@@ -16,6 +16,13 @@ fn at(service: &str, level: u32) -> Session {
     }
 }
 
+/// A clock fast enough for tests, which trusts a database of any age.
+const FAST: Timing = Timing {
+    poll: Duration::from_millis(100),
+    restart_window: Duration::ZERO,
+    confirm_gap: Duration::from_millis(300),
+};
+
 const WORK: PendingRollbackWork = PendingRollbackWork {
     wakes_and_resumes: 2,
     ecw: 1,
@@ -134,6 +141,7 @@ fn every_hold_says_what_to_do() {
         Hold::OlderController(at(CONTROLLER, 2)),
         Hold::NewerApi(at(API, 3)),
         Hold::RollbackWork(WORK),
+        Hold::DatabaseRestarted { up_secs: 12 },
     ]
     .iter()
     .map(ToString::to_string)
@@ -145,8 +153,105 @@ fn every_hold_says_what_to_do() {
             "space-cluster-controller@2 still runs; the API starts once every controller is upgraded",
             "space-api@3 is newer; roll the API back before the controller",
             "2 wakes or resumes and 1 ecw operations are queued or running",
+            "the database restarted recently (12s ago); waiting for every service to reconnect",
         ]
     );
+}
+
+#[test]
+fn a_recently_started_database_holds() {
+    assert_eq!(
+        restart_hold(Duration::from_millis(12_500), RESTART_WINDOW),
+        Some(Hold::DatabaseRestarted { up_secs: 12 })
+    );
+    assert_eq!(restart_hold(RESTART_WINDOW, RESTART_WINDOW), None);
+    assert_eq!(
+        Hold::DatabaseRestarted { up_secs: 0 }.reason(),
+        "database_restarted"
+    );
+}
+
+#[test]
+fn two_clean_reads_a_gap_apart_on_one_database_start_latch() {
+    let t0 = Instant::now();
+    let gap = CONFIRM_GAP;
+    let mut confirm = Confirm::default();
+    assert_eq!(confirm.observe(t0, true, 7, gap), Step::Confirming);
+    assert_eq!(confirm.observe(t0 + gap / 2, true, 7, gap), Step::Wait);
+    assert_eq!(confirm.observe(t0 + gap, true, 7, gap), Step::Start);
+}
+
+#[test]
+fn a_held_read_or_a_database_restart_starts_the_confirmation_over() {
+    let t0 = Instant::now();
+    let gap = CONFIRM_GAP;
+    let mut confirm = Confirm::default();
+    assert_eq!(confirm.observe(t0, false, 7, gap), Step::Wait);
+    assert_eq!(confirm.observe(t0, true, 7, gap), Step::Confirming);
+    // A peer seen between the two clean reads.
+    assert_eq!(confirm.observe(t0 + gap / 2, false, 7, gap), Step::Wait);
+    assert_eq!(confirm.observe(t0 + gap, true, 7, gap), Step::Confirming);
+    // The database restarted between the two clean reads.
+    assert_eq!(
+        confirm.observe(t0 + gap * 2, true, 8, gap),
+        Step::Confirming
+    );
+    assert_eq!(confirm.observe(t0 + gap * 3, true, 8, gap), Step::Start);
+}
+
+/// A replica holds on a database that started within the restart window,
+/// whatever the sessions show.
+#[tokio::test]
+async fn a_replica_holds_on_a_database_that_started_recently() -> TestResult {
+    let db = pg_test_db().await?;
+    let start = release::database_start(&Db::from(db.pool.clone())).await?;
+    let timing = Timing {
+        restart_window: start.up + Duration::from_secs(3600),
+        ..FAST
+    };
+    let shutdown = CancellationToken::new();
+    let gate = {
+        let gate_db = Db::from(db.pool.clone());
+        let shutdown = shutdown.clone();
+        tokio::spawn(
+            async move { await_with(&gate_db, Role::Api, "test", &shutdown, timing).await },
+        )
+    };
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !gate.is_finished(),
+        "started on a recently restarted database"
+    );
+    shutdown.cancel();
+    assert!(!tokio::time::timeout(Duration::from_secs(5), gate).await??);
+    Ok(())
+}
+
+/// A base session that connects between the two clean reads keeps an N+1
+/// replica from latching until it goes.
+#[tokio::test]
+async fn a_peer_seen_between_the_two_clean_reads_holds() -> TestResult {
+    let db = pg_test_db().await?;
+    let options: PgConnectOptions = db.database_url.parse()?;
+    let timing = Timing {
+        confirm_gap: Duration::from_secs(1),
+        ..FAST
+    };
+    let shutdown = CancellationToken::new();
+    let gate = {
+        let gate_db = Db::from(db.pool.clone());
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            await_with(&gate_db, Role::ClusterController, "test", &shutdown, timing).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let base_api = options.application_name(API).connect().await?;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!gate.is_finished(), "latched past a base session");
+    base_api.close().await?;
+    assert!(tokio::time::timeout(Duration::from_secs(10), gate).await??);
+    Ok(())
 }
 
 /// An N+1 controller started beside a base replica holds, and an N+1 API
@@ -166,7 +271,7 @@ async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
     let gate = |role| {
         let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
-        tokio::spawn(async move { await_release_order(&gate_db, role, "test", &shutdown).await })
+        tokio::spawn(async move { await_with(&gate_db, role, "test", &shutdown, FAST).await })
     };
     let controller = gate(Role::ClusterController);
     let api = gate(Role::Api);

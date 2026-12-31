@@ -261,9 +261,23 @@ don't count. It waits while:
 | N+1 API | any cluster controller session is below level 3 |
 | N cluster controller, with a newer session connected (a rollback) | any newer API session is connected, or `SELECT count(*) FILTER (WHERE kind IN ('wake_sandbox', 'resume_sandbox')), count(*) FILTER (WHERE api_product = 'ecw') FROM public_operations WHERE state IN ('queued', 'running')` reads anything but 0, 0 |
 
+The first row is the deploy gate, and it is intended: N+1 requires N
+(`ee27a27fb4`) deployed everywhere first, because N is its rollback floor.
+A rolling update straight from the base to N+1 therefore stalls with the
+base replicas serving (wrong-order case A under
+[Mixed versions](#mixed-versions)); that is the designed outcome, not a
+bug. N ships and is confirmed deployed as its own release before N+1, as
+the release-pair process requires. This answers the review point that the
+compatible reader ship before level 2 is enforced: it does, as release N.
+
 The last row covers rolling back past N too: once an N controller has
 started, no `ecw` operation is queued or running, and nothing in N queues
-one. The check runs once and latches. It is not a readiness probe, so a
+one. An N+1 replica (the gate N+1 runs) also holds while the database
+started less than 60 s ago (`pg_postmaster_start_time()`; reason
+`database_restarted`), since a running replica's pool may not have
+reconnected after a restart and a missing session reads as none, and it
+latches only on two clean reads 30 s apart with the same database start
+and no held read between them. The check then latches. It is not a readiness probe, so a
 straggler that connects later can't take live replicas out of service.
 While a replica waits, the ones it would replace keep serving: both
 Deployments roll with `maxUnavailable: 0`, and the newer controller a
@@ -271,14 +285,20 @@ rolled-back one replaces keeps leading and drains the work it waits on. A
 held replica logs each reason when the reasons change and at most every
 30 s while they don't, and counts each held poll in `release_order.held`
 by `service` and `reason` (`older_peer`,
-`older_controller`, `newer_api`, `rollback_work`, `read_failed`). A held API
+`older_controller`, `newer_api`, `rollback_work`, `database_restarted`,
+`confirming`, `read_failed`). A held API
 replica fails its startup probe after the boot budget (90 s on KinD) and
 restarts into the same check; a held controller has no startup probe and
 waits. A wrong order therefore stalls the rollout with the old replicas
 serving, and the rollout resumes on its own once the order is right.
 
-One gap remains, accepted: a base API replica holding no connection at
-that moment is invisible, so an N+1 replica could start beside it. The base
+Two gaps remain, accepted. A replica of an older release that runs but
+stays disconnected for longer than the restart window plus the
+confirmation (a network partition from the database, say) is not seen, so
+an N+1 replica could start beside it; the restart window and the second
+read close the common case, a database restart that drops every session
+at once. And a base API replica holding no connection at that moment is
+invisible, so an N+1 replica could start beside it. The base
 cluster controller polls the database continuously and is always visible,
 and an invisible base API replica's failure is a bounded request error that
 heals once it connects (and is then seen) or is replaced. Retained `ecw`

@@ -113,5 +113,31 @@ pub async fn space_sessions(executor: impl Executor<'_>) -> Result<Vec<Session>,
     Ok(sessions)
 }
 
+/// When the database server last started, and how long ago.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DatabaseStart {
+    /// `pg_postmaster_start_time()`, in microseconds since the epoch: equal
+    /// across two reads only if the server didn't restart between them.
+    pub started_micros: i64,
+    /// How long the server has run.
+    pub up: std::time::Duration,
+}
+
+/// Read [`DatabaseStart`]. After a restart, sessions reconnect over the
+/// following seconds, so a session missing from `pg_stat_activity` then may
+/// only not have reconnected yet.
+pub async fn database_start(executor: impl Executor<'_>) -> Result<DatabaseStart, DbError> {
+    let (started_micros, up_micros) = sqlx::query_as::<_, (i64, i64)>(sql!(
+        "SELECT (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint,
+                (extract(epoch FROM clock_timestamp() - pg_postmaster_start_time()) * 1000000)::bigint"
+    ))
+    .fetch_one(executor.into_sqlx())
+    .await?;
+    Ok(DatabaseStart {
+        started_micros,
+        up: std::time::Duration::from_micros(u64::try_from(up_micros).unwrap_or(0)),
+    })
+}
+
 #[cfg(test)]
 mod tests;
