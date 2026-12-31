@@ -292,7 +292,14 @@ both services already hold in the release namespace covers the list. A
 replica that can't list the pods, or doesn't find itself under its own
 selector carrying its own level, holds (reason `read_failed`), since then
 the list proves nothing: a selector that misses the pair, or a label that
-isn't this binary's, can't make a release read as absent. The second
+isn't this binary's, can't make a release read as absent. The label and
+the image therefore change together: roll forward and back with the
+release's chart (an upgrade to it, or a rollback to the previous chart
+revision), which sets both. Editing only a Deployment's image leaves its
+pod template labelled for the other release, so the new pods hold with
+`read_failed` and, under `maxUnavailable: 0`, the old replicas keep
+serving until the chart's label matches. That stalls the rollout; it
+can't run a binary beside a release it doesn't support. The second
 source is the database sessions: every pool stamps `application_name` as
 `<service>@<level>` (`@2`, `@3`, the base's bare name as level 1), and
 the replica reads the pair's distinct stamps from `pg_stat_activity`.
@@ -335,9 +342,12 @@ hold about 90 s, are gone there. Outside a pod (a developer's processes)
 only sessions are seen, and N+1 keeps the restart window
 (`database_restarted`) and the confirmation (`confirming`). A fresh
 install rolls the controller first (the order above), so the N+1 API
-finds a controller pod at level 3 and starts at once; a positive read of
-the pods, not a missing session, decides it. The check then latches. It is not a
-readiness probe, so a straggler that starts later can't take live
+finds a controller pod at level 3 and starts at once. With no controller
+at its level (none at all included) the API holds
+(`no_current_controller`): a positive read decides it, never a missing
+pod or session, so an API can't latch and queue `ecw` work while the
+controller Deployment is briefly absent. The check then latches. It is
+not a readiness probe, so a straggler that starts later can't take live
 replicas out of service. While a replica waits, the ones it would
 replace keep serving: both Deployments roll with `maxUnavailable: 0` at
 every replica count (a single-replica controller included, which a chart
@@ -346,7 +356,7 @@ the newer controller a rolled-back one replaces keeps leading and drains
 the work it waits on. A held replica logs each reason when the reasons
 change and at most every 30 s while they don't, and counts each held poll
 in `release_order.held` by `service` and `reason` (`older_peer`,
-`older_controller`, `newer_api`, `rollback_work`, `database_restarted`,
+`no_current_controller`, `older_controller`, `newer_api`, `rollback_work`, `database_restarted`,
 `confirming`, `read_failed`). A held API replica fails its startup probe
 after the boot budget (180 s) and restarts into the same check; a held
 controller has no startup probe and waits. A wrong order therefore stalls

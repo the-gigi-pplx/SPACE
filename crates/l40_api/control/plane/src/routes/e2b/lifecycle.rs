@@ -816,9 +816,10 @@ pub(super) async fn resume_sandbox_e2b(
         || fetch_scoped_sandbox(&state, &scope, &sandbox_id),
     )
     .await?;
-    // The budget the hold left is taken before the policy is written, so a
-    // resume answered in progress for want of it changes nothing.
-    let activation = shared_core::remaining_activation(started)?;
+    // A budget the hold spent answers in progress before the policy is
+    // written, so that resume changes nothing; the activation's own budget
+    // is taken from `started` again just before dispatch.
+    shared_core::remaining_activation(started)?;
     if let Some(request) = request
         && (request.timeout.is_some() || request.auto_pause.is_some())
     {
@@ -832,7 +833,7 @@ pub(super) async fn resume_sandbox_e2b(
         e2b_native_resume_action(),
         SandboxApiMetricIdentity::ecw("resume"),
         Some(ecw_host_pair.host),
-        (request_activation_client(client_id.as_deref()), activation),
+        (request_activation_client(client_id.as_deref()), started),
     )
     .await
 }
@@ -877,10 +878,7 @@ pub(super) async fn action_sandbox_e2b(
     action: SandboxAction,
     metric_identity: SandboxApiMetricIdentity,
     domain: Option<String>,
-    (activating_client, activation): (
-        ActivationClient,
-        Option<pplx_space_sandbox_lifecycle::reconnect::SandboxActivationRequest>,
-    ),
+    (activating_client, started): (ActivationClient, std::time::Instant),
 ) -> Result<Json<SandboxResponseE2b>, E2bApiError> {
     let sandbox = fetch_scoped_sandbox(&state, &scope, &sandbox_id).await?;
 
@@ -897,6 +895,10 @@ pub(super) async fn action_sandbox_e2b(
         record_e2b_external_activation(&state.pool, sandbox.id).await?;
     }
 
+    // What is left of the request's budget once every read and write before
+    // the dispatch has run, so none of them can stretch the activation past
+    // it.
+    let activation = shared_core::remaining_activation(started)?;
     match state
         .sandbox_controller
         .action(
