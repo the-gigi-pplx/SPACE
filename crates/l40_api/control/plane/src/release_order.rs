@@ -109,7 +109,7 @@ pub(crate) struct Rules {
 
 /// Release N+1's rules: the deploy gate.
 ///
-/// `oldest_peer: 2` requires release N (`d2d53e7913`, reader level 2) to be
+/// `oldest_peer: 2` requires release N (`18efec9d63`, reader level 2) to be
 /// deployed everywhere before any N+1 replica starts; N is N+1's rollback
 /// floor. N ships and is confirmed deployed as a separate release before
 /// N+1, as the release-pair process requires (AGENTS.md, "Do not remove

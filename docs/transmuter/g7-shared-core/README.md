@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `d2d53e7913`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `18efec9d63`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -300,7 +300,7 @@ reconciler), it waits while:
 | N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FILTER (WHERE requires_level > 2), count(*) FILTER (WHERE api_product = 'ecw') FROM public_operations WHERE state IN ('queued', 'running')` reads anything but 0, 0 |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`d2d53e7913`) deployed everywhere first, because N is its rollback floor.
+(`18efec9d63`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -669,20 +669,21 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 437 | +32495/−11766 (net +20729) |
-| base `907b1f03d0` | 82 | +5247/−1116 (net +4131) |
-| release N `d2d53e7913` | 67 | +4292/−1445 (net +2847) |
-| the previous N+1 head `0ce7f46a0b` | 10 | +126/−38 (net +88) |
+| main `a229e69e8f` | 437 | +32537/−11769 (net +20768) |
+| base `907b1f03d0` | 83 | +5289/−1119 (net +4170) |
+| release N `18efec9d63` | 67 | +4327/−1448 (net +2879) |
+| the previous N+1 head `0ce7f46a0b` | 11 | +168/−41 (net +127) |
 
-Against the previous N+1 head, the deployers' order file and the
-Tiltfile and launcher reading it, one claimable predicate for the claim's
+Against the previous N+1 head, the Tiltfile and launcher reading the
+spec's order file, the internal API in that order, an 8 MiB stack for
+Bazel's Rust tests, one claimable predicate for the claim's
 scans and its lock step, the controller's rolling strategy at every
 replica count, and settling a wake from the row as it reads after its
-upload lookup add 88 production lines, and tests +103/−4. Release N
-`d2d53e7913` is +1329/−45 production lines over the base (net +1284: the
+upload lookup add 127 production lines, and tests +108/−4. Release N
+`18efec9d63` is +1336/−45 production lines over the base (net +1284: the
 readers, the ecw caller attribution, the connect, resume and pause holds,
 the repair wake, the two new columns, the claim filter and the startup
-order gate with its pod evidence) and +559/−67 over the previous N
+order gate with its pod evidence, the Bazel test stack) and +566/−67 over the previous N
 `ee27a27fb4`. Tests against the base are +1040/−3. The charts count as production lines here.
 
 Moving supersede into the engine was a net reduction of 535 production
