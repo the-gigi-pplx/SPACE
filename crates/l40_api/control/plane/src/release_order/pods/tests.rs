@@ -40,16 +40,44 @@ fn every_running_pod_is_a_release_and_an_unlabelled_one_is_the_oldest() {
     );
 }
 
+/// A label that isn't a level could be any release, so the pods prove
+/// nothing, whichever direction the rules check.
 #[test]
-fn a_label_that_is_not_a_level_reads_as_the_oldest_release() {
-    let api = [
-        pod("me", "space-api", Some("3")),
-        pod("odd", "space-api", Some("three")),
-    ];
-    assert_eq!(
-        pair_sessions(Role::Api, "me", 3, &api, &[]),
-        Ok(vec![at("space-api", 1), at("space-api", 3)])
-    );
+fn a_label_that_is_not_a_level_proves_nothing() {
+    for (role, api, controllers) in [
+        (
+            Role::Api,
+            vec![
+                pod("me", "space-api", Some("3")),
+                pod("odd", "space-api", Some("three")),
+            ],
+            vec![],
+        ),
+        (
+            Role::ClusterController,
+            vec![pod("odd", "space-api", Some(""))],
+            vec![pod("me", "space-cluster-controller", Some("3"))],
+        ),
+        (
+            Role::Api,
+            vec![pod("me", "space-api", Some("3"))],
+            vec![pod("odd", "space-cluster-controller", Some("3a"))],
+        ),
+    ] {
+        let label = api
+            .iter()
+            .chain(&controllers)
+            .find(|pod| pod.name == "odd")
+            .and_then(|pod| pod.level.clone())
+            .expect("an odd pod");
+        assert_eq!(
+            pair_sessions(role, "me", 3, &api, &controllers),
+            Err(PodsError::UnreadableLevel {
+                pod: "odd".to_owned(),
+                label
+            })
+        );
+    }
 }
 
 #[test]

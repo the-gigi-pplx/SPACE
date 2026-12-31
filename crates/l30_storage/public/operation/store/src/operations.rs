@@ -240,20 +240,20 @@ pub async fn fetch(
 
 /// What a cluster controller rolled back below a newer release waits on:
 /// the operations queued or running that require a newer executor than its
-/// own ([`requires_level`]), and the `ecw` operations, which only a newer
-/// API records. Both are read from the rows, not from which processes are
-/// connected, so a newer controller that went away before they drained
-/// still holds the older one back.
+/// own (their `requires_level`, which a newer release records on every
+/// operation only its executor runs correctly: its wakes and resumes, and
+/// every `ecw` operation). It is read from the rows, not from which
+/// processes are connected, so a newer controller that went away before
+/// they drained still holds the older one back.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingRollbackWork {
     pub newer: i64,
-    pub ecw: i64,
 }
 
 impl PendingRollbackWork {
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.newer == 0 && self.ecw == 0
+        self.newer == 0
     }
 }
 
@@ -262,17 +262,16 @@ pub async fn pending_rollback_work(
     executor: impl Executor<'_>,
     level: u32,
 ) -> Result<PendingRollbackWork, DbError> {
-    let (newer, ecw) = sqlx::query_as::<_, (i64, i64)>(sql!(
-        "SELECT
-             COUNT(*) FILTER (WHERE requires_level > $1),
-             COUNT(*) FILTER (WHERE api_product = 'ecw')
+    let newer = sqlx::query_scalar::<_, i64>(sql!(
+        "SELECT COUNT(*)
          FROM public_operations
-         WHERE state IN ('queued', 'running')"
+         WHERE state IN ('queued', 'running')
+           AND requires_level > $1"
     ))
     .bind(i32::try_from(level).unwrap_or(i32::MAX))
     .fetch_one(executor.into_sqlx())
     .await?;
-    Ok(PendingRollbackWork { newer, ecw })
+    Ok(PendingRollbackWork { newer })
 }
 
 /// Record that the attempt `claim_generation` of `operation_id`, still
@@ -883,17 +882,20 @@ pub struct NewOperation<'a> {
     pub traceparent: Option<&'a str>,
 }
 
-/// The release level `kind`'s operations this release records require of
-/// their executor (the `requires_level` column): a wake or resume needs an
-/// executor that settles a pending suspend before it runs, which release N
-/// (level 2) doesn't, so it needs this release's level. Any level runs every
-/// other kind.
+/// The release level the `api_product` operations of `kind` this release
+/// records require of their executor (the `requires_level` column), the one
+/// mark of which work an older release can't run. A wake or resume needs
+/// an executor that settles a pending suspend before it runs, and an `ecw`
+/// operation one that records the typed refusal its waiter answers from;
+/// release N (level 2) does neither, so those need this release's level.
+/// Any level runs every other operation.
 #[must_use]
-pub fn requires_level(kind: OperationKind) -> Option<i32> {
-    matches!(
-        kind,
-        OperationKind::WakeSandbox | OperationKind::ResumeSandbox
-    )
+pub fn requires_level(api_product: &str, kind: OperationKind) -> Option<i32> {
+    (api_product == "ecw"
+        || matches!(
+            kind,
+            OperationKind::WakeSandbox | OperationKind::ResumeSandbox
+        ))
     .then(|| i32::try_from(release::READER_LEVEL).unwrap_or(i32::MAX))
 }
 
@@ -937,7 +939,7 @@ pub async fn insert(
     .bind(Json(operation.payload_json))
     .bind(operation.gc_after_days.to_string())
     .bind(operation.traceparent)
-    .bind(requires_level(operation.kind))
+    .bind(requires_level(operation.api_product, operation.kind))
     .execute(executor.into_sqlx())
     .await?;
     Ok(())
@@ -1385,7 +1387,8 @@ pub async fn set_active_fork_payload(
 /// The same statement raises the row to the level its kind requires of an
 /// executor ([`requires_level`]): a system wake an older release queued
 /// unmarked becomes a user's wake here, and only an executor that settles a
-/// user's wake as this release does may claim it.
+/// user's wake as this release does may claim it. An older release records
+/// no `ecw` operation, so its kind alone decides.
 pub async fn hand_over_queued_system_operation(
     executor: impl Executor<'_>,
     operation_id: Uuid,
@@ -1394,7 +1397,7 @@ pub async fn hand_over_queued_system_operation(
     let level = i32::try_from(release::READER_LEVEL).unwrap_or(i32::MAX);
     let marked_kinds: Vec<&str> = OperationKind::ALL
         .iter()
-        .filter(|kind| requires_level(**kind).is_some())
+        .filter(|kind| requires_level("native", **kind).is_some())
         .map(|kind| kind.as_str())
         .collect();
     let handed_over = sqlx::query_scalar::<_, Uuid>(sql!(

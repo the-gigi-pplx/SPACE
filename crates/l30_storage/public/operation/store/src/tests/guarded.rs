@@ -397,7 +397,7 @@ async fn an_operation_with_an_actor_is_not_handed_over() -> TestResult {
     .await?;
     assert_eq!(
         marked,
-        operations::requires_level(OperationKind::WakeSandbox)
+        operations::requires_level("native", OperationKind::WakeSandbox)
     );
     Ok(())
 }

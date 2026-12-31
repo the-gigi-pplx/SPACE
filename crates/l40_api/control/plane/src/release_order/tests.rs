@@ -23,7 +23,7 @@ const FAST: Timing = Timing {
     confirm_gap: Duration::from_millis(300),
 };
 
-const WORK: PendingRollbackWork = PendingRollbackWork { newer: 2, ecw: 1 };
+const WORK: PendingRollbackWork = PendingRollbackWork { newer: 2 };
 
 /// The rules release N holds itself to.
 const N_RULES: Rules = Rules {
@@ -166,7 +166,7 @@ fn every_hold_says_what_to_do() {
             "space-api@1 runs a release this one can't run beside",
             "space-cluster-controller@2 still runs; the API starts once every controller is upgraded",
             "space-api@3 is newer; roll the API back before the controller",
-            "2 operations that need a newer executor and 1 ecw operations are queued or running",
+            "2 operations that need a newer executor are queued or running",
             "the database restarted recently (12s ago); waiting for every service to reconnect",
         ]
     );

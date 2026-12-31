@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `18efec9d63`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `b12a56477b`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -252,16 +252,24 @@ only after it. The file has the shape the release-compat spec's
 spec's own drift test reads the same file.
 
 Rollback: N+1 to N at any time, API first, then the cluster controller,
-for the same reason. The controller goes back only once no wake or
-resume, of any product, is queued or running. N's executor doesn't
-settle a pending suspend before a user's wake or resume, so one over a
-suspend that rolled back to `started` with its VM paused in place would be
-answered done there without the resume N+1 runs. N runs the other `ecw`
-operations N+1 left queued or running (a `repair` wake
-repairs the runtime there too), owner scope keeps hiding them, and N's
-in-request ECW paths take over new requests behind any queued pause.
-Rolling back past N, to the base, needs no `ecw` operation queued or
-running first, and retained `ecw` rows aged out of an admin list page.
+for the same reason. N+1 marks every operation N's executor can't run
+correctly with its level (`requires_level`): a wake or resume, of any
+product, since N doesn't settle a pending suspend before a user's wake
+or resume, and every `ecw` operation, since N doesn't record the typed
+refusal N+1's waiter answers from. N's dispatchers leave marked rows
+unclaimed, and an N controller waits before it contends for the lease
+until no N+1 API runs and no marked row is queued or running. The chart
+rolls the controller with its old replicas leading (`maxUnavailable: 0`),
+so the N+1 controller keeps leading and drains that work while the N
+replica waits, and the rollout finishes once it has. N's in-request ECW
+paths take over new requests behind any queued pause, and owner scope
+keeps hiding the `ecw` rows. If the N+1 controller is gone first (its
+pods deleted, or a rollout forced past the wait), the marked work has no
+executor and the N controller holds and says so (`rollback_work` under
+`release_order.held`): deploy the N+1 controller again, which leads and
+drains it, then roll it back. Once N runs, no `ecw` operation is queued
+or running, so rolling back past N, to the base, needs only retained
+`ecw` rows aged out of an admin list page.
 
 ### The order is enforced
 
@@ -297,10 +305,10 @@ reconciler), it waits while:
 |---|---|
 | N+1, either service | any pair pod or session is below level 2 (the base or earlier) |
 | N+1 API | any cluster controller pod or session is below level 3 |
-| N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FILTER (WHERE requires_level > 2), count(*) FILTER (WHERE api_product = 'ecw') FROM public_operations WHERE state IN ('queued', 'running')` reads anything but 0, 0 |
+| N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FROM public_operations WHERE state IN ('queued', 'running') AND requires_level > 2` reads anything but 0 (N+1 marks its wakes, resumes and `ecw` operations) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`18efec9d63`) deployed everywhere first, because N is its rollback floor.
+(`b12a56477b`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -669,22 +677,24 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 437 | +32537/−11769 (net +20768) |
-| base `907b1f03d0` | 83 | +5289/−1119 (net +4170) |
-| release N `18efec9d63` | 67 | +4327/−1448 (net +2879) |
-| the previous N+1 head `0ce7f46a0b` | 11 | +168/−41 (net +127) |
+| main `a229e69e8f` | 437 | +32586/−11769 (net +20817) |
+| base `907b1f03d0` | 83 | +5338/−1119 (net +4219) |
+| release N `b12a56477b` | 67 | +4327/−1445 (net +2882) |
+| the previous N+1 head `0ce7f46a0b` | 14 | +298/−122 (net +176) |
 
 Against the previous N+1 head, the Tiltfile and launcher reading the
 spec's order file, the internal API in that order, an 8 MiB stack for
-Bazel's Rust tests, one claimable predicate for the claim's
+Bazel's Rust tests, one `requires_level` mark for the work an older
+executor can't run (its `ecw` operations too), holding on a release
+level that can't be read, one claimable predicate for the claim's
 scans and its lock step, the controller's rolling strategy at every
 replica count, and settling a wake from the row as it reads after its
-upload lookup add 127 production lines, and tests +108/−4. Release N
-`18efec9d63` is +1336/−45 production lines over the base (net +1284: the
+upload lookup add 176 production lines, and tests +242/−52. Release N
+`b12a56477b` is +1382/−45 production lines over the base (net +1337: the
 readers, the ecw caller attribution, the connect, resume and pause holds,
 the repair wake, the two new columns, the claim filter and the startup
-order gate with its pod evidence, the Bazel test stack) and +566/−67 over the previous N
-`ee27a27fb4`. Tests against the base are +1040/−3. The charts count as production lines here.
+order gate with its pod evidence, the Bazel test stack) and +635/−90 over the previous N
+`ee27a27fb4`. Tests against the base are +1129/−3. The charts count as production lines here.
 
 Moving supersede into the engine was a net reduction of 535 production
 lines against the switch-free head: it deletes the in-request connect wake, the

@@ -601,12 +601,12 @@ fn advisory_lock_key_matches_a_second_implementation() {
 }
 
 /// A rolled-back controller's drain counts the queued or running
-/// operations whose recorded level is above its own, and every queued or
-/// running `ecw` operation, and stops counting each once it settles. This
-/// release stamps its wakes and resumes with its own level as it records
-/// them, and nothing else.
+/// operations whose recorded level is above its own, and stops counting
+/// each once it settles. This release stamps its wakes and resumes, and
+/// every `ecw` operation, with its own level as it records them, and
+/// nothing else.
 #[tokio::test(flavor = "current_thread")]
-async fn pending_rollback_work_counts_open_newer_work_and_ecw_operations() -> TestResult {
+async fn pending_rollback_work_counts_open_newer_work() -> TestResult {
     let db = pg_test_db().await?;
     let level = release::READER_LEVEL;
     let older = level - 1;
@@ -619,9 +619,25 @@ async fn pending_rollback_work_counts_open_newer_work_and_ecw_operations() -> Te
     let wake = insert_queued(&db.pool, OperationKind::WakeSandbox, &target).await?;
     insert_queued(&db.pool, OperationKind::ResumeSandbox, &target).await?;
     insert_queued(&db.pool, OperationKind::DeleteSandbox, &target).await?;
-    let ecw = insert_queued(&db.pool, OperationKind::DeleteSandbox, &target).await?;
-    let marked = sqlx::query_as::<_, (String, Option<i32>)>(sql!(
-        "SELECT kind, requires_level FROM public_operations
+    let ecw = OperationId::new();
+    operations::insert(
+        &db.pool,
+        operations::NewOperation {
+            operation_id: ecw,
+            org_id: seed_org()?,
+            actor_user_id: None,
+            api_product: "ecw",
+            kind: OperationKind::DeleteSandbox,
+            target_type: Some(&OperationTargetType::Sandbox),
+            target_id: Some(&target),
+            payload_json: serde_json::json!({}),
+            gc_after_days: 7,
+            traceparent: None,
+        },
+    )
+    .await?;
+    let marked = sqlx::query_as::<_, (String, String, Option<i32>)>(sql!(
+        "SELECT api_product, kind, requires_level FROM public_operations
          WHERE target_id = $1 ORDER BY requested_at, operation_id"
     ))
     .bind(&target)
@@ -631,28 +647,26 @@ async fn pending_rollback_work_counts_open_newer_work_and_ecw_operations() -> Te
     assert_eq!(
         marked,
         [
-            (OperationKind::WakeSandbox, stamp),
-            (OperationKind::ResumeSandbox, stamp),
-            (OperationKind::DeleteSandbox, None),
-            (OperationKind::DeleteSandbox, None),
+            ("native", OperationKind::WakeSandbox, stamp),
+            ("native", OperationKind::ResumeSandbox, stamp),
+            ("native", OperationKind::DeleteSandbox, None),
+            ("ecw", OperationKind::DeleteSandbox, stamp),
         ]
-        .map(|(kind, level)| (kind.as_str().to_owned(), level))
+        .map(|(product, kind, level)| (
+            product.to_owned(),
+            kind.as_str().to_owned(),
+            level
+        ))
     );
-    sqlx::query(sql!(
-        "UPDATE public_operations SET api_product = 'ecw', state = 'running'
-         WHERE operation_id = $1"
-    ))
-    .bind(ecw.as_uuid())
-    .execute(&db.pool)
-    .await?;
     assert_eq!(
         operations::pending_rollback_work(&db.pool, older).await?,
-        operations::PendingRollbackWork { newer: 2, ecw: 1 }
+        operations::PendingRollbackWork { newer: 3 }
     );
     // This release's own controller reads none of its work as newer.
-    assert_eq!(
-        operations::pending_rollback_work(&db.pool, level).await?,
-        operations::PendingRollbackWork { newer: 0, ecw: 1 }
+    assert!(
+        operations::pending_rollback_work(&db.pool, level)
+            .await?
+            .is_empty()
     );
     sqlx::query(sql!(
         "UPDATE public_operations SET state = 'succeeded'
@@ -663,7 +677,7 @@ async fn pending_rollback_work_counts_open_newer_work_and_ecw_operations() -> Te
     .await?;
     assert_eq!(
         operations::pending_rollback_work(&db.pool, older).await?,
-        operations::PendingRollbackWork { newer: 1, ecw: 0 }
+        operations::PendingRollbackWork { newer: 1 }
     );
     Ok(())
 }
