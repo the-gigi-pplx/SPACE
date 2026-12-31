@@ -238,39 +238,43 @@ pub async fn fetch(
     )
 }
 
-/// What a cluster controller rolled back under a newer release waits on:
-/// the wakes and resumes, of any product, and the `ecw` operations still
-/// queued or running.
+/// What a cluster controller rolled back below a newer release waits on:
+/// the operations queued or running that require a newer executor than its
+/// own (their `requires_level`, which the newer release records on the
+/// wakes and resumes only its executor runs correctly), and the `ecw`
+/// operations, which only a newer API records. Both are read from the rows,
+/// not from which processes are connected, so a newer controller that went
+/// away before they drained still holds the older one back. This release
+/// records no level, so none of its own work is counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingRollbackWork {
-    pub wakes_and_resumes: i64,
+    pub newer: i64,
     pub ecw: i64,
 }
 
 impl PendingRollbackWork {
     #[must_use]
     pub const fn is_empty(self) -> bool {
-        self.wakes_and_resumes == 0 && self.ecw == 0
+        self.newer == 0 && self.ecw == 0
     }
 }
 
-/// [`PendingRollbackWork`] now, in one read.
+/// [`PendingRollbackWork`] now for an executor at `level`, in one read.
 pub async fn pending_rollback_work(
     executor: impl Executor<'_>,
+    level: u32,
 ) -> Result<PendingRollbackWork, DbError> {
-    let (wakes_and_resumes, ecw) = sqlx::query_as::<_, (i64, i64)>(sql!(
+    let (newer, ecw) = sqlx::query_as::<_, (i64, i64)>(sql!(
         "SELECT
-             COUNT(*) FILTER (WHERE kind IN ('wake_sandbox', 'resume_sandbox')),
+             COUNT(*) FILTER (WHERE requires_level > $1),
              COUNT(*) FILTER (WHERE api_product = 'ecw')
          FROM public_operations
          WHERE state IN ('queued', 'running')"
     ))
+    .bind(i32::try_from(level).unwrap_or(i32::MAX))
     .fetch_one(executor.into_sqlx())
     .await?;
-    Ok(PendingRollbackWork {
-        wakes_and_resumes,
-        ecw,
-    })
+    Ok(PendingRollbackWork { newer, ecw })
 }
 
 /// Whether `operation_id` of `org_id` is in the owner scope of `subject_id`:

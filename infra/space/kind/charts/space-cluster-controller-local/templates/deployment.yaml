@@ -34,6 +34,13 @@ spec:
         app.kubernetes.io/name: space-cluster-controller
         app.kubernetes.io/instance: {{ .Release.Name }}
         team: {{ .Values.datadogTeam | quote }}
+        {{- /* The release this pod runs, its reader level
+        (crates/l30_storage/postgres/pool/src/release.rs READER_LEVEL): the
+        release-order gate's positive evidence of which releases run
+        (crates/l40_api/control/plane/src/release_order/pods.rs). It is the
+        binary's, not a setting, so it isn't a value; a replica whose label
+        isn't its own level holds itself unready. */}}
+        space.pplx.net/reader-level: "2"
         {{- /* The Rust build this pod is rendered for (infra/space/kind/lib/rust-build.sh),
         so a change of build rolls it; scripts/deployed-rust-build.py checks it
         against the image the pod runs. */}}
@@ -93,6 +100,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.name
+            # The release-order gate (release_order/pods.rs in
+            # crates/l40_api/control/plane) lists these pods in this namespace
+            # and reads each one's space.pplx.net/reader-level label; the
+            # api chart's read-only pods Role in the release namespace grants it.
+            - name: SPACE_RELEASE_ORDER_API_PODS
+              value: "app.kubernetes.io/name in (space-api,space-admin-api,space-internal-api)"
+            - name: SPACE_RELEASE_ORDER_CONTROLLER_PODS
+              value: "app.kubernetes.io/name=space-cluster-controller"
             - name: SPACE_K8S_NODE_NAME
               valueFrom:
                 fieldRef:

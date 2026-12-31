@@ -2618,6 +2618,7 @@ async fn claim_operations(
                 .per_org_non_teardown
                 .map_or(0, |limit| i64::from(limit.headroom)),
             admission_claim_token_prefix: ADMISSION_CLAIM_TOKEN_PREFIX,
+            executor_level: pplx_space_postgres_pool::release::READER_LEVEL,
         },
     )
     .await?;

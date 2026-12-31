@@ -1,5 +1,6 @@
 use pplx_space_accounts::{OrgId, UserId};
 use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_postgres_pool::release;
 use pplx_space_public_api::{OperationId, OperationKind, OperationState, OperationTargetType};
 use pplx_space_sql_locator::sql;
 use pplx_space_test_env::TestResult;
@@ -599,22 +600,39 @@ fn advisory_lock_key_matches_a_second_implementation() {
     }
 }
 
-/// A rolled-back controller's drain counts queued or running wakes and
-/// resumes of any product and every queued or running `ecw` operation, and
-/// stops counting each once it settles.
+/// A rolled-back controller's drain counts the queued or running
+/// operations a newer release marked above its level, and every queued or
+/// running `ecw` operation, and stops counting each once it settles. Its
+/// own work, which it records with no level, never counts.
 #[tokio::test(flavor = "current_thread")]
-async fn pending_rollback_work_counts_open_wakes_and_ecw_operations() -> TestResult {
+async fn pending_rollback_work_counts_open_newer_work_and_ecw_operations() -> TestResult {
     let db = pg_test_db().await?;
+    let level = release::READER_LEVEL;
     assert!(
-        operations::pending_rollback_work(&db.pool)
+        operations::pending_rollback_work(&db.pool, level)
             .await?
             .is_empty()
     );
     let target = format!("sbx_{}", Uuid::now_v7());
     let wake = insert_queued(&db.pool, OperationKind::WakeSandbox, &target).await?;
-    insert_queued(&db.pool, OperationKind::ResumeSandbox, &target).await?;
+    let resume = insert_queued(&db.pool, OperationKind::ResumeSandbox, &target).await?;
     insert_queued(&db.pool, OperationKind::DeleteSandbox, &target).await?;
     let ecw = insert_queued(&db.pool, OperationKind::DeleteSandbox, &target).await?;
+    assert!(
+        operations::pending_rollback_work(&db.pool, level)
+            .await?
+            .is_empty(),
+        "this release's own wakes and resumes"
+    );
+    // As the next release records its wakes and resumes.
+    sqlx::query(sql!(
+        "UPDATE public_operations SET requires_level = $2
+         WHERE operation_id = ANY($1)"
+    ))
+    .bind(vec![wake.as_uuid(), resume.as_uuid()])
+    .bind(i32::try_from(level + 1)?)
+    .execute(&db.pool)
+    .await?;
     sqlx::query(sql!(
         "UPDATE public_operations SET api_product = 'ecw', state = 'running'
          WHERE operation_id = $1"
@@ -623,11 +641,13 @@ async fn pending_rollback_work_counts_open_wakes_and_ecw_operations() -> TestRes
     .execute(&db.pool)
     .await?;
     assert_eq!(
-        operations::pending_rollback_work(&db.pool).await?,
-        operations::PendingRollbackWork {
-            wakes_and_resumes: 2,
-            ecw: 1,
-        }
+        operations::pending_rollback_work(&db.pool, level).await?,
+        operations::PendingRollbackWork { newer: 2, ecw: 1 }
+    );
+    assert_eq!(
+        operations::pending_rollback_work(&db.pool, level + 1).await?,
+        operations::PendingRollbackWork { newer: 0, ecw: 1 },
+        "the next release's own controller"
     );
     sqlx::query(sql!(
         "UPDATE public_operations SET state = 'succeeded'
@@ -637,11 +657,8 @@ async fn pending_rollback_work_counts_open_wakes_and_ecw_operations() -> TestRes
     .execute(&db.pool)
     .await?;
     assert_eq!(
-        operations::pending_rollback_work(&db.pool).await?,
-        operations::PendingRollbackWork {
-            wakes_and_resumes: 1,
-            ecw: 0,
-        }
+        operations::pending_rollback_work(&db.pool, level).await?,
+        operations::PendingRollbackWork { newer: 1, ecw: 0 }
     );
     Ok(())
 }
