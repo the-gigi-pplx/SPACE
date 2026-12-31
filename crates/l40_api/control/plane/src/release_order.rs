@@ -301,9 +301,21 @@ pub async fn await_release_order(
     service: &str,
     shutdown: &CancellationToken,
 ) -> bool {
+    await_with(db, role, service, shutdown, Evidence::for_role(RULES, role)).await
+}
+
+/// [`await_release_order`] on the evidence `evidence` reads: the process's
+/// own, or a test's, so a test of one kind of evidence doesn't depend on
+/// the host it runs on.
+async fn await_with(
+    db: &Db,
+    role: Role,
+    service: &str,
+    shutdown: &CancellationToken,
+    mut evidence: Evidence,
+) -> bool {
     let started = Instant::now();
     let mut logged: Option<(Instant, Vec<Hold>)> = None;
-    let mut evidence = Evidence::for_role(RULES, role);
     loop {
         let read = tokio::select! {
             () = shutdown.cancelled() => return false,

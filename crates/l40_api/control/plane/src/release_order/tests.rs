@@ -160,7 +160,8 @@ fn every_hold_says_what_to_do() {
 }
 
 /// A controller started while a newer API replica is connected holds, and
-/// starts once that replica's session ends.
+/// starts once that replica's session ends. It reads the sessions alone,
+/// whatever host the test runs on.
 #[tokio::test]
 async fn a_rolled_back_controller_starts_once_the_newer_api_leaves() -> TestResult {
     let db = pg_test_db().await?;
@@ -171,7 +172,14 @@ async fn a_rolled_back_controller_starts_once_the_newer_api_leaves() -> TestResu
     let gate = tokio::spawn({
         let shutdown = shutdown.clone();
         async move {
-            await_release_order(&gate_db, Role::ClusterController, CONTROLLER, &shutdown).await
+            await_with(
+                &gate_db,
+                Role::ClusterController,
+                CONTROLLER,
+                &shutdown,
+                Evidence::Sessions,
+            )
+            .await
         }
     });
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -193,11 +201,12 @@ async fn a_held_replica_ends_on_shutdown() -> TestResult {
     let shutdown = CancellationToken::new();
     shutdown.cancel();
     assert!(
-        !await_release_order(
+        !await_with(
             &Db::from(db.pool.clone()),
             Role::ClusterController,
             CONTROLLER,
-            &shutdown
+            &shutdown,
+            Evidence::Sessions,
         )
         .await
     );

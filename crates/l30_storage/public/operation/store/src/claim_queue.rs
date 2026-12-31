@@ -8,7 +8,7 @@
 
 use pplx_space_postgres_pool::{DbError, Executor};
 use pplx_space_public_api::{OperationKind, OperationState, OperationTargetType};
-use pplx_space_sql_locator::sql;
+use pplx_space_sql_locator::{sql, sql_concat};
 use sqlx::{FromRow, Row};
 use uuid::Uuid;
 
@@ -95,6 +95,24 @@ pub struct DueClaimed {
     pub org_limit_held_back: bool,
 }
 
+/// What makes the row `candidate` claimable right now: open, due, not under
+/// a live claim, and within the executor's release level (`$18`). The
+/// candidate scans and the step that locks a candidate they picked from an
+/// earlier snapshot all test this one predicate, so a row a concurrent
+/// write moved out of it after the scan (another claim, or a hand-over
+/// that raised its level) is skipped when locked, not claimed.
+macro_rules! claimable {
+    () => {
+        "candidate.state IN ($4, $5)
+               AND candidate.next_attempt_at <= NOW()
+               AND (
+                   candidate.claim_token = ''
+                   OR candidate.claimed_at <= NOW() - make_interval(secs => $2::BIGINT)
+               )
+               AND COALESCE(candidate.requires_level, 0) <= $18"
+    };
+}
+
 /// Claim due operations as `claim` says, picking them in claim order. The
 /// claimed rows come back in no particular order. The rows it claims, and
 /// any it locks but leaves unclaimed, stay locked until the caller's
@@ -155,7 +173,7 @@ pub async fn claim_due<C>(conn: &mut C, claim: DueClaim<'_>) -> Result<DueClaime
 where
     for<'a> &'a mut C: Executor<'a>,
 {
-    let rows = sqlx::query(sql!(
+    let rows = sqlx::query(sql_concat!(
         "WITH shared AS (
              SELECT org_id, target_id
              FROM public_operations
@@ -237,16 +255,10 @@ where
                     candidate.claim_token <> '' AS reclaimed,
                     candidate.started_at IS NULL AS first_start
              FROM public_operations candidate
-             WHERE candidate.state IN ($4, $5)
+             WHERE ", claimable!(), "
                AND candidate.kind = ANY($6)
                AND candidate.kind <> ALL($14)
-               AND candidate.next_attempt_at <= NOW()
-               AND (
-                   candidate.claim_token = ''
-                   OR candidate.claimed_at <= NOW() - make_interval(secs => $2::BIGINT)
-               )
                AND candidate.operation_id NOT IN (SELECT operation_id FROM blocked)
-               AND COALESCE(candidate.requires_level, 0) <= $18
          ),
          due_orgs AS (
              SELECT org_id, COUNT(*) AS due
@@ -316,12 +328,7 @@ where
              FROM first_other
              JOIN public_operations candidate
                ON candidate.operation_id = first_other.operation_id
-             WHERE candidate.state IN ($4, $5)
-               AND candidate.next_attempt_at <= NOW()
-               AND (
-                   candidate.claim_token = ''
-                   OR candidate.claimed_at <= NOW() - make_interval(secs => $2::BIGINT)
-               )
+             WHERE ", claimable!(), "
              ORDER BY first_other.next_attempt_at ASC,
                       first_other.requested_at ASC,
                       first_other.operation_id ASC
@@ -336,16 +343,10 @@ where
                     candidate.claim_token <> '' AS reclaimed,
                     candidate.started_at IS NULL AS first_start
              FROM public_operations candidate
-             WHERE candidate.state IN ($4, $5)
+             WHERE ", claimable!(), "
                AND candidate.kind = ANY($6)
                AND candidate.kind = ANY($14)
-               AND candidate.next_attempt_at <= NOW()
-               AND (
-                   candidate.claim_token = ''
-                   OR candidate.claimed_at <= NOW() - make_interval(secs => $2::BIGINT)
-               )
                AND candidate.operation_id NOT IN (SELECT operation_id FROM blocked)
-               AND COALESCE(candidate.requires_level, 0) <= $18
              ORDER BY candidate.next_attempt_at ASC, candidate.requested_at ASC, candidate.operation_id ASC
              LIMIT CASE WHEN EXISTS (SELECT 1 FROM picked_other) THEN $13 ELSE $1 END
              FOR UPDATE OF candidate SKIP LOCKED

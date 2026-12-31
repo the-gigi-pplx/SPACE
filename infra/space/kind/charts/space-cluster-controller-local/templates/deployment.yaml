@@ -9,18 +9,18 @@ metadata:
     team: {{ .Values.datadogTeam | quote }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  # A rolling update at every replica count, with the readiness gate doing
+  # the work: a replica goes Ready only once its release order is met
+  # (crates/l40_api/control/plane/src/release_order.rs), so the replicas it
+  # replaces keep leading until then. Recreate would tear them all down
+  # first, the one window in which no reconciler runs, and a rolled-back
+  # controller held on work only a newer one may run would then wait on
+  # replicas already gone.
   strategy:
-    {{- if gt (int .Values.replicaCount) 1 }}
-    # Multi-replica needs a rolling update with the readiness gate doing the
-    # work: Recreate would tear both replicas down at once, which is the one
-    # window in which no reconciler runs at all.
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
-    {{- else }}
-    type: Recreate
-    {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: space-cluster-controller
