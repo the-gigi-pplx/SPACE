@@ -430,28 +430,43 @@ fn an_api_holds_beside_a_disconnected_older_controller_pod() {
     assert_eq!(first_forbidden(&run, rules, release::READER_LEVEL), None);
 }
 
-/// Open, #15's sessions-only residual: a replica outside a pod reads
-/// sessions only (`Evidence::for_role`). Since 1f6862477d it holds with no
-/// connected controller at its level, but once an N+1 controller connects
-/// it can't see an N controller that runs without a session, so the API
-/// starts beside it. Flip to `None` if the sessions path stops starting
-/// the API beside an unseen straggler.
+/// #15's sessions-only case, closed at c721d08f0e: a replica outside a
+/// pod can't list the releases beside it, so a missing session could hide
+/// a running N controller. Rather than trust the sessions, a replica whose
+/// rules need the pair's pods refuses to start there, unless a
+/// single-version run is declared. Before, `Evidence::Sessions` let an
+/// N+1 API start beside an unseen N straggler once an N+1 controller
+/// connected.
 #[test]
-fn open_sessions_only_an_api_starts_beside_a_disconnected_straggler() {
-    let plan = controller_first_plan();
-    let run = roll(&plan, &fleet_with_a_disconnected_straggler(&plan));
-    let rules = rules_for(&SPEC, release::READER_LEVEL);
-    assert!(
-        first_forbidden(&run, rules, release::READER_LEVEL).is_some(),
-        "the sessions path no longer starts beside the straggler: assert None instead"
+fn outside_a_pod_a_paired_replica_refuses_rather_than_trust_the_sessions() {
+    assert_eq!(
+        super::gate(RULES, Role::Api, false, None),
+        Err(StartRefused::NoPodEvidence),
+        "#15: an N+1 API outside a pod starts on sessions alone"
     );
+    for role in [Role::Api, Role::ClusterController] {
+        let outside = super::gate(RULES, role, false, None);
+        assert!(
+            matches!(
+                outside,
+                Err(StartRefused::NoPodEvidence) | Ok(Gate::Nothing)
+            ),
+            "{role:?} outside a pod: {outside:?}"
+        );
+        assert!(
+            super::gate(RULES, role, true, None).is_ok(),
+            "{role:?} refuses in a pod"
+        );
+    }
 }
 
-/// What the gate does beside an older peer whose session drops while it
-/// still runs and returns `reconnect_after` later: whether it started in
-/// the gap, watched for `watch`.
+/// What the gate does beside an older peer whose session drops while its
+/// pod still runs (so the pod list still shows it) and returns
+/// `reconnect_after` later: whether it started in the gap, watched for
+/// `watch`.
 async fn starts_in_a_disconnect(
     peer: &str,
+    pod: Session,
     role: Role,
     timing: Timing,
     reconnect_after: Option<Duration>,
@@ -471,7 +486,7 @@ async fn starts_in_a_disconnect(
                 "test",
                 &shutdown,
                 timing,
-                &mut Evidence::Sessions,
+                &mut Evidence::Listed(vec![pod]),
             )
             .await
         })
@@ -498,19 +513,20 @@ async fn starts_in_a_disconnect(
     Ok(started_in_gap)
 }
 
-/// The production clock, trusting a database of any age (the shared test
-/// server may have started under a minute ago).
-const PRODUCTION: Timing = Timing {
-    restart_window: Duration::ZERO,
-    ..TIMING
-};
+/// The production clock.
+const PRODUCTION: Timing = TIMING;
 
 /// The production clock scaled down tenfold.
 const SCALED: Timing = Timing {
     poll: Duration::from_millis(200),
-    restart_window: Duration::ZERO,
-    confirm_gap: Duration::from_secs(3),
 };
+
+fn pod_at(service: &str, level: u32) -> Session {
+    Session {
+        service: service.to_owned(),
+        level,
+    }
+}
 
 /// A brief fault: a base API whose session drops and reconnects
 /// within 5 s doesn't let an N+1 replica start in the gap.
@@ -518,6 +534,7 @@ const SCALED: Timing = Timing {
 async fn a_brief_disconnect_of_an_older_peer_does_not_start_the_gate() -> TestResult {
     let started = starts_in_a_disconnect(
         API,
+        pod_at(API, release::UNSTAMPED_LEVEL),
         Role::ClusterController,
         PRODUCTION,
         Some(Duration::from_secs(5)),
@@ -528,14 +545,14 @@ async fn a_brief_disconnect_of_an_older_peer_does_not_start_the_gate() -> TestRe
     Ok(())
 }
 
-/// #15 on Postgres, closed at 1f6862477d: on sessions alone
-/// (`Evidence::Sessions`), an N controller that runs disconnected for
-/// longer than the confirm gap doesn't let an N+1 API start: the API waits
-/// for a connected controller at its own level.
+/// #15 on Postgres, closed at 1f6862477d: an N controller whose session
+/// drops for longer than the confirm gap while its pod runs doesn't let an
+/// N+1 API start. Before the fix, sessions alone let it start.
 #[tokio::test]
 async fn a_long_disconnect_of_an_older_controller_holds_the_api() -> TestResult {
     let started = starts_in_a_disconnect(
         &format!("{CONTROLLER}@2"),
+        pod_at(CONTROLLER, 2),
         Role::Api,
         SCALED,
         None,

@@ -41,7 +41,16 @@ async fn invariant_a_draining_controller_holds_on_queued_work_with_no_newer_sess
         let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            await_release_order(&gate_db, Role::ClusterController, "test", &shutdown).await
+            // No pods beside it: the drain is from the queued work alone.
+            await_with(
+                &gate_db,
+                Role::ClusterController,
+                "test",
+                &shutdown,
+                TIMING,
+                &mut Evidence::Listed(Vec::new()),
+            )
+            .await
         })
     };
     tokio::time::sleep(Duration::from_secs(3)).await;
