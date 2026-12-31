@@ -1,4 +1,4 @@
-use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
 use pplx_space_test_env::TestResult;
 use sqlx::ConnectOptions as _;
 use sqlx::Connection as _;
@@ -237,4 +237,40 @@ fn a_rolled_back_controller_holds_on_a_newer_api_pod_that_is_not_connected() {
         holds(RULES, Role::ClusterController, 2, &sessions, None),
         vec![Hold::NewerApi(at(API, 3))]
     );
+}
+
+/// A newer API that commits marked work during the pod read and exits
+/// before the list (so no pod or session of it is seen) still holds the
+/// controller: the rows are read after the evidence that no newer writer
+/// runs, so they include whatever it committed.
+#[tokio::test]
+async fn marked_work_committed_while_the_pods_are_read_still_holds() -> TestResult {
+    let db = pg_test_db().await?;
+    let pool = db.pool.clone();
+    let mut evidence = Evidence::Scripted(Box::new(move || {
+        let pool = pool.clone();
+        Box::pin(async move {
+            sqlx::query(pplx_space_sql_locator::sql!(
+                "INSERT INTO public_operations
+                     (operation_id, org_id, kind, target_type, target_id, state, requires_level)
+                 VALUES (gen_random_uuid(), $1, 'wake_sandbox', 'sandbox', 'sbx', 'queued', 3)"
+            ))
+            .bind(SEED_ORG_ID)
+            .execute(&pool)
+            .await
+            .expect("the newer API commits a marked wake");
+            Vec::new()
+        })
+    }));
+    let holds = read_holds(
+        &Db::from(db.pool.clone()),
+        Role::ClusterController,
+        &mut evidence,
+    )
+    .await?;
+    assert_eq!(
+        holds,
+        vec![Hold::RollbackWork(PendingRollbackWork { newer: 1, ecw: 0 })]
+    );
+    Ok(())
 }

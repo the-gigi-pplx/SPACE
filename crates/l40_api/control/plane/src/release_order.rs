@@ -213,7 +213,13 @@ enum Evidence {
     /// The pair's pods as well, the client built on the first read that
     /// can.
     Pods(Option<Box<pods::PairPods>>),
+    /// A test's pod read: what it returns, and anything it does meanwhile.
+    #[cfg(test)]
+    Scripted(Box<dyn FnMut() -> ScriptedRead + Send>),
 }
+
+#[cfg(test)]
+type ScriptedRead = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Session>> + Send>>;
 
 impl Evidence {
     fn for_role(rules: Rules, role: Role) -> Self {
@@ -226,8 +232,11 @@ impl Evidence {
 
     /// The releases the pair's pods run, or none with only the sessions.
     async fn pod_sessions(&mut self, role: Role) -> Result<Vec<Session>, pods::PodsError> {
-        let Self::Pods(pairs) = self else {
-            return Ok(Vec::new());
+        let pairs = match self {
+            Self::Sessions => return Ok(Vec::new()),
+            #[cfg(test)]
+            Self::Scripted(read) => return Ok(read().await),
+            Self::Pods(pairs) => pairs,
         };
         let pairs = match pairs {
             Some(pairs) => pairs,
@@ -253,24 +262,31 @@ impl fmt::Display for ReadError {
     }
 }
 
+impl std::error::Error for ReadError {}
+
 impl From<pplx_space_postgres_pool::DbError> for ReadError {
     fn from(error: pplx_space_postgres_pool::DbError) -> Self {
         Self::Db(error)
     }
 }
 
-/// The pods, when they are evidence, are read after the rows, so a pod
-/// that started before the rows were read is listed.
+/// What this replica waits on now. The evidence of which releases run is
+/// read before the rows those releases write: a newer API missing from the
+/// pods (and the sessions) has exited, so any operation it committed is in
+/// the rows the work read then sees. Read the other way round, a newer API
+/// could commit marked work after the work read and exit before the pod
+/// list, and the controller would latch past work only a newer executor
+/// may run.
 async fn read_holds(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<Hold>, ReadError> {
-    let mut sessions = release::space_sessions(db).await?;
+    let mut sessions = evidence.pod_sessions(role).await.map_err(ReadError::Pods)?;
+    sessions.extend(release::space_sessions(db).await?);
+    sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
+    sessions.dedup();
     let work = if controller_drains(RULES, role) {
         Some(operations::pending_rollback_work(db, release::READER_LEVEL).await?)
     } else {
         None
     };
-    sessions.extend(evidence.pod_sessions(role).await.map_err(ReadError::Pods)?);
-    sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
-    sessions.dedup();
     Ok(holds(RULES, role, release::READER_LEVEL, &sessions, work))
 }
 
@@ -289,7 +305,11 @@ pub async fn await_release_order(
     let mut logged: Option<(Instant, Vec<Hold>)> = None;
     let mut evidence = Evidence::for_role(RULES, role);
     loop {
-        match read_holds(db, role, &mut evidence).await {
+        let read = tokio::select! {
+            () = shutdown.cancelled() => return false,
+            read = read_holds(db, role, &mut evidence) => read,
+        };
+        match read {
             Ok(holds) if holds.is_empty() => {
                 if logged.is_some() {
                     tracing::info!(
