@@ -568,7 +568,10 @@ space_py_test(
     name = "test_kind_control_plane_ha_test",
     timeout = "moderate",
     srcs = ["test_kind_control_plane_ha.py"],
-    data = ["//:kind_charts"],
+    data = [
+        "//:cluster_chart",
+        "//:kind_charts",
+    ],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [":kind_chart_render"],
 )

@@ -4,6 +4,7 @@ from kind_chart_render import (
     API_CHART,
     CLUSTER_CONTROLLER_CHART,
     KIND_DIR,
+    REPO_ROOT,
     env_by_name,
     object_named,
     render,
@@ -50,3 +51,28 @@ def test_the_controller_rolls_with_its_old_replicas_leading_at_any_count():
             "type": "RollingUpdate",
             "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1},
         }, replicas
+
+
+# The release-order gate's declared single-version mode
+# (crates/l40_api/control/plane/src/release_order.rs): it lets a replica start
+# outside a pod without the pair's pods as evidence. A rollout runs under a
+# chart, so no chart may set it; a replica refuses it in a pod as well.
+SINGLE_VERSION_ENV = "SPACE_RELEASE_ORDER_SINGLE_VERSION"
+
+CHART_DIRS = (KIND_DIR / "charts", REPO_ROOT / "infra/space/cluster")
+
+
+def test_no_chart_declares_a_single_version_run():
+    scanned = 0
+    for chart_dir in CHART_DIRS:
+        assert chart_dir.is_dir(), chart_dir
+        for path in chart_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            scanned += 1
+            text = path.read_bytes().decode("utf-8", errors="replace")
+            assert SINGLE_VERSION_ENV not in text, path.relative_to(REPO_ROOT)
+    assert scanned > 0
+    for chart in (API_CHART, CLUSTER_CONTROLLER_CHART):
+        for document in render(chart, "space"):
+            assert SINGLE_VERSION_ENV not in str(document), chart.name

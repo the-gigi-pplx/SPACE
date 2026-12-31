@@ -146,6 +146,8 @@ impl std::fmt::Debug for ApiExtensions {
 /// log and continue past.
 #[derive(Debug, thiserror::Error)]
 pub enum RunApiError {
+    #[error("release order: {0}")]
+    ReleaseOrder(#[from] pplx_space_control_plane::release_order::StartRefused),
     #[error("invalid or missing SPACE API route signing configuration: {0}")]
     RouteSigningConfiguration(#[source] pplx_space_api_route::ed25519::SpaceApiRouteEd25519Error),
     #[error("{0}")]
@@ -270,7 +272,7 @@ pub async fn run_with(
         service_name,
         &shutdown,
     )
-    .await
+    .await?
     {
         tracing::info!("{service_name} asked to shut down before its release order was met");
         return Ok(());

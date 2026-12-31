@@ -306,10 +306,29 @@ serving until the chart's label matches. That stalls the rollout; it
 can't run a binary beside a release it doesn't support. The pods reader is
 built into every control-plane binary, not only one with the `kubernetes`
 substrate feature: a Direct-substrate replica running in a pod reads the
-same list, so no build can hold forever for want of the reader. The second
-source is the database sessions: every pool stamps `application_name` as
-`<service>@<level>` (`@2`, `@3`, the base's bare name as level 1), and
-the replica reads the pair's distinct stamps from `pg_stat_activity`.
+same list, so no build can hold forever for want of the reader. The
+database sessions are read too, but only as an extra hold beside the pods:
+every pool stamps `application_name` as `<service>@<level>` (`@2`, `@3`,
+the base's bare name as level 1), and the replica reads the pair's
+distinct stamps from `pg_stat_activity`. A session missing there (a
+disconnected straggler, a database restart) reads as no session, so the
+sessions never prove a release absent and are never the only evidence.
+
+Outside a pod a replica whose rules read the releases beside it (both N+1
+services, and N's controller) refuses to start with
+`release order: ... a mixed-version rollout needs the pair's pods as
+evidence` and exits non-zero. A run that is single-version by design (a
+developer's processes, a test) declares it with
+`SPACE_RELEASE_ORDER_SINGLE_VERSION=true` (or `1`); the replica then logs
+a warning and starts without the order. The setting is declared, never
+inferred: it is refused in a pod (`DeclaredInPod`) and for any value but
+`true`, `1`, `false`, `0` or empty, and a chart test
+(`test_no_chart_declares_a_single_version_run` in
+`scripts/tests/test_kind_control_plane_ha.py`) fails if any KinD or
+cluster chart file, or the rendered API or controller chart, carries it.
+N's API holds on nothing, so it starts anywhere without the setting. No
+launcher in this fork runs the API or controller as a bare process: KinD,
+the Direct lane and Tilt all run them as pods.
 
 Before a replica goes ready (an API before it serves `/readyz`, a
 controller before it contends for the lease, so before it runs a
@@ -342,12 +361,11 @@ by N, and the queue behind it isn't blocked. The row also covers rolling
 back past N: once an N controller has started, no `ecw` operation is
 queued or running, and nothing in N queues one.
 
-With pods as evidence a replica latches on two clean reads a poll (2 s)
-apart: a database restart can't hide a running pod, so the old 60 s
-restart window and 30 s confirmation, which made an N+1 fresh install
-hold about 90 s, are gone there. Outside a pod (a developer's processes)
-only sessions are seen, and N+1 keeps the restart window
-(`database_restarted`) and the confirmation (`confirming`). A fresh
+A replica latches on two consecutive clean reads a poll (2 s) apart
+(`confirming` counts the first); a held read starts the count over. A
+database restart can't hide a running pod, so the old 60 s restart window
+(`database_restarted`) and 30 s confirmation, which made an N+1 fresh
+install hold about 90 s, are gone. A fresh
 install rolls the controller first (the order above), so the N+1 API
 finds a controller pod at level 3 and starts at once. With no controller
 at its level (none at all included) the API holds
@@ -363,7 +381,7 @@ the newer controller a rolled-back one replaces keeps leading and drains
 the work it waits on. A held replica logs each reason when the reasons
 change and at most every 30 s while they don't, and counts each held poll
 in `release_order.held` by `service` and `reason` (`older_peer`,
-`no_current_controller`, `older_controller`, `newer_api`, `rollback_work`, `database_restarted`,
+`no_current_controller`, `older_controller`, `newer_api`, `rollback_work`,
 `confirming`, `read_failed`). A held API replica fails its startup probe
 after the boot budget (180 s) and restarts into the same check; a held
 controller has no startup probe and waits. A wrong order therefore stalls
@@ -815,6 +833,10 @@ in-progress answer under a suspend.
   timeout answers the recoverable `502` rather than the in-progress `503`.
   Both are retryable, and the restore it reads is the one the next attempt
   continues.
+- A bare-process API or controller of N+1 (or N's controller) now needs
+  `SPACE_RELEASE_ORDER_SINGLE_VERSION=true` to start; without it the
+  process refuses, by design, since outside a pod it can't prove which
+  releases run beside it.
 - A connect whose re-read of the row fails after a wake's `412` answers
   not found for every `412`, as main's connect does when its fresh read
   fails; a `412` for a missing restore context is not told apart there.

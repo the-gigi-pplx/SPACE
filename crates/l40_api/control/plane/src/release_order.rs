@@ -14,15 +14,17 @@
 //! The database sessions (every pool stamps `<service>@<level>`, see
 //! [`pplx_space_postgres_pool::release`]) are read too and a hold from
 //! either source holds. A pod list that can't be read, or doesn't contain
-//! this replica at its own level, holds the replica. With pods as evidence
-//! a replica latches on its first two clean reads, a [`POLL`] apart; a
-//! database restart can't hide a running pod.
+//! this replica at its own level, holds the replica. A replica latches on
+//! two consecutive clean reads, a [`POLL`] apart; a database restart can't
+//! hide a running pod.
 //!
-//! Outside a pod (a developer's processes) only the sessions are seen, and
-//! a session missing from `pg_stat_activity` reads as no session, so there
-//! N+1 doesn't latch on a database that started recently (see
-//! [`RESTART_WINDOW`]) and latches only on two clean reads [`CONFIRM_GAP`]
-//! apart on the same database start.
+//! The sessions are never the only evidence: a session missing from
+//! `pg_stat_activity` reads as no session, so they can't prove a release
+//! absent. Outside a pod a replica whose rules read the releases beside it
+//! refuses to start ([`StartRefused::NoPodEvidence`]), unless the run is
+//! declared single-version ([`SINGLE_VERSION_ENV`]), which no chart sets:
+//! a developer's processes or a test run one release, so there is nothing
+//! to order.
 //!
 //! This release, N+1, starts only once no replica of a release before N
 //! remains: those can't parse an `ecw` operation. Its API also waits while
@@ -53,42 +55,81 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod pods;
 
-/// How often a held replica reads the sessions again.
+/// How often a held replica reads the releases beside it again.
 const POLL: Duration = Duration::from_secs(2);
 
-/// How long after the database starts a replica holds, so every running
-/// service's pool has reconnected (and is listed) before the sessions are
-/// trusted.
-const RESTART_WINDOW: Duration = Duration::from_secs(60);
-
-/// How far apart the two clean reads a replica latches on are.
-const CONFIRM_GAP: Duration = Duration::from_secs(30);
-
-/// The gate's clock: [`POLL`], [`RESTART_WINDOW`] and [`CONFIRM_GAP`] in
-/// production; tests shorten them.
+/// The gate's clock: [`POLL`] in production; tests shorten it.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
     poll: Duration,
-    restart_window: Duration,
-    confirm_gap: Duration,
 }
 
-const TIMING: Timing = Timing {
-    poll: POLL,
-    restart_window: RESTART_WINDOW,
-    confirm_gap: CONFIRM_GAP,
-};
+const TIMING: Timing = Timing { poll: POLL };
 
-impl Timing {
-    /// The clock with pods as evidence: a running pod is listed whether or
-    /// not its pool has reconnected, so there is no restart to wait out and
-    /// no gap to confirm across.
-    const fn with_pods(self) -> Self {
-        Self {
-            poll: self.poll,
-            restart_window: Duration::ZERO,
-            confirm_gap: Duration::ZERO,
-        }
+/// The setting a run outside a pod sets (to `true`) to declare that one
+/// release runs, so the order has nothing to hold on: a developer's
+/// processes or a test. No chart sets it (a chart test fails if one does),
+/// and a pod that has it refuses to start, so a rollout can't run on it.
+pub const SINGLE_VERSION_ENV: &str = "SPACE_RELEASE_ORDER_SINGLE_VERSION";
+
+/// Why a replica refuses to start rather than wait.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StartRefused {
+    /// Outside a pod, with rules that read the releases beside it.
+    #[error(
+        "this replica runs outside a pod, so it can't list the releases beside it: \
+         a mixed-version rollout needs the pair's pods as evidence. Run it under its \
+         chart, or set {SINGLE_VERSION_ENV}=true to declare a single-version run"
+    )]
+    NoPodEvidence,
+    /// [`SINGLE_VERSION_ENV`] set in a pod, where a rollout runs.
+    #[error(
+        "{SINGLE_VERSION_ENV} is set in a pod: a single-version run is declared only \
+         outside a pod, since a rollout runs two releases; remove it from the pod's env"
+    )]
+    DeclaredInPod,
+    /// [`SINGLE_VERSION_ENV`] set to something other than `true` or `false`.
+    #[error("{SINGLE_VERSION_ENV} is {0:?}; set it to true or false, or leave it unset")]
+    Unreadable(String),
+}
+
+/// How a starting replica proves the order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// From the pair's pods, with the sessions as an extra hold.
+    Pods,
+    /// Its rules hold on nothing beside it, so it starts.
+    Nothing,
+    /// A declared single-version run outside a pod, so it starts.
+    SingleVersion,
+}
+
+/// How a `role` replica proves the order, given whether it runs in a pod and
+/// what [`SINGLE_VERSION_ENV`] says. Only a pod's list proves which
+/// releases run; with rules that need that and no pod, the replica refuses
+/// rather than read the sessions alone.
+pub(crate) fn gate(
+    rules: Rules,
+    role: Role,
+    in_pod: bool,
+    single_version: Option<&str>,
+) -> Result<Gate, StartRefused> {
+    let declared = match single_version.map(str::trim) {
+        None | Some("" | "false" | "0") => false,
+        Some("true" | "1") => true,
+        Some(other) => return Err(StartRefused::Unreadable(other.to_owned())),
+    };
+    if in_pod && declared {
+        return Err(StartRefused::DeclaredInPod);
+    }
+    if !needs_pods(rules, role) {
+        Ok(Gate::Nothing)
+    } else if in_pod {
+        Ok(Gate::Pods)
+    } else if declared {
+        Ok(Gate::SingleVersion)
+    } else {
+        Err(StartRefused::NoPodEvidence)
     }
 }
 
@@ -146,9 +187,6 @@ pub(crate) enum Hold {
     NewerApi(Session),
     /// Work a rolled-back controller waits to see drained.
     RollbackWork(PendingRollbackWork),
-    /// The database started less than [`RESTART_WINDOW`] ago, so a running
-    /// replica may not have reconnected yet.
-    DatabaseRestarted { up_secs: u64 },
 }
 
 impl Hold {
@@ -160,7 +198,6 @@ impl Hold {
             Self::OlderController(_) => "older_controller",
             Self::NewerApi(_) => "newer_api",
             Self::RollbackWork(_) => "rollback_work",
-            Self::DatabaseRestarted { .. } => "database_restarted",
         }
     }
 }
@@ -191,10 +228,6 @@ impl fmt::Display for Hold {
                 "{} operations that need a newer executor are queued or running",
                 work.newer
             ),
-            Self::DatabaseRestarted { up_secs } => write!(
-                f,
-                "the database restarted recently ({up_secs}s ago); waiting for every service to reconnect"
-            ),
         }
     }
 }
@@ -216,35 +249,30 @@ fn needs_pods(rules: Rules, role: Role) -> bool {
         || controller_drains(rules, role)
 }
 
-/// Where a replica reads which releases run beside it, besides the
-/// sessions.
+/// Where a replica reads which releases run beside it: the pair's pods,
+/// the sessions read beside them only adding holds.
 pub(crate) enum Evidence {
-    /// Only the sessions: outside a pod, or rules that need nothing else.
-    Sessions,
-    /// The pair's pods as well, the client built on the first read that
-    /// can.
+    /// The pair's pods, the client built on the first read that can.
     Pods(Option<Box<pods::PairPods>>),
+    /// A fixed pod list, for tests.
+    #[cfg(test)]
+    Listed(Vec<Session>),
 }
 
 impl Evidence {
-    fn for_role(rules: Rules, role: Role) -> Self {
-        if pods::in_pod() && needs_pods(rules, role) {
-            Self::Pods(None)
-        } else {
-            Self::Sessions
-        }
-    }
-
-    /// The releases the pair's pods run, or none with only the sessions.
+    /// The releases the pair's pods run.
     async fn pod_sessions(&mut self, role: Role) -> Result<Vec<Session>, pods::PodsError> {
-        let Self::Pods(pairs) = self else {
-            return Ok(Vec::new());
-        };
-        let pairs = match pairs {
-            Some(pairs) => pairs,
-            None => pairs.insert(Box::new(pods::PairPods::from_env().await?)),
-        };
-        pairs.sessions(role, release::READER_LEVEL).await
+        match self {
+            Self::Pods(pairs) => {
+                let pairs = match pairs {
+                    Some(pairs) => pairs,
+                    None => pairs.insert(Box::new(pods::PairPods::from_env().await?)),
+                };
+                pairs.sessions(role, release::READER_LEVEL).await
+            }
+            #[cfg(test)]
+            Self::Listed(sessions) => Ok(sessions.clone()),
+        }
     }
 }
 
@@ -328,48 +356,14 @@ fn current_controller_hold(rules: Rules, role: Role, connected: &[Session]) -> O
     .then_some(Hold::NoCurrentController { level })
 }
 
-/// The [`Hold::DatabaseRestarted`] a database up for `up` adds.
-fn restart_hold(up: Duration, window: Duration) -> Option<Hold> {
-    (up < window).then_some(Hold::DatabaseRestarted {
-        up_secs: up.as_secs(),
-    })
-}
-
-/// Whether two reads hold on the same things, ignoring how long the
-/// database has been up, so a restart hold logs at the [`LOG_EVERY`] cadence
-/// rather than on every poll.
-fn same_reasons(a: &[Hold], b: &[Hold]) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|pair| match pair {
-            (Hold::DatabaseRestarted { .. }, Hold::DatabaseRestarted { .. }) => true,
-            (a, b) => a == b,
-        })
-}
-
-/// One read of what this replica waits on, and the database start it was
-/// read under.
-struct Snapshot {
-    holds: Vec<Hold>,
-    database_started: i64,
-}
-
 /// What this replica waits on now. The evidence of which releases run is
 /// read before the rows those releases write (here none: N+1's rules hold
 /// on no rows), as release N's controller must, so a writer missing from
 /// the evidence has exited before the rows are read. The database facts are
-/// read on one connection, so all of them come from the server whose start
-/// the snapshot carries: a connection doesn't survive a database restart,
-/// and a restart between the reads fails the read rather than pairing one
-/// server's start with another's sessions.
-async fn read(
-    db: &Db,
-    role: Role,
-    timing: Timing,
-    evidence: &mut Evidence,
-) -> Result<Snapshot, ReadError> {
+/// read on one connection.
+async fn read(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<Hold>, ReadError> {
     let mut sessions = evidence.pod_sessions(role).await.map_err(ReadError::Pods)?;
     let mut conn = db.acquire().await?;
-    let start = release::database_start(&mut conn).await?;
     let connected = release::space_sessions(&mut conn).await?;
     sessions.extend(connected.iter().cloned());
     sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
@@ -380,60 +374,44 @@ async fn read(
         None
     };
     drop(conn);
-    let mut found: Vec<Hold> = restart_hold(start.up, timing.restart_window)
+    let mut found: Vec<Hold> = current_controller_hold(RULES, role, &connected)
         .into_iter()
         .collect();
-    found.extend(current_controller_hold(RULES, role, &connected));
     found.extend(holds(RULES, role, release::READER_LEVEL, &sessions, work));
-    Ok(Snapshot {
-        holds: found,
-        database_started: start.started_micros,
-    })
+    Ok(found)
 }
 
 /// What a clean read lets a replica do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Step {
-    /// The read held, or the first clean read was too recent.
+    /// The read held.
     Wait,
     /// The first clean read: the replica waits for a second.
     Confirming,
-    /// A second clean read, `confirm_gap` after the first on the same
-    /// database start: the replica starts.
+    /// The second clean read in a row: the replica starts.
     Start,
 }
 
-/// Latches on two clean reads at least `confirm_gap` apart, with the same
-/// database start and no held read between them.
+/// Latches on two consecutive clean reads.
 #[derive(Debug, Default)]
 struct Confirm {
-    first_clean: Option<(Instant, i64)>,
+    clean_before: bool,
 }
 
 impl Confirm {
-    fn observe(&mut self, now: Instant, clean: bool, database_started: i64, gap: Duration) -> Step {
-        if !clean {
-            self.first_clean = None;
-            return Step::Wait;
-        }
-        match self.first_clean {
-            Some((at, started)) if started == database_started => {
-                if now.saturating_duration_since(at) >= gap {
-                    Step::Start
-                } else {
-                    Step::Wait
-                }
-            }
-            _ => {
-                self.first_clean = Some((now, database_started));
-                Step::Confirming
-            }
+    fn observe(&mut self, clean: bool) -> Step {
+        let before = std::mem::replace(&mut self.clean_before, clean);
+        match (clean, before) {
+            (false, _) => Step::Wait,
+            (true, true) => Step::Start,
+            (true, false) => Step::Confirming,
         }
     }
 }
 
 /// Wait, before `service` goes ready, until the releases beside it are ones
-/// it can run beside. Returns `false` when `shutdown` fires first.
+/// it can run beside. Returns `Ok(false)` when `shutdown` fires first, and
+/// [`StartRefused`] when nothing here can prove the order ([`gate`]).
 ///
 /// Logs what it waits on when that changes and every [`LOG_EVERY`] while it
 /// doesn't, and counts each wait under `release_order.held` by reason
@@ -443,13 +421,28 @@ pub async fn await_release_order(
     role: Role,
     service: &str,
     shutdown: &CancellationToken,
-) -> bool {
-    let mut evidence = Evidence::for_role(RULES, role);
-    let timing = match evidence {
-        Evidence::Pods(_) => TIMING.with_pods(),
-        Evidence::Sessions => TIMING,
-    };
-    await_with(db, role, service, shutdown, timing, &mut evidence).await
+) -> Result<bool, StartRefused> {
+    let single_version = std::env::var(SINGLE_VERSION_ENV).ok();
+    match gate(RULES, role, pods::in_pod(), single_version.as_deref())? {
+        Gate::Pods => Ok(await_with(
+            db,
+            role,
+            service,
+            shutdown,
+            TIMING,
+            &mut Evidence::Pods(None),
+        )
+        .await),
+        Gate::Nothing => Ok(true),
+        Gate::SingleVersion => {
+            tracing::warn!(
+                service,
+                level = release::READER_LEVEL,
+                "{SINGLE_VERSION_ENV} declares a single-version run; starting without the release order"
+            );
+            Ok(true)
+        }
+    }
 }
 
 pub(crate) async fn await_with(
@@ -466,17 +459,12 @@ pub(crate) async fn await_with(
     loop {
         let outcome = tokio::select! {
             () = shutdown.cancelled() => return false,
-            outcome = read(db, role, timing, evidence) => outcome,
+            outcome = read(db, role, evidence) => outcome,
         };
         match outcome {
-            Ok(snapshot) => {
-                let clean = snapshot.holds.is_empty();
-                match confirm.observe(
-                    Instant::now(),
-                    clean,
-                    snapshot.database_started,
-                    timing.confirm_gap,
-                ) {
+            Ok(holds) => {
+                let clean = holds.is_empty();
+                match confirm.observe(clean) {
                     Step::Start => {
                         tracing::info!(
                             service,
@@ -492,22 +480,17 @@ pub(crate) async fn await_with(
                             service,
                             level = release::READER_LEVEL,
                             waited_secs = started.elapsed().as_secs(),
-                            confirm_secs = timing.confirm_gap.as_secs(),
                             "release order clean; confirming before starting"
                         );
                         logged = None;
                     }
-                    Step::Wait if clean => {
-                        crate::metrics::release_order::held(service, "confirming");
-                    }
                     Step::Wait => {
-                        let holds = snapshot.holds;
                         for hold in &holds {
                             crate::metrics::release_order::held(service, hold.reason());
                         }
-                        let due = logged.as_ref().is_none_or(|(at, last)| {
-                            !same_reasons(last, &holds) || at.elapsed() >= LOG_EVERY
-                        });
+                        let due = logged
+                            .as_ref()
+                            .is_none_or(|(at, last)| *last != holds || at.elapsed() >= LOG_EVERY);
                         if due {
                             let reasons: Vec<String> =
                                 holds.iter().map(ToString::to_string).collect();

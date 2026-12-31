@@ -16,12 +16,15 @@ fn at(service: &str, level: u32) -> Session {
     }
 }
 
-/// A clock fast enough for tests, which trusts a database of any age.
+/// A clock fast enough for tests.
 const FAST: Timing = Timing {
     poll: Duration::from_millis(100),
-    restart_window: Duration::ZERO,
-    confirm_gap: Duration::from_millis(300),
 };
+
+/// No pods beside the sessions, so the sessions alone add holds.
+fn no_pods() -> Evidence {
+    Evidence::Listed(Vec::new())
+}
 
 const WORK: PendingRollbackWork = PendingRollbackWork { newer: 2 };
 
@@ -165,7 +168,7 @@ fn every_hold_says_what_to_do() {
         Hold::OlderController(at(CONTROLLER, 2)),
         Hold::NewerApi(at(API, 3)),
         Hold::RollbackWork(WORK),
-        Hold::DatabaseRestarted { up_secs: 12 },
+        Hold::NoCurrentController { level: 3 },
     ]
     .iter()
     .map(ToString::to_string)
@@ -177,100 +180,73 @@ fn every_hold_says_what_to_do() {
             "space-cluster-controller@2 still runs; the API starts once every controller is upgraded",
             "space-api@3 is newer; roll the API back before the controller",
             "2 operations that need a newer executor are queued or running",
-            "the database restarted recently (12s ago); waiting for every service to reconnect",
+            "no space-cluster-controller@3 runs",
         ]
     );
 }
 
 #[test]
-fn a_recently_started_database_holds() {
-    assert_eq!(
-        restart_hold(Duration::from_millis(12_500), RESTART_WINDOW),
-        Some(Hold::DatabaseRestarted { up_secs: 12 })
-    );
-    assert_eq!(restart_hold(RESTART_WINDOW, RESTART_WINDOW), None);
-    assert_eq!(
-        Hold::DatabaseRestarted { up_secs: 0 }.reason(),
-        "database_restarted"
-    );
-}
-
-#[test]
-fn a_restart_hold_that_only_ages_logs_at_the_throttled_cadence() {
-    let up = |up_secs| Hold::DatabaseRestarted { up_secs };
-    assert!(same_reasons(&[up(3)], &[up(9)]));
-    assert!(!same_reasons(
-        &[up(3)],
-        &[up(9), Hold::OlderPeer(at(API, 1))]
-    ));
-    assert!(!same_reasons(
-        &[Hold::OlderPeer(at(API, 1))],
-        &[Hold::OlderPeer(at(API, 2))]
-    ));
-}
-
-#[test]
-fn two_clean_reads_a_gap_apart_on_one_database_start_latch() {
-    let t0 = Instant::now();
-    let gap = CONFIRM_GAP;
+fn two_clean_reads_in_a_row_latch_and_a_held_read_starts_over() {
     let mut confirm = Confirm::default();
-    assert_eq!(confirm.observe(t0, true, 7, gap), Step::Confirming);
-    assert_eq!(confirm.observe(t0 + gap / 2, true, 7, gap), Step::Wait);
-    assert_eq!(confirm.observe(t0 + gap, true, 7, gap), Step::Start);
-}
-
-#[test]
-fn a_held_read_or_a_database_restart_starts_the_confirmation_over() {
-    let t0 = Instant::now();
-    let gap = CONFIRM_GAP;
-    let mut confirm = Confirm::default();
-    assert_eq!(confirm.observe(t0, false, 7, gap), Step::Wait);
-    assert_eq!(confirm.observe(t0, true, 7, gap), Step::Confirming);
+    assert_eq!(confirm.observe(false), Step::Wait);
+    assert_eq!(confirm.observe(true), Step::Confirming);
     // A peer seen between the two clean reads.
-    assert_eq!(confirm.observe(t0 + gap / 2, false, 7, gap), Step::Wait);
-    assert_eq!(confirm.observe(t0 + gap, true, 7, gap), Step::Confirming);
-    // The database restarted between the two clean reads.
-    assert_eq!(
-        confirm.observe(t0 + gap * 2, true, 8, gap),
-        Step::Confirming
-    );
-    assert_eq!(confirm.observe(t0 + gap * 3, true, 8, gap), Step::Start);
+    assert_eq!(confirm.observe(false), Step::Wait);
+    assert_eq!(confirm.observe(true), Step::Confirming);
+    assert_eq!(confirm.observe(true), Step::Start);
 }
 
-/// A replica holds on a database that started within the restart window,
-/// whatever the sessions show.
-#[tokio::test]
-async fn a_replica_holds_on_a_database_that_started_recently() -> TestResult {
-    let db = pg_test_db().await?;
-    let start = release::database_start(&Db::from(db.pool.clone())).await?;
-    let timing = Timing {
-        restart_window: start.up + Duration::from_secs(3600),
-        ..FAST
-    };
-    let shutdown = CancellationToken::new();
-    let gate = {
-        let gate_db = Db::from(db.pool.clone());
-        let shutdown = shutdown.clone();
-        tokio::spawn(async move {
-            await_with(
-                &gate_db,
-                Role::Api,
-                "test",
-                &shutdown,
-                timing,
-                &mut Evidence::Sessions,
-            )
-            .await
-        })
-    };
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert!(
-        !gate.is_finished(),
-        "started on a recently restarted database"
+/// Outside a pod, a replica whose rules read the releases beside it refuses
+/// to start, since the sessions alone can't prove a release absent; one whose
+/// rules hold on nothing starts.
+#[test]
+fn outside_a_pod_a_gated_replica_refuses_to_start() {
+    for role in [Role::Api, Role::ClusterController] {
+        assert_eq!(
+            gate(RULES, role, false, None),
+            Err(StartRefused::NoPodEvidence)
+        );
+        assert_eq!(
+            gate(RULES, role, false, Some("false")),
+            Err(StartRefused::NoPodEvidence)
+        );
+        assert_eq!(gate(RULES, role, true, None), Ok(Gate::Pods));
+    }
+    assert_eq!(gate(N_RULES, Role::Api, false, None), Ok(Gate::Nothing));
+    assert_eq!(
+        gate(N_RULES, Role::ClusterController, false, None),
+        Err(StartRefused::NoPodEvidence)
     );
-    shutdown.cancel();
-    assert!(!tokio::time::timeout(Duration::from_secs(5), gate).await??);
-    Ok(())
+    assert!(
+        StartRefused::NoPodEvidence
+            .to_string()
+            .contains("a mixed-version rollout needs the pair's pods as evidence")
+    );
+}
+
+/// A single-version run is declared, never inferred: only outside a pod and
+/// only by `true`; a pod that declares one, or a value that isn't a bool,
+/// refuses.
+#[test]
+fn a_single_version_run_is_declared_outside_a_pod_only() {
+    for role in [Role::Api, Role::ClusterController] {
+        assert_eq!(
+            gate(RULES, role, false, Some("true")),
+            Ok(Gate::SingleVersion)
+        );
+        assert_eq!(
+            gate(RULES, role, true, Some("true")),
+            Err(StartRefused::DeclaredInPod)
+        );
+        assert_eq!(
+            gate(RULES, role, false, Some("yes")),
+            Err(StartRefused::Unreadable("yes".to_owned()))
+        );
+    }
+    assert_eq!(
+        gate(N_RULES, Role::Api, true, Some("1")),
+        Err(StartRefused::DeclaredInPod)
+    );
 }
 
 /// A base session that connects between the two clean reads keeps an N+1
@@ -280,8 +256,7 @@ async fn a_peer_seen_between_the_two_clean_reads_holds() -> TestResult {
     let db = pg_test_db().await?;
     let options: PgConnectOptions = db.database_url.parse()?;
     let timing = Timing {
-        confirm_gap: Duration::from_secs(1),
-        ..FAST
+        poll: Duration::from_secs(1),
     };
     let shutdown = CancellationToken::new();
     let gate = {
@@ -294,7 +269,7 @@ async fn a_peer_seen_between_the_two_clean_reads_holds() -> TestResult {
                 "test",
                 &shutdown,
                 timing,
-                &mut Evidence::Sessions,
+                &mut no_pods(),
             )
             .await
         })
@@ -326,15 +301,7 @@ async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
         let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            await_with(
-                &gate_db,
-                role,
-                "test",
-                &shutdown,
-                FAST,
-                &mut Evidence::Sessions,
-            )
-            .await
+            await_with(&gate_db, role, "test", &shutdown, FAST, &mut no_pods()).await
         })
     };
     let controller = gate(Role::ClusterController);
@@ -357,8 +324,7 @@ async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
     Ok(())
 }
 
-/// A held replica stops waiting when it is shut down. It reads the
-/// sessions alone, whatever host the test runs on.
+/// A held replica stops waiting when it is shut down.
 #[tokio::test]
 async fn a_held_replica_ends_on_shutdown() -> TestResult {
     let db = pg_test_db().await?;
@@ -373,7 +339,7 @@ async fn a_held_replica_ends_on_shutdown() -> TestResult {
             CONTROLLER,
             &shutdown,
             TIMING,
-            &mut Evidence::Sessions,
+            &mut no_pods(),
         )
         .await
     );
@@ -387,14 +353,6 @@ fn every_rule_that_reads_releases_needs_the_pods() {
     // N's API holds on nothing; its controller holds on newer API replicas.
     assert!(!needs_pods(N_RULES, Role::Api));
     assert!(needs_pods(N_RULES, Role::ClusterController));
-}
-
-#[test]
-fn pods_as_evidence_need_no_restart_window_or_confirm_gap() {
-    let timing = TIMING.with_pods();
-    assert_eq!(timing.poll, POLL);
-    assert_eq!(timing.restart_window, Duration::ZERO);
-    assert_eq!(timing.confirm_gap, Duration::ZERO);
 }
 
 fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {

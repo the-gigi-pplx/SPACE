@@ -87,6 +87,8 @@ pub struct ClusterControllerConfig {
 /// caller decides what a non-zero exit means for its own supervisor.
 #[derive(Debug, thiserror::Error)]
 pub enum RunClusterControllerError {
+    #[error("release order: {0}")]
+    ReleaseOrder(#[from] pplx_space_control_plane::release_order::StartRefused),
     #[error("invalid egress profiles: {0}")]
     EgressProfiles(#[from] EgressProfilesConfigError),
     #[error("invalid TLS interception exemptions: {0}")]
@@ -224,7 +226,7 @@ pub async fn run_with(
         SERVICE_NAME,
         &shutdown_token,
     )
-    .await
+    .await?
     {
         tracing::info!("{SERVICE_NAME} asked to shut down before its release order was met");
         return Ok(());
