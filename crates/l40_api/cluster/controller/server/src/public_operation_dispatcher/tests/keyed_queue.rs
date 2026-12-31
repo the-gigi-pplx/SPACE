@@ -766,41 +766,42 @@ async fn an_unclaimable_kind_never_holds_back_its_sandbox() -> TestResult {
     Ok(())
 }
 
+/// The retired `SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED` left
+/// set off no longer unkeys the claim: one sandbox's two wakes still run one
+/// at a time.
 #[tokio::test]
-async fn kill_switch_restores_the_unkeyed_claim() -> TestResult {
+async fn the_retired_kill_switch_left_off_still_claims_keyed() -> TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
     let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
     let store = PublicOperationStore::new(db.pool.clone());
     for _ in 0..2 {
-        create_op(&store, org_id, OperationKind::WakeSandbox, "sbx_unkeyed").await?;
+        create_op(
+            &store,
+            org_id,
+            OperationKind::WakeSandbox,
+            "sbx_retired_switch",
+        )
+        .await?;
     }
+    let mut env = pplx_space_test_env::TestEnv::default();
+    env.set(
+        "SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED",
+        "false",
+    );
     let config = ReconcilerConfig {
-        keyed_claim_enabled: false,
         claim_limit: 8,
         execution: OperationExecutionConfig {
             max_retry_attempts: 4,
             ..single_claim_config().execution
         },
-        ..single_claim_config()
+        ..ReconcilerConfig::from_environment(&env)
     };
 
     let report = tick(&config, &store, &AlwaysRetryExecutor).await?;
-    // Unkeyed, both wakes on the sandbox run in the same pass.
-    assert_eq!(report.claimed, 2);
-    assert_eq!(report.retried, 2);
+    assert_eq!(report.claimed, 1);
     Ok(())
-}
-
-#[test]
-fn keyed_claim_kill_switch_reads_from_env() {
-    let mut env = pplx_space_test_env::TestEnv::default();
-    assert!(ReconcilerConfig::from_environment(&env).keyed_claim_enabled);
-    env.set(KEYED_CLAIM_ENABLED_ENV, "false");
-    assert!(!ReconcilerConfig::from_environment(&env).keyed_claim_enabled);
-    env.set(KEYED_CLAIM_ENABLED_ENV, "true");
-    assert!(ReconcilerConfig::from_environment(&env).keyed_claim_enabled);
 }
 
 /// Regression: a delete requested after a create must not run first and

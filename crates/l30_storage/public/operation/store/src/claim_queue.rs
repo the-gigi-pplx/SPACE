@@ -78,23 +78,19 @@ pub struct DueClaim<'a> {
     pub claimable_kinds: &'a [OperationKind],
     /// `$8`: the kinds outside a sandbox's queue, which the key rule ignores.
     pub outside_queue_kinds: &'a [OperationKind],
-    /// `$11`: whether the key rule lets at most one operation per sandbox
-    /// start. Overlapping keyed claims can break that rule unless each runs
-    /// in a transaction that holds [`try_lock_claims`].
-    pub keyed: bool,
-    /// `$12`: the most operations other than teardowns the claim takes.
+    /// `$11`: the most operations other than teardowns the claim takes.
     pub non_teardown: i64,
-    /// `$13`: the most teardowns the claim takes while other work is due.
+    /// `$12`: the most teardowns the claim takes while other work is due.
     pub teardown_while_other_due: i64,
-    /// `$14`: the teardown kinds.
+    /// `$13`: the teardown kinds.
     pub teardown_kinds: &'a [OperationKind],
-    /// `$15`: each organization's limit on operations other than teardowns,
+    /// `$14`: each organization's limit on operations other than teardowns,
     /// or 0 for none.
     pub per_org_non_teardown: i64,
-    /// `$16`: the free slots kept for work another organization submits
+    /// `$15`: the free slots kept for work another organization submits
     /// later.
     pub per_org_headroom: i64,
-    /// `$17`: how the claim token of an operation claimed as it was created
+    /// `$16`: how the claim token of an operation claimed as it was created
     /// begins.
     pub admission_claim_token_prefix: &'a str,
 }
@@ -128,52 +124,50 @@ pub struct DueClaimed {
 ///
 /// Across keys, claim in order of when each operation became claimable,
 /// so a requeued retry waits behind work queued before its backoff
-/// expired. With `$11` (keyed) set, `blocked` lets at most one operation
+/// expired. `blocked` lets at most one operation
 /// per sandbox start: none while one runs under a live claim; otherwise a
 /// stale claim first, so its token is rotated before anything else on the
 /// sandbox can start beside its old execution; otherwise the
 /// earliest-requested one if it is due; otherwise the earliest due
 /// unconditional delete with no create requested before it, so it is not
 /// stuck behind work in retry backoff but never overtakes a create. A wake
-/// (`$18`) with only suspends (`$19`) running under a live claim ahead of it
+/// (`$17`) with only suspends (`$18`) running under a live claim ahead of it
 /// starts beside them: the lifecycle gate hands it a suspend whose capture
 /// landed and answers busy to one still capturing, which the wake retries,
 /// so a wake never waits out a suspend's upload. Only sandboxes with
 /// more than one active operation can hold anything back, so the window
 /// pass reads just those, in one sort. Kinds outside a sandbox's queue
-/// (`$8`, `outside_queue_kinds`) stay outside the key.
-/// With `$11` unset, `blocked` is empty. Teardowns
-/// (`$14`, `teardown_kinds`) and other work are picked apart. At most
-/// `$12` of the claim are other work, which keeps
+/// (`$8`, `outside_queue_kinds`) stay outside the key. Teardowns
+/// (`$13`, `teardown_kinds`) and other work are picked apart. At most
+/// `$11` of the claim are other work, which keeps
 /// the slots reserved for teardowns free of it. While other work is due, at
-/// most `$13` are teardowns, which keeps the slots reserved for other work
+/// most `$12` are teardowns, which keeps the slots reserved for other work
 /// free of them; with none due, teardowns may take any free slot. The claim
 /// then takes the first `$1` of both, in the same order. Both picks lock
-/// their rows before that last `LIMIT`, so up to `$12 + $13 - $1` rows stay
-/// locked but unclaimed until the caller's transaction ends. A concurrent
-/// unkeyed claim skips them meanwhile, and a keyed one does not run while
-/// the caller holds the claim lock. With `$15` above zero, it limits each
+/// their rows before that last `LIMIT`, so up to `$11 + $12 - $1` rows stay
+/// locked but unclaimed until the caller's transaction ends. Another claim
+/// does not run while the caller holds the claim lock. With `$14` above zero, it limits each
 /// organization's operations other than teardowns: `org_slots` counts the
 /// ones it runs under a live claim, except one claimed as it was created
-/// (`$17`), which the process that created it runs, and, in claim order,
+/// (`$16`), which the process that created it runs, and, in claim order,
 /// the ones this claim would add. An organization is waiting while it has
-/// such work due and holds fewer than `$15`. While another one is
-/// waiting, an organization gets no more than `$15`. While none is, it may
-/// go past `$15`, but operations past their organization's limit are taken
-/// only among the first `$12 - $16` admissible ones in claim order, so
-/// that `$16` of the free slots open to other work stay free for work
+/// such work due and holds fewer than `$14`. While another one is
+/// waiting, an organization gets no more than `$14`. While none is, it may
+/// go past `$14`, but operations past their organization's limit are taken
+/// only among the first `$11 - $15` admissible ones in claim order, so
+/// that `$15` of the free slots open to other work stay free for work
 /// another organization submits later. Organizations all at their limit
 /// share that one budget.
-/// No more than `2 * $12` of an organization's due operations can be
+/// No more than `2 * $11` of an organization's due operations can be
 /// admitted, so the rank reads only those: `due_other` reads every due
 /// one once, an organization with more gets a top-N pass of its own, and
 /// the others' go to the window whole, which keeps one organization's
 /// backlog out of the sort.
 /// That rank needs a window, which cannot share a level with `FOR
-/// UPDATE`, so `first_other` admits up to `2 * $12` and `picked_other`
-/// locks the first `$12` of them it can by key, re-checking that each is
+/// UPDATE`, so `first_other` admits up to `2 * $11` and `picked_other`
+/// locks the first `$11` of them it can by key, re-checking that each is
 /// still claimable. Admitting more than it takes keeps a row another
-/// transaction has locked from shrinking the claim, unless more than `$12`
+/// transaction has locked from shrinking the claim, unless more than `$11`
 /// of the admitted ones are. A locked row still counts toward its
 /// organization's limit and the headroom budget in this claim, since
 /// finding it locked takes the lock, so work admitted only past it waits
@@ -189,8 +183,7 @@ where
         "WITH shared AS (
              SELECT org_id, target_id
              FROM public_operations
-             WHERE $11::BOOLEAN
-               AND state IN ($4, $5)
+             WHERE state IN ($4, $5)
                AND target_type = $7
                AND target_id IS NOT NULL
                AND kind = ANY($6)
@@ -205,8 +198,8 @@ where
                     requested_at,
                     kind,
                     kind = $9 AND NOT (op.payload_json ? 'delete_if_idle') AS free_delete,
-                    kind = $18 AS wake,
-                    kind = $19 AS suspend,
+                    kind = $17 AS wake,
+                    kind = $18 AS suspend,
                     next_attempt_at <= NOW() AS due,
                     state = $5 AND claim_token <> ''
                         AND claimed_at > NOW() - make_interval(secs => $2::BIGINT) AS live,
@@ -255,13 +248,13 @@ where
          org_live AS (
              SELECT org_id, COUNT(*) AS live
              FROM public_operations
-             WHERE $15::BIGINT > 0
+             WHERE $14::BIGINT > 0
                AND state = $5
                AND claim_token <> ''
-               AND NOT starts_with(claim_token, $17)
+               AND NOT starts_with(claim_token, $16)
                AND claimed_at > NOW() - make_interval(secs => $2::BIGINT)
                AND kind = ANY($6)
-               AND kind <> ALL($14)
+               AND kind <> ALL($13)
              GROUP BY org_id
          ),
          due_other AS MATERIALIZED (
@@ -275,7 +268,7 @@ where
              FROM public_operations candidate
              WHERE candidate.state IN ($4, $5)
                AND candidate.kind = ANY($6)
-               AND candidate.kind <> ALL($14)
+               AND candidate.kind <> ALL($13)
                AND candidate.next_attempt_at <= NOW()
                AND (
                    candidate.claim_token = ''
@@ -292,7 +285,7 @@ where
              SELECT due_other.*
              FROM due_other
              JOIN due_orgs ON due_orgs.org_id = due_other.org_id
-             WHERE due_orgs.due <= 2 * $12
+             WHERE due_orgs.due <= 2 * $11
              UNION ALL
              SELECT first.*
              FROM due_orgs
@@ -301,9 +294,9 @@ where
                  FROM due_other
                  WHERE due_other.org_id = due_orgs.org_id
                  ORDER BY next_attempt_at, requested_at, operation_id
-                 LIMIT 2 * $12
+                 LIMIT 2 * $11
              ) first
-             WHERE due_orgs.due > 2 * $12
+             WHERE due_orgs.due > 2 * $11
          ),
          other_candidates AS (
              SELECT org_first.*,
@@ -319,7 +312,7 @@ where
              SELECT COUNT(*) AS orgs
              FROM due_orgs
              LEFT JOIN org_live ON org_live.org_id = due_orgs.org_id
-             WHERE COALESCE(org_live.live, 0) < $15
+             WHERE COALESCE(org_live.live, 0) < $14
          ),
          admissible AS (
              SELECT other.*,
@@ -327,19 +320,19 @@ where
                         ORDER BY other.next_attempt_at, other.requested_at, other.operation_id
                     ) AS admissible_rank
              FROM other_candidates other
-             WHERE $15::BIGINT = 0
-                OR other.org_slots <= $15
+             WHERE $14::BIGINT = 0
+                OR other.org_slots <= $14
                 -- Past its limit only while no other organization waits.
-                OR (SELECT orgs FROM waiting) = CASE WHEN other.org_held < $15 THEN 1 ELSE 0 END
+                OR (SELECT orgs FROM waiting) = CASE WHEN other.org_held < $14 THEN 1 ELSE 0 END
          ),
          first_other AS (
              SELECT operation_id, next_attempt_at, requested_at, claimable_at, reclaimed, first_start
              FROM admissible
-             WHERE $15::BIGINT = 0
-                OR org_slots <= $15
-                OR admissible_rank <= $12 - $16
+             WHERE $14::BIGINT = 0
+                OR org_slots <= $14
+                OR admissible_rank <= $11 - $15
              ORDER BY next_attempt_at ASC, requested_at ASC, operation_id ASC
-             LIMIT 2 * $12
+             LIMIT 2 * $11
          ),
          picked_other AS (
              SELECT candidate.operation_id,
@@ -360,7 +353,7 @@ where
              ORDER BY first_other.next_attempt_at ASC,
                       first_other.requested_at ASC,
                       first_other.operation_id ASC
-             LIMIT $12
+             LIMIT $11
              FOR UPDATE OF candidate SKIP LOCKED
          ),
          picked_teardown AS (
@@ -373,7 +366,7 @@ where
              FROM public_operations candidate
              WHERE candidate.state IN ($4, $5)
                AND candidate.kind = ANY($6)
-               AND candidate.kind = ANY($14)
+               AND candidate.kind = ANY($13)
                AND candidate.next_attempt_at <= NOW()
                AND (
                    candidate.claim_token = ''
@@ -381,7 +374,7 @@ where
                )
                AND candidate.operation_id NOT IN (SELECT operation_id FROM blocked)
              ORDER BY candidate.next_attempt_at ASC, candidate.requested_at ASC, candidate.operation_id ASC
-             LIMIT CASE WHEN EXISTS (SELECT 1 FROM picked_other) THEN $13 ELSE $1 END
+             LIMIT CASE WHEN EXISTS (SELECT 1 FROM picked_other) THEN $12 ELSE $1 END
              FOR UPDATE OF candidate SKIP LOCKED
          ),
          picked AS (
@@ -429,7 +422,7 @@ where
          )
          SELECT claimed.*, summary.org_limit_held_back
          FROM (
-             SELECT $12::BIGINT > 0
+             SELECT $11::BIGINT > 0
                     AND NOT EXISTS (SELECT 1 FROM first_other)
                     AND EXISTS (SELECT 1 FROM other_candidates) AS org_limit_held_back
          ) summary
@@ -445,7 +438,6 @@ where
     .bind(kind_labels(claim.outside_queue_kinds))
     .bind(OperationKind::DeleteSandbox.as_str())
     .bind(OperationKind::CreateSandbox.as_str())
-    .bind(claim.keyed)
     .bind(claim.non_teardown)
     .bind(claim.teardown_while_other_due)
     .bind(kind_labels(claim.teardown_kinds))

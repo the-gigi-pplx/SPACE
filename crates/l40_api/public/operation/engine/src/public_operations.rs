@@ -882,16 +882,7 @@ impl PublicOperationStore {
         &self,
         input: ClaimPublicOperations<'_>,
     ) -> Result<PublicOperationClaim, PublicOperationStoreError> {
-        claim_operations(&self.db, input, ClaimMode::Keyed).await
-    }
-
-    /// The claim before per-sandbox keying: plain request order with no
-    /// key rule and no claim lock. Kept as the dispatcher's kill switch.
-    pub async fn claim_operations_unkeyed(
-        &self,
-        input: ClaimPublicOperations<'_>,
-    ) -> Result<PublicOperationClaim, PublicOperationStoreError> {
-        claim_operations(&self.db, input, ClaimMode::Unkeyed).await
+        claim_operations(&self.db, input).await
     }
 
     pub async fn complete_claimed_operation(
@@ -1285,14 +1276,15 @@ async fn claim_created_operation_tx(
 /// ([`OUTSIDE_SANDBOX_QUEUE_KINDS`]), not only the ones a claim may take.
 ///
 /// Sound only while every process that inserts operations takes the
-/// sandbox's queue lock and the dispatcher claims keyed. An API process on a
-/// release without the lock can insert for the sandbox unseen by this check
-/// and commit before it, and the dispatcher then claims that operation
-/// beside this one; the unkeyed claim (the dispatcher's kill switch) holds
-/// nothing back behind a live claim. Callers must not claim inline
-/// otherwise: a route that adopts this stays off until every API process,
-/// on every surface, runs a release that takes the lock, and is turned off
-/// before the keyed claim is.
+/// sandbox's queue lock, and every dispatcher claims keyed (the only claim
+/// since the unkeyed one was retired; a base or N controller with
+/// `SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED` off is outside
+/// the compatibility spec). An API process on a release without the lock
+/// can insert for the sandbox unseen by this check and commit before it,
+/// and the dispatcher then claims that operation beside this one. Callers
+/// must not claim inline otherwise: a route that adopts this stays off
+/// until every API process, on every surface, runs a release that takes
+/// the lock.
 ///
 /// The organization limit is applied as [`claim_created_within_org_limit_tx`]
 /// applies it.
@@ -2720,16 +2712,9 @@ fn new_admission_claim_token() -> String {
     format!("{ADMISSION_CLAIM_TOKEN_PREFIX}{}", Uuid::now_v7())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClaimMode {
-    Keyed,
-    Unkeyed,
-}
-
 async fn claim_operations(
     db: &Db,
     input: ClaimPublicOperations<'_>,
-    mode: ClaimMode,
 ) -> Result<PublicOperationClaim, PublicOperationStoreError> {
     if input.limits.total == 0 || input.claimable_kinds.is_empty() {
         return Ok(PublicOperationClaim {
@@ -2741,27 +2726,24 @@ async fn claim_operations(
 
     let claim_token = new_claim_token();
     let mut tx = db.begin().await?;
-    let keyed = mode == ClaimMode::Keyed;
-    if keyed {
-        // The key rule reads other rows' claim state from this statement's
-        // snapshot, so overlapping claimers could both run one sandbox: one
-        // takes a delete past a wake in backoff while the other, on an older
-        // snapshot, takes that wake as it comes due. The dispatcher runs
-        // behind leader election, so this only matters around a handover; a
-        // busy lock makes this tick claim nothing rather than wait. The same
-        // round trip turns off JIT, which the keyed claim's cost estimate can
-        // trigger and which costs more than the query.
-        let claim_lock_held =
-            operation_store::claim_queue::try_lock_claims(&mut tx, PUBLIC_OPERATION_CLAIM_LOCK_KEY)
-                .await?;
-        if !claim_lock_held {
-            tx.rollback().await?;
-            return Ok(PublicOperationClaim {
-                claim_token,
-                operations: Vec::new(),
-                org_limit_held_back: false,
-            });
-        }
+    // The key rule reads other rows' claim state from this statement's
+    // snapshot, so overlapping claimers could both run one sandbox: one
+    // takes a delete past a wake in backoff while the other, on an older
+    // snapshot, takes that wake as it comes due. The dispatcher runs
+    // behind leader election, so this only matters around a handover; a
+    // busy lock makes this tick claim nothing rather than wait. The same
+    // round trip turns off JIT, which the keyed claim's cost estimate can
+    // trigger and which costs more than the query.
+    let claim_lock_held =
+        operation_store::claim_queue::try_lock_claims(&mut tx, PUBLIC_OPERATION_CLAIM_LOCK_KEY)
+            .await?;
+    if !claim_lock_held {
+        tx.rollback().await?;
+        return Ok(PublicOperationClaim {
+            claim_token,
+            operations: Vec::new(),
+            org_limit_held_back: false,
+        });
     }
     // The claim's rules, and which rows it leaves locked, are
     // `claim_queue::claim_due`'s.
@@ -2773,7 +2755,6 @@ async fn claim_operations(
             claim_token: &claim_token,
             claimable_kinds: input.claimable_kinds,
             outside_queue_kinds: OUTSIDE_SANDBOX_QUEUE_KINDS,
-            keyed,
             non_teardown: i64::from(input.limits.non_teardown.min(input.limits.total)),
             teardown_while_other_due: i64::from(
                 input

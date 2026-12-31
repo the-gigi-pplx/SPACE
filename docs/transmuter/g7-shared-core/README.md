@@ -104,9 +104,9 @@ Create has no row to admit. Removed: `connect_may_wake`,
 - A suspend, any product's, lands after every wake requested before it, as
   a wake lands after every suspend requested before it: the executor
   requeues it (`lifecycle_wait`) while such a wake is queued or running
-  (the operation store's `wakes_ahead`). The keyed claim queue already orders them; the check
-  keeps the order with `SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED`
-  off.
+  (the operation store's `wakes_ahead`). The keyed claim queue already
+  orders them; the check keeps the order without relying on how the
+  operation was claimed (inline, or by a base or N dispatcher).
 - A connect lands after every pause recorded before it, whatever product
   recorded it. Connect is a read-or-wake verb native doesn't have: it reads
   the row to decide whether to wake, so before that read it holds, within
@@ -287,7 +287,8 @@ held replica logs each reason when the reasons change and at most every
 by `service` and `reason` (`older_peer`,
 `older_controller`, `newer_api`, `rollback_work`, `database_restarted`,
 `confirming`, `read_failed`). A held API
-replica fails its startup probe after the boot budget (90 s on KinD) and
+replica fails its startup probe after the boot budget (180 s, room for the
+60 s restart window and the 30 s confirmation) and
 restarts into the same check; a held controller has no startup probe and
 waits. A wrong order therefore stalls the rollout with the old replicas
 serving, and the rollout resumes on its own once the order is right.
@@ -330,7 +331,8 @@ for any native row.
 
 The kill switch for ECW's inline claims is the native one:
 `SPACE_NATIVE_INLINE_MAX_CONCURRENT=0` on every API replica stops every
-inline claim, ECW's included, and leaves the operations to the dispatcher.
+inline claim, ECW's included, and leaves the operations to the dispatcher;
+see [Keyed claim always on](#keyed-claim-always-on).
 
 The upgrade base → N → N+1 (controller first) and the rollback N+1 → N
 (API first) ran on KinD, and so did the three wrong orders (base straight
@@ -363,38 +365,37 @@ capture, so a wake of a sealed row is now the busy `409` from the gate
 (it was the `503`); the substrate's bounded wait on the seal still answers
 `503`, and E2B answers are unchanged.
 
-## Single-statement opens
+## Keyed claim always on
 
-An operation that opens its lease before a node call it can't take back
-(pause, resume, stop, kill, and the Direct substrate's opens) opened it in
-a transaction of its own: `BEGIN`, the open, `COMMIT`. The open is now one
-autocommitted `UPDATE` (`lifecycle_lease::first_write::open_alone`), built
-from the same `open_set!`, `open_guard!` and `open_returning!` parts the
-fused first writes of start, restore, suspend and delete already use. It
-commits synchronously like every other statement (no asynchronous commit),
-the caller's deadline is the guard's, and because it committed when it
-returned, the scope records no transaction for the closing write to
-check. An open the fused statement doesn't take (one under the retry
-bound, a supersede, a refused scope) and a connect's bounded in-place
-resume (`open_pending_in`, which sets `lock_timeout`) keep their
-transaction.
+`SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED` is retired at
+N+1: the dispatcher always claims keyed, at most one operation per sandbox
+under a live claim, under the claim lock. The unkeyed claim, the env read
+and its documentation are deleted, and so is the operator step that went
+with it (zero `SPACE_NATIVE_INLINE_MAX_CONCURRENT` on every API before
+turning the keyed claim off). An inline claim, every product's, admits an
+operation only when nothing else on its sandbox is queued or running; it
+was sound only while the dispatcher claimed keyed, and the dispatcher now
+can't do otherwise, so no switch can break it. An N+1 controller left with
+the variable set ignores it.
 
-A request cancelled while its open is in flight now leaves the operation
-open, as one cancelled during its node call does, for its deadline and the
-reconciler's takeover; the transaction used to roll back.
+The only exposure is a base or N controller running with the variable off
+beside an N+1 API. Nothing in the deployments this release pair targets sets
+it, and the compatibility spec will encode it as a precondition: before
+N+1, every controller claims keyed (the default).
 
-Statements per verb on the lease path:
+ECW's inline pause and connect need only the keyed claim and a free
+`SPACE_NATIVE_INLINE_MAX_CONCURRENT` permit; they aren't under native's
+`SPACE_NATIVE_INLINE_OPERATIONS_ENABLED` master or its kind allowlist.
+That master, off by default, gates native routes that queued for the
+dispatcher on main; ECW's pause and connect ran in the request on main, and
+running them inline keeps that. `SPACE_NATIVE_INLINE_MAX_CONCURRENT=0` stays
+the kill switch for every inline claim.
 
-| Verb | Before | Now |
-|---|---|---|
-| pause | 4 (`BEGIN`, open, `COMMIT`, closing write) | 2 (open, closing write) |
-| resume | 4 | 2 |
-| stop, kill | the open's `BEGIN` and `COMMIT` plus the open | the open alone |
-| start, restore, suspend, delete | open fused into the first write | unchanged |
-
-Each autocommitted open is still one transaction, as the `BEGIN`/`COMMIT`
-pair was, so transactions per pause or resume stay 2 (open, close); the
-saving is two round trips and two statements per verb.
+The lone lease open (pause, resume, stop, kill and the Direct
+substrate's opens) stays N's transaction: `BEGIN`, the open, `COMMIT`. Its
+deadline is checked after the open has the row, so an open that waited on
+a connection or on the row's lock past the caller's deadline rolls back
+and lands nothing.
 
 ## ECW-only rules that remain
 
@@ -415,8 +416,13 @@ Evidence is kept outside this repository, grouped as follows:
   fix, and the full gate (fmt, clippy, the arch check, workspace nextest and
   Bazel).
 - `codex/`: Codex review rounds against the base, each finding fixed or
-  answered. The last round (`round131.txt`, at `b7e960e782`) raises two
-  P1s, both answered above: that the reader release ship and settle
+  answered. `round133.txt` (at `faec8f0e2a`) raised two P1s, both removed
+  by construction rather than patched: a one-statement lease open lost
+  the deadline check its transaction made after a row-lock wait (the open
+  is N's transaction again), and ECW's inline claims relied on the
+  dispatcher's keyed claim through an operator step alone (the keyed
+  claim can no longer be turned off). `round132.txt` cleared the two P1s
+  of `round131.txt` (at `b7e960e782`), which were answered above: that the reader release ship and settle
   before N+1 (it is release N, deployed first), and that a database
   outage can hide a connected older controller from the gate (the
   accepted absence-as-compatible gap). `round127.txt` (at `d145c0d1f9`)
@@ -629,18 +635,19 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 422 | +31524/−11609 (net +19915) |
-| base `907b1f03d0` | 71 | +4271/−954 (net +3317) |
-| release N `ee27a27fb4` | 61 | +3705/−1180 (net +2525) |
-| the previous N+1 head `72e9b4b885` | 15 | +559/−42 (net +517) |
+| main `a229e69e8f` | 424 | +31737/−11729 (net +20008) |
+| base `907b1f03d0` | 70 | +4470/−1060 (net +3410) |
+| release N `ee27a27fb4` | 60 | +3937/−1319 (net +2618) |
+| the previous N+1 head `72e9b4b885` | 22 | +839/−229 (net +610) |
 
 Against the previous N+1 head, the startup order gate (in N and carried
-into N+1), the superseded-key guard on lone opens, the caller deadline on
-standalone opens and the join retry add 517 production lines, and tests
-+480/−84. Release N is +810/−18 production lines over the base (net +792:
+into N+1), its database-restart hold, the claim lock that every claim now
+takes, and the join retry add 610 production lines, and tests +717/−160. Reverting the one-statement open
+and retiring the unkeyed claim removed 102 net production lines
+(+97/−199) against `faec8f0e2a`, with tests +91/−76. Release N is +810/−18 production lines over the base (net +792:
 the readers, the ecw caller attribution, the connect, resume and pause
 holds, the repair wake and the startup order gate) and +473/−5 over the
-previous N `9cf337a499`. Tests against the base are +4633/−1169. The charts'
+previous N `9cf337a499`. Tests against the base are +4862/−1237. The charts'
 values count as production lines here.
 
 Moving supersede into the engine was a net reduction of 535 production

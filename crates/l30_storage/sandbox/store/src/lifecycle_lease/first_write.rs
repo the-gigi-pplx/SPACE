@@ -25,7 +25,7 @@
 //! opened and closed in between left.
 
 use pplx_space_golden_lifecycle::lease::Epoch;
-use pplx_space_postgres_pool::{Conn, Db, DbError, Executor};
+use pplx_space_postgres_pool::{Conn, DbError, Executor};
 use pplx_space_sandbox_model::SandboxId;
 use sqlx::postgres::PgArguments;
 use sqlx::query::QueryAs;
@@ -89,10 +89,9 @@ macro_rules! open_guard {
 
 /// The `WHERE` test that the open's key (`$4`) isn't a superseded
 /// suspend's ([`Acquired::Superseded`]), on sandbox row `$row`, which reads
-/// `op_superseded_keys`. It joins [`open_guard!`](crate::open_guard) in a
-/// suspend's fused open and in [`open_alone`], which a suspend that opens
-/// before its node call takes; a miss on it is refused as
-/// [`Acquired::Superseded`] ([`FirstOpen::resolve_in`]).
+/// `op_superseded_keys`. Only a suspend's key is ever recorded, so it joins
+/// [`open_guard!`](crate::open_guard) only in a suspend's fused open; a
+/// miss on it is refused as [`Acquired::Superseded`] ([`FirstOpen::resolve_in`]).
 #[macro_export]
 macro_rules! open_unsuperseded {
     ($row:literal) => {
@@ -247,7 +246,7 @@ impl FirstOpen {
     }
 
     /// [`Self::resolve_in`] for a fused write that ran as a statement of its
-    /// own on `conn` ([`Db::acquire`], taken before [`Self::bind`] so the
+    /// own on `conn` ([`Db::acquire`](pplx_space_postgres_pool::Db::acquire), taken before [`Self::bind`] so the
     /// deadline it binds isn't spent waiting for a connection). That
     /// statement committed when it returned, so the open records no
     /// transaction for its later writes to check.
@@ -370,60 +369,6 @@ impl FirstOpen {
         self.open = None;
         *self.deferral.state() = DeferredState::Refused(refusal);
         Miss::Refuse
-    }
-}
-
-/// [`open_alone`]'s statement: the open and nothing else, `$8` the sandbox
-/// and `$9` the lifecycles (lowercase) it opens from, `NULL` for any.
-const OPEN_ALONE_SQL: &str = crate::lease_sql!(
-    "UPDATE sandboxes s SET ",
-    crate::open_set!("s"),
-    " WHERE s.id = $8 AND ($9::TEXT[] IS NULL OR LOWER(TRIM(s.lifecycle)) = ANY($9)) AND ",
-    crate::open_guard!("s"),
-    " AND ",
-    crate::open_unsuperseded!("s"),
-    " RETURNING ",
-    crate::open_returning!("s")
-);
-
-/// Opens the pending operation of the [`deferred`](super::deferred) scope
-/// for `sandbox_id` as one autocommitted statement on `db`, from
-/// `lifecycles` (lowercase) or from any for `None`, as
-/// [`super::open_pending_from`] does in a transaction. Returns `false`, having
-/// run nothing, for an open [`take`] leaves to that transaction path.
-///
-/// The statement commits when it returns, so there's no transaction to roll
-/// back if the gate ends while it waits: a request cancelled during its
-/// open leaves the operation open, as one cancelled during its node call
-/// does, for its deadline and the reconciler's takeover. The caller's own
-/// deadline is the guard's (`$7`).
-pub(super) async fn open_alone(
-    db: &Db,
-    sandbox_id: SandboxId,
-    lifecycles: Option<&[&str]>,
-) -> Result<bool, DbError> {
-    let Some(mut first) = take(sandbox_id) else {
-        return Ok(false);
-    };
-    // The guard measures the caller's deadline from the statement's start,
-    // the seconds left that [`FirstOpen::bind`] reads, so the wait for a
-    // connection comes before that read, not inside the statement.
-    let mut conn = db.acquire().await?;
-    loop {
-        let opened = first
-            .bind(sqlx::query_as::<_, (i64, Option<String>)>(OPEN_ALONE_SQL))
-            .bind(sandbox_id.as_uuid())
-            .bind(lifecycles)
-            .fetch_optional((&mut conn).into_sqlx())
-            .await
-            .map_err(DbError::from);
-        match first
-            .resolve_on(&mut conn, sandbox_id, opened, lifecycles)
-            .await?
-        {
-            Resolved::Opened | Resolved::Missed => return Ok(true),
-            Resolved::Retry(again) => first = again,
-        }
     }
 }
 

@@ -91,7 +91,6 @@ const HELD_BACK_CLAIM_BACKOFF: Duration = Duration::from_millis(250);
 /// How soon an operation handed back because its key is already executing
 /// in this process becomes claimable again.
 const BUSY_KEY_RETRY_AFTER: Duration = Duration::from_secs(1);
-const KEYED_CLAIM_ENABLED_ENV: &str = "SPACE_PUBLIC_OPERATION_DISPATCHER_KEYED_CLAIM_ENABLED";
 /// How long a stopping dispatcher lets its executions run on to record their
 /// own outcomes before it stops the rest and hands their operations back.
 const SHUTDOWN_EXECUTION_GRACE: Duration = Duration::from_secs(5);
@@ -124,8 +123,6 @@ pub struct ReconcilerConfig {
     /// Of the slots open to other work, how many an organization past its
     /// limit leaves free while no other organization has work waiting.
     pub org_slot_headroom: usize,
-    /// Kill switch for the keyed work queue: off restores the unkeyed claim.
-    pub keyed_claim_enabled: bool,
     /// How long the loop waits after a claim that took nothing because work
     /// was held back; see [`HELD_BACK_CLAIM_BACKOFF`]. Not read from the
     /// environment: only tests shorten it.
@@ -153,7 +150,6 @@ impl Default for ReconcilerConfig {
             other_reserved_slots: DEFAULT_OTHER_RESERVED_SLOTS as usize,
             org_slot_limit: NonZeroU32::new(DEFAULT_ORG_SLOT_LIMIT),
             org_slot_headroom: DEFAULT_ORG_SLOT_HEADROOM as usize,
-            keyed_claim_enabled: true,
             held_back_claim_backoff: HELD_BACK_CLAIM_BACKOFF,
             shutdown_grace: SHUTDOWN_EXECUTION_GRACE,
             execution: OperationExecutionConfig::default(),
@@ -209,8 +205,6 @@ impl ReconcilerConfig {
                 DEFAULT_ORG_SLOT_HEADROOM,
                 MAX_EXECUTION_CONCURRENCY as u32,
             ) as usize,
-            keyed_claim_enabled: config
-                .truthy_default(KEYED_CLAIM_ENABLED_ENV, default.keyed_claim_enabled),
             held_back_claim_backoff: default.held_back_claim_backoff,
             shutdown_grace: default.shutdown_grace,
             // Shared with inline execution in the API, which must renew,
@@ -430,7 +424,6 @@ pub async fn run<E>(
         other_reserved_slots = slots.other_reserved,
         org_slot_limit = config.org_slot_limit.map_or(0, NonZeroU32::get),
         org_slot_headroom = config.org_slot_headroom,
-        keyed_claim_enabled = config.keyed_claim_enabled,
         retry_deferral_enabled = config.execution.defer_retry_waits,
         "starting public-operation-dispatcher"
     );
@@ -521,10 +514,7 @@ pub async fn run<E>(
                             && !finished_meanwhile)
                             .then(|| Instant::now() + config.held_back_claim_backoff);
                         for operation in claim.operations {
-                            let key = config
-                                .keyed_claim_enabled
-                                .then(|| operation.work_key().map(str::to_owned))
-                                .flatten();
+                            let key = operation.work_key().map(str::to_owned);
                             if let Some(key) = &key
                                 && let Some(running) = busy_keys.get(key)
                                 && !runs_beside(running, &operation)
@@ -966,11 +956,7 @@ where
         claim_stale_after: config.execution.claim_stale_after,
         claimable_kinds: executor.supported_kinds(),
     };
-    if config.keyed_claim_enabled {
-        store.claim_operations(input).await
-    } else {
-        store.claim_operations_unkeyed(input).await
-    }
+    store.claim_operations(input).await
 }
 
 /// Claim one batch and run it to completion. [`run`] does not use this: it

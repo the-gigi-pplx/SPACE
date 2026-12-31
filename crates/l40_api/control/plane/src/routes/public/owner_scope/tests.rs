@@ -1639,36 +1639,38 @@ async fn a_delete_while_its_create_runs_before_the_row_exists_waits_for_it() -> 
     Ok(())
 }
 
-/// Without the keyed claim nothing holds a delete behind its sandbox's
-/// running create. A delete that runs before the create has recorded the
-/// sandbox row must still not finish first, reporting a sandbox the create
-/// then records: it waits, and once the create has recorded the sandbox, it
-/// deletes it.
+/// The delete `delete` names, claimed beside its sandbox's running create
+/// as no dispatcher claim takes it (the keyed claim holds it back), for the
+/// executor's own check of a delete that runs ahead of its create.
+async fn claim_beside_its_create(
+    pool: &sqlx::PgPool,
+    delete: &serde_json::Value,
+) -> TestDbResult<crate::public_operations::ClaimedPublicOperation> {
+    let row = pplx_space_public_operation_store::operations::claim_created(
+        &mut *pool.acquire().await?,
+        delete["operation_id"].as_str().unwrap().parse()?,
+        "delete-beside-its-create",
+    )
+    .await?;
+    Ok(row.try_into()?)
+}
+
+/// A delete that runs before its create has recorded the sandbox row must
+/// not finish first, reporting a sandbox the create then records: it waits,
+/// and once the create has recorded the sandbox, it deletes it. The keyed
+/// claim never runs one beside its create; the executor keeps the order
+/// anyway.
 #[tokio::test]
-async fn an_unkeyed_delete_waits_for_a_create_yet_to_record_its_row() -> TestDbResult<()> {
+async fn a_delete_ahead_of_its_create_waits_for_the_row() -> TestDbResult<()> {
     use crate::controllers::sandbox::SandboxController;
-    use crate::public_operations::{
-        ClaimLimits, ClaimPublicOperations, PublicOperationRequeueReason,
-    };
+    use crate::public_operations::PublicOperationRequeueReason;
     use crate::public_sandbox_operations::SandboxLifecycleOperationExecutor;
-    use pplx_space_public_api::{OperationKind, OperationState};
-    use std::time::Duration;
+    use pplx_space_public_api::OperationState;
 
     let fixture = fixture().await?;
     let pool = &fixture.db.pool;
     let (created, deleted) = delete_behind_a_running_create(&fixture).await?;
-    let mut claim = PublicOperationStore::new(pool.clone())
-        .claim_operations_unkeyed(ClaimPublicOperations {
-            limits: ClaimLimits::any(8),
-            claim_stale_after: Duration::from_secs(60),
-            claimable_kinds: &[OperationKind::DeleteSandbox],
-        })
-        .await?;
-    let delete = claim
-        .operations
-        .pop()
-        .expect("the unkeyed claim takes the delete");
-    assert_eq!(json!(delete.id), deleted["operation_id"]);
+    let delete = claim_beside_its_create(pool, &deleted).await?;
     let executor = SandboxLifecycleOperationExecutor::new(
         pool.clone(),
         SandboxController::new(crate::test_support::direct_substrate(pool)),
@@ -1708,27 +1710,15 @@ async fn an_unkeyed_delete_waits_for_a_create_yet_to_record_its_row() -> TestDbR
 /// so it finds no create in flight either. It reads the row again and
 /// deletes the sandbox, instead of reporting it already deleted.
 #[tokio::test]
-async fn an_unkeyed_delete_racing_its_creates_row_insert_deletes_the_sandbox() -> TestDbResult<()> {
+async fn a_delete_racing_its_creates_row_insert_deletes_the_sandbox() -> TestDbResult<()> {
     use crate::controllers::sandbox::SandboxController;
-    use crate::public_operations::{ClaimLimits, ClaimPublicOperations};
     use crate::public_sandbox_operations::SandboxLifecycleOperationExecutor;
-    use pplx_space_public_api::{OperationKind, OperationState};
-    use std::time::Duration;
+    use pplx_space_public_api::OperationState;
 
     let fixture = fixture().await?;
     let pool = &fixture.db.pool;
-    let (created, _) = delete_behind_a_running_create(&fixture).await?;
-    let mut claim = PublicOperationStore::new(pool.clone())
-        .claim_operations_unkeyed(ClaimPublicOperations {
-            limits: ClaimLimits::any(8),
-            claim_stale_after: Duration::from_secs(60),
-            claimable_kinds: &[OperationKind::DeleteSandbox],
-        })
-        .await?;
-    let delete = claim
-        .operations
-        .pop()
-        .expect("the unkeyed claim takes the delete");
+    let (created, deleted) = delete_behind_a_running_create(&fixture).await?;
+    let delete = claim_beside_its_create(pool, &deleted).await?;
     let executor = SandboxLifecycleOperationExecutor::new(
         pool.clone(),
         SandboxController::new(crate::test_support::direct_substrate(pool)),

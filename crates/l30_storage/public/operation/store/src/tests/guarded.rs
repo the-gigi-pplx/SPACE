@@ -205,7 +205,6 @@ fn resume_claim(claim_stale_after_secs: i64) -> claim_queue::DueClaim<'static> {
         claim_token: "test-takeover",
         claimable_kinds: &[OperationKind::ResumeSandbox],
         outside_queue_kinds: &[OperationKind::ForkSandbox],
-        keyed: false,
         non_teardown: 10,
         teardown_while_other_due: 10,
         teardown_kinds: &[OperationKind::DeleteSandbox, OperationKind::KillSandbox],
@@ -276,7 +275,6 @@ async fn only_an_unconditional_delete_can_pass_a_wake_in_backoff() -> TestResult
     let claim = claim_queue::claim_due(
         &mut *tx,
         claim_queue::DueClaim {
-            keyed: true,
             claimable_kinds: &[OperationKind::WakeSandbox, OperationKind::DeleteSandbox],
             ..resume_claim(3_600)
         },

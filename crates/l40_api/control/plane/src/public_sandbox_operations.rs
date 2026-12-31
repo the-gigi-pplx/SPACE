@@ -999,9 +999,10 @@ impl SandboxLifecycleOperationExecutor {
             && let Some(target_id) = operation.target_id.as_deref()
         {
             // A suspend, alike, lands after every wake requested before it,
-            // which the claim queue orders only while its keyed claim is
-            // on. With none in flight, every earlier wake has landed, and
-            // the gate answers from a row read after them.
+            // which the keyed claim queue also orders; this check keeps the
+            // order without relying on how the operation was claimed. With
+            // none in flight, every earlier wake has landed, and the gate
+            // answers from a row read after them.
             if pplx_space_public_operation_store::claim_queue::wakes_ahead(
                 &self.pool,
                 operation.org_id,

@@ -249,6 +249,43 @@ async fn a_lone_open_that_waits_for_a_connection_past_its_deadline_is_late() -> 
     Ok(())
 }
 
+/// A lone open that waits on the sandbox row, locked and released
+/// unchanged, past its caller's deadline is refused as late and lands
+/// nothing: the deadline is checked once the row's lock is held.
+#[tokio::test]
+async fn a_lone_open_that_waits_on_the_row_lock_past_its_deadline_is_late() -> TestResult {
+    let Some(test_db) = try_pg_test_db().await? else {
+        return Ok(());
+    };
+    let pool = &test_db.pool;
+    let db = Db::from(pool.clone());
+    let id = insert_sandbox(pool, "stopped").await?;
+    let before = snapshot(pool, id).await?;
+    let mut locker = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM sandboxes WHERE id = $1 FOR UPDATE")
+        .bind(id.as_uuid())
+        .execute(&mut *locker)
+        .await?;
+    let late = lease::PendingOpen {
+        open_by: Some(Instant::now() + Duration::from_millis(300)),
+        ..pending(OperationKind::Start)
+    };
+    let (opened, end) = lease::deferred(id, late, async {
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            locker.rollback().await
+        });
+        let opened = lease::open_pending_now(&db, id).await;
+        release.await??;
+        TestResult::Ok(opened)
+    })
+    .await;
+    assert_busy(&opened?);
+    assert!(matches!(end, lease::DeferredEnd::Late), "{end:?}");
+    assert_eq!(snapshot(pool, id).await?, before);
+    Ok(())
+}
+
 /// Work that outlives its gate (a cancelled request's detached work) is
 /// refused as busy: nothing is left to close what it would open.
 #[tokio::test]

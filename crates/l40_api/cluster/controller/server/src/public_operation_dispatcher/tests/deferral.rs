@@ -333,17 +333,15 @@ async fn only_a_transient_retry_is_marked_deferred() -> TestResult {
 }
 
 #[tokio::test]
-async fn each_switch_turns_off_only_its_own_mechanism() -> TestResult {
+async fn the_deferral_switch_turns_off_only_its_own_mechanism() -> TestResult {
     let Some(db) = pplx_space_db_test_fixtures::try_pg_test_db().await? else {
         return Ok(());
     };
     let org_id = OrgId::from_uuid(seed_org(&db.pool).await?);
     let store = PublicOperationStore::new(db.pool.clone());
 
-    for (keyed_claim_enabled, retry_deferral_enabled) in
-        [(true, true), (true, false), (false, true), (false, false)]
-    {
-        let sandbox_id = format!("sbx_switches_{keyed_claim_enabled}_{retry_deferral_enabled}");
+    for retry_deferral_enabled in [true, false] {
+        let sandbox_id = format!("sbx_switches_{retry_deferral_enabled}");
         let first = create_queued_operation(
             &store,
             org_id,
@@ -362,7 +360,6 @@ async fn each_switch_turns_off_only_its_own_mechanism() -> TestResult {
         .await?;
         let executor = FencedRestoreExecutor::default();
         let config = ReconcilerConfig {
-            keyed_claim_enabled,
             claim_limit: 8,
             execution: OperationExecutionConfig {
                 defer_retry_waits: retry_deferral_enabled,
@@ -374,10 +371,9 @@ async fn each_switch_turns_off_only_its_own_mechanism() -> TestResult {
 
         let report = tick(&config, &store, &executor).await?;
 
-        let combination = format!("keyed={keyed_claim_enabled} deferral={retry_deferral_enabled}");
-        // The keyed claim alone decides whether one sandbox's operations
-        // run together.
-        let expected_claimed = if keyed_claim_enabled { 1 } else { 2 };
+        let combination = format!("deferral={retry_deferral_enabled}");
+        // The keyed claim runs one sandbox's operations one at a time.
+        let expected_claimed = 1;
         assert_eq!(report.claimed, expected_claimed, "{combination}");
         // Retry deferral alone decides whether the wait leaves the slot,
         // and whether the requeue spends an attempt.
@@ -464,7 +460,6 @@ fn retry_deferral_switch_reads_from_env() {
     env.set(RETRY_DEFERRAL_ENABLED_ENV, "false");
     let config = ReconcilerConfig::from_environment(&env);
     assert!(!config.execution.defer_retry_waits);
-    assert!(config.keyed_claim_enabled, "the switches are independent");
 }
 
 const UPLOAD_CONFLICT_MESSAGE: &str = "sandbox has a suspend-snapshot upload in flight; retry the DELETE after the snapshot finalizes";
