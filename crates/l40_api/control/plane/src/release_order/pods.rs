@@ -79,6 +79,11 @@ pub(crate) struct PairPod {
     pub(crate) level: Option<String>,
     /// Whether it has exited for good (phase `Succeeded` or `Failed`).
     pub(crate) finished: bool,
+    /// Whether it is Ready and not terminating. A cluster controller is
+    /// Ready once it has passed its own release order and reached the
+    /// `Lease` (won it, or been validly denied by a peer), so a Ready one
+    /// is one that dispatches or stands by for a leader that does.
+    pub(crate) ready: bool,
 }
 
 impl PairPod {
@@ -131,6 +136,38 @@ impl fmt::Display for PodsError {
             Self::List(error) => write!(f, "listing the pair's pods failed: {error}"),
         }
     }
+}
+
+/// What the pair's pods show a replica.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Seen {
+    /// The releases they run, as [`pair_sessions`] reads them.
+    pub(crate) running: Vec<Session>,
+    /// The level of each Ready cluster-controller pod, the positive
+    /// evidence that an executor of that release runs.
+    pub(crate) ready_controllers: Vec<u32>,
+}
+
+/// [`pair_sessions`], and the levels of the Ready controller pods.
+pub(crate) fn pair_seen(
+    role: Role,
+    own: &str,
+    level: u32,
+    api: &[PairPod],
+    controllers: &[PairPod],
+) -> Result<Seen, PodsError> {
+    let running = pair_sessions(role, own, level, api, controllers)?;
+    let mut ready_controllers = controllers
+        .iter()
+        .filter(|pod| pod.ready && !pod.finished)
+        .map(PairPod::level)
+        .collect::<Result<Vec<_>, _>>()?;
+    ready_controllers.sort_unstable();
+    ready_controllers.dedup();
+    Ok(Seen {
+        running,
+        ready_controllers,
+    })
 }
 
 /// The releases the pair's pods run, as [`Session`]s (a controller pod as
@@ -209,12 +246,12 @@ impl PairPods {
         })
     }
 
-    /// The releases the pair's pods run now, seen from a `role` replica at
+    /// What the pair's pods show now, seen from a `role` replica at
     /// `level`.
-    pub(crate) async fn sessions(&self, role: Role, level: u32) -> Result<Vec<Session>, PodsError> {
+    pub(crate) async fn seen(&self, role: Role, level: u32) -> Result<Seen, PodsError> {
         let api = self.list(&self.api_selector).await?;
         let controllers = self.list(&self.controller_selector).await?;
-        pair_sessions(role, &self.own, level, &api, &controllers)
+        pair_seen(role, &self.own, level, &api, &controllers)
     }
 
     async fn list(&self, selector: &str) -> Result<Vec<PairPod>, PodsError> {
@@ -227,15 +264,22 @@ impl PairPods {
             .items
             .into_iter()
             .map(|pod| {
+                let terminating = pod.metadata.deletion_timestamp.is_some();
                 let labels = pod.metadata.labels.unwrap_or_default();
+                let status = pod.status.unwrap_or_default();
+                let ready = status
+                    .conditions
+                    .iter()
+                    .flatten()
+                    .any(|condition| condition.type_ == "Ready" && condition.status == "True");
                 PairPod {
                     name: pod.metadata.name.unwrap_or_default(),
                     service: labels.get(NAME_LABEL).cloned(),
                     level: labels.get(LEVEL_LABEL).cloned(),
-                    finished: pod
-                        .status
-                        .and_then(|status| status.phase)
+                    finished: status
+                        .phase
                         .is_some_and(|phase| phase == "Succeeded" || phase == "Failed"),
+                    ready: ready && !terminating,
                 }
             })
             .collect())

@@ -23,7 +23,15 @@ const FAST: Timing = Timing {
 
 /// No pods beside the sessions, so the sessions alone add holds.
 fn no_pods() -> Evidence {
-    Evidence::Listed(Vec::new())
+    Evidence::Listed(pods::Seen::default())
+}
+
+/// No running pods but a Ready controller pod at `level`.
+fn ready_controller(level: u32) -> Evidence {
+    Evidence::Listed(pods::Seen {
+        running: Vec::new(),
+        ready_controllers: vec![level],
+    })
 }
 
 const WORK: PendingRollbackWork = PendingRollbackWork { newer: 2 };
@@ -136,13 +144,12 @@ fn an_n_plus_1_api_waits_until_every_controller_is_upgraded() {
     );
     let upgraded = [at(API, 2), at(CONTROLLER, 3)];
     assert_eq!(holds(RULES, Role::Api, 3, &upgraded, None), vec![]);
-    // No controller at this level is connected: absence is no evidence, so
+    // No controller pod at this level is Ready: absence is no evidence, so
     // the API holds until the controller, which rolls first, is up.
     let none = Some(Hold::NoCurrentController { level: 3 });
     assert_eq!(current_controller_hold(RULES, Role::Api, &[]), none);
-    let only_older = [at(API, 2), at(CONTROLLER, 2)];
-    assert_eq!(current_controller_hold(RULES, Role::Api, &only_older), none);
-    assert_eq!(current_controller_hold(RULES, Role::Api, &upgraded), None);
+    assert_eq!(current_controller_hold(RULES, Role::Api, &[2]), none);
+    assert_eq!(current_controller_hold(RULES, Role::Api, &[2, 3]), None);
     assert_eq!(
         current_controller_hold(RULES, Role::ClusterController, &[]),
         None
@@ -180,7 +187,7 @@ fn every_hold_says_what_to_do() {
             "space-cluster-controller@2 still runs; the API starts once every controller is upgraded",
             "space-api@3 is newer; roll the API back before the controller",
             "2 operations that need a newer executor are queued or running",
-            "no space-cluster-controller@3 runs",
+            "no space-cluster-controller@3 is ready",
         ]
     );
 }
@@ -284,8 +291,8 @@ async fn a_peer_seen_between_the_two_clean_reads_holds() -> TestResult {
 }
 
 /// An N+1 controller started beside a base replica holds, and an N+1 API
-/// holds while an N controller is connected; each starts once its order is
-/// met.
+/// holds while an N controller is connected, though an N+1 controller pod
+/// is Ready; each starts once its order is met.
 #[tokio::test]
 async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
     let db = pg_test_db().await?;
@@ -297,15 +304,15 @@ async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
         .connect()
         .await?;
     let shutdown = CancellationToken::new();
-    let gate = |role| {
+    let gate = |role, mut evidence: Evidence| {
         let gate_db = Db::from(db.pool.clone());
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
-            await_with(&gate_db, role, "test", &shutdown, FAST, &mut no_pods()).await
+            await_with(&gate_db, role, "test", &shutdown, FAST, &mut evidence).await
         })
     };
-    let controller = gate(Role::ClusterController);
-    let api = gate(Role::Api);
+    let controller = gate(Role::ClusterController, no_pods());
+    let api = gate(Role::Api, ready_controller(3));
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!controller.is_finished(), "N+1 started beside the base");
     base_api.close().await?;
@@ -321,6 +328,36 @@ async fn an_n_plus_1_replica_starts_once_its_order_is_met() -> TestResult {
         .await?;
     n_controller.close().await?;
     assert!(tokio::time::timeout(Duration::from_secs(10), api).await??);
+    Ok(())
+}
+
+/// An N+1 API holds beside a connected N+1 controller whose pod isn't
+/// Ready: a controller connects before it campaigns, so one that can't
+/// reach the `Lease` dispatches nothing, and its session proves no
+/// executor runs.
+#[tokio::test]
+async fn a_connected_controller_that_is_not_ready_holds_the_api() -> TestResult {
+    let db = pg_test_db().await?;
+    let options: PgConnectOptions = db.database_url.parse()?;
+    let _controller = options
+        .application_name(&format!("{CONTROLLER}@3"))
+        .connect()
+        .await?;
+    let shutdown = CancellationToken::new();
+    let api = {
+        let gate_db = Db::from(db.pool.clone());
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            await_with(&gate_db, Role::Api, "test", &shutdown, FAST, &mut no_pods()).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !api.is_finished(),
+        "an N+1 API started on a connected controller that isn't Ready"
+    );
+    shutdown.cancel();
+    assert!(!tokio::time::timeout(Duration::from_secs(10), api).await??);
     Ok(())
 }
 
@@ -361,6 +398,7 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {
         service: Some(service.to_owned()),
         level: level.map(str::to_owned),
         finished: false,
+        ready: false,
     }
 }
 
@@ -381,19 +419,29 @@ fn a_running_pod_holds_whether_or_not_it_is_connected() {
             Hold::OlderController(at(CONTROLLER, 2))
         ]
     );
-    // A controller pod at this level that isn't connected (pending, or
-    // crash-looping) is no running controller: the API holds until one is.
-    let controllers = [pod("new", CONTROLLER, Some("3"))];
-    let sessions = pods::pair_sessions(Role::Api, "me", 3, &api, &controllers).expect("found");
-    assert_eq!(holds(RULES, Role::Api, 3, &sessions, None), vec![]);
+    // A controller pod at this level that isn't Ready (pending,
+    // crash-looping, or connected but unable to reach the Lease) is no
+    // running executor: the API holds until one is Ready.
+    let mut new = pod("new", CONTROLLER, Some("3"));
+    let seen =
+        pods::pair_seen(Role::Api, "me", 3, &api, std::slice::from_ref(&new)).expect("found");
+    assert_eq!(holds(RULES, Role::Api, 3, &seen.running, None), vec![]);
     assert_eq!(
-        current_controller_hold(RULES, Role::Api, &[]),
+        current_controller_hold(RULES, Role::Api, &seen.ready_controllers),
         Some(Hold::NoCurrentController { level: 3 })
     );
+    new.ready = true;
+    let seen =
+        pods::pair_seen(Role::Api, "me", 3, &api, std::slice::from_ref(&new)).expect("found");
     assert_eq!(
-        current_controller_hold(RULES, Role::Api, &[at(CONTROLLER, 3)]),
+        current_controller_hold(RULES, Role::Api, &seen.ready_controllers),
         None
     );
+    // A Ready pod that has exited for good is no executor.
+    new.finished = true;
+    let seen =
+        pods::pair_seen(Role::Api, "me", 3, &api, std::slice::from_ref(&new)).expect("found");
+    assert!(seen.ready_controllers.is_empty());
     // N's controller, rolled back to, holds on a terminating N+1 API pod.
     let api = [pod("new", API, Some("3")), pod("n-api", API, Some("2"))];
     let controllers = [pod("me", CONTROLLER, Some("2"))];

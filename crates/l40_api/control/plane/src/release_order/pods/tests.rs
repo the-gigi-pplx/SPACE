@@ -6,6 +6,7 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> PairPod {
         service: Some(service.to_owned()),
         level: level.map(str::to_owned),
         finished: false,
+        ready: false,
     }
 }
 

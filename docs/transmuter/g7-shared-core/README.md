@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `b12a56477b`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `b831a755f8`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -341,7 +341,7 @@ reconciler), it waits while:
 | N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FROM public_operations WHERE state IN ('queued', 'running') AND requires_level > 2` reads anything but 0 (N+1 marks its wakes, resumes and `ecw` operations) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`b12a56477b`) deployed everywhere first, because N is its rollback floor.
+(`b831a755f8`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -367,11 +367,18 @@ database restart can't hide a running pod, so the old 60 s restart window
 (`database_restarted`) and 30 s confirmation, which made an N+1 fresh
 install hold about 90 s, are gone. A fresh
 install rolls the controller first (the order above), so the N+1 API
-finds a controller pod at level 3 and starts at once. With no controller
-at its level (none at all included) the API holds
-(`no_current_controller`): a positive read decides it, never a missing
-pod or session, so an API can't latch and queue `ecw` work while the
-controller Deployment is briefly absent. The check then latches. It is
+finds a Ready controller pod at level 3 and starts at once. The API's
+evidence that an executor at its level runs is a Ready controller pod at
+that level in its own pod list: the controller's readiness marker is set
+only after it passed its own order and reached the `Lease` (won it, or
+was validly denied by a peer, which then is also at level 3, since an
+older controller holds the API). A connected session is not that
+evidence: a controller connects before it campaigns, so one that can't
+reach the `Lease` would dispatch nothing. With no Ready controller at its
+level (none at all included) the API holds (`no_current_controller`,
+"no space-cluster-controller@3 is ready"): a positive read decides it,
+never a missing pod or session, so an API can't latch and queue `ecw`
+work while the controller Deployment is briefly absent or not Ready. The check then latches. It is
 not a readiness probe, so a straggler that starts later can't take live
 replicas out of service. While a replica waits, the ones it would
 replace keep serving: both Deployments roll with `maxUnavailable: 0` at
@@ -750,7 +757,7 @@ executor can't run (its `ecw` operations too), holding on a release
 level that can't be read, one claimable predicate for the claim's
 scans and its lock step, the controller's rolling strategy at every
 replica count, settling a wake from the row as it reads after its
-upload lookup, the API's hold on a connected controller session at its
+upload lookup, the API's hold on a Ready controller pod at its
 level, raising a queued marked row a join takes, the pods reader in every
 build and the row's proof of a superseding wake's fence add 254
 production lines, and tests +359/−65. Release N
@@ -833,6 +840,10 @@ in-progress answer under a suspend.
   timeout answers the recoverable `502` rather than the in-progress `503`.
   Both are retryable, and the restore it reads is the one the next attempt
   continues.
+- The production chart, outside this fork, also needs the controller's
+  readiness probe on the `Lease` marker, as the KinD chart has: the N+1
+  API counts a Ready controller pod as a running executor, so a controller
+  without that probe would read Ready once its container runs.
 - A bare-process API or controller of N+1 (or N's controller) now needs
   `SPACE_RELEASE_ORDER_SINGLE_VERSION=true` to start; without it the
   process refuses, by design, since outside a pod it can't prove which

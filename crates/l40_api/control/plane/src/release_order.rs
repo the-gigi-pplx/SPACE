@@ -31,10 +31,13 @@
 //! an older cluster controller runs: an `ecw` operation an N+1 API queues
 //! must be dispatched by an N+1 executor, which records the typed refusal
 //! its waiter answers a `429` from. It starts only on positive evidence
-//! that a controller at its level runs, a connected session (a pod that is
-//! pending or crash-loops isn't one): with none (a fresh install rolls the
-//! controller first, see `bazel/systemtest/release_order.json`) it holds,
-//! so absence never reads as compatible. Release N's cluster
+//! that an executor at its level runs: a Ready controller pod at that
+//! level, Ready once it has passed its own order and reached the `Lease`
+//! (a connected session isn't one: a controller connects before it
+//! campaigns, so one that can't reach the `Lease` dispatches nothing).
+//! With none (a fresh install rolls the controller first, see
+//! `bazel/systemtest/release_order.json`) it holds, so absence never reads
+//! as compatible. Release N's cluster
 //! controller waits, whenever it starts, until no N+1 API replica remains
 //! and no operation an N+1 API recorded that N can't run (a wake, a
 //! resume or an `ecw` operation, each marked `requires_level`) is queued
@@ -142,7 +145,7 @@ const LOG_EVERY: Duration = Duration::from_secs(30);
 pub(crate) struct Rules {
     /// The lowest level any SPACE session may run at.
     oldest_peer: u32,
-    /// The level every connected cluster controller must run at before an
+    /// The level every cluster controller, listed or connected, must run at before an
     /// API replica starts.
     api_needs_controller_at: Option<u32>,
     /// Whether a cluster controller waits for any newer API to go and for
@@ -152,7 +155,7 @@ pub(crate) struct Rules {
 
 /// Release N+1's rules: the deploy gate.
 ///
-/// `oldest_peer: 2` requires release N (`b12a56477b`, reader level 2) to be
+/// `oldest_peer: 2` requires release N (`b831a755f8`, reader level 2) to be
 /// deployed everywhere before any N+1 replica starts; N is N+1's rollback
 /// floor. N ships and is confirmed deployed as a separate release before
 /// N+1, as the release-pair process requires (AGENTS.md, "Do not remove
@@ -181,7 +184,7 @@ pub(crate) enum Hold {
     OlderPeer(Session),
     /// No cluster controller of the required level runs.
     NoCurrentController { level: u32 },
-    /// A cluster controller below the required level is still connected.
+    /// A cluster controller below the required level still runs.
     OlderController(Session),
     /// A newer API replica, under which this controller can't run.
     NewerApi(Session),
@@ -211,7 +214,7 @@ impl fmt::Display for Hold {
                 session.service, session.level
             ),
             Self::NoCurrentController { level } => {
-                write!(f, "no {}@{level} runs", release::CLUSTER_CONTROLLER)
+                write!(f, "no {}@{level} is ready", release::CLUSTER_CONTROLLER)
             }
             Self::OlderController(session) => write!(
                 f,
@@ -256,22 +259,22 @@ pub(crate) enum Evidence {
     Pods(Option<Box<pods::PairPods>>),
     /// A fixed pod list, for tests.
     #[cfg(test)]
-    Listed(Vec<Session>),
+    Listed(pods::Seen),
 }
 
 impl Evidence {
-    /// The releases the pair's pods run.
-    async fn pod_sessions(&mut self, role: Role) -> Result<Vec<Session>, pods::PodsError> {
+    /// What the pair's pods show.
+    async fn seen(&mut self, role: Role) -> Result<pods::Seen, pods::PodsError> {
         match self {
             Self::Pods(pairs) => {
                 let pairs = match pairs {
                     Some(pairs) => pairs,
                     None => pairs.insert(Box::new(pods::PairPods::from_env().await?)),
                 };
-                pairs.sessions(role, release::READER_LEVEL).await
+                pairs.seen(role, release::READER_LEVEL).await
             }
             #[cfg(test)]
-            Self::Listed(sessions) => Ok(sessions.clone()),
+            Self::Listed(seen) => Ok(seen.clone()),
         }
     }
 }
@@ -342,18 +345,16 @@ fn holds(
 }
 
 /// The [`Hold::NoCurrentController`] a `role` replica waits on given the
-/// `connected` sessions alone: only a controller connected to the database
-/// is a running one, so a controller pod that is pending, can't pull its
-/// image or crash-loops, or no controller at all, can't start the API.
-/// Pods stay evidence for every other hold, as releases that may run.
-fn current_controller_hold(rules: Rules, role: Role, connected: &[Session]) -> Option<Hold> {
+/// levels of the `ready` controller pods alone: only a Ready controller
+/// has passed its order and reached the `Lease`, so one that is pending,
+/// crash-loops, or is connected to the database but can't reach the
+/// `Lease`, or no controller at all, can't start the API. Every pod and
+/// session stays evidence for the other holds, as releases that may run.
+fn current_controller_hold(rules: Rules, role: Role, ready: &[u32]) -> Option<Hold> {
     let level = rules
         .api_needs_controller_at
         .filter(|_| role == Role::Api)?;
-    (!connected
-        .iter()
-        .any(|session| session.is_cluster_controller() && session.level >= level))
-    .then_some(Hold::NoCurrentController { level })
+    (!ready.iter().any(|ready| *ready >= level)).then_some(Hold::NoCurrentController { level })
 }
 
 /// What this replica waits on now. The evidence of which releases run is
@@ -362,10 +363,10 @@ fn current_controller_hold(rules: Rules, role: Role, connected: &[Session]) -> O
 /// the evidence has exited before the rows are read. The database facts are
 /// read on one connection.
 async fn read(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<Hold>, ReadError> {
-    let mut sessions = evidence.pod_sessions(role).await.map_err(ReadError::Pods)?;
+    let seen = evidence.seen(role).await.map_err(ReadError::Pods)?;
+    let mut sessions = seen.running;
     let mut conn = db.acquire().await?;
-    let connected = release::space_sessions(&mut conn).await?;
-    sessions.extend(connected.iter().cloned());
+    sessions.extend(release::space_sessions(&mut conn).await?);
     sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
     sessions.dedup();
     let work = if controller_drains(RULES, role) {
@@ -374,7 +375,7 @@ async fn read(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<Hold>,
         None
     };
     drop(conn);
-    let mut found: Vec<Hold> = current_controller_hold(RULES, role, &connected)
+    let mut found: Vec<Hold> = current_controller_hold(RULES, role, &seen.ready_controllers)
         .into_iter()
         .collect();
     found.extend(holds(RULES, role, release::READER_LEVEL, &sessions, work));
