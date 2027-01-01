@@ -2,6 +2,7 @@
   "_comment": "What the release pair's charts and its gate share, for this release (N). The control plane's release_order tests hold its constants and the gating and floor grants its rules derive equal to `contract`, and scripts/tests/test_release_pair_chart.py holds every chart's render to it.",
   "contract": {
     "level_label": "space.pplx.net/reader-level",
+    "reader_level_flag": "--reader-level",
     "pod_name_env": "SPACE_K8S_POD_NAME",
     "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
     "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",

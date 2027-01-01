@@ -22,6 +22,7 @@ space_rust_binary(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l30_storage/postgres/pool:lib",
         "//crates/l40_api/api:lib",
         "//crates/l40_api/service/host:lib",
         "@crates//:anyhow-1.0.104",
@@ -55,6 +56,7 @@ space_rust_test(
     visibility = ["//visibility:public"],
     deps = [
         "//crates/l10_foundation/service/lifecycle:lib",
+        "//crates/l30_storage/postgres/pool:lib",
         "//crates/l40_api/api:lib",
         "//crates/l40_api/service/host:lib",
         "@crates//:anyhow-1.0.104",

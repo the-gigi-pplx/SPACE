@@ -23,6 +23,7 @@ space_rust_binary(
     deps = [
         "//crates/l10_foundation/service/lifecycle:lib",
         "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l30_storage/postgres/pool:lib",
         "//crates/l40_api/internal/api/server:lib",
         "//crates/l40_api/service/host:lib",
         "@crates//:anyhow-1.0.104",
@@ -56,6 +57,7 @@ space_rust_test(
     deps = [
         "//crates/l10_foundation/service/lifecycle:lib",
         "//crates/l10_foundation/tokio/runtime:lib",
+        "//crates/l30_storage/postgres/pool:lib",
         "//crates/l40_api/internal/api/server:lib",
         "//crates/l40_api/service/host:lib",
         "@crates//:anyhow-1.0.104",

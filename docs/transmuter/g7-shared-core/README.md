@@ -241,6 +241,19 @@ never writes one.
   `contract.floor_denial`, which a chart test holds the policy's message
   to); N renders the same policy, since N+1's controller can roll out
   beside N's api chart.
+- A pod's level is its label, and the label is bound to the binary the pod
+  runs: each pair chart starts its binary with the level's flag
+  (`--reader-level=<level>`, `release::READER_LEVEL_FLAG`, named once per
+  template beside the label), a binary refuses a flag that isn't its own
+  level's (`release::running_at`, before it does anything else), and the
+  base binary, which predates the flag, exits on it as an unknown
+  argument. The policy refuses a labelled pod or template none of whose
+  containers carries its level's flag, and judges again a pod whose
+  update swaps an image or the level label (a status, finalizer or owner
+  update isn't judged). So an image-only rollback (`kubectl set image`,
+  or an in-place pod update) to the base under a chart at or above the
+  floor admits a pod whose binary never starts; `maxUnavailable: 0` keeps
+  the old replicas serving, and nothing the base misreads is read.
 - The controller chart grants its own controller what its gate reads and
   writes (list pods, and the floor: `get` and `delete`), in a Role of its
   own, so the controller never waits on a grant only the api chart's new
@@ -333,6 +346,13 @@ Evidence is kept outside this repository, grouped as follows:
   the base has no `requires_level` claim filter and can't parse `ecw`).
   Its second P1, that one apiserver's refusal of the probe doesn't prove
   another's cache, is fixed in N+1, whose raise asks every apiserver.
+  `round157-n.txt` (at `5a77670403`) raised a P1 and a P2, both fixed. The
+  policy trusted the level label, which the chart renders apart from the
+  image, so an image-only rollback to the base passed as level 2: the label
+  is now bound to the binary by the level's flag, which the base binary
+  refuses and every later binary checks against its own level. And a pod
+  updated in place wasn't judged: an update that swaps an image or the
+  level is judged as a creation.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
@@ -517,10 +537,10 @@ pinned-upload settle, which the in-request ECW path didn't model.
 - An ambiguous commit (the store's answer lost) is answered as not
   accepted, and a retry joins the wake if it was recorded.
 - The rollback floor can't stop what admission doesn't see: a cluster
-  without `ValidatingAdmissionPolicy` (Kubernetes before 1.30), processes
-  outside a pod, or a base image set on a template that keeps its N+
-  reader label (`kubectl set image`), since the base binary doesn't check
-  its label. N's API doesn't gate, so only the policy covers it.
+  without `ValidatingAdmissionPolicy` (Kubernetes before 1.30), or
+  processes outside a pod. A pod that puts its level's flag on a container
+  other than the one running the pair binary isn't told apart; no chart
+  renders one.
 
 ## E2B answers
 

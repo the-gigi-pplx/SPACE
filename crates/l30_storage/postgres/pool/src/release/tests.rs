@@ -126,3 +126,13 @@ async fn a_pair_session_without_a_level_fails_the_read() -> TestResult {
     drop((other, odd));
     Ok(())
 }
+
+/// A binary runs only where its pod claims its own level, or claims none.
+#[test]
+fn a_binary_refuses_a_pod_that_claims_another_level() {
+    assert_eq!(running_at(None), Ok(()));
+    assert_eq!(running_at(Some(READER_LEVEL)), Ok(()));
+    for claimed in [UNSTAMPED_LEVEL, READER_LEVEL + 1, 0] {
+        assert_eq!(running_at(Some(claimed)), Err(OtherLevel { claimed }));
+    }
+}

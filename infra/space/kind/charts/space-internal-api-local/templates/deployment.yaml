@@ -1,3 +1,7 @@
+{{- /* This release's reader level (crates/l30_storage/postgres/pool/src/release.rs
+READER_LEVEL), named once: the pod's label and the flag its binary starts
+with (READER_LEVEL_FLAG), which binds the label to the binary. */ -}}
+{{- $readerLevel := "2" -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -34,9 +38,9 @@ spec:
         (crates/l30_storage/postgres/pool/src/release.rs READER_LEVEL): the
         release-order gate's positive evidence of which releases run
         (crates/l40_api/control/plane/src/release_order/pods.rs). It is the
-        binary's, not a setting, so it isn't a value; a replica whose label
-        isn't its own level holds itself unready. */}}
-        space.pplx.net/reader-level: "2"
+        binary's, not a setting, so it isn't a value; a binary started with
+        another level's flag (or one before the levels) doesn't start. */}}
+        space.pplx.net/reader-level: {{ $readerLevel | quote }}
         {{- /* The Rust build this pod is rendered for (infra/space/kind/lib/rust-build.sh),
         so a change of build rolls it; scripts/deployed-rust-build.py checks it
         against the image the pod runs. */}}
@@ -57,6 +61,7 @@ spec:
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["/opt/space/bin/space-internal-api-svc"]
           args:
+            - --reader-level={{ $readerLevel }}
             - --listen
             - "0.0.0.0:{{ .Values.service.port }}"
           env:

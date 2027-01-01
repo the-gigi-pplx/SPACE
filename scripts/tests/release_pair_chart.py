@@ -26,8 +26,13 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   grant only another chart's new version renders;
 - the cluster controller runs in the container whose env the gate reads for
   its dispatcher and election switches, set there as literals;
+- each pair Deployment starts a container with its level's flag
+  (`contract.reader_level_flag`), which binds its level label to the binary
+  it runs;
 - the floor's admission policy guards every pair pod's creation and every
-  pair Deployment, judges the probe the gate creates to learn that it
+  pair Deployment, judges again a pod whose update swaps its image or level,
+  refuses a labelled pod none of whose containers carries the flag, judges
+  the probe the gate creates to learn that it
   enforces the floor, refuses it with the denial the gate matches
   (`contract.floor_denial`), reads the ConfigMap the gate writes, and fails
   closed.
@@ -63,6 +68,9 @@ API_PAIR = {"space-api", "space-admin-api", "space-internal-api"}
 # by the control plane's release-order tests.
 GATING = set(CONTRACT["gating"])
 FLOOR_GRANTS = CONTRACT["floor_grants"]
+# The flag each pair binary starts with to name the level its pod is
+# labelled with; absent in a release before it.
+LEVEL_FLAG = CONTRACT.get("reader_level_flag")
 LEASE_READERS = set(CONTRACT.get("lease_readers", []))
 # The apiservers' own slice, which a replica recording the floor reads to ask
 # every apiserver; absent in a release that records none.
@@ -202,6 +210,16 @@ def assert_release_pair(
         assert strategy["rollingUpdate"]["maxSurge"] not in (0, "0", "0%"), at
         pod = deployment["spec"]["template"]["spec"]
         main = pod["containers"][0]
+        if LEVEL_FLAG:
+            # The label names the binary only if the binary is started with
+            # it: one at another level refuses the flag, one before the
+            # levels doesn't know it.
+            level = _template_labels(deployment).get(CONTRACT["level_label"])
+            claim = f"{LEVEL_FLAG}={level}"
+            assert level and any(
+                claim in (container.get("args") or [])
+                for container in pod["containers"]
+            ), (*at, "no container starts with", claim)
         assert main.get("readinessProbe"), (*at, "no readiness probe")
         for container in pod["containers"]:
             for probe in ("startupProbe", "livenessProbe"):
@@ -311,8 +329,10 @@ def _assert_floor_policy(
         )
 
     assert guards("apps", "deployments", {"CREATE", "UPDATE"}), where
-    # Every replica runs in a pod its creation admitted.
-    assert guards("", "pods", {"CREATE"}), where
+    # Every replica runs in a pod its creation admitted, and, where the
+    # label is bound to the binary, one whose image or level an update
+    # swaps is judged again.
+    assert guards("", "pods", {"CREATE", "UPDATE"} if LEVEL_FLAG else {"CREATE"}), where
     (condition,) = policy["matchConditions"]
     lists = re.findall(r"in (\[[^\]]*\])", condition["expression"])
     assert len(lists) >= 2, (where, condition)
@@ -321,8 +341,22 @@ def _assert_floor_policy(
     if "floor_probe" in CONTRACT:
         assert guards("", "configmaps", {"CREATE"}), where
         assert f"'{CONTRACT['floor_probe']}'" in condition["expression"], where
+    if LEVEL_FLAG:
+        variables = {
+            v["name"]: " ".join(v["expression"].split()) for v in policy["variables"]
+        }
+        assert f"a == '{LEVEL_FLAG}=' + string(variables.level)" in variables.get(
+            "bound", ""
+        ), (where, variables.get("bound"))
+        assert "oldObject.spec.containers.map(c, c.image)" in variables.get(
+            "judged", ""
+        ), where
+        assert any(
+            " ".join(v["expression"].split()) == "!variables.judged || variables.bound"
+            for v in policy["validations"]
+        ), where
     if "floor_denial" in CONTRACT:
-        (validation,) = policy["validations"]
+        validation = policy["validations"][0]
         template = CONTRACT["floor_denial"].replace(
             "{config_map}", CONTRACT["floor_config_map"]
         )
