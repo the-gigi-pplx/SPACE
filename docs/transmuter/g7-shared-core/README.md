@@ -384,6 +384,18 @@ Evidence is kept outside this repository, grouped as follows:
   service binaries depending on the storage layer for the level flag: they
   now reach it through their API crate, and the per-change checks run the
   architecture check too.
+  `round163-n.txt` (at `5872c43655`) raised a P1 and two P2s, all fixed.
+  The policy took the level flag from any container, so a sidecar could
+  carry it while the service ran a binary from before the levels: the
+  chart now names each pair member's service container
+  (`releaseFloor.serviceContainers`) and the policy binds the label to
+  that container's flag only. The startup listener's stop aborted the
+  server but not its connections: it now runs its own accept loop, owns
+  every connection as a task, answers each once and closes it, and stop
+  returns only once every connection is answered within its budget or
+  dropped. The chart's level was never compared with the level the
+  binaries are built at: the contract now names it, a unit test holds it
+  to the compiled level, and the chart check holds every pair label to it.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

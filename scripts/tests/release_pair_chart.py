@@ -186,11 +186,34 @@ def _env(container: dict) -> dict[str, dict]:
     return {entry["name"]: entry for entry in container.get("env") or []}
 
 
+def _service_containers(documents: list[dict]) -> dict[str, str]:
+    """The floor policy's member -> service container map."""
+    policies = [
+        d
+        for d in documents
+        if d.get("kind") == "ValidatingAdmissionPolicy"
+        and "release-floor" in d["metadata"]["name"]
+    ]
+    assert len(policies) == 1, ("one floor policy", len(policies))
+    (policy,) = policies
+    variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+    maps = re.findall(r"(\{[^}]*\})", variables.get("serviceContainer", ""))
+    assert len(maps) == 2 and maps[0] == maps[1], maps
+    return json.loads(maps[0])
+
+
 def assert_release_pair(
     documents: list[dict], where: str, namespace: str = "space"
 ) -> None:
     pair = pair_deployments(documents)
     names = {_template_labels(deployment).get(NAME_LABEL) for deployment in pair}
+    service_containers = _service_containers(documents) if LEVEL_FLAG else {}
+    if LEVEL_FLAG:
+        assert set(service_containers) == names, (where, service_containers, names)
+        assert (
+            service_containers["space-cluster-controller"]
+            == CONTRACT["controller_container"]
+        ), (where, service_containers)
     assert PAIR <= names, (where, names)
     assert GATING <= names and set(FLOOR_GRANTS) <= names, (where, GATING, FLOOR_GRANTS)
     api_labels = [
@@ -213,15 +236,28 @@ def assert_release_pair(
         pod = deployment["spec"]["template"]["spec"]
         main = pod["containers"][0]
         if LEVEL_FLAG:
-            # The label names the binary only if the binary is started with
-            # it: one at another level refuses the flag, one before the
-            # levels doesn't know it.
+            # The label names the binary only if the service's own container
+            # is started with it: one at another level refuses the flag, one
+            # before the levels doesn't know it, and a flag on another
+            # container binds nothing. The level is the one this release's
+            # binaries are built at, or they refuse their own flag.
             level = _template_labels(deployment).get(CONTRACT["level_label"])
+            assert level == str(CONTRACT["reader_level"]), (*at, level)
             claim = f"{LEVEL_FLAG}={level}"
-            assert level and any(
-                claim in (container.get("args") or [])
-                for container in pod["containers"]
-            ), (*at, "no container starts with", claim)
+            service = {c["name"]: c for c in pod["containers"]}.get(
+                service_containers.get(name, "")
+            )
+            assert service is not None, (
+                *at,
+                "no service container",
+                service_containers,
+            )
+            assert claim in (service.get("args") or []), (
+                *at,
+                service["name"],
+                "doesn't start with",
+                claim,
+            )
         assert main.get("readinessProbe"), (*at, "no readiness probe")
         for container in pod["containers"]:
             for probe in ("startupProbe", "livenessProbe"):
@@ -350,6 +386,10 @@ def _assert_floor_policy(
         assert f"a == '{LEVEL_FLAG}=' + string(variables.level)" in variables.get(
             "bound", ""
         ), (where, variables.get("bound"))
+        assert "c.name == variables.serviceContainer" in variables.get("bound", ""), (
+            where,
+            variables.get("bound"),
+        )
         assert "oldObject.spec.containers.map(c, c.image)" in variables.get(
             "judged", ""
         ), where

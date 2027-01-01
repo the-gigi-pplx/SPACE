@@ -2,6 +2,7 @@
 {{- $configMap := "space-release-floor" -}}
 {{- $probe := "space-release-floor-probe" -}}
 {{- $guarded := .Values.releaseFloor.deployments | toJson -}}
+{{- $serviceContainers := .Values.releaseFloor.serviceContainers | toJson -}}
 {{- $name := printf "%s-%s-release-floor" .Release.Namespace .Release.Name -}}
 # The release pair's rollback floor (crates/l40_api/control/plane/src/release_order/floor.rs).
 # A release that writes rows an older one misreads records, before any of
@@ -12,8 +13,9 @@
 # back, an old ReplicaSet scaled up, a pod made by hand): the release that
 # predates the gate can't check the floor itself. A pod's level is its
 # label, and the label is bound to the binary it runs: the policy refuses a
-# labelled pod or template none of whose containers starts with that
-# level's flag (`--reader-level=<level>`, release.rs READER_LEVEL_FLAG), and
+# labelled pod or template whose service container (the member's, by
+# releaseFloor.serviceContainers) doesn't start with that level's flag
+# (`--reader-level=<level>`, release.rs READER_LEVEL_FLAG), and
 # a binary refuses a flag not its own level's, while one that predates the
 # levels exits on the unknown flag. So an image-only rollback under a chart
 # at or above the floor admits a pod whose old binary never starts. A pod
@@ -152,12 +154,18 @@ spec:
       expression: >-
         object.kind == 'Pod' ? object.spec.containers
         : object.kind == 'Deployment' ? object.spec.template.spec.containers : []
-    # Whether a container starts with the labelled level's flag.
+    # The container that runs the member's service ('' for none): the one
+    # whose binary the level label names.
+    - name: serviceContainer
+      expression: >-
+        variables.member in {{ $serviceContainers }} ? {{ $serviceContainers }}[variables.member] : ''
+    # Whether the service's container starts with the labelled level's
+    # flag: a flag on any other container binds nothing.
     - name: bound
       expression: >-
         object.kind == 'ConfigMap'
-        || variables.containers.exists(c, has(c.args)
-          && c.args.exists(a, a == '--reader-level=' + string(variables.level)))
+        || variables.containers.exists(c, c.name == variables.serviceContainer
+          && has(c.args) && c.args.exists(a, a == '--reader-level=' + string(variables.level)))
   validations:
     # `||` absorbs an error on its other side, so a request that isn't
     # judged is allowed even beside an unreadable floor; a judged one is
@@ -174,7 +182,8 @@ spec:
         !variables.judged || variables.bound
       messageExpression: >-
         'the release floor (ConfigMap {{ $configMap }}) is recorded: this ' + object.kind
-        + ' claims reader level ' + string(variables.level) + ' but no container starts with --reader-level='
+        + ' claims reader level ' + string(variables.level) + ' but its service container ('
+        + variables.serviceContainer + ') does not start with --reader-level='
         + string(variables.level) + ', so nothing binds its label to the binary it runs'
       reason: Forbidden
     # A pair pod or template keeps its place while the floor stands: one

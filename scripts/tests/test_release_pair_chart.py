@@ -251,6 +251,33 @@ def _policy_without(resource):
     return mutate
 
 
+def _flag_on_a_sidecar(documents):
+    # The service container runs without the flag; a sidecar carries it.
+    spec = _deployment(documents, "space-cluster-controller")["spec"]["template"][
+        "spec"
+    ]
+    flag = CONTRACT["reader_level_flag"] + "="
+    claims = []
+    for container in spec["containers"]:
+        claims += [a for a in container.get("args") or [] if a.startswith(flag)]
+        container["args"] = [
+            a for a in container.get("args") or [] if not a.startswith(flag)
+        ]
+    spec["containers"].append({"name": "sidecar", "image": "busybox", "args": claims})
+
+
+def _level_off_the_build(documents):
+    # Label and flag agree, but at a level no binary of this release runs.
+    deployment = _deployment(documents, "space-internal-api")
+    template = deployment["spec"]["template"]
+    template["metadata"]["labels"][CONTRACT["level_label"]] = "9"
+    flag = CONTRACT["reader_level_flag"] + "="
+    for container in template["spec"]["containers"]:
+        container["args"] = [
+            flag + "9" if a.startswith(flag) else a for a in container.get("args") or []
+        ]
+
+
 # This release's floor grants, each taken away: derived from the contract,
 # so the same cases hold whichever release's chart this is.
 FLOOR_MUTATIONS = {
@@ -344,6 +371,19 @@ MUTATIONS = {
                 if "pods" in rule["resources"]
             ],
             "binding unchecked": lambda docs: _drop_validation(docs, "variables.bound"),
+            "flag on a sidecar": _flag_on_a_sidecar,
+            "binding by any container": lambda docs: [
+                v.update(
+                    expression=v["expression"].replace(
+                        "c.name == variables.serviceContainer", "true"
+                    )
+                )
+                for v in next(
+                    d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
+                )["spec"]["variables"]
+                if v["name"] == "bound"
+            ],
+            "level off the build": _level_off_the_build,
             "membership unchecked": lambda docs: _drop_validation(
                 docs, "variables.oldMember"
             ),
