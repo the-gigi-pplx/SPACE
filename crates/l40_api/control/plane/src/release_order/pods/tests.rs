@@ -63,6 +63,12 @@ fn a_label_that_is_not_a_level_proves_nothing() {
             vec![pod("me", "space-api", Some("3"))],
             vec![pod("odd", "space-cluster-controller", Some("3a"))],
         ),
+        // Read as a session's stamp is (`parse_level`): digits only.
+        (
+            Role::Api,
+            vec![pod("me", "space-api", Some("3"))],
+            vec![pod("odd", "space-cluster-controller", Some("+3"))],
+        ),
     ] {
         let label = api
             .iter()

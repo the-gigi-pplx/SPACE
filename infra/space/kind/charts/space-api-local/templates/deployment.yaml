@@ -39,16 +39,14 @@ spec:
       app.kubernetes.io/name: {{ $name }}
       app.kubernetes.io/instance: {{ .Release.Name }}
   strategy:
-    {{- if and $shared .Values.autoscaling.enabled }}
-    # Several replicas serve behind the load-balanced entry, so a rollout
-    # replaces them one at a time instead of taking every replica down at once.
+    {{- /* A replica is Ready only once its release order is met
+    (crates/l40_api/control/plane/src/release_order.rs), so the replicas it
+    replaces keep serving until then, one replica as several, on both
+    surfaces; scripts/tests/test_kind_control_plane_ha.py checks it. */}}
     type: RollingUpdate
     rollingUpdate:
       maxSurge: {{ if kindIs "string" .Values.rollingUpdate.maxSurge }}{{ .Values.rollingUpdate.maxSurge | quote }}{{ else }}{{ .Values.rollingUpdate.maxSurge | int }}{{ end }}
       maxUnavailable: 0
-    {{- else }}
-    type: Recreate
-    {{- end }}
   template:
     metadata:
       annotations:
@@ -370,11 +368,14 @@ spec:
             preStop:
               sleep:
                 seconds: {{ .Values.preStopSleepSeconds | int }}
-          # The boot budget (values.yaml). Liveness and readiness start once
-          # it passes.
+          # Liveness only: a replica answers /healthz from its bind, while it
+          # starts, so a slow start is unready and never restarted. The budget
+          # for warming the pod cache runs in the process (BOOT_BUDGET,
+          # crates/l40_api/api/src/run.rs). Liveness and readiness start once
+          # this passes (values.yaml).
           startupProbe:
             httpGet:
-              path: /readyz
+              path: /healthz
               port: http
             periodSeconds: {{ .Values.startupProbe.periodSeconds }}
             failureThreshold: {{ .Values.startupProbe.failureThreshold }}

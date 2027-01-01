@@ -49,3 +49,33 @@ fn debug_output_redacts_the_database_url() {
     );
     assert!(rendered.contains("listen: \"0.0.0.0:8080\""), "{rendered}");
 }
+
+// The boot budget restarts a replica whose pod cache never warms, counted from
+// the end of its release-order hold (`BOOT_BUDGET`), and never one that warmed.
+#[tokio::test(start_paused = true)]
+async fn the_boot_budget_ends_only_a_replica_that_never_warms() {
+    let deadline = tokio::time::Instant::now() + super::BOOT_BUDGET;
+    let stuck = super::boot_budget(|| false, deadline).await;
+    assert!(
+        matches!(stuck, super::RunApiError::BootBudget(_)),
+        "{stuck}"
+    );
+    assert!(tokio::time::Instant::now() >= deadline);
+
+    let ready = std::sync::atomic::AtomicBool::new(false);
+    let deadline = tokio::time::Instant::now() + super::BOOT_BUDGET;
+    let watched = super::boot_budget(
+        || ready.load(std::sync::atomic::Ordering::Relaxed),
+        deadline,
+    );
+    tokio::pin!(watched);
+    let warmed_late = async {
+        tokio::time::sleep(super::BOOT_BUDGET / 2).await;
+        ready.store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(super::BOOT_BUDGET * 4).await;
+    };
+    tokio::select! {
+        stuck = &mut watched => panic!("a replica that warmed was ended: {stuck}"),
+        () = warmed_late => {}
+    }
+}

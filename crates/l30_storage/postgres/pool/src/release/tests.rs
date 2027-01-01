@@ -39,7 +39,13 @@ fn a_bare_name_is_the_unstamped_level() {
 /// A stamp that names no level could be any release.
 #[test]
 fn a_stamp_without_a_level_is_unreadable() {
-    for name in ["space-api@", "space-api@x", "space-cluster-controller@-1"] {
+    for name in [
+        "space-api@",
+        "space-api@x",
+        "space-cluster-controller@-1",
+        "space-api@+3",
+        "space-api@ 3",
+    ] {
         assert_eq!(
             Session::parse(name),
             Err(UnreadableLevel {

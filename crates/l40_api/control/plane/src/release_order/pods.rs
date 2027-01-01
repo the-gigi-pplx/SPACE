@@ -23,7 +23,7 @@ use std::fmt;
 
 use pplx_space_postgres_pool::release::Session;
 #[cfg(any(feature = "kubernetes", test))]
-use pplx_space_postgres_pool::release::{CLUSTER_CONTROLLER, UNSTAMPED_LEVEL};
+use pplx_space_postgres_pool::release::{CLUSTER_CONTROLLER, UNSTAMPED_LEVEL, parse_level};
 
 use super::Role;
 
@@ -94,7 +94,7 @@ impl PairPod {
     fn level(&self) -> Result<u32, PodsError> {
         match self.level.as_deref() {
             None => Ok(UNSTAMPED_LEVEL),
-            Some(label) => label.parse().map_err(|_| PodsError::UnreadableLevel {
+            Some(label) => parse_level(label).ok_or_else(|| PodsError::UnreadableLevel {
                 pod: self.name.clone(),
                 label: label.to_owned(),
             }),

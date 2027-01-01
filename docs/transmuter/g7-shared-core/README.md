@@ -202,6 +202,32 @@ drains it, then roll it back. Once N runs, no `ecw` operation is queued
 or running, so rolling back past N, to the base, needs only retained
 `ecw` rows aged out of an admin list page.
 
+Don't roll back below N once N+1 has written rows: nothing in the charts
+prevents it, and it is an operator procedure, described with its
+detection and recovery in N+1's README (Rolling back past N). In short,
+the base fails closed over an `ecw` row (its claim rolls back and its
+dispatcher logs `public-operation-dispatcher claim failed`; nothing is
+written), and the recovery is to roll forward to the N+1 controller, let
+it drain, roll back to N as above, and go below N only once
+`SELECT count(*) FROM public_operations WHERE state IN ('queued',
+'running') AND (api_product = 'ecw' OR requires_level > 2)` reads 0.
+
+Every Deployment of the pair rolls with `maxUnavailable: 0` at every
+replica count and autoscaling setting (the admin API and a non-autoscaled
+API used to `Recreate`), so a replica that holds or starts slowly leaves
+the old ones serving. The API answers `/healthz` from its bind until its
+router serves (`answer_while_starting`,
+`crates/l10_foundation/http/server`), and its startup probe reads
+`/healthz`; once the order is met the rest of the boot has `BOOT_BUDGET`
+(180 s, `crates/l40_api/api/src/run.rs`), past which the startup listener
+fails `/healthz` and, after the router serves, the process exits. The
+startup listener owns every connection it accepts, and its stop waits
+for each, so the router takes the socket with no startup answer after it.
+The smokes and stack checks wait for the API on `/readyz`. One chart test
+(`scripts/tests/test_release_pair_chart.py`) holds the KinD charts and the
+deployable `space-cluster` umbrella to it, with a mutation it refuses for
+each requirement.
+
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
 orders them, as two concurrent pause and connect calls race on main, and
