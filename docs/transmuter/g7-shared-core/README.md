@@ -534,7 +534,16 @@ Evidence is kept outside this repository, grouped as follows:
   the rollback floor before N+1's unconditional supersede, which is the
   deploy gate's first row and the release-pair process (above), and its
   P2 (scope the pod selectors to a Helm instance) can't arise, because
-  the charts' fixed resource names allow one installation per namespace.
+  the charts' fixed resource names allow one installation per namespace. `round147.txt` (at `9732a85a0c`) raised the same P1 and a P2,
+  fixed in `939556fdb6`: with the startup probe on liveness, a read the
+  hold never got an answer to stalled the replica for good, so every read
+  is bounded and so is the rest of the boot. `round148.txt` (at
+  `939556fdb6`) raised a P2, fixed in `f873c738b8`: a connect that
+  couldn't read the row again after a refused wake guessed not found from
+  the `412`. `round149.txt` (at `f873c738b8`) raised the same P1 and a
+  P2 with no code change: an admission or commit that fails answers
+  `503` with `Retry-After`, as main's delete does, and a retry joins or
+  follows the operation if its commit landed.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a
@@ -571,6 +580,12 @@ Evidence is kept outside this repository, grouped as follows:
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
+- `gates/g7-full-f873c738b8.out`: the full gate at the last code change
+  (the commit after it changes a comment and docs), with
+  `g7-full-939556fdb6.out`, `g7-full-9732a85a0c.out` and
+  `g7-full-0f783d001c.out` before it; `robustness/g7-plan-f873c738b8.log`
+  replays the robustness suites there (18/18) and
+  `robustness/g7-spec-f873c738b8.log` the release spec.
 - `gates/g7-full-release-order-final.out`: the full gate at the N+1 head
   `b7e960e782`; `gates/g7-full-supersede-on-single-open.out` at
   `d145c0d1f9`, `gates/g7-full-7a425e3538.out` before it, and
@@ -643,6 +658,30 @@ max(x1.10, +50 ms) of A.
 KinD numbers are relative, never capacity evidence.
 
 ### KinD runs at the final head
+
+The last runs cover both substrate lanes. In both, the API, the admin API
+and the controller run as pods; the Direct lane sets
+`SPACE_K8S_CONTROL_PLANE=false`, so only the gate's pod reader, not a
+substrate, lists pods there.
+
+| | Kubernetes lane, at `51464e4edf` | Direct lane, at `0f783d001c` and `9732a85a0c` |
+| --- | --- | --- |
+| Evidence | `kind/devbox/51464e4edf-podsonly/` | `kind/devbox/0f783d001c-direct/` |
+| Bring-up | base → N → N+1, controller first | the same, every `up` clean |
+| Pod reader | the substrate's and the gate's | the gate's alone: `list pods` granted to `space-api` and `space-cluster-controller`, pods labelled at level 2 (N) and 3 (N+1), none on the base |
+| Correct order | passed; scenario suite 32/32, ECW and files/exec smokes, SDK, reconnect-restore loops | passed; SDK with N+1 |
+| A: N+1 over the base | held, then started once fixed | held ("runs a release this one can't run beside"), then started |
+| B: the API before its controller | held, then started | held ("no space-cluster-controller@3 is ready"), started 36–42 s after the controller |
+| C: rollback, N controller beside N+1 work | held, then started | held ("roll the API back before the controller"), started once the API was N |
+| D: a wrong order through a Postgres restart | held, then started | held as B, started 20–24 s after the fix |
+| Serving while held | the SDK passed in every held window | the same; with each release's own API strategy applied (`relimg`), the old admin and API replicas stayed Ready while the N+1 ones held |
+| A hold past the old startup budget | not run | at `9732a85a0c`: the N+1 APIs held 279 s in one process (no restart), then started once the controller was N+1 |
+
+The Kubernetes-lane run predates two changes: every API Deployment's
+rolling strategy (its live admin API still `Recreate`d, as the harness
+carried only images, env and labels until `relimg` applied each release's
+strategy) and the startup probe on liveness, so held API replicas there
+were restarted at the startup budget and then held again.
 
 At the N+1 head `1f6862477d` (`kind/devbox/1f6862477d-posev/all14.out`,
 per-step logs in `g7logs.tgz`) a fresh N+1 install started every service
@@ -786,10 +825,10 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 439 | +32725/−11788 (net +20937) |
-| base `907b1f03d0` | 87 | +5477/−1138 (net +4339) |
-| release N `b831a755f8` | 73 | +4509/−1589 (net +2920) |
-| the previous N+1 head `0ce7f46a0b` | 26 | +706/−410 (net +296) |
+| main `a229e69e8f` | 442 | +32893/−11804 (net +21089) |
+| base `907b1f03d0` | 90 | +5645/−1154 (net +4491) |
+| release N `b831a755f8` | 77 | +4679/−1607 (net +3072) |
+| the previous N+1 head `0ce7f46a0b` | 32 | +899/−451 (net +448) |
 
 Against the previous N+1 head, the Tiltfile and launcher reading the
 spec's order file, the internal API in that order, an 8 MiB stack for
@@ -803,8 +842,10 @@ level, raising a queued marked row a join takes, the pods reader in every
 build, the row's proof of a superseding wake's fence, the refusal to
 start without pod evidence (and the sessions-only evidence, restart
 window and confirm gap it deletes), the election contenders' selector and
-`Lease`-only apiserver hook, and every API Deployment's rolling strategy
-add 296 production lines, and tests +557/−175. Release N
+`Lease`-only apiserver hook, every API Deployment's rolling strategy, the
+startup listener with the startup probe on liveness and the bounds on each
+read and on the boot, and the connect's answer when it can't read the row
+again add 448 production lines, and tests +710/−196. Release N
 `b831a755f8` is +1464/−45 production lines over the base (net +1419: the
 readers, the ecw caller attribution, the connect, resume and pause holds,
 the repair wake, the two new columns, the claim filter and the startup

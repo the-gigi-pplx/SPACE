@@ -872,7 +872,13 @@ fn admission_past_budget(
     in_progress()
 }
 
-/// Admission's failure: nothing durable was recorded, so a retry is safe.
+/// Admission's or its commit's failure, answered as main answers a failed
+/// delete admission (`delete_not_accepted`): `503` with `Retry-After`. A
+/// commit whose acknowledgment was lost may have landed; a retry is safe
+/// either way, since it joins the operation while it is active, and one
+/// that already ran left the state the retry starts from (a sandbox's
+/// operations run in order, so a later action runs after it, as after
+/// main's inline pause whose response was lost).
 fn not_accepted(
     sandbox_id: SandboxId,
     error: &crate::public_operations::PublicOperationStoreError,
