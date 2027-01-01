@@ -48,7 +48,10 @@ async fn invariant_a_draining_controller_holds_on_queued_work_with_no_newer_sess
                 "test",
                 &shutdown,
                 TIMING,
-                &mut Evidence::Listed(Vec::new()),
+                &mut Evidence::Listed(pods::Seen {
+                    running: Vec::new(),
+                    ready_controllers: Vec::new(),
+                }),
             )
             .await
         })

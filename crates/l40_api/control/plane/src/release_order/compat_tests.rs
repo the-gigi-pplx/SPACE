@@ -486,7 +486,12 @@ async fn starts_in_a_disconnect(
                 "test",
                 &shutdown,
                 timing,
-                &mut Evidence::Listed(vec![pod]),
+                // An N+1 controller is Ready, so the only thing to hold on
+                // is the older peer's pod, which runs throughout.
+                &mut Evidence::Listed(pods::Seen {
+                    running: vec![pod],
+                    ready_controllers: vec![release::READER_LEVEL],
+                }),
             )
             .await
         })
@@ -519,6 +524,7 @@ const PRODUCTION: Timing = TIMING;
 /// The production clock scaled down tenfold.
 const SCALED: Timing = Timing {
     poll: Duration::from_millis(200),
+    read: Duration::from_secs(3),
 };
 
 fn pod_at(service: &str, level: u32) -> Session {
@@ -637,6 +643,8 @@ fn pair_pod(name: &str, service: &str, level: u32) -> pods::PairPod {
         service: Some(service.to_owned()),
         level: Some(level.to_string()),
         finished: false,
+        // A straggler that runs and serves: readiness doesn't hide it.
+        ready: true,
     }
 }
 
