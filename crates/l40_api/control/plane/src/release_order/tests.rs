@@ -401,6 +401,8 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {
         level: level.map(str::to_owned),
         finished: false,
         ready: false,
+        // The chart runs every controller's dispatcher.
+        dispatches: true,
     }
 }
 
@@ -492,6 +494,27 @@ fn the_deployers_roll_in_the_order_the_rules_derive() -> TestResult {
     Ok(())
 }
 
+/// The names the charts and the gate share are the ones the chart test
+/// holds every render to (`contract` in the deploy order's file).
+#[test]
+fn the_gate_reads_the_names_the_charts_render() -> TestResult {
+    let order: serde_json::Value = serde_json::from_str(DEPLOY_ORDER)?;
+    let contract = &order["contract"];
+    for (key, name) in [
+        ("level_label", pods::LEVEL_LABEL),
+        ("pod_name_env", pods::POD_NAME_ENV),
+        ("api_pods_env", pods::API_PODS_ENV),
+        ("controller_pods_env", pods::CONTROLLER_PODS_ENV),
+        ("controller_container", pods::CONTROLLER_CONTAINER),
+        ("dispatcher_enabled_env", DISPATCHER_ENABLED_ENV),
+        ("floor_config_map", floor::CONFIG_MAP),
+        ("floor_level_key", floor::LEVEL_KEY),
+    ] {
+        assert_eq!(contract[key].as_str(), Some(name), "{key}");
+    }
+    Ok(())
+}
+
 /// A read that never answers ends at the read budget and counts as a failed
 /// one, so the replica reads again and starts once a read answers: no probe
 /// restarts a held replica to end a stalled read.
@@ -523,5 +546,158 @@ async fn a_stalled_read_ends_at_its_budget_and_the_replica_reads_again() -> Test
     .await?;
     assert!(started);
     assert!(matches!(evidence, Evidence::Stalls(0, _)));
+    Ok(())
+}
+
+fn floored(seen: pods::Seen, floor: Option<u32>, failing: u32) -> Evidence {
+    Evidence::Floored {
+        seen,
+        floor,
+        failing,
+    }
+}
+
+fn recorded_floor(evidence: &Evidence) -> Option<u32> {
+    match evidence {
+        Evidence::Floored { floor, .. } => *floor,
+        _ => unreachable!("a floored evidence"),
+    }
+}
+
+/// N+1 records its floor, N, before it goes ready, and only once no older
+/// release runs: recording it while the base still serves would refuse the
+/// rollback to the base that the held rollout still allows.
+#[tokio::test]
+async fn a_replica_records_its_floor_only_once_no_older_release_runs() -> TestResult {
+    let db = pg_test_db().await?;
+    let db = Db::from(db.pool.clone());
+    let shutdown = CancellationToken::new();
+    let base = pods::Seen {
+        running: vec![at(CONTROLLER, 1)],
+        ready_controllers: vec![3],
+    };
+    let mut held = floored(base, None, 0);
+    let started = tokio::time::timeout(
+        Duration::from_millis(600),
+        await_with(&db, Role::Api, "test", &shutdown, FAST, &mut held),
+    )
+    .await;
+    assert!(started.is_err(), "N+1 started beside the base");
+    assert_eq!(
+        recorded_floor(&held),
+        None,
+        "the floor was recorded beside the base"
+    );
+
+    let mut clean = floored(
+        pods::Seen {
+            running: vec![at(CONTROLLER, 3)],
+            ready_controllers: vec![3],
+        },
+        None,
+        0,
+    );
+    assert!(await_with(&db, Role::Api, "test", &shutdown, FAST, &mut clean).await);
+    assert_eq!(recorded_floor(&clean), Some(2));
+    Ok(())
+}
+
+/// A replica that can't record its floor doesn't start: the floor is what
+/// refuses a rollback below it once this replica serves.
+#[tokio::test]
+async fn a_replica_that_cannot_record_its_floor_holds() -> TestResult {
+    let db = pg_test_db().await?;
+    let db = Db::from(db.pool.clone());
+    let shutdown = CancellationToken::new();
+    let mut evidence = floored(
+        pods::Seen {
+            running: Vec::new(),
+            ready_controllers: vec![3],
+        },
+        None,
+        u32::MAX,
+    );
+    let started = tokio::time::timeout(
+        Duration::from_millis(800),
+        await_with(
+            &db,
+            Role::ClusterController,
+            "test",
+            &shutdown,
+            FAST,
+            &mut evidence,
+        ),
+    )
+    .await;
+    assert!(started.is_err(), "started without recording the floor");
+    let mut once = floored(pods::Seen::default(), None, 1);
+    assert!(
+        await_with(
+            &db,
+            Role::ClusterController,
+            "test",
+            &shutdown,
+            FAST,
+            &mut once
+        )
+        .await
+    );
+    assert_eq!(recorded_floor(&once), Some(2));
+    Ok(())
+}
+
+/// A raise never lowers a newer release's floor, and a replica below the
+/// recorded floor holds.
+#[tokio::test]
+async fn a_replica_below_the_floor_holds_and_a_raise_keeps_a_higher_floor() -> TestResult {
+    let db = pg_test_db().await?;
+    let db = Db::from(db.pool.clone());
+    let shutdown = CancellationToken::new();
+    let seen = pods::Seen {
+        running: Vec::new(),
+        ready_controllers: vec![3],
+    };
+    let mut above = floored(seen.clone(), Some(release::READER_LEVEL + 1), 0);
+    let started = tokio::time::timeout(
+        Duration::from_millis(600),
+        await_with(&db, Role::Api, "test", &shutdown, FAST, &mut above),
+    )
+    .await;
+    assert!(started.is_err(), "started below the floor");
+    let mut at_floor = floored(seen, Some(release::READER_LEVEL), 0);
+    assert!(await_with(&db, Role::Api, "test", &shutdown, FAST, &mut at_floor).await);
+    assert_eq!(recorded_floor(&at_floor), Some(release::READER_LEVEL));
+    let hold = Hold::BelowFloor { floor: 3 };
+    assert_eq!(hold.reason(), "below_floor");
+    assert!(hold.to_string().contains("roll forward"));
+    Ok(())
+}
+
+/// Only a release that drains a rollback takes the floor down, and only
+/// once no newer pod runs and no newer work remains.
+#[tokio::test]
+async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() -> TestResult {
+    let db = pg_test_db().await?;
+    let db = Db::from(db.pool.clone());
+    let running = |levels: &[u32]| pods::Seen {
+        running: levels.iter().map(|level| at(CONTROLLER, *level)).collect(),
+        ready_controllers: Vec::new(),
+    };
+    let level = release::READER_LEVEL;
+    let mut none = floored(running(&[level]), None, 0);
+    assert_eq!(clear_once(N_RULES, &db, &mut none).await?, None);
+    let mut newer = floored(running(&[level, level + 1]), Some(level), 0);
+    assert_eq!(clear_once(N_RULES, &db, &mut newer).await?, Some(false));
+    assert_eq!(recorded_floor(&newer), Some(level));
+    let mut higher = floored(running(&[level]), Some(level + 1), 0);
+    assert_eq!(clear_once(N_RULES, &db, &mut higher).await?, Some(false));
+    let mut not_draining = floored(running(&[level]), Some(level), 0);
+    assert_eq!(
+        clear_once(RULES, &db, &mut not_draining).await?,
+        Some(false)
+    );
+    let mut clears = floored(running(&[level - 1, level]), Some(level), 0);
+    assert_eq!(clear_once(N_RULES, &db, &mut clears).await?, Some(true));
+    assert_eq!(recorded_floor(&clears), None);
     Ok(())
 }

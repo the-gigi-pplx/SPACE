@@ -7,6 +7,8 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> PairPod {
         level: level.map(str::to_owned),
         finished: false,
         ready: false,
+        // The chart runs every controller's dispatcher.
+        dispatches: true,
     }
 }
 
@@ -112,4 +114,118 @@ fn a_replica_labelled_with_another_level_proves_nothing() {
             })
         );
     }
+}
+
+/// A Ready controller whose dispatcher is off runs no operation, so it is
+/// no evidence that its release's executor runs; it still counts as a
+/// running release.
+#[test]
+fn a_controller_that_does_not_dispatch_is_no_executor() {
+    let api = [pod("api", "space-api", Some("3"))];
+    let mut on = pod("controller-on", "space-cluster-controller", Some("2"));
+    on.ready = true;
+    let mut off = pod("controller-off", "space-cluster-controller", Some("3"));
+    off.ready = true;
+    off.dispatches = false;
+    let seen = pair_seen(Role::Api, "api", 3, &api, &[on, off]).expect("seen");
+    assert_eq!(seen.ready_controllers, vec![2]);
+    assert!(seen.running.contains(&at("space-cluster-controller", 3)));
+}
+
+fn controller_spec(
+    name: &str,
+    env: Vec<k8s_openapi::api::core::v1::EnvVar>,
+    env_from: bool,
+) -> k8s_openapi::api::core::v1::PodSpec {
+    use k8s_openapi::api::core::v1::{ConfigMapEnvSource, Container, EnvFromSource, PodSpec};
+    PodSpec {
+        containers: vec![Container {
+            name: name.to_owned(),
+            env: Some(env),
+            env_from: env_from.then(|| {
+                vec![EnvFromSource {
+                    config_map_ref: Some(ConfigMapEnvSource {
+                        name: "extra".to_owned(),
+                        optional: None,
+                    }),
+                    ..EnvFromSource::default()
+                }]
+            }),
+            ..Container::default()
+        }],
+        ..PodSpec::default()
+    }
+}
+
+fn var(value: &str) -> k8s_openapi::api::core::v1::EnvVar {
+    k8s_openapi::api::core::v1::EnvVar {
+        name: DISPATCHER_ENABLED_ENV.to_owned(),
+        value: Some(value.to_owned()),
+        value_from: None,
+    }
+}
+
+/// The gate reads a pod spec as the process reads its environment, and
+/// counts an executor only when the spec shows it dispatches.
+#[test]
+fn a_spec_dispatches_only_when_it_shows_the_dispatcher_on() {
+    use k8s_openapi::api::core::v1::{ConfigMapKeySelector, EnvVar, EnvVarSource};
+    let on = |env, env_from| {
+        spec_dispatches(Some(&controller_spec(CONTROLLER_CONTAINER, env, env_from)))
+    };
+    assert!(on(vec![var("true")], false));
+    assert!(on(vec![], false), "unset defaults on");
+    assert!(
+        on(vec![var("junk")], false),
+        "malformed defaults on, as the process reads it"
+    );
+    assert!(!on(vec![var("false")], false));
+    assert!(!on(vec![var("0")], false));
+    assert!(
+        !on(vec![var("true"), var("false")], false),
+        "the last entry wins"
+    );
+    assert!(
+        on(vec![var("false"), var("1")], false),
+        "the last entry wins"
+    );
+    assert!(
+        !on(vec![var("$(SWITCH)")], false),
+        "a reference the spec can't resolve"
+    );
+    assert!(!on(vec![], true), "an envFrom source could set it");
+    assert!(
+        on(vec![var("true")], true),
+        "an explicit entry overrides envFrom"
+    );
+    let from = EnvVar {
+        name: DISPATCHER_ENABLED_ENV.to_owned(),
+        value: None,
+        value_from: Some(EnvVarSource {
+            config_map_key_ref: Some(ConfigMapKeySelector {
+                name: "switch".to_owned(),
+                key: "on".to_owned(),
+                optional: None,
+            }),
+            ..EnvVarSource::default()
+        }),
+    };
+    assert!(!on(vec![from], false), "a valueFrom the spec can't resolve");
+    assert!(!spec_dispatches(Some(&controller_spec(
+        "sidecar",
+        vec![var("true")],
+        false
+    ))));
+    assert!(!spec_dispatches(None));
+}
+
+#[test]
+fn the_dispatcher_switch_parses_as_the_controller_reads_it() {
+    for on in ["1", "true", "True", "TRUE", "yes", ""] {
+        assert!(dispatcher_enabled(Some(on)), "{on}");
+    }
+    for off in ["0", "false", "False", "FALSE"] {
+        assert!(!dispatcher_enabled(Some(off)), "{off}");
+    }
+    assert!(dispatcher_enabled(None));
 }

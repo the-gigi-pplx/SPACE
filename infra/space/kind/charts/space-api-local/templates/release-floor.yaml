@@ -1,0 +1,124 @@
+{{- /* floor::CONFIG_MAP; a chart test keeps the two in step. */ -}}
+{{- $configMap := "space-release-floor" -}}
+{{- $name := printf "%s-%s-release-floor" .Release.Namespace .Release.Name -}}
+# The release pair's rollback floor (crates/l40_api/control/plane/src/release_order/floor.rs).
+# A release that writes rows an older one misreads records, before any of
+# its replicas goes ready, the oldest release that reads them, in the
+# ConfigMap below; no chart renders that ConfigMap, so no Helm rollback
+# removes it. This policy refuses, while it is recorded, any pair
+# Deployment whose pod template moves to a reader level below it: the
+# rollback to a release that predates the gate, which can't check the
+# floor itself. An update that keeps the template's level (a scale, a
+# restart, the Deployment controller's own writes) is never refused, and
+# without the ConfigMap nothing is. Release N's cluster controller deletes
+# the ConfigMap once nothing newer runs and no work only a newer release
+# runs remains.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  # A floor that can't be read refuses the rollback it exists to refuse.
+  failurePolicy: Fail
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["deployments"]
+  matchConditions:
+    - name: pair-deployment
+      expression: >-
+        has(object.spec.template.metadata.labels)
+        && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
+        && object.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ .Values.releaseFloor.deployments | toJson }}
+  variables:
+    # A template without the label runs a release before the levels: the
+    # oldest, as the gate reads an unlabelled pod.
+    - name: level
+      expression: >-
+        'space.pplx.net/reader-level' in object.spec.template.metadata.labels
+        && object.spec.template.metadata.labels['space.pplx.net/reader-level'].matches('^[0-9]+$')
+        ? int(object.spec.template.metadata.labels['space.pplx.net/reader-level']) : 1
+    - name: oldLevel
+      expression: >-
+        oldObject == null ? -1
+        : has(oldObject.spec.template.metadata.labels)
+          && 'space.pplx.net/reader-level' in oldObject.spec.template.metadata.labels
+          && oldObject.spec.template.metadata.labels['space.pplx.net/reader-level'].matches('^[0-9]+$')
+        ? int(oldObject.spec.template.metadata.labels['space.pplx.net/reader-level']) : 1
+  validations:
+    # `||` absorbs an error on its other side, so an unchanged level is
+    # allowed even beside an unreadable floor; a change is refused then.
+    - expression: >-
+        variables.level == variables.oldLevel
+        || variables.level >= int(params.data['level'])
+      messageExpression: >-
+        'the release floor (ConfigMap {{ $configMap }}) is ' + params.data['level']
+        + ': this Deployment moves to reader level ' + string(variables.level)
+        + ', a release that misreads what a newer one wrote. Roll back to a release at or above the floor'
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $name }}
+  validationActions: ["Deny"]
+  paramRef:
+    name: {{ $configMap }}
+    namespace: {{ .Release.Namespace }}
+    # No floor recorded: nothing to refuse.
+    parameterNotFoundAction: Allow
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+---
+# The floor's readers and writers: this release's API replicas and (bound
+# by the controller chart) its cluster controller record it before they
+# go ready; every gated replica reads it. `create` can't be narrowed by
+# name.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-release-floor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ $configMap | quote }}]
+    verbs: ["get", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-release-floor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Name }}-release-floor

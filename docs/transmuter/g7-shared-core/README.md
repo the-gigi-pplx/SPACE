@@ -339,6 +339,7 @@ reconciler), it waits while:
 | N+1, either service | any pair pod or session is below level 2 (the base or earlier) |
 | N+1 API | any cluster controller pod or session is below level 3 |
 | N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FROM public_operations WHERE state IN ('queued', 'running') AND requires_level > 2` reads anything but 0 (N+1 marks its wakes, resumes and `ecw` operations) |
+| Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
 (`b831a755f8`) deployed everywhere first, because N is its rollback floor.
@@ -369,12 +370,21 @@ install hold about 90 s, are gone. A fresh
 install rolls the controller first (the order above), so the N+1 API
 finds a Ready controller pod at level 3 and starts at once. The API's
 evidence that an executor at its level runs is a Ready controller pod at
-that level in its own pod list: the controller's readiness marker is set
+that level in its own pod list whose dispatcher is on: the controller's readiness marker is set
 only after it passed its own order and reached the `Lease` (won it, or
 was validly denied by a peer, which then is also at level 3, since an
 older controller holds the API). A connected session is not that
 evidence: a controller connects before it campaigns, so one that can't
-reach the `Lease` would dispatch nothing. With no Ready controller at its
+reach the `Lease` would dispatch nothing. Nor is a Ready controller with
+its dispatcher switched off (`SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED`):
+the gate reads the switch from the pod spec's `cluster-controller`
+container through the parser the controller's own config uses
+(`release_order::dispatcher_enabled`), so the two can't disagree, and
+whatever the spec can't show (a `valueFrom`, a `$(...)` reference, or no
+entry beside an `envFrom` source) reads as off. The controller stays
+Ready with its dispatcher off: making it unready would stall, under
+`maxUnavailable: 0`, the very rollout that switches the dispatcher off,
+so the old dispatching pods would keep running. With no Ready, dispatching controller at its
 level (none at all included) the API holds (`no_current_controller`,
 "no space-cluster-controller@3 is ready"): a positive read decides it,
 never a missing pod or session, so an API can't latch and queue `ecw`
@@ -392,7 +402,7 @@ the work it waits on. A held replica logs each reason when the reasons
 change and at most every 30 s while they don't, and counts each held poll
 in `release_order.held` by `service` and `reason` (`older_peer`,
 `no_current_controller`, `older_controller`, `newer_api`, `rollback_work`,
-`confirming`, `read_failed`). A held replica is live and unready, and
+`below_floor`, `floor_unrecorded`, `confirming`, `read_failed`). A held replica is live and unready, and
 nothing restarts it for holding: the API answers `/healthz` (and 503
 elsewhere) on its listener from the bind until its router serves
 (`answer_while_starting`, `crates/l10_foundation/http/server`), its
@@ -421,12 +431,62 @@ scenario that takes the election's apiserver away does so only for the
 `SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL`: the gate's pod
 read and the caches keep the real apiserver.
 
-The production chart is not in this fork: it needs the same pod label,
-the two selector variables and `SPACE_K8S_POD_NAME` on the API, admin API,
-internal API and controller pods, and `list pods` in their namespace,
-before N ships. Without them an N controller and every N+1 replica hold
-unready, with the old replicas serving. Retained `ecw` rows aged out of an
-admin list page before rolling back past N stay a runbook step.
+The deployable chart is the `space-cluster` umbrella
+(`infra/space/cluster/chart`), whose subcharts are the KinD charts, so
+what the gate needs is one chart test over both:
+`scripts/tests/test_release_pair_chart.py` renders the KinD charts
+together (with every value mix that changes a pair Deployment's replicas
+or strategy) and the umbrella, and holds each render to one assertion
+(`release_pair_chart.py`). For every Deployment whose pods carry the
+reader level: a rolling update with `maxUnavailable: 0` and a nonzero
+surge, a readiness probe, no startup or liveness probe on `/readyz`, and
+the API's and admin API's startup probe on `/healthz`. For each gating
+Deployment (API, admin API, controller): `SPACE_K8S_POD_NAME` from the
+downward API, both selectors, which must select exactly the pair's API
+pods and its controller pods, and a ServiceAccount that may list pods and
+record the floor in the namespace (resolved through the rendered Roles and
+bindings). The controller runs in the `cluster-controller` container with
+a literal dispatcher switch, and the floor's admission policy guards every
+pair Deployment. A mutation test breaks each of these in turn and checks
+the assertion refuses it. The names come from `contract` in
+`bazel/systemtest/release_order.json`, which a control-plane test holds
+the gate's constants to. Retained `ecw` rows aged out of an admin list
+page before rolling back past N stay a runbook step.
+
+### Rollback floor
+
+N is N+1's rollback floor, and the gate enforces it, not only the
+process. Before any N+1 replica goes ready it records the floor, level 2,
+in the ConfigMap `space-release-floor` in the pair's namespace
+(`release_order/floor.rs`): between its two clean reads, so only once no
+older release runs (recording it beside the serving base would refuse the
+rollback to the base that a held N+1 rollout still allows), and before
+the second read, which then sees any older pod created before the floor
+took effect. A raise never lowers the floor and always writes a new
+version; a replica whose write fails holds (`floor_unrecorded`) and
+starts its two reads over. No chart renders the ConfigMap, so no Helm
+rollback removes it.
+
+Two readers enforce it. The api chart's `ValidatingAdmissionPolicy`
+(`templates/release-floor.yaml`, bound to the release namespace, with the
+ConfigMap as its parameter and `failurePolicy: Fail`) refuses any pair
+Deployment whose pod template moves to a reader level below the floor: the
+rollback to a release before the gate (the base), which can't check the
+floor itself. An update that keeps the template's level (a scale, a
+restart, the Deployment controller's writes) is never refused, and
+without the ConfigMap nothing is. And every gated replica holds while its
+own level is below the floor (`below_floor`), which covers a future
+release's floor over N+1.
+
+The floor comes down only once nothing needs it: N's cluster controller
+(the release whose rules drain a rollback), after its own order is met,
+deletes it when the floor is at or below level 2, no pair pod or session
+runs above 2, and no work marked for a newer executor is queued or
+running. It reads the floor first and deletes on that version, so a
+replica that raises it in between makes the delete fail and the
+controller reads again; one that raised it before runs by then, so the
+pod list shows it. After that the rollback from N to the base is allowed.
+Release N+1's rules don't drain, so its controller never clears a floor.
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
@@ -908,11 +968,6 @@ in-progress answer under a suspend.
   the budget.
 - An ambiguous commit (the store's answer lost) is answered as not
   accepted, and a retry joins the wake if it was recorded.
-- The production chart, outside this fork, needs the release-order pod
-  label, the two selector variables, `SPACE_K8S_POD_NAME` and `list pods`
-  in its namespace on the API, admin API, internal API and controller pods
-  before N ships; until then those replicas hold unready, the old ones
-  serving.
 - A rollback's N controller holds until N+1's marked wakes and resumes
   drain, and only an N+1 controller runs them or ages them out (the
   operation deadline runs in the leading controller's dispatcher). Under
@@ -926,25 +981,24 @@ in-progress answer under a suspend.
   timeout answers the recoverable `502` rather than the in-progress `503`.
   Both are retryable, and the restore it reads is the one the next attempt
   continues.
-- The production chart, outside this fork, also needs the controller's
-  readiness probe on the `Lease` marker, as the KinD chart has: the N+1
-  API counts a Ready controller pod as a running executor, so a controller
-  without that probe would read Ready once its container runs.
-- A Ready controller counts as an executor even with its operation
-  dispatcher switched off (`SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED=false`).
-  That kill switch already leaves every queued operation unexecuted at any
-  level, as its documentation says, and a rollback then holds on the
-  marked work it leaves (the safe outcome) until a dispatcher runs again;
-  it is an operator's stop, not a release-order state. The production
-  chart must gate every API and controller Deployment with
-  `maxUnavailable: 0` too, as the KinD charts now do.
+- With every N+1 controller's dispatcher switched off, an N+1 API
+  replica that starts then holds (no dispatching controller at its
+  level); the replicas already serving keep serving. That is the switch
+  stopping all operation execution, as documented, now also read by the
+  gate.
+- The rollback floor can't stop what admission doesn't see. The base and
+  main binaries don't check that their pod's reader-level label matches
+  the binary, so replacing the image of an N+ Deployment with a base image
+  under the N+ template label (`kubectl set image`) passes the policy,
+  and nothing in main can be changed to refuse it. A cluster without the
+  admission policy (a bare process, or the chart's policy removed) isn't
+  covered either; a bare process already needs a declared single-version
+  run. N's API runs no gate (its rules hold on nothing), so only the
+  policy covers its Deployment.
 - A bare-process API or controller of N+1 (or N's controller) now needs
   `SPACE_RELEASE_ORDER_SINGLE_VERSION=true` to start; without it the
   process refuses, by design, since outside a pod it can't prove which
   releases run beside it.
-- A connect whose re-read of the row fails after a wake's `412` answers
-  not found for every `412`, as main's connect does when its fresh read
-  fails; a `412` for a missing restore context is not told apart there.
 
 ## E2B answers
 

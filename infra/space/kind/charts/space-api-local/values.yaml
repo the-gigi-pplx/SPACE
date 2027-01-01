@@ -308,6 +308,17 @@ requestRateLimits:
 serviceAccount:
   name: space-api
 
+# The pair Deployments the release floor's admission policy guards
+# (templates/release-floor.yaml), by their pod template's
+# app.kubernetes.io/name: every Deployment whose pods carry a reader level
+# (a chart test keeps the list equal to that set).
+releaseFloor:
+  deployments:
+    - space-api
+    - space-admin-api
+    - space-internal-api
+    - space-cluster-controller
+
 # Lifetime of the projected node-api tokens, as deployed; the kubelet
 # refreshes them at 80% of that.
 nodeApiTokenExpirationSeconds: 600

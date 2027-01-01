@@ -56,7 +56,10 @@ use pplx_space_public_operation_store::operations::{self, PendingRollbackWork};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod floor;
 pub(crate) mod pods;
+
+pub use pods::{DISPATCHER_ENABLED_ENV, dispatcher_enabled};
 
 /// How often a held replica reads the releases beside it again.
 const POLL: Duration = Duration::from_secs(2);
@@ -202,6 +205,9 @@ pub(crate) enum Hold {
     NewerApi(Session),
     /// Work a rolled-back controller waits to see drained.
     RollbackWork(PendingRollbackWork),
+    /// The recorded rollback floor ([`floor`]) is above this release: a
+    /// newer release recorded that nothing older than it may run again.
+    BelowFloor { floor: u32 },
 }
 
 impl Hold {
@@ -213,6 +219,7 @@ impl Hold {
             Self::OlderController(_) => "older_controller",
             Self::NewerApi(_) => "newer_api",
             Self::RollbackWork(_) => "rollback_work",
+            Self::BelowFloor { .. } => "below_floor",
         }
     }
 }
@@ -243,6 +250,12 @@ impl fmt::Display for Hold {
                 "{} operations that need a newer executor are queued or running",
                 work.newer
             ),
+            Self::BelowFloor { floor } => write!(
+                f,
+                "the release floor ({}) is {floor}, above this release; roll forward to a \
+                 release at or above it",
+                floor::CONFIG_MAP
+            ),
         }
     }
 }
@@ -259,37 +272,61 @@ fn controller_drains(rules: Rules, role: Role) -> bool {
 /// so it needs the pods as evidence. One that holds on nothing but rows (or
 /// on nothing) doesn't read them.
 fn needs_pods(rules: Rules, role: Role) -> bool {
+    // A release that records a floor gates every role on the pods.
     rules.oldest_peer > release::UNSTAMPED_LEVEL
         || (role == Role::Api && rules.api_needs_controller_at.is_some())
         || controller_drains(rules, role)
 }
 
+/// The floor a release records before it goes ready ([`floor`]): the
+/// oldest release it may run beside, when that is newer than any release
+/// the floor could name, so a rollback below it is refused.
+fn floor_to_record(rules: Rules) -> Option<u32> {
+    (rules.oldest_peer > release::UNSTAMPED_LEVEL).then_some(rules.oldest_peer)
+}
+
 /// Where a replica reads which releases run beside it: the pair's pods,
-/// the sessions read beside them only adding holds.
+/// the sessions read beside them only adding holds; and the release floor.
 pub(crate) enum Evidence {
     /// The pair's pods, the client built on the first read that can.
     Pods(Option<Box<pods::PairPods>>),
-    /// A fixed pod list, for tests.
+    /// A fixed pod list and no floor, for tests.
     #[cfg(test)]
     Listed(pods::Seen),
     /// A pod list whose first `0` reads never answer, for tests.
     #[cfg(test)]
     Stalls(u32, pods::Seen),
+    /// A fixed pod list and a floor that records raises, the next
+    /// `failing` of which fail, for tests.
+    #[cfg(test)]
+    Floored {
+        seen: pods::Seen,
+        floor: Option<u32>,
+        failing: u32,
+    },
 }
 
 impl Evidence {
+    async fn pairs(
+        pairs: &mut Option<Box<pods::PairPods>>,
+    ) -> Result<&pods::PairPods, pods::PodsError> {
+        Ok(match pairs {
+            Some(pairs) => pairs,
+            None => pairs.insert(Box::new(pods::PairPods::from_env().await?)),
+        })
+    }
+
     /// What the pair's pods show.
     async fn seen(&mut self, role: Role) -> Result<pods::Seen, pods::PodsError> {
         match self {
             Self::Pods(pairs) => {
-                let pairs = match pairs {
-                    Some(pairs) => pairs,
-                    None => pairs.insert(Box::new(pods::PairPods::from_env().await?)),
-                };
-                pairs.seen(role, release::READER_LEVEL).await
+                Self::pairs(pairs)
+                    .await?
+                    .seen(role, release::READER_LEVEL)
+                    .await
             }
             #[cfg(test)]
-            Self::Listed(seen) => Ok(seen.clone()),
+            Self::Listed(seen) | Self::Floored { seen, .. } => Ok(seen.clone()),
             #[cfg(test)]
             Self::Stalls(stalls, seen) => {
                 if *stalls > 0 {
@@ -297,6 +334,63 @@ impl Evidence {
                     std::future::pending::<()>().await;
                 }
                 Ok(seen.clone())
+            }
+        }
+    }
+
+    /// The floor recorded now.
+    async fn floor(&mut self) -> Result<Option<floor::Recorded>, ReadError> {
+        match self {
+            Self::Pods(pairs) => {
+                let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
+                Ok(pairs.floor.read().await?)
+            }
+            #[cfg(test)]
+            Self::Listed(_) | Self::Stalls(..) => Ok(None),
+            #[cfg(test)]
+            Self::Floored { floor, .. } => Ok(floor.map(|level| floor::Recorded {
+                level,
+                version: "1".to_owned(),
+            })),
+        }
+    }
+
+    /// Take the floor down if it is still at `version`; whether it is gone.
+    async fn clear(&mut self, version: &str) -> Result<bool, ReadError> {
+        match self {
+            Self::Pods(pairs) => {
+                let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
+                Ok(pairs.floor.clear(version).await?)
+            }
+            #[cfg(test)]
+            Self::Listed(_) | Self::Stalls(..) => Ok(true),
+            #[cfg(test)]
+            Self::Floored { floor, .. } => {
+                *floor = None;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Raise the floor to `level`.
+    async fn raise(&mut self, level: u32) -> Result<(), ReadError> {
+        match self {
+            Self::Pods(pairs) => {
+                let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
+                Ok(pairs.floor.raise(level).await?)
+            }
+            #[cfg(test)]
+            Self::Listed(_) | Self::Stalls(..) => Ok(()),
+            #[cfg(test)]
+            Self::Floored { floor, failing, .. } => {
+                if *failing > 0 {
+                    *failing -= 1;
+                    return Err(ReadError::Floor(floor::FloorError::Write(
+                        "refused".to_owned(),
+                    )));
+                }
+                *floor = Some(floor.map_or(level, |floor| floor.max(level)));
+                Ok(())
             }
         }
     }
@@ -311,6 +405,8 @@ enum ReadError {
     Pods(pods::PodsError),
     #[error(transparent)]
     Level(release::UnreadableLevel),
+    #[error(transparent)]
+    Floor(#[from] floor::FloorError),
     #[error("the read took over {0:?}")]
     Overran(Duration),
 }
@@ -400,10 +496,15 @@ async fn read(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<Hold>,
         None
     };
     drop(conn);
+    let recorded = evidence.floor().await?;
     let mut found: Vec<Hold> = current_controller_hold(RULES, role, &seen.ready_controllers)
         .into_iter()
         .collect();
     found.extend(holds(RULES, role, release::READER_LEVEL, &sessions, work));
+    found.extend(
+        floor::below(recorded.as_ref(), release::READER_LEVEL)
+            .map(|floor| Hold::BelowFloor { floor }),
+    );
     Ok(found)
 }
 
@@ -503,6 +604,37 @@ pub(crate) async fn await_with(
                         return true;
                     }
                     Step::Confirming => {
+                        // Record the floor between the two clean reads: once
+                        // no older release runs (the first), and before the
+                        // second, which then sees any older pod created
+                        // before the admission policy began to refuse them.
+                        // Recording it before the first would refuse a
+                        // rollback to the release still serving while this
+                        // one holds.
+                        if let Some(level) = floor_to_record(RULES) {
+                            let raised = tokio::select! {
+                                () = shutdown.cancelled() => return false,
+                                raised = tokio::time::timeout(timing.read, evidence.raise(level)) => {
+                                    raised.unwrap_or(Err(ReadError::Overran(timing.read)))
+                                }
+                            };
+                            if let Err(error) = raised {
+                                confirm = Confirm::default();
+                                crate::metrics::release_order::held(service, "floor_unrecorded");
+                                tracing::warn!(
+                                    service,
+                                    %error,
+                                    level,
+                                    "could not record the release floor; holding this replica unready"
+                                );
+                                logged = Some((Instant::now(), Vec::new()));
+                                tokio::select! {
+                                    () = shutdown.cancelled() => return false,
+                                    () = tokio::time::sleep(timing.poll) => {}
+                                }
+                                continue;
+                            }
+                        }
                         crate::metrics::release_order::held(service, "confirming");
                         tracing::info!(
                             service,
@@ -556,6 +688,77 @@ pub(crate) async fn await_with(
             () = tokio::time::sleep(timing.poll) => {}
         }
     }
+}
+
+/// How often a release that drains a rollback checks whether the floor may
+/// come down.
+const CLEAR_EVERY: Duration = Duration::from_secs(30);
+
+/// Take the release floor down once nothing needs it: run by a cluster
+/// controller whose rules drain a rollback (release N), after its own order
+/// is met, for as long as it runs. A release that doesn't drain returns at
+/// once, so it never lowers a floor a newer release recorded. Outside a pod
+/// there is no floor.
+pub async fn clear_floor_once_unneeded(db: &Db, shutdown: &CancellationToken) {
+    if !controller_drains(RULES, Role::ClusterController) || !pods::in_pod() {
+        return;
+    }
+    let mut evidence = Evidence::Pods(None);
+    loop {
+        let outcome = tokio::select! {
+            () = shutdown.cancelled() => return,
+            outcome = tokio::time::timeout(READ_BUDGET, clear_once(RULES, db, &mut evidence)) => {
+                outcome.unwrap_or(Err(ReadError::Overran(READ_BUDGET)))
+            }
+        };
+        if let Err(error) = outcome {
+            tracing::warn!(%error, "could not check whether the release floor may come down");
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(CLEAR_EVERY) => {}
+        }
+    }
+}
+
+/// One check: whether the floor came down (`None`: there is none).
+///
+/// The floor is read first, then the pods and the rows. A replica that
+/// raises it after the read writes a new version, so the delete, conditional
+/// on the version read, fails; one that raised it before runs by then
+/// (it raises from its own running pod), so the pod list shows it.
+async fn clear_once(
+    rules: Rules,
+    db: &Db,
+    evidence: &mut Evidence,
+) -> Result<Option<bool>, ReadError> {
+    let Some(recorded) = evidence.floor().await? else {
+        return Ok(None);
+    };
+    let seen = evidence
+        .seen(Role::ClusterController)
+        .await
+        .map_err(ReadError::Pods)?;
+    let mut conn = db.acquire().await?;
+    let sessions = release::space_sessions(&mut conn).await?;
+    let work = operations::pending_rollback_work(&mut conn, release::READER_LEVEL).await?;
+    drop(conn);
+    let running = seen
+        .running
+        .iter()
+        .chain(&sessions)
+        .map(|session| session.level);
+    if !controller_drains(rules, Role::ClusterController)
+        || !floor::clears(
+            Some(&recorded),
+            release::READER_LEVEL,
+            running,
+            !work.is_empty(),
+        )
+    {
+        return Ok(Some(false));
+    }
+    evidence.clear(&recorded.version).await.map(Some)
 }
 
 #[cfg(test)]
