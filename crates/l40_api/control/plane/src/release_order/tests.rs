@@ -378,8 +378,9 @@ async fn a_controller_below_the_floor_holds() -> TestResult {
 }
 
 /// Only a release that drains a rollback takes the floor down, and only
-/// once no newer pod runs, no newer work remains and no row the base
-/// misreads is retained.
+/// once no newer pod runs, no work the base can't run remains (this
+/// release's own marked work included) and no row the base misreads is
+/// retained.
 #[tokio::test]
 async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() -> TestResult {
     let db = pg_test_db().await?;
@@ -412,6 +413,26 @@ async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() ->
     );
     sqlx::query(pplx_space_sql_locator::sql!(
         "DELETE FROM public_operations WHERE requires_level = 3"
+    ))
+    .execute(&db.pool)
+    .await?;
+    // Work marked for this release's own level is still work the base, which
+    // the delete would let run again, can't run.
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO public_operations
+             (operation_id, org_id, kind, target_type, target_id, state, requires_level)
+         VALUES (gen_random_uuid(), $1, 'wake_sandbox', 'sandbox', 'sbx', 'running', 2)"
+    ))
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    let mut own_level_work = floored(&[level], Some(level));
+    assert_eq!(
+        clear_once(RULES, &gate_db, &mut own_level_work).await?,
+        Some(false)
+    );
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "DELETE FROM public_operations WHERE requires_level = 2"
     ))
     .execute(&db.pool)
     .await?;

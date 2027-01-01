@@ -631,7 +631,10 @@ async fn clear_once(
         .await
         .map_err(ReadError::Pods)?;
     running.extend(release::space_sessions(db).await?);
-    let work = operations::pending_rollback_work(db, release::READER_LEVEL).await?;
+    // Judged against the oldest release, which the delete lets run again,
+    // not this one: work marked for this release's level is still work the
+    // base can't run.
+    let work = operations::pending_rollback_work(db, release::UNSTAMPED_LEVEL).await?;
     let unreadable_rows = operations::retains_products(db, &unreadable_products()).await?;
     if !controller_drains(rules, Role::ClusterController)
         || !floor::clears(

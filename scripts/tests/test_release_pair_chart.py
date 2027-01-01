@@ -265,6 +265,41 @@ MUTATIONS = {
         else {}
     ),
     "policy misses pods": _policy_without("pods"),
+    **(
+        {
+            "no apiserver read": lambda docs: [
+                d["rules"].__setitem__(
+                    slice(None),
+                    [
+                        rule
+                        for rule in d.get("rules") or []
+                        if "endpointslices" not in rule.get("resources", [])
+                    ],
+                )
+                for d in docs
+                if d.get("kind") in ("Role", "ClusterRole") and d.get("rules")
+            ],
+            "apiserver read in the pair's namespace": lambda docs: [
+                d["metadata"].update(namespace="space")
+                for d in docs
+                if d.get("kind") in ("Role", "RoleBinding")
+                and d["metadata"].get("namespace") == "default"
+            ],
+        }
+        if "apiserver_slice" in CONTRACT
+        else {}
+    ),
+    **(
+        {
+            "denial without the floor": lambda docs: next(
+                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
+            )["spec"]["validations"][0].update(
+                messageExpression="'the release floor refuses this ' + object.kind"
+            )
+        }
+        if "floor_denial" in CONTRACT
+        else {}
+    ),
     # Only a release whose gate reads the election counts on it.
     **(
         {

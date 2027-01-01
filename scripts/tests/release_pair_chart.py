@@ -17,6 +17,9 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   use the floor as its rules do (read it, record it, or take it down), and
   each in `contract.lease_readers` one that may read the controller `Lease`
   whose holder is the controller that dispatches;
+- each Deployment that records the floor (`create` among its floor grants)
+  has a ServiceAccount that may read the apiservers' own EndpointSlice
+  (`contract.apiserver_slice`), since its raise asks every apiserver;
 - where the pair installs as several charts (the Kind harness, each chart
   its own release and rollout), each of those grants comes from the
   Deployment's own chart, so a chart that rolls first never waits on a
@@ -25,7 +28,8 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   its dispatcher and election switches, set there as literals;
 - the floor's admission policy guards every pair pod's creation and every
   pair Deployment, judges the probe the gate creates to learn that it
-  enforces the floor, reads the ConfigMap the gate writes, and fails
+  enforces the floor, refuses it with the denial the gate matches
+  (`contract.floor_denial`), reads the ConfigMap the gate writes, and fails
   closed.
 
 `assert_release_pair` checks one render (one install's documents together;
@@ -60,6 +64,9 @@ API_PAIR = {"space-api", "space-admin-api", "space-internal-api"}
 GATING = set(CONTRACT["gating"])
 FLOOR_GRANTS = CONTRACT["floor_grants"]
 LEASE_READERS = set(CONTRACT.get("lease_readers", []))
+# The apiservers' own slice, which a replica recording the floor reads to ask
+# every apiserver; absent in a release that records none.
+APISERVER_SLICE = CONTRACT.get("apiserver_slice")
 HEALTHZ_STARTUP = {"space-api", "space-admin-api"}
 # The chart a document came from, where the pair installs as several.
 CHART_KEY = "__chart__"
@@ -103,9 +110,16 @@ def _selects(selector: str, labels: dict) -> bool:
     return True
 
 
-def _grants(documents: list[dict], namespace: str, account: str) -> list[dict]:
-    """The rules the ServiceAccount holds in `namespace`, through Roles and
+def _grants(
+    documents: list[dict],
+    namespace: str,
+    account: str,
+    account_namespace: str | None = None,
+) -> list[dict]:
+    """The rules the ServiceAccount `account` of `account_namespace` (by
+    default `namespace`) holds in `namespace`, through Roles and
     ClusterRoles bound there or cluster-wide."""
+    account_namespace = account_namespace or namespace
     roles = {
         (document["kind"], document["metadata"]["name"]): document
         for document in documents
@@ -127,7 +141,7 @@ def _grants(documents: list[dict], namespace: str, account: str) -> list[dict]:
         if not any(
             subject.get("kind") == "ServiceAccount"
             and subject.get("name") == account
-            and subject.get("namespace", namespace) == namespace
+            and subject.get("namespace", namespace) == account_namespace
             for subject in binding.get("subjects") or []
         ):
             continue
@@ -209,6 +223,20 @@ def assert_release_pair(
                 account,
                 f"can't {verb} the floor",
             )
+        if APISERVER_SLICE and "create" in FLOOR_GRANTS.get(name, []):
+            slice_rules = _grants(
+                own,
+                APISERVER_SLICE["namespace"],
+                account,
+                deployment["metadata"].get("namespace", namespace),
+            )
+            assert _allowed(
+                slice_rules,
+                "endpointslices",
+                "get",
+                APISERVER_SLICE["name"],
+                "discovery.k8s.io",
+            ), (*at, account, "can't read the apiservers")
         if name in LEASE_READERS:
             assert _allowed(
                 rules,
@@ -293,6 +321,27 @@ def _assert_floor_policy(
     if "floor_probe" in CONTRACT:
         assert guards("", "configmaps", {"CREATE"}), where
         assert f"'{CONTRACT['floor_probe']}'" in condition["expression"], where
+    if "floor_denial" in CONTRACT:
+        (validation,) = policy["validations"]
+        template = CONTRACT["floor_denial"].replace(
+            "{config_map}", CONTRACT["floor_config_map"]
+        )
+        cel = {
+            "{floor}": f"params.data['{CONTRACT['floor_level_key']}']",
+            "{kind}": "object.kind",
+            "{level}": "string(variables.level)",
+        }
+        denial = " + ".join(
+            cel[part] if part in cel else f"'{part}'"
+            for part in re.split(r"(\{\w+\})", template)
+            if part
+        )
+        message = " ".join(validation["messageExpression"].split())
+        assert message == denial or message.startswith(denial + " + '"), (
+            where,
+            message,
+            denial,
+        )
     text = json.dumps(policy)
     assert (
         CONTRACT["level_label"] in text

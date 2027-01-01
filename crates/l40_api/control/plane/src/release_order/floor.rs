@@ -4,8 +4,11 @@
 //!
 //! A release that writes rows an older release misreads records, before
 //! any of its replicas goes ready, the oldest release that reads them:
-//! N+1 records N (reader level 2), since a release before N redelivers a
-//! suspend that an N+1 wake superseded. This release, N, records none; it
+//! N+1 records N (reader level 2), since a release before N claims work
+//! marked for a newer executor (it has no `requires_level` claim filter)
+//! and fails on the `ecw` rows it can't parse. (A superseded suspend's
+//! redelivery isn't one of them: every release, the base included, refuses
+//! an open under a superseded suspend's key.) This release, N, records none; it
 //! reads the floor and takes it down. The record is a ConfigMap
 //! ([`CONFIG_MAP`], key [`LEVEL_KEY`]) that no chart renders, so no Helm
 //! rollback removes it. Two readers enforce it:
@@ -21,9 +24,10 @@
 //!   gates; N's API relies on the policy.
 //!
 //! The floor comes down only once nothing needs it. Release N's cluster
-//! controller deletes it when no pair pod above N runs and no work marked
-//! for a newer executor remains, the state in which rolling back past N is
-//! safe. The delete is conditional on the version it read, and every raise
+//! controller deletes it when no pair pod above N runs, no work marked for
+//! any executor newer than the oldest release (the one the delete lets run
+//! again) is queued or running, and no row that release can't parse
+//! remains: the state in which rolling back past N is safe. The delete is conditional on the version it read, and every raise
 //! (by N+1) writes a new version, so a replica that raises the floor in between
 //! makes the delete fail, and the controller reads again.
 

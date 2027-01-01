@@ -221,7 +221,9 @@ never writes one.
 - After its order is met, the N controller that holds the `Lease` checks every 30 s
   (`clear_floor_once_unneeded`) and deletes the floor, on the version it
   read, once it is at or below level 2, no pair pod or session runs above
-  2, no work marked for a newer executor is queued or running, and no
+  2, no work marked for any executor above the base's level is queued or
+  running (the base, which the delete lets run again, is what the check
+  judges, so work marked for N's own level counts too), and no
   operation row remains, in any state, of a product the base can't parse
   (`ecw`; `first_reader` names the first release that parses each
   product, so a new one can't be left out). Once the floor is down the
@@ -234,8 +236,11 @@ never writes one.
   the floor (a rolled-back Deployment, an old ReplicaSet scaled up), any
   pair Deployment whose template moves below it, and N+1's dry-run probe
   ConfigMap (`space-release-floor-probe`) below it, by which N+1 learns
-  that the apiserver enforces a floor it recorded; N renders the same
-  policy, since N+1's controller can roll out beside N's api chart.
+  that every apiserver enforces a floor it recorded (N+1 asks each one at
+  its address, and counts only this policy's own denial at the floor,
+  `contract.floor_denial`, which a chart test holds the policy's message
+  to); N renders the same policy, since N+1's controller can roll out
+  beside N's api chart.
 - The controller chart grants its own controller what its gate reads and
   writes (list pods, and the floor: `get` and `delete`), in a Role of its
   own, so the controller never waits on a grant only the api chart's new
@@ -316,7 +321,18 @@ Evidence is kept outside this repository, grouped as follows:
   fixed too: N's floor clear ran on every replica rather than under the
   `Lease` as every controller loop does, and the smoke runner and stack
   checks waited on `/healthz`, which the API answers while it starts (they
-  read `/readyz`, and a chart test holds them to it).
+  read `/readyz`, and a chart test holds them to it). `round155-n.txt` (at
+  `45647ef6a3`) raised two P1s. The floor clear judged marked work
+  against N's own level rather than the base's, which the clear lets run
+  again; it now counts all work marked above the base (fixed, with a
+  PostgreSQL case). Its premise, that a base executor redelivers a
+  suspend a wake superseded, doesn't hold: the base already refuses an
+  open under a superseded suspend's key (`Acquired::Superseded`,
+  `a_superseded_suspends_key_never_opens_again` at the base), and the
+  floor docs that said otherwise are corrected (the floor exists because
+  the base has no `requires_level` claim filter and can't parse `ecw`).
+  Its second P1, that one apiserver's refusal of the probe doesn't prove
+  another's cache, is fixed in N+1, whose raise asks every apiserver.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
