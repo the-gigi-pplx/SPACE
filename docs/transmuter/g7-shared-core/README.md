@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `7e70ed0391`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `c513e9c6da`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -346,7 +346,7 @@ reconciler), it waits while:
 | Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`7e70ed0391`) deployed everywhere first, because N is its rollback floor.
+(`c513e9c6da`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -518,11 +518,10 @@ container doesn't carry its level's flag, and any update that moves a pod
 or template into or out of the pair, which the gate's selectors and the
 floor's clear find pods by. It identifies a member by what it runs as
 well as by its label: every pod and Deployment in the namespace is
-judged, and one that runs as a member's ServiceAccount
+judged, and one that runs as one of the pair's ServiceAccounts
 (`releaseFloor.serviceAccounts`, which hold the pair's grants) or runs a
-member's binary in any container must be labelled as that member, run
-as its account, and run a binary only as its service container's whole
-command. It always refuses its own dry-run probe
+member's binary in any container must be labelled as a member and run a
+binary only as its service container's whole command. It always refuses its own dry-run probe
 (`contract.membership_probe`), and a raise holds until every apiserver
 refuses that probe with `contract.membership_denial`, as it does the
 floor's. So an image-only rollback (`kubectl set image`,
@@ -876,6 +875,26 @@ Evidence is kept outside this repository, grouped as follows:
   pinned N's, regenerated on each re-pin) that the check always reads,
   and a second check holds it to each commit's own render wherever the
   checkout has it.
+  `round171-n.txt` (N at `7e70ed0391`) and `round171.txt` (at
+  `8c998284c8`) asked that the leader-election smoke's contender pods,
+  which run the controller's binary, be pods the pair policy admits:
+  here and in N they keep the controller's member label, so the release
+  gate counts them (never ready, never the holder) under the chart's own
+  selector, with no selector override of their own any more, take their
+  own `app.kubernetes.io/instance` so neither the Deployment nor its PDB
+  selects them, and carry `space.pplx.net/smoke-contender`, which the
+  smoke selects them by and keeps out of its view of the healthy
+  replicas. A chart check builds each contender from the rendered
+  controller Deployment with the smoke's own code and holds it to the
+  pair policy and those selectors. Round171-n also asked that a chart's
+  `serviceAccount.name` not need a matching policy entry: the pair's
+  accounts are now one list, a member may run as any of them, and the
+  chart check holds every rendered pair Deployment to that list.
+  Round171 also asked that the smoke's kubectl namespace guard take every
+  spelling kubectl parses: before `--` it now takes a short option only
+  on its own (never `-nother`, `-ojson` or `-wA`) and a namespace flag in
+  no form, long ones with a value included. Its other P1 is round158's
+  deployment confirmation, a merge prerequisite for a maintainer.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

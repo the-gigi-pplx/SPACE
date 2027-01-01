@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -37,6 +38,19 @@ from release_pair_chart import (
     pair_policy_admits,
     service_binding,
     trimmed,
+)
+
+
+# Bazel puts space_smoke on the path; a run from this directory needs the
+# repository root.
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+from space_smoke.adapters import (  # noqa: E402
+    BUDGET_CONTENDER_SELECTOR,
+    KIND_CONTROLLER_SELECTOR,
+    REFUSED_CONTENDER_SELECTOR,
+    budget_contender_pod,
+    refused_contender_pod,
 )
 
 INTERNAL_API_CHART = KIND_DIR / "charts/space-internal-api-local"
@@ -522,8 +536,8 @@ MUTATIONS = {
             "identity ignores the account": lambda docs: _membership_variable(
                 docs,
                 "identified",
-                "variables.account == ",
-                "true || variables.account == ",
+                "!(variables.account in",
+                "!(false && variables.account in",
             ),
             "identity ignores the binary": lambda docs: _membership_variable(
                 docs, "identified", "size(variables.runsBinary) == 0", "true"
@@ -540,9 +554,9 @@ MUTATIONS = {
             "identity ignores the old account field": lambda docs: _membership_variable(
                 docs, "account", ": has(object.spec.serviceAccount) ?", ": false ?"
             ),
-            "a member under another account": lambda docs: _deployment(
+            "a member outside the pair accounts": lambda docs: _deployment(
                 docs, "space-internal-api"
-            )["spec"]["template"]["spec"].update(serviceAccountName="space-api"),
+            )["spec"]["template"]["spec"].update(serviceAccountName="default"),
             "a pair binary on a sidecar": lambda docs: _deployment(
                 docs, "space-internal-api"
             )["spec"]["template"]["spec"]["containers"].append(
@@ -859,26 +873,16 @@ def test_the_pair_policy_model_refuses_what_it_does_not_know_by_what_it_runs():
     # The model the previous-release check applies, against this release's
     # own pair: it admits each as rendered, and refuses each once its flag
     # is dropped or a wrapper runs its binary, once its label is dropped or
-    # changed while it runs its binary as its account, once it runs as
-    # another member's account, or once a sidecar runs a pair binary;
-    # without a level, it admits it.
+    # changed while it runs its binary, or once a sidecar runs a pair
+    # binary; without a level, it admits it, and it admits a member under
+    # another pair account. An outsider running as a pair account is
+    # refused too.
     documents = _kind_pair()
     binding = service_binding(documents)
-    others = {
-        name: next(a for n, a in binding.accounts.items() if a != account)
-        for name, account in binding.accounts.items()
-    }
     for deployment in pair_deployments(documents):
         assert pair_policy_admits(deployment, binding)
         name = deployment["spec"]["template"]["metadata"]["labels"][NAME_LABEL]
-        for broken in (
-            "flag",
-            "wrapper",
-            "unlabelled",
-            "relabelled",
-            "account",
-            "sidecar",
-        ):
+        for broken in ("flag", "wrapper", "unlabelled", "relabelled", "sidecar"):
             copy = yaml.safe_load(yaml.safe_dump(deployment))
             labels = copy["spec"]["template"]["metadata"]["labels"]
             pod = copy["spec"]["template"]["spec"]
@@ -887,8 +891,6 @@ def test_the_pair_policy_model_refuses_what_it_does_not_know_by_what_it_runs():
                 labels.pop(CONTRACT["level_label"], None)
             elif broken == "relabelled":
                 labels[NAME_LABEL] = "a-copy"
-            elif broken == "account":
-                pod["serviceAccountName"] = others[name]
             elif broken == "sidecar":
                 pod["containers"].append(
                     {"name": "copy", "command": [binding.commands[name]]}
@@ -908,3 +910,83 @@ def test_the_pair_policy_model_refuses_what_it_does_not_know_by_what_it_runs():
         for container in unlabelled["spec"]["template"]["spec"]["containers"]:
             container.pop("args", None)
         assert pair_policy_admits(unlabelled, binding), name
+        swapped = yaml.safe_load(yaml.safe_dump(deployment))
+        pod = swapped["spec"]["template"]["spec"]
+        pod["serviceAccountName"] = sorted(
+            binding.accounts - {pod.get("serviceAccountName")}
+        )[0]
+        assert pair_policy_admits(swapped, binding), name
+        outsider = {
+            "kind": "Deployment",
+            "metadata": {"name": "outsider"},
+            "spec": {
+                "template": {
+                    "metadata": {"labels": {NAME_LABEL: "outsider"}},
+                    "spec": {
+                        "serviceAccountName": pod["serviceAccountName"],
+                        "containers": [{"name": "c"}],
+                    },
+                }
+            },
+        }
+        assert not pair_policy_admits(outsider, binding), name
+
+
+def _selects(selector, labels) -> bool:
+    # The equality and not-exists terms the smoke's selectors use.
+    for term in selector.split(","):
+        if term.startswith("!"):
+            if term[1:] in labels:
+                return False
+        else:
+            key, _, value = term.partition("=")
+            if labels.get(key) != value:
+                return False
+    return True
+
+
+def test_the_smoke_contenders_are_members_the_pair_policy_admits():
+    # The leader-election smoke derives its contender pods from the live
+    # controller Deployment; each must be a pod the pair policy admits, and
+    # none may be adopted by the Deployment, its PDB or the smoke's view of
+    # the healthy replicas.
+    documents = _kind_pair()
+    binding = service_binding(documents)
+    controller = next(
+        d
+        for d in pair_deployments(documents)
+        if d["spec"]["template"]["metadata"]["labels"].get(NAME_LABEL)
+        == "space-cluster-controller"
+    )
+    selectors = [
+        d["spec"]["selector"]["matchLabels"]
+        for d in documents
+        if d.get("kind") in ("Deployment", "PodDisruptionBudget")
+        and d.get("spec", {}).get("selector", {}).get("matchLabels", {}).get(NAME_LABEL)
+        == "space-cluster-controller"
+    ]
+    assert len(selectors) >= 2, selectors
+    env = {"SPACE_SMOKE_PROBE": "1"}
+    for pod, own in (
+        (
+            refused_contender_pod(controller, node="n", env=env),
+            REFUSED_CONTENDER_SELECTOR,
+        ),
+        (
+            budget_contender_pod(controller, node="n", env=env),
+            BUDGET_CONTENDER_SELECTOR,
+        ),
+    ):
+        as_deployment = {
+            "kind": "Deployment",
+            "metadata": {"name": pod["metadata"]["name"]},
+            "spec": {"template": {"metadata": pod["metadata"], "spec": pod["spec"]}},
+        }
+        labels = pod["metadata"]["labels"]
+        assert pair_policy_admits(as_deployment, binding), pod["metadata"]["name"]
+        assert _selects(own, labels), (own, labels)
+        assert not _selects(KIND_CONTROLLER_SELECTOR, labels), labels
+        for match in selectors:
+            assert any(labels.get(k) != v for k, v in match.items()), (match, labels)
+    healthy = controller["spec"]["template"]["metadata"]["labels"]
+    assert _selects(KIND_CONTROLLER_SELECTOR, healthy), healthy

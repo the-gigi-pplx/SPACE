@@ -206,12 +206,13 @@ def _service_containers(
 
 
 class Binding(NamedTuple):
-    """What the pair policy knows a member by: its service container, the
-    binary that container runs, and the ServiceAccount it runs as."""
+    """What the pair policy knows a member by: its service container and
+    the binary that container runs; and the ServiceAccounts the pair runs
+    as, which only a member may run as."""
 
     containers: dict[str, str]
     commands: dict[str, str]
-    accounts: dict[str, str]
+    accounts: frozenset[str]
 
 
 POD_SPEC_KINDS = {
@@ -256,20 +257,38 @@ def runs_binary(pod: dict, binaries: set[str]) -> list[dict]:
     ]
 
 
+def pair_accounts(documents: list[dict]) -> frozenset[str]:
+    """The ServiceAccounts the pair policy reserves for members."""
+    policies = [
+        d
+        for d in documents
+        if d.get("kind") == "ValidatingAdmissionPolicy"
+        and "release-membership" in d["metadata"]["name"]
+    ]
+    assert len(policies) == 1, ("one pair policy", len(policies))
+    variables = {v["name"]: v["expression"] for v in policies[0]["spec"]["variables"]}
+    found = re.match(
+        r"\s*\(!\(variables\.account in (\[[^\]]*\])\)",
+        variables.get("identified", ""),
+    )
+    assert found, variables.get("identified")
+    return frozenset(json.loads(found.group(1)))
+
+
 def pair_policy_admits(deployment: dict, binding: Binding) -> bool:
     """What the pair policy admits of a Deployment, on create: what it runs
-    agrees with the member its label names (one that runs as a member's
-    account or runs a member's binary is that member, runs as its account,
-    and runs a binary only as its service container's whole command), and
-    a level it claims is the one that container is started with. No level
-    is the oldest release, as the gate reads it."""
+    agrees with its label (one that runs as a pair account or runs a
+    member's binary is a member, and runs a binary only as its service
+    container's whole command), and a level it claims is the one that
+    container is started with. No level is the oldest release, as the gate
+    reads it."""
     labels = _template_labels(deployment)
     name = labels.get(NAME_LABEL) or ""
     pod = deployment["spec"]["template"]["spec"]
     account = _account(pod)
     running = runs_binary(pod, set(binding.commands.values()))
-    if account in set(binding.accounts.values()) or running:
-        if name not in binding.accounts or account != binding.accounts[name]:
+    if account in binding.accounts or running:
+        if name not in binding.containers:
             return False
         if any(
             c["name"] != binding.containers[name]
@@ -294,7 +313,7 @@ def service_binding(documents: list[dict]) -> Binding:
     return Binding(
         _service_containers(documents),
         _service_containers(documents, "serviceCommand"),
-        _service_containers(documents, "identified"),
+        pair_accounts(documents),
     )
 
 
@@ -338,14 +357,12 @@ def assert_release_pair(
     service_commands = (
         _service_containers(documents, "serviceCommand") if LEVEL_FLAG else {}
     )
-    service_accounts = (
-        _service_containers(documents, "identified") if LEVEL_FLAG else {}
-    )
+    service_accounts = pair_accounts(documents) if LEVEL_FLAG else frozenset()
     if LEVEL_FLAG:
         assert set(service_containers) == names, (where, service_containers, names)
         assert set(service_commands) == names, (where, service_commands, names)
-        assert set(service_accounts) == names, (where, service_accounts, names)
-        # Nothing else renders a workload that runs as a member's account or
+        assert service_accounts, (where, "no pair accounts")
+        # Nothing else renders a workload that runs as a pair account or
         # runs a member's binary: the pair policy refuses it, for the pair
         # is known by what it runs.
         binaries = set(service_commands.values())
@@ -354,7 +371,7 @@ def assert_release_pair(
             if pod is None or any(document is d for d in pair):
                 continue
             at = (where, document["kind"], document["metadata"]["name"])
-            assert _account(pod) not in set(service_accounts.values()), (
+            assert _account(pod) not in service_accounts, (
                 *at,
                 _account(pod),
             )
@@ -385,12 +402,12 @@ def assert_release_pair(
         pod = deployment["spec"]["template"]["spec"]
         main = pod["containers"][0]
         if LEVEL_FLAG:
-            # It runs as the account the pair policy knows it by, and runs a
-            # pair binary only as its service container's whole command.
-            assert _account(pod) == service_accounts.get(name), (
+            # It runs as one of the pair's accounts, and runs a pair binary
+            # only as its service container's whole command.
+            assert _account(pod) in service_accounts, (
                 *at,
                 _account(pod),
-                service_accounts.get(name),
+                sorted(service_accounts),
             )
             assert all(
                 c["name"] == service_containers.get(name)
@@ -610,7 +627,7 @@ def _assert_membership_policy(
     # field) and every container, init containers too, that names a pair
     # binary in its command or arguments; exactly these, so no weaker form
     # passes.
-    accounts = _service_containers(documents, "identified")
+    accounts = pair_accounts(documents)
     compact = {"separators": (",", ":"), "sort_keys": True}
     binaries = json.dumps(
         sorted(set(_service_containers(documents, "serviceCommand").values())),
@@ -661,15 +678,17 @@ def _assert_membership_policy(
             variable,
             variables.get(variable),
         )
-    # One that runs as a member's account or runs a member's binary is that
-    # member, runs as its account, and runs a binary only as its service
-    # container's whole command: exactly that, so no weaker form passes.
-    by_account = json.dumps(accounts, **compact)
+    # One that runs as a pair account or runs a member's binary is a
+    # member, and runs a binary only as its service container's whole
+    # command: exactly that, so no weaker form passes.
+    members = re.search(
+        r"\|\| \(variables\.member in (\[[^\]]*\])", variables.get("identified", "")
+    )
+    assert members and set(json.loads(members.group(1))) == names, (where, names)
     assert variables.get("identified") == (
-        f"(!(variables.account in {json.dumps(sorted(set(accounts.values())), **compact)})"
+        f"(!(variables.account in {json.dumps(sorted(accounts), **compact)})"
         " && size(variables.runsBinary) == 0)"
-        f" || (variables.member in {by_account}"
-        f" && variables.account == {by_account}[variables.member]"
+        f" || (variables.member in {members.group(1)}"
         " && variables.runsBinary.all(c, c.name == variables.serviceContainer"
         " && has(c.command) && c.command == [variables.serviceCommand]))"
     ), (where, variables.get("identified"))

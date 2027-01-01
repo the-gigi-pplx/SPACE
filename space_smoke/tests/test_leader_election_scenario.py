@@ -24,7 +24,9 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 from space_smoke.adapters import (
+    BUDGET_CONTENDER_SELECTOR,
     CLEANUP_REQUEST_SECONDS,
+    KIND_CONTROLLER_SELECTOR,
     LEASE_TTL_ENV,
     LIVENESS_BUDGET_ENV,
     REFUSED_CONTENDER_NAME,
@@ -32,9 +34,11 @@ from space_smoke.adapters import (
     REFUSED_CONTENDER_SELECTOR,
     REFUSED_CONTENDER_SERVICE_ACCOUNT,
     RELEASE_ORDER_CONTROLLER_PODS_ENV,
+    SMOKE_CONTENDER_LABEL,
     KindConfig,
     KindHarness,
     _LeaseOwnership,
+    budget_contender_pod,
     kubectl_argv,
     kubectl_namespace_guard,
     refused_contender_identity,
@@ -242,26 +246,32 @@ class CleanupRestoreTests(unittest.TestCase):
 class RefusedContenderPodTest(unittest.TestCase):
     """A derived contender meets the release-order gate's preconditions."""
 
-    def test_the_contender_is_under_its_own_release_order_selector(self) -> None:
+    def test_the_contender_is_a_member_under_the_charts_own_selector(self) -> None:
+        selector = "app.kubernetes.io/name=space-cluster-controller"
         deployment = {"spec": {"template": {
-            "metadata": {"labels": {"app.kubernetes.io/name": "space-cluster-controller"}},
-            "spec": {"containers": [{"name": "controller", "image": "i", "env": [
-                {"name": RELEASE_ORDER_CONTROLLER_PODS_ENV,
-                 "value": "app.kubernetes.io/name=space-cluster-controller"},
+            "metadata": {"labels": {"app.kubernetes.io/name": "space-cluster-controller",
+                                    "app.kubernetes.io/instance": "space"}},
+            "spec": {"containers": [{"name": "cluster-controller", "image": "i", "env": [
+                {"name": RELEASE_ORDER_CONTROLLER_PODS_ENV, "value": selector},
             ]}]},
         }}}
-        pod = refused_contender_pod(deployment, node=NODE, env={"X": "1"})
-        name = pod["metadata"]["labels"]["app.kubernetes.io/name"]
-        self.assertEqual(name, REFUSED_CONTENDER_NAME)
-        env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
-        selector = env[RELEASE_ORDER_CONTROLLER_PODS_ENV]
-        self.assertTrue(selector.startswith("app.kubernetes.io/name in ("), selector)
-        names = selector.removeprefix("app.kubernetes.io/name in (").removesuffix(")").split(",")
-        self.assertIn(name, names)
-        self.assertIn("space-cluster-controller", names)
-        self.assertEqual(env["X"], "1")
-        self.assertEqual(sum(e["name"] == RELEASE_ORDER_CONTROLLER_PODS_ENV
-                             for e in pod["spec"]["containers"][0]["env"]), 1)
+        for pod, contender in (
+            (refused_contender_pod(deployment, node=NODE, env={"X": "1"}), "refused"),
+            (budget_contender_pod(deployment, node=NODE, env={"X": "1"}), "budget"),
+        ):
+            labels = pod["metadata"]["labels"]
+            # The release-membership policy admits a pod running the
+            # controller's binary only under a member label, and the gate's
+            # own selector then finds it.
+            self.assertEqual(labels["app.kubernetes.io/name"], "space-cluster-controller")
+            self.assertEqual(labels["app.kubernetes.io/instance"], pod["metadata"]["name"])
+            self.assertEqual(labels[SMOKE_CONTENDER_LABEL], contender)
+            env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+            self.assertEqual(env[RELEASE_ORDER_CONTROLLER_PODS_ENV], selector)
+            self.assertEqual(env["X"], "1")
+        self.assertEqual(REFUSED_CONTENDER_SELECTOR, f"{SMOKE_CONTENDER_LABEL}=refused")
+        self.assertEqual(BUDGET_CONTENDER_SELECTOR, f"{SMOKE_CONTENDER_LABEL}=budget")
+        self.assertIn(f"!{SMOKE_CONTENDER_LABEL}", KIND_CONTROLLER_SELECTOR)
 
 
 class RefusedContenderIdentityTest(unittest.TestCase):
@@ -446,8 +456,13 @@ class KubectlNamespaceGuardTest(unittest.TestCase):
             kubectl_namespace_guard(("apply", "-f", "-"), "kube-system", ("default",), False)
 
     def test_no_namespace_through_the_arguments(self) -> None:
+        # Every spelling kubectl parses: separate, `=`-joined, attached and
+        # clustered short options, and long ones with a value.
         for args in (("-n", "kube-system", "apply"), ("apply", "--namespace=x"),
-                     ("delete", "roles", "-A"), ("delete", "roles", "--all-namespaces")):
+                     ("delete", "roles", "-A"), ("delete", "roles", "--all-namespaces"),
+                     ("create", "configmap", "p", "-nother"), ("apply", "-n=other"),
+                     ("delete", "roles", "-An"), ("delete", "roles", "-wA"),
+                     ("delete", "roles", "--all-namespaces=true"), ("get", "pods", "-ojson")):
             with self.assertRaises(ValueError, msg=str(args)):
                 kubectl_namespace_guard(args, "space", (), False)
         # After `--` the arguments are the command's own.
