@@ -510,6 +510,11 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
     ] {
         assert_eq!(contract[key].as_str(), Some(name), "{key}");
     }
+    // The level each chart's label carries.
+    assert_eq!(
+        contract["reader_level"].as_u64(),
+        Some(u64::from(release::READER_LEVEL))
+    );
     Ok(())
 }
 

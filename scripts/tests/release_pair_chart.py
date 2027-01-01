@@ -74,6 +74,18 @@ def _template_labels(deployment: dict) -> dict:
     return deployment["spec"]["template"]["metadata"].get("labels") or {}
 
 
+def _other_pods(documents: list[dict]) -> list[dict]:
+    # Every other workload's pod labels, at every level too.
+    return _at_levels(
+        [
+            _template_labels(document)
+            for document in documents
+            if document.get("kind") in ("Deployment", "StatefulSet", "DaemonSet")
+            and _template_labels(document).get(NAME_LABEL) not in PAIR
+        ]
+    )
+
+
 def pair_deployments(documents: list[dict]) -> list[dict]:
     return [
         document
@@ -179,6 +191,14 @@ def assert_release_pair(
         for d in pair
         if _template_labels(d).get(NAME_LABEL) == "space-cluster-controller"
     ]
+    for deployment in pair:
+        level = _template_labels(deployment)[LEVEL_LABEL]
+        assert level == str(CONTRACT["reader_level"]), (
+            where,
+            deployment["metadata"]["name"],
+            level,
+        )
+    others = _other_pods(documents)
     # Each selector is judged over the pair's pods at every level too.
     api_labels = _at_levels(api_labels)
     controller_labels = _at_levels(controller_labels)
@@ -229,6 +249,11 @@ def assert_release_pair(
         assert not any(
             _selects(controller_selector, labels) for labels in api_labels
         ), (*at, controller_selector)
+        for selector in (api_selector, controller_selector):
+            assert not any(_selects(selector, labels) for labels in others), (
+                *at,
+                selector,
+            )
         account = pod.get("serviceAccountName", "default")
         rules = _grants(
             documents, deployment["metadata"].get("namespace", namespace), account

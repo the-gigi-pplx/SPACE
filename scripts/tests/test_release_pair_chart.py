@@ -115,6 +115,18 @@ def _deployment(documents, name):
     return next(d for d in pair_deployments(documents) if d["metadata"]["name"] == name)
 
 
+def _labels(documents, name):
+    return next(
+        d["spec"]["template"]["metadata"]["labels"]
+        for d in documents
+        if d.get("kind") == "Deployment"
+        and d["spec"]["template"]["metadata"]
+        .get("labels", {})
+        .get("app.kubernetes.io/name")
+        == name
+    )
+
+
 def _main(documents, name):
     return _deployment(documents, name)["spec"]["template"]["spec"]["containers"][0]
 
@@ -171,6 +183,21 @@ MUTATIONS = {
                 if e["name"] == "SPACE_RELEASE_ORDER_API_PODS"
             )
             + ",space.pplx.net/reader-level",
+        }
+    ),
+    "api level behind": lambda docs: _labels(docs, "space-api").update(
+        {"space.pplx.net/reader-level": "2"}
+    ),
+    "controller level malformed": lambda docs: _labels(
+        docs, "space-cluster-controller"
+    ).update({"space.pplx.net/reader-level": "bad"}),
+    "controller selector too broad": lambda docs: _main(docs, "space-api")[
+        "env"
+    ].append(
+        {
+            "name": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
+            "value": "app.kubernetes.io/name notin "
+            "(space-api,space-admin-api,space-internal-api)",
         }
     ),
     "startup on readyz": lambda docs: _main(docs, "space-api")["startupProbe"][

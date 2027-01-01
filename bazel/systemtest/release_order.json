@@ -14,6 +14,7 @@
     "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
     "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
     "controller_container": "cluster-controller",
-    "dispatcher_enabled_env": "SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED"
+    "dispatcher_enabled_env": "SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED",
+    "reader_level": 3
   }
 }
