@@ -31,6 +31,16 @@
 //! replica holds. A cluster without the policy never refuses the probe, so
 //! a release that needs the floor never goes ready there.
 //!
+//! A pod creation an apiserver admitted just before it enforced the floor
+//! may still be on its way to storage, so the pod list a replica confirms
+//! its order with must come after every such creation is stored. An
+//! apiserver ends every non-watch request within its request deadline, so
+//! a replica waits a fence past the moment the floor was first enforced
+//! ([`fence_left`]). The first replica to see the floor enforced at its
+//! level records that moment on the apiserver's clock ([`ENFORCED_SINCE`]),
+//! and a later replica waits only what is left of the fence; a raise to a
+//! higher level drops the record, so the next enforcement starts it again.
+//!
 //! The floor comes down only once nothing needs it. Release N's cluster
 //! controller deletes it when no pair pod above N runs, no work marked for
 //! any executor newer than the oldest release (the one the delete lets run
@@ -70,6 +80,10 @@ const APISERVER_TLS_NAME: &str = "kubernetes.default.svc";
 const RAISED_BY: &str = "space.pplx.net/release-floor-raised-by";
 const RAISED_AT: &str = "space.pplx.net/release-floor-raised-at";
 
+/// When every apiserver enforced the recorded level, no earlier than the
+/// replica that saw it first could prove, on the apiserver's clock.
+pub(crate) const ENFORCED_SINCE: &str = "space.pplx.net/release-floor-enforced-since";
+
 /// How long one apiserver call may take before it fails: the kube client
 /// sets no read timeout.
 const CALL_BUDGET: Duration = Duration::from_secs(10);
@@ -79,6 +93,9 @@ const CALL_BUDGET: Duration = Duration::from_secs(10);
 pub(crate) struct Recorded {
     pub(crate) level: u32,
     pub(crate) version: String,
+    /// When every apiserver has enforced `level` since ([`ENFORCED_SINCE`]),
+    /// if a replica recorded it.
+    pub(crate) enforced_since: Option<jiff::Timestamp>,
 }
 
 /// Why the floor couldn't be read or written.
@@ -115,6 +132,35 @@ pub(crate) fn below(recorded: Option<&Recorded>, level: u32) -> Option<u32> {
 /// comes down by a raise.
 pub(crate) fn raised(recorded: Option<&Recorded>, level: u32) -> u32 {
     recorded.map_or(level, |recorded| recorded.level.max(level))
+}
+
+/// How much of `fence` is left at `now` for a floor every apiserver has
+/// enforced `since` (all on the apiserver's clock): the whole fence when
+/// that moment isn't known, nothing once it has passed.
+pub(crate) fn fence_left(
+    since: Option<jiff::Timestamp>,
+    now: Option<jiff::Timestamp>,
+    fence: Duration,
+) -> Duration {
+    let (Some(since), Some(now)) = (since, now) else {
+        return fence;
+    };
+    let passed = Duration::try_from(now.duration_since(since)).unwrap_or(Duration::ZERO);
+    fence.saturating_sub(passed)
+}
+
+/// The apiserver's clock at the last write of `configmap`: the latest time
+/// among its managed fields, which the apiserver stamps on each write, to
+/// the second (rounded up, so it is never early).
+fn written_at(configmap: &ConfigMap) -> Option<jiff::Timestamp> {
+    configmap
+        .metadata
+        .managed_fields
+        .iter()
+        .flatten()
+        .filter_map(|entry| entry.time.as_ref().map(|time| time.0))
+        .max()
+        .and_then(|at| at.checked_add(jiff::SignedDuration::from_secs(1)).ok())
 }
 
 /// What a newer release left behind that keeps the floor up.
@@ -247,9 +293,16 @@ fn recorded(configmap: ConfigMap) -> Result<Recorded, FloorError> {
         .as_deref()
         .and_then(|level| level.trim().parse().ok())
         .ok_or(FloorError::Unreadable(level))?;
+    let enforced_since = configmap
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(ENFORCED_SINCE))
+        .and_then(|since| since.parse().ok());
     Ok(Recorded {
         level: parsed,
         version: configmap.metadata.resource_version.unwrap_or_default(),
+        enforced_since,
     })
 }
 
@@ -284,23 +337,35 @@ impl FloorStore {
             .transpose()
     }
 
-    /// Raise the floor to `level`, or keep a higher one, and return once
-    /// every apiserver enforces it ([`Self::enforced`]). Every raise writes, so it
-    /// changes the version a pending conditional delete names. A write that
-    /// races another fails, and the replica reads again.
-    pub(crate) async fn raise(&self, level: u32) -> Result<(), FloorError> {
+    /// Raise the floor to `level`, or keep a higher one, once every
+    /// apiserver enforces it ([`Self::enforced`]), and return how much of
+    /// `fence` is left to wait before the confirming read ([`fence_left`]).
+    /// Every raise writes, so it changes the version a pending conditional
+    /// delete names. A write that races another fails, and the replica
+    /// reads again.
+    pub(crate) async fn raise(&self, level: u32, fence: Duration) -> Result<Duration, FloorError> {
         let current = self.read().await?;
         let floor = raised(current.as_ref(), level);
+        // The moment the floor was enforced carries over only while its
+        // level stands; a merge patch drops it with a null.
+        let since = current
+            .as_ref()
+            .filter(|current| current.level == floor)
+            .and_then(|current| current.enforced_since);
         let at = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
             .map_err(|error| FloorError::Write(error.to_string()))?;
+        let mut annotations = BTreeMap::from([
+            (RAISED_BY.to_owned(), self.own.clone()),
+            (RAISED_AT.to_owned(), at),
+        ]);
+        if let Some(since) = since {
+            annotations.insert(ENFORCED_SINCE.to_owned(), since.to_string());
+        }
         let metadata = ObjectMeta {
             name: Some(CONFIG_MAP.to_owned()),
             resource_version: current.as_ref().map(|current| current.version.clone()),
-            annotations: Some(BTreeMap::from([
-                (RAISED_BY.to_owned(), self.own.clone()),
-                (RAISED_AT.to_owned(), at),
-            ])),
+            annotations: Some(annotations),
             ..ObjectMeta::default()
         };
         let data = BTreeMap::from([(LEVEL_KEY.to_owned(), floor.to_string())]);
@@ -308,7 +373,17 @@ impl FloorStore {
             // A merge patch carrying a resourceVersion is refused (409)
             // unless it is current.
             Some(_) => {
-                let patch = serde_json::json!({ "metadata": metadata, "data": data });
+                let patch = serde_json::json!({
+                    "metadata": {
+                        "resourceVersion": metadata.resource_version,
+                        "annotations": {
+                            RAISED_BY: self.own,
+                            RAISED_AT: metadata.annotations.as_ref().and_then(|annotations| annotations.get(RAISED_AT)),
+                            ENFORCED_SINCE: since.map(|since| since.to_string()),
+                        },
+                    },
+                    "data": data,
+                });
                 bounded(
                     self.maps
                         .patch(CONFIG_MAP, &PatchParams::default(), &Patch::Merge(&patch)),
@@ -324,11 +399,38 @@ impl FloorStore {
                 bounded(self.maps.create(&PostParams::default(), &configmap)).await
             }
         };
-        written.map(drop).map_err(FloorError::Write)?;
+        let written = written.map_err(FloorError::Write)?;
+        let written_at = written_at(&written);
+        let clock = tokio::time::Instant::now();
         tracing::info!(floor, pod = self.own, "release floor recorded");
         self.enforced(floor).await?;
         tracing::info!(floor, pod = self.own, "release floor enforced");
-        Ok(())
+        if since.is_some() {
+            return Ok(fence_left(since, written_at, fence));
+        }
+        // The first to see this level enforced: record when, on the
+        // apiserver's clock (its write's time plus what passed here since),
+        // conditional on the version just written. If another write won
+        // the race, nothing is recorded and this replica waits the fence.
+        if let Some(enforced) = written_at.and_then(|at| {
+            let passed = jiff::SignedDuration::try_from(clock.elapsed()).ok()?;
+            at.checked_add(passed).ok()
+        }) {
+            let patch = serde_json::json!({ "metadata": {
+                "resourceVersion": written.metadata.resource_version,
+                "annotations": { ENFORCED_SINCE: enforced.to_string() },
+            }});
+            let stamped = bounded(self.maps.patch(
+                CONFIG_MAP,
+                &PatchParams::default(),
+                &Patch::Merge(&patch),
+            ))
+            .await;
+            if let Err(error) = stamped {
+                tracing::info!(floor, %error, "release floor's enforcement not recorded; waiting the whole fence");
+            }
+        }
+        Ok(fence)
     }
 
     /// Whether every apiserver refuses a pod below `floor` now: each, asked

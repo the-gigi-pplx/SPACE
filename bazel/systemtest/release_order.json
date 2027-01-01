@@ -11,7 +11,7 @@
   "contract": {
     "level_label": "space.pplx.net/reader-level",
     "reader_level_flag": "--reader-level",
-    "release_n": {"commit": "1b0ce13078", "floor_policy_sha256": "cc40515a417005323470f7fe1acebd25d13b333f4461581423ce3fc107951ebb"},
+    "release_n": {"commit": "059515a036", "floor_policy_sha256": "e7bdae7fdeb89da1243f4b443bbcb3636c33da7f501a48cc045031ed2fedfc1e"},
     "pod_name_env": "SPACE_K8S_POD_NAME",
     "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
     "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",

@@ -77,17 +77,29 @@ const POLL: Duration = Duration::from_secs(2);
 /// (`answer_while_starting`) and no probe restarts it.
 const READ_BUDGET: Duration = Duration::from_secs(30);
 
-/// The gate's clock: [`POLL`] and [`READ_BUDGET`] in production; tests
-/// shorten them.
+/// How long a replica waits, once every apiserver enforces the floor it
+/// recorded, before the read that confirms no older pod runs. A pod
+/// creation admitted before the floor took effect may still be on its way
+/// to storage; an apiserver ends every non-watch request within its request
+/// deadline (`--request-timeout`, a minute by default, which also caps a
+/// client's own `timeout`), so once this has passed every creation admitted
+/// before the floor is stored, and the confirming pod list sees it. The
+/// margin covers the storage write that a request's deadline cancels.
+const ADMISSION_FENCE: Duration = Duration::from_secs(75);
+
+/// The gate's clock: [`POLL`], [`READ_BUDGET`] and [`ADMISSION_FENCE`] in
+/// production; tests shorten them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
     poll: Duration,
     read: Duration,
+    fence: Duration,
 }
 
 const TIMING: Timing = Timing {
     poll: POLL,
     read: READ_BUDGET,
+    fence: ADMISSION_FENCE,
 };
 
 /// The setting a run outside a pod sets (to `true`) to declare that one
@@ -177,7 +189,7 @@ pub(crate) struct Rules {
 
 /// Release N+1's rules: the deploy gate.
 ///
-/// `oldest_peer: 2` requires release N (`1b0ce13078`, reader level 2) to be
+/// `oldest_peer: 2` requires release N (`059515a036`, reader level 2) to be
 /// deployed everywhere before any N+1 replica starts; N is N+1's rollback
 /// floor. N ships and is confirmed deployed as a separate release before
 /// N+1, as the release-pair process requires (AGENTS.md, "Do not remove
@@ -377,6 +389,7 @@ impl Evidence {
             Self::Floored { floor, .. } => Ok(floor.map(|level| floor::Recorded {
                 level,
                 version: "1".to_owned(),
+                enforced_since: None,
             })),
         }
     }
@@ -399,16 +412,18 @@ impl Evidence {
         }
     }
 
-    /// Raise the floor to `level`.
-    async fn raise(&mut self, level: u32) -> Result<(), ReadError> {
+    /// Raise the floor to `level`; what is left of `fence` to wait before
+    /// the confirming read ([`floor::fence_left`]). A declared run has no
+    /// pods and so no admission to fence.
+    async fn raise(&mut self, level: u32, fence: Duration) -> Result<Duration, ReadError> {
         match self {
             Self::Pods(pairs) => {
                 let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
-                Ok(pairs.floor.raise(level).await?)
+                Ok(pairs.floor.raise(level, fence).await?)
             }
-            Self::Declared => Ok(()),
+            Self::Declared => Ok(Duration::ZERO),
             #[cfg(test)]
-            Self::Listed(_) | Self::Stalls(..) => Ok(()),
+            Self::Listed(_) | Self::Stalls(..) => Ok(fence),
             #[cfg(test)]
             Self::Floored { floor, failing, .. } => {
                 if *failing > 0 {
@@ -418,7 +433,7 @@ impl Evidence {
                     )));
                 }
                 *floor = Some(floor.map_or(level, |floor| floor.max(level)));
-                Ok(())
+                Ok(fence)
             }
         }
     }
@@ -645,25 +660,48 @@ pub(crate) async fn await_with(
                         if let Some(level) = floor_to_record(RULES) {
                             let raised = tokio::select! {
                                 () = shutdown.cancelled() => return false,
-                                raised = tokio::time::timeout(timing.read, evidence.raise(level)) => {
+                                raised = tokio::time::timeout(timing.read, evidence.raise(level, timing.fence)) => {
                                     raised.unwrap_or(Err(ReadError::Overran(timing.read)))
                                 }
                             };
-                            if let Err(error) = raised {
-                                confirm = Confirm::default();
-                                crate::metrics::release_order::held(service, "floor_unrecorded");
-                                tracing::warn!(
+                            let fence = match raised {
+                                Ok(fence) => fence,
+                                Err(error) => {
+                                    confirm = Confirm::default();
+                                    crate::metrics::release_order::held(
+                                        service,
+                                        "floor_unrecorded",
+                                    );
+                                    tracing::warn!(
+                                        service,
+                                        %error,
+                                        level,
+                                        "could not record the release floor; holding this replica unready"
+                                    );
+                                    logged = Some((Instant::now(), Vec::new()));
+                                    tokio::select! {
+                                        () = shutdown.cancelled() => return false,
+                                        () = tokio::time::sleep(timing.poll) => {}
+                                    }
+                                    continue;
+                                }
+                            };
+                            // Every apiserver refuses below the floor now, but
+                            // a creation one admitted before may not be stored
+                            // yet: wait out what is left of its request
+                            // deadline, so the confirming read sees it.
+                            if !fence.is_zero() {
+                                crate::metrics::release_order::held(service, "fencing");
+                                tracing::info!(
                                     service,
-                                    %error,
                                     level,
-                                    "could not record the release floor; holding this replica unready"
+                                    fence_secs = fence.as_secs(),
+                                    "release floor enforced; waiting out pod creations admitted before it"
                                 );
-                                logged = Some((Instant::now(), Vec::new()));
                                 tokio::select! {
                                     () = shutdown.cancelled() => return false,
-                                    () = tokio::time::sleep(timing.poll) => {}
+                                    () = tokio::time::sleep(fence) => {}
                                 }
-                                continue;
                             }
                         }
                         crate::metrics::release_order::held(service, "confirming");

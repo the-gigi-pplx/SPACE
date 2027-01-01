@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `1b0ce13078`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `059515a036`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -346,7 +346,7 @@ reconciler), it waits while:
 | Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`1b0ce13078`) deployed everywhere first, because N is its rollback floor.
+(`059515a036`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -415,7 +415,7 @@ the work it waits on. A held replica logs each reason when the reasons
 change and at most every 30 s while they don't, and counts each held poll
 in `release_order.held` by `service` and `reason` (`older_peer`,
 `no_current_controller`, `older_controller`, `newer_api`, `rollback_work`,
-`below_floor`, `floor_unrecorded`, `confirming`, `read_failed`). A held replica is live and unready, and
+`below_floor`, `floor_unrecorded`, `fencing`, `confirming`, `read_failed`). A held replica is live and unready, and
 nothing restarts it for holding: the API answers `/healthz` (and 503
 elsewhere) on its listener from the bind until its router serves
 (`answer_while_starting`, `crates/l10_foundation/http/server`), its
@@ -512,7 +512,14 @@ or an in-place pod update) to the base under a chart at or above the floor
 admits a pod whose binary never starts; `maxUnavailable: 0` keeps the old
 replicas serving, and nothing the base misreads is read. The flag is
 optional, so a launch outside the charts (a test, a bare process) claims
-no level and runs as before. And every
+no level and runs as before.
+
+The policy and its binding outlive the release that installs them, as the
+floor's ConfigMap does: Helm keeps them (`helm.sh/resource-policy: keep`)
+on an uninstall and on an upgrade or rollback to a chart that doesn't
+render them, so a release reinstalled from a chart before the floor still
+meets it. Without the ConfigMap they refuse nothing, and a chart that
+renders them again adopts them. And every
 gated replica holds while its own level is below the floor
 (`below_floor`), which covers a future release's floor over N+1.
 
@@ -532,7 +539,22 @@ chart test hold together): an RBAC refusal, another admission policy's,
 or the floor policy's at a lower floor says nothing about this floor.
 Until then the replica holds (`floor_unrecorded`) and reads again, so no
 N+1 replica goes ready, and none writes a row the base misreads, before
-every apiserver enforces the floor. A cluster without the policy never
+every apiserver enforces the floor.
+
+A pod creation an apiserver admitted just before it enforced the floor may
+still be on its way to storage, so the confirming pod list must come after
+every such creation is stored. An apiserver ends every non-watch request
+within its request deadline (`--request-timeout`, a minute by default,
+which also caps a client's own `timeout`), so a replica waits a fence
+(`ADMISSION_FENCE`, the deadline and a margin) past the moment every
+apiserver first enforced the floor's level (`fencing`) before that read.
+The first replica to see the level enforced records that moment on the
+apiserver's clock (the `release-floor-enforced-since` annotation: its
+write's server time plus what passed since), and a later replica waits
+only what is left of the fence (`floor::fence_left`), so only the first
+rollout after a raise pays it. A raise to a higher level drops the record.
+An apiserver configured with a longer request deadline than the fence
+assumes needs a longer fence. A cluster without the policy never
 refuses the probe, so N+1 never goes ready there; the N that N+1 pins
 renders it. The contract names that N (`release_n`: its commit and the
 digest of the policy it renders); a chart test holds every pin in these
@@ -738,6 +760,18 @@ Evidence is kept outside this repository, grouped as follows:
   P1 and a P2, both fixed in N and here: the level label wasn't bound to
   the binary (the level's flag binds it now), and pod updates weren't
   judged (an update that swaps an image or the level is judged now).
+  `round158.txt` (at `ca12cdd515`) raised two P1s. A pod creation admitted
+  just before the floor took effect could be stored after the confirming
+  read: the confirming read now waits out the apiserver's request deadline
+  from the moment the floor was first enforced (fixed). The other asks for
+  confirmation that N is deployed everywhere and kept as the rollback
+  target before this release retires the supersede switch: that is a merge
+  prerequisite for a maintainer, not a code change, and stays open until
+  one confirms it. `round159-n.txt` (N at `1b0ce13078`) raised a P1 and two
+  P2s, fixed in N and here where they apply: Helm now keeps the floor's
+  policy and binding, and the liveness-deadline test gives each deadline
+  its own socket; the Kubernetes client stays a dependency of every
+  control-plane build, since every deployed binary's gate reads its pods.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

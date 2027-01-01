@@ -27,10 +27,18 @@
 # floor learns that this apiserver enforces it. Without the ConfigMap
 # nothing is refused. Release N's cluster controller deletes the ConfigMap
 # once nothing newer runs and nothing it left needs it.
+#
+# The policy and its binding outlive the release that installs them, as the
+# ConfigMap does: Helm keeps them on an uninstall, and on an upgrade or
+# rollback to a chart that doesn't render them, so a release reinstalled
+# from a chart before the floor still meets it. Without the ConfigMap they
+# refuse nothing; a chart that renders them again adopts them.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
   name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/name: space-api
     app.kubernetes.io/instance: {{ .Release.Name }}
@@ -141,6 +149,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: {{ $name }}
+  annotations:
+    helm.sh/resource-policy: keep
   labels:
     app.kubernetes.io/name: space-api
     app.kubernetes.io/instance: {{ .Release.Name }}

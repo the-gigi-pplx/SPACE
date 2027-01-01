@@ -4,6 +4,7 @@ fn at(level: u32) -> Recorded {
     Recorded {
         level,
         version: "7".to_owned(),
+        enforced_since: None,
     }
 }
 
@@ -81,7 +82,8 @@ fn a_floor_that_is_not_a_level_reads_as_unreadable() {
         recorded(map(Some("2"))),
         Ok(Recorded {
             level: 2,
-            version: "9".to_owned()
+            version: "9".to_owned(),
+            enforced_since: None,
         })
     );
     assert_eq!(
@@ -219,5 +221,72 @@ fn every_apiserver_in_the_slice_is_asked() {
     assert_eq!(
         apiservers(&slice(vec![https], vec![])).map_err(|error| error.contains("no apiserver")),
         Err(true)
+    );
+}
+
+/// The fence runs from the moment every apiserver first enforced the
+/// floor's level, on the apiserver's clock: all of it when that moment
+/// isn't known, what is left of it after, nothing once it passed.
+#[test]
+fn a_replica_waits_only_what_is_left_of_the_fence() {
+    let fence = Duration::from_secs(75);
+    let since: jiff::Timestamp = "2027-01-01T10:00:00Z".parse().expect("a timestamp");
+    let later = |secs| {
+        since
+            .checked_add(jiff::SignedDuration::from_secs(secs))
+            .expect("in range")
+    };
+    assert_eq!(fence_left(None, Some(later(500)), fence), fence);
+    assert_eq!(fence_left(Some(since), None, fence), fence);
+    assert_eq!(fence_left(Some(since), Some(since), fence), fence);
+    assert_eq!(
+        fence_left(Some(since), Some(later(30)), fence),
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        fence_left(Some(since), Some(later(75)), fence),
+        Duration::ZERO
+    );
+    assert_eq!(
+        fence_left(Some(since), Some(later(900)), fence),
+        Duration::ZERO
+    );
+    // A clock behind the record waits all of it.
+    assert_eq!(fence_left(Some(later(10)), Some(since), fence), fence);
+}
+
+/// The record of when the floor was enforced is read back, and the
+/// apiserver's clock at a write is its latest managed-field time, rounded
+/// up so it is never early.
+#[test]
+fn the_enforcement_record_and_the_write_clock_read_back() {
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ManagedFieldsEntry, Time};
+    let at = |text: &str| -> jiff::Timestamp { text.parse().expect("a timestamp") };
+    let map = ConfigMap {
+        metadata: ObjectMeta {
+            resource_version: Some("9".to_owned()),
+            annotations: Some(BTreeMap::from([(
+                ENFORCED_SINCE.to_owned(),
+                "2027-01-01T10:00:00Z".to_owned(),
+            )])),
+            managed_fields: Some(vec![
+                ManagedFieldsEntry {
+                    time: Some(Time(at("2027-01-01T10:00:05Z"))),
+                    ..ManagedFieldsEntry::default()
+                },
+                ManagedFieldsEntry {
+                    time: Some(Time(at("2027-01-01T09:00:00Z"))),
+                    ..ManagedFieldsEntry::default()
+                },
+            ]),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(LEVEL_KEY.to_owned(), "2".to_owned())])),
+        ..ConfigMap::default()
+    };
+    assert_eq!(written_at(&map), Some(at("2027-01-01T10:00:06Z")));
+    assert_eq!(
+        recorded(map).map(|recorded| recorded.enforced_since),
+        Ok(Some(at("2027-01-01T10:00:00Z")))
     );
 }

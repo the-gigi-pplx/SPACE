@@ -31,7 +31,8 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   it runs;
 - the floor's admission policy guards every pair pod's creation and every
   pair Deployment, judges again a pod whose update swaps its image or level,
-  refuses a labelled pod none of whose containers carries the flag, judges
+  refuses a labelled pod none of whose containers carries the flag, is kept
+  by Helm past the release that installs it, judges
   the probe the gate creates to learn that it
   enforces the floor, refuses it with the denial the gate matches
   (`contract.floor_denial`), reads the ConfigMap the gate writes, and fails
@@ -388,6 +389,15 @@ def _assert_floor_policy(
         and d["spec"]["policyName"] == policies[0]["metadata"]["name"]
     ]
     assert len(bindings) == 1, where
+    # The policy and its binding outlive the release that installs them, as
+    # the floor does, where the level is bound to the binary.
+    if LEVEL_FLAG:
+        for kept in (policies[0], bindings[0]):
+            annotations = kept["metadata"].get("annotations") or {}
+            assert annotations.get("helm.sh/resource-policy") == "keep", (
+                where,
+                kept["kind"],
+            )
     binding = bindings[0]["spec"]
     assert binding["validationActions"] == ["Deny"], where
     assert binding["paramRef"] == {

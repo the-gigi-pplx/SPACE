@@ -20,6 +20,7 @@ fn at(service: &str, level: u32) -> Session {
 const FAST: Timing = Timing {
     poll: Duration::from_millis(100),
     read: Duration::from_secs(10),
+    fence: Duration::ZERO,
 };
 
 /// No pods beside the sessions, so the sessions alone add holds.
@@ -266,6 +267,7 @@ async fn a_peer_seen_between_the_two_clean_reads_holds() -> TestResult {
     let timing = Timing {
         poll: Duration::from_secs(1),
         read: Duration::from_secs(10),
+        fence: Duration::ZERO,
     };
     let shutdown = CancellationToken::new();
     let gate = {
@@ -615,6 +617,7 @@ async fn a_stalled_read_ends_at_its_budget_and_the_replica_reads_again() -> Test
     let timing = Timing {
         poll: Duration::from_millis(100),
         read: Duration::from_millis(300),
+        fence: Duration::ZERO,
     };
     let mut evidence = Evidence::Stalls(
         2,
@@ -690,6 +693,33 @@ async fn a_replica_records_its_floor_only_once_no_older_release_runs() -> TestRe
     );
     assert!(await_with(&db, Role::Api, "test", &shutdown, FAST, &mut clean).await);
     assert_eq!(recorded_floor(&clean), Some(2));
+    Ok(())
+}
+
+/// Once the floor is enforced, the confirming read waits out the request
+/// deadline of a pod creation admitted before it, so it sees that pod: no
+/// replica starts sooner than the fence after it records its floor.
+#[tokio::test]
+async fn the_confirming_read_waits_out_creations_admitted_before_the_floor() -> TestResult {
+    let db = pg_test_db().await?;
+    let db = Db::from(db.pool.clone());
+    let shutdown = CancellationToken::new();
+    let fence = Duration::from_millis(1500);
+    let timing = Timing { fence, ..FAST };
+    let mut clean = floored(
+        pods::Seen {
+            running: vec![at(CONTROLLER, 3)],
+            ready_controllers: vec![3],
+        },
+        None,
+        0,
+    );
+    let started = Instant::now();
+    assert!(await_with(&db, Role::Api, "test", &shutdown, timing, &mut clean).await);
+    assert_eq!(recorded_floor(&clean), Some(2));
+    assert!(started.elapsed() >= fence, "started inside the fence");
+    // The fence is the apiserver's request deadline and a margin past it.
+    assert!(ADMISSION_FENCE > Duration::from_secs(60));
     Ok(())
 }
 

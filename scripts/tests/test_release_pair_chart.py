@@ -339,6 +339,12 @@ MUTATIONS = {
             "binding unchecked": lambda docs: next(
                 d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
             )["spec"]["validations"].pop(),
+            "policy not kept": lambda docs: next(
+                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
+            )["metadata"].pop("annotations"),
+            "policy binding not kept": lambda docs: next(
+                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicyBinding"
+            )["metadata"].pop("annotations"),
         }
         if "reader_level_flag" in CONTRACT
         else {}
