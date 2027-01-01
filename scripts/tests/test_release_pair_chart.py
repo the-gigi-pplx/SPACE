@@ -151,6 +151,28 @@ MUTATIONS = {
     "no readiness": lambda docs: _main(docs, "space-internal-api").pop(
         "readinessProbe"
     ),
+    "api ready on healthz": lambda docs: _main(docs, "space-api")["readinessProbe"][
+        "httpGet"
+    ].update(path="/healthz"),
+    "admin ready on healthz": lambda docs: _main(docs, "space-admin-api")[
+        "readinessProbe"
+    ]["httpGet"].update(path="/healthz"),
+    "controller ready on its process": lambda docs: _main(
+        docs, "space-cluster-controller"
+    ).update(readinessProbe={"exec": {"command": ["true"]}}),
+    "selector hides older apis": lambda docs: _main(docs, "space-cluster-controller")[
+        "env"
+    ].append(
+        {
+            "name": "SPACE_RELEASE_ORDER_API_PODS",
+            "value": next(
+                e["value"]
+                for e in _main(docs, "space-cluster-controller")["env"]
+                if e["name"] == "SPACE_RELEASE_ORDER_API_PODS"
+            )
+            + ",space.pplx.net/reader-level",
+        }
+    ),
     "startup on readyz": lambda docs: _main(docs, "space-api")["startupProbe"][
         "httpGet"
     ].update(path="/readyz"),

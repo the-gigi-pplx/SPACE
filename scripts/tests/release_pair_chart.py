@@ -43,6 +43,31 @@ PAIR = {
 API_PAIR = {"space-api", "space-admin-api", "space-internal-api"}
 GATING = {"space-api", "space-admin-api", "space-cluster-controller"}
 HEALTHZ_STARTUP = {"space-api", "space-admin-api"}
+# What each gating Deployment's readiness reads: the APIs' `/readyz`, which
+# answers 503 while the release order holds (`/healthz` answers from the
+# bind), and the controller's marker, set once it passed its order and
+# reached the `Lease` (crates/l40_api/cluster/controller/server).
+READINESS = {
+    "space-api": {"httpGet": {"path": "/readyz", "port": "http"}},
+    "space-admin-api": {"httpGet": {"path": "/readyz", "port": "http"}},
+    "space-cluster-controller": {
+        "exec": {"command": ["test", "-f", "/tmp/space-cluster-controller-ready"]}
+    },
+}
+# The level labels a selector must see past: every release's and none, so
+# it hides no pod of another release.
+OTHER_LEVELS = (None, "1", "2", "3", "4")
+
+
+def _at_levels(labels: list[dict]) -> list[dict]:
+    variants = []
+    for base in labels:
+        for level in OTHER_LEVELS:
+            variant = {k: v for k, v in base.items() if k != LEVEL_LABEL}
+            if level is not None:
+                variant[LEVEL_LABEL] = level
+            variants.append(variant)
+    return variants
 
 
 def _template_labels(deployment: dict) -> dict:
@@ -154,6 +179,9 @@ def assert_release_pair(
         for d in pair
         if _template_labels(d).get(NAME_LABEL) == "space-cluster-controller"
     ]
+    # Each selector is judged over the pair's pods at every level too.
+    api_labels = _at_levels(api_labels)
+    controller_labels = _at_levels(controller_labels)
     for deployment in pair:
         name = _template_labels(deployment)[NAME_LABEL]
         at = (where, deployment["metadata"]["name"])
@@ -164,6 +192,11 @@ def assert_release_pair(
         pod = deployment["spec"]["template"]["spec"]
         main = pod["containers"][0]
         assert main.get("readinessProbe"), (*at, "no readiness probe")
+        if name in READINESS:
+            readiness = main["readinessProbe"]
+            for kind, want in READINESS[name].items():
+                got = readiness.get(kind) or {}
+                assert all(got.get(k) == v for k, v in want.items()), (*at, readiness)
         for container in pod["containers"]:
             for probe in ("startupProbe", "livenessProbe"):
                 path = ((container.get(probe) or {}).get("httpGet") or {}).get("path")

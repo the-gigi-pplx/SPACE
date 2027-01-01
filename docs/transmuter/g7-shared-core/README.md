@@ -223,6 +223,10 @@ router serves (`answer_while_starting`,
 fails `/healthz` and, after the router serves, the process exits. The
 startup listener owns every connection it accepts, and its stop waits
 for each, so the router takes the socket with no startup answer after it.
+An image and its chart roll together, as each release ships them: an
+older image under this chart answers no `/healthz` before its router
+serves, so its startup probe would restart it during a long startup
+recovery.
 The smokes and stack checks wait for the API on `/readyz`. One chart test
 (`scripts/tests/test_release_pair_chart.py`) holds the KinD charts and the
 deployable `space-cluster` umbrella to it, with a mutation it refuses for
