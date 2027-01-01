@@ -255,11 +255,11 @@ never writes one.
   one that moves a pod or Deployment into or out of the pair, so a running
   pair pod can't leave the pods N+1 counts. It knows a member by what it
   runs, not only by its label: every pod and Deployment in the namespace
-  is judged, and one that runs as a member's ServiceAccount
+  is judged, and one that runs as one of the pair's ServiceAccounts
   (`releaseFloor.serviceAccounts`, which hold the pair's grants) or runs a
   member's binary in any container, init containers and wrappers
-  included, must be labelled as that member, run as its account, and run
-  a binary only as its service container's whole command. It always refuses its own
+  included, must be labelled as a member and run a binary only as its
+  service container's whole command. It always refuses its own
   dry-run probe (`contract.membership_probe`, with
   `contract.membership_denial`), by which N+1 learns it is in force.
 - A pod's level is its label, and the label is bound to the binary the pod
@@ -469,6 +469,20 @@ Evidence is kept outside this repository, grouped as follows:
   re-pin) that the check always reads, and a second check holds the
   fixture to the commit's own render wherever the checkout has it.
   `kind/cel-ident-n/` drives the new cases on a real apiserver.
+  `round171-n.txt` (at `7e70ed0391`) raised two findings, both addressed.
+  The first asked that the leader-election smoke's contender pods, which
+  run the controller's binary, be pods the pair policy admits: they now
+  keep the controller's member label, so the release gate counts them
+  (never ready, never the holder), take their own
+  `app.kubernetes.io/instance` so neither the Deployment nor its PDB
+  selects them, and carry `space.pplx.net/smoke-contender`, which the
+  smoke selects them by and keeps out of its view of the healthy
+  replicas. A chart check builds each contender from the rendered
+  controller Deployment with the smoke's own code and holds it to the
+  pair policy and those selectors. The second asked that a chart's
+  `serviceAccount.name` not need a matching policy entry: the pair's
+  accounts are now one list, a member may run as any of them, and the
+  chart check holds every rendered pair Deployment to that list.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

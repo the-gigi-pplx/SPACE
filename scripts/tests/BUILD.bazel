@@ -587,6 +587,7 @@ space_py_test(
     deps = [
         ":kind_chart_render",
         ":release_pair_chart",
+        "//space_smoke",
         "@pip//pytest",
         "@pip//pyyaml",
     ],

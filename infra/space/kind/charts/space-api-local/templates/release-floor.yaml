@@ -4,8 +4,7 @@
 {{- $guarded := .Values.releaseFloor.deployments | toJson -}}
 {{- $serviceContainers := .Values.releaseFloor.serviceContainers | toJson -}}
 {{- $serviceCommands := .Values.releaseFloor.serviceCommands | toJson -}}
-{{- $serviceAccounts := .Values.releaseFloor.serviceAccounts | toJson -}}
-{{- $accounts := values .Values.releaseFloor.serviceAccounts | uniq | sortAlpha | toJson -}}
+{{- $accounts := .Values.releaseFloor.serviceAccounts | uniq | sortAlpha | toJson -}}
 {{- $binaries := values .Values.releaseFloor.serviceCommands | uniq | sortAlpha | toJson -}}
 {{- $name := printf "%s-%s-release-floor" .Release.Namespace .Release.Name -}}
 {{- /* floor::MEMBERSHIP_PROBE and floor::MEMBERSHIP_DENIAL; a chart test keeps them in step. */ -}}
@@ -178,10 +177,10 @@ spec:
 # floor's clear and the floor policy all find a pair pod by that label, so
 # a running pod relabelled out of the pair would run on unseen by every
 # one of them. And a pod is a member by what it runs, not only by its
-# label: one that runs as a member's ServiceAccount (which holds the pair's
+# label: one that runs as one of the pair's ServiceAccounts (which hold its
 # grants), or runs a member's binary in any container, must be labelled a
-# member and run as that member's account, with a member's binary only as
-# its service container's whole command, so no copy of a pair template
+# member, with a member's binary only as its service container's whole
+# command, so no copy of a pair template
 # with its label dropped or changed runs a pair binary unseen by the gate
 # and the floor. It judges every pod and Deployment in the namespace for
 # that. It also always refuses the dry-run probe ConfigMap named
@@ -299,14 +298,13 @@ spec:
       expression: >-
         variables.member in {{ $serviceCommands }} ? {{ $serviceCommands }}[variables.member] : ''
     # Whether what the object runs agrees with the member its label names:
-    # one that runs as a member's account or runs a member's binary is that
-    # member, runs as its account, and runs a member's binary only as its
-    # service container's whole command.
+    # one that runs as a pair account or runs a member's binary is a member,
+    # and runs a member's binary only as its service container's whole
+    # command.
     - name: identified
       expression: >-
         (!(variables.account in {{ $accounts }}) && size(variables.runsBinary) == 0)
-        || (variables.member in {{ $serviceAccounts }}
-          && variables.account == {{ $serviceAccounts }}[variables.member]
+        || (variables.member in {{ $guarded }}
           && variables.runsBinary.all(c, c.name == variables.serviceContainer
             && has(c.command) && c.command == [variables.serviceCommand]))
     # Whether a claimed level is the one the service's binary starts with:

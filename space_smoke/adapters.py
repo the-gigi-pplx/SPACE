@@ -1039,7 +1039,9 @@ SELECT id FROM snapshots
  WHERE sandbox_id = '{sandbox_id}' AND state = 'deleting';
 """
 
-KIND_CONTROLLER_SELECTOR = "app.kubernetes.io/name=space-cluster-controller"
+KIND_CONTROLLER_SELECTOR = (
+    "app.kubernetes.io/name=space-cluster-controller,!space.pplx.net/smoke-contender"
+)
 # The cluster-controller's leadership Lease, container and readiness marker
 # (crates/l40_api/cluster/controller/server/src/leader_election.rs and the
 # space-cluster-controller-local chart).
@@ -1094,14 +1096,20 @@ _LIVENESS_BUDGET_VALUE = re.compile(r"[1-9][0-9]{0,3}")
 # A third contender: the controller's own pod template under the API's
 # ServiceAccount, which carries the substrate's pod and node RBAC but no
 # `leases` grant, so its substrate builds and every lease call is a 403. It
-# gets its own `app.kubernetes.io/name`, so no selector of the healthy
-# Deployment's, nor KIND_CONTROLLER_SELECTOR, overlaps it. It is a bare Pod
+# stays a labelled controller member, as the release-membership policy
+# requires of a pod running the controller's binary, so the release gate
+# counts it (never ready, never the holder). Its `app.kubernetes.io/instance`
+# is its own name, so neither the Deployment's ReplicaSet nor its PDB selects
+# it, and the smoke-contender label keeps it out of KIND_CONTROLLER_SELECTOR
+# and names it for the contender selectors. It is a bare Pod
 # bound to a healthy replica's node, and an init container holds it until the
 # scenario opens a gate file through the node's CRI, so it is placed while the
 # healthy replicas roll and released once one of them has renewed the Lease.
 REFUSED_CONTENDER_NAME = "space-cluster-controller-refused"
 BUDGET_CONTENDER_NAME = "space-cluster-controller-budget"
-REFUSED_CONTENDER_SELECTOR = f"app.kubernetes.io/name={REFUSED_CONTENDER_NAME}"
+SMOKE_CONTENDER_LABEL = "space.pplx.net/smoke-contender"
+REFUSED_CONTENDER_SELECTOR = f"{SMOKE_CONTENDER_LABEL}=refused"
+BUDGET_CONTENDER_SELECTOR = f"{SMOKE_CONTENDER_LABEL}=budget"
 REFUSED_CONTENDER_SERVICE_ACCOUNT = "space-api"
 REFUSED_CONTENDER_GATE_CONTAINER = "space-smoke-gate"
 REFUSED_CONTENDER_GATE_DIR = "/space-smoke-gate"
@@ -12158,7 +12166,7 @@ console.log(JSON.stringify({
     ) -> list[ControllerPod]:
         selector = REFUSED_CONTENDER_SELECTOR if refused_contender else KIND_CONTROLLER_SELECTOR
         if budget_contender:
-            selector = f"app.kubernetes.io/name={BUDGET_CONTENDER_NAME}"
+            selector = BUDGET_CONTENDER_SELECTOR
         result = self.kubectl("get", "pods", "-l", selector, "-o", "json", timeout=15)
         pods = []
         for item in json.loads(_require_ok(result, "list cluster-controller pods") or "{}").get(
@@ -12211,27 +12219,9 @@ console.log(JSON.stringify({
         nodes = sorted({pod.node for pod in self.controller_pods() if pod.node})
         if not nodes:
             raise SmokeConfigurationError("no controller node for the budget control")
-        document = refused_contender_pod(
+        document = budget_contender_pod(
             deployment, node=nodes[0], env=_contender_timings(liveness_budget, lease_ttl)
         )
-        document["metadata"]["name"] = BUDGET_CONTENDER_NAME
-        document["metadata"]["labels"]["app.kubernetes.io/name"] = BUDGET_CONTENDER_NAME
-        spec = document["spec"]
-        if spec.get("hostNetwork"):
-            raise SmokeConfigurationError("budget control requires a pod-local network namespace")
-        spec["restartPolicy"] = "Never"
-        spec["initContainers"] = [
-            container for container in spec["initContainers"]
-            if container["name"] != REFUSED_CONTENDER_GATE_CONTAINER
-        ]
-        spec["volumes"] = [volume for volume in spec["volumes"] if volume["name"] != REFUSED_CONTENDER_GATE_CONTAINER]
-        controller = next(container for container in spec["containers"] if container["name"] == CONTROLLER_CONTAINER)
-        # Config::infer builds its client lazily. The caches' bounded startup
-        # wait is shared with the refused contender; the election loop then
-        # classifies actual connection failures and must spend its budget.
-        overrides = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "1"}
-        controller["env"] = [env for env in controller.get("env", []) if env["name"] not in overrides]
-        controller["env"].extend({"name": name, "value": value} for name, value in overrides.items())
         self.remove_budget_contender(wait=True)
         _require_ok(self.kubectl("create", "-f", "-", input_text=json.dumps(document), timeout=30),
                     "create the leader-election budget control")
@@ -14312,8 +14302,10 @@ def refused_contender_pod(
     """The live controller Deployment's pod template as one refused pod under another identity.
 
     Derived rather than written out, so the contender runs the image and env
-    of the replicas it is compared against. Only the name, the selector label,
-    the ServiceAccount and the controller's `env` entries change; the pod is
+    of the replicas it is compared against. Only the name, the instance and
+    smoke-contender labels, the ServiceAccount and the controller's `env`
+    entries change; it keeps its member label, as the release-membership
+    policy requires of a pod running the controller's binary. The pod is
     bound to `node`, and an init container on the controller's image waits for
     a gate file in a volume of its own before the controller container starts.
     """
@@ -14321,7 +14313,8 @@ def refused_contender_pod(
     template = json.loads(json.dumps((deployment.get("spec") or {}).get("template") or {}))
     labels = {
         **((template.get("metadata") or {}).get("labels") or {}),
-        "app.kubernetes.io/name": REFUSED_CONTENDER_NAME,
+        "app.kubernetes.io/instance": REFUSED_CONTENDER_NAME,
+        SMOKE_CONTENDER_LABEL: "refused",
     }
     spec = template.get("spec") or {}
     spec["serviceAccountName"] = REFUSED_CONTENDER_SERVICE_ACCOUNT
@@ -14364,6 +14357,34 @@ def refused_contender_pod(
         },
         "spec": spec,
     }
+
+
+def budget_contender_pod(
+    deployment: Mapping[str, Any], *, node: str, env: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """The refused contender's pod, ungated and pointed at an unreachable API endpoint."""
+
+    document = refused_contender_pod(deployment, node=node, env=env)
+    document["metadata"]["name"] = BUDGET_CONTENDER_NAME
+    document["metadata"]["labels"]["app.kubernetes.io/instance"] = BUDGET_CONTENDER_NAME
+    document["metadata"]["labels"][SMOKE_CONTENDER_LABEL] = "budget"
+    spec = document["spec"]
+    if spec.get("hostNetwork"):
+        raise SmokeConfigurationError("budget control requires a pod-local network namespace")
+    spec["restartPolicy"] = "Never"
+    spec["initContainers"] = [
+        container for container in spec["initContainers"]
+        if container["name"] != REFUSED_CONTENDER_GATE_CONTAINER
+    ]
+    spec["volumes"] = [volume for volume in spec["volumes"] if volume["name"] != REFUSED_CONTENDER_GATE_CONTAINER]
+    controller = next(container for container in spec["containers"] if container["name"] == CONTROLLER_CONTAINER)
+    # Config::infer builds its client lazily. The caches' bounded startup
+    # wait is shared with the refused contender; the election loop then
+    # classifies actual connection failures and must spend its budget.
+    overrides = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "1"}
+    controller["env"] = [env for env in controller.get("env", []) if env["name"] not in overrides]
+    controller["env"].extend({"name": name, "value": value} for name, value in overrides.items())
+    return document
 
 
 def _contender_timings(liveness_budget: str, lease_ttl: str) -> dict[str, str]:
