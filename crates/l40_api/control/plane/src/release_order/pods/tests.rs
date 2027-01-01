@@ -7,8 +7,9 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> PairPod {
         level: level.map(str::to_owned),
         finished: false,
         ready: false,
-        // The controller that holds the Lease, its dispatcher on.
+        // A controller whose evidence its pod carries, its dispatcher on.
         executes: true,
+        by_lease: false,
     }
 }
 
@@ -368,18 +369,21 @@ fn only_a_live_lease_names_its_holder() {
             entry("2027-01-01T09:00:00Z", annotation()),
         ],
     );
-    // Held until the holder's renew deadline, 60 s less the election's
-    // 12 s margin, not the Lease's expiry: past it a holder whose renewal
-    // hangs has stopped dispatching while the Lease still names it.
+    // Held for what the election guarantees past the stamp, its renew
+    // deadline (60 s less the 12 s margin) less the renew interval every
+    // confirming call is cut off at (a third of it), not to the deadline
+    // or the Lease's expiry: the stamp may land up to that interval after
+    // the instant the holder's deadline counts from.
     assert_eq!(
-        pplx_space_kube_leader_election::RENEW_DEADLINE_MARGIN.as_secs(),
-        12
+        pplx_space_kube_leader_election::acting_past_renewal(std::time::Duration::from_secs(60)),
+        Some(std::time::Duration::from_secs(32))
     );
     assert_eq!(
-        live_holder(&held, Some(at("2027-01-01T10:00:47Z"))),
+        live_holder(&held, Some(at("2027-01-01T10:00:31Z"))),
         Some("controller-0".to_owned())
     );
-    assert_eq!(live_holder(&held, Some(at("2027-01-01T10:00:48Z"))), None);
+    assert_eq!(live_holder(&held, Some(at("2027-01-01T10:00:32Z"))), None);
+    assert_eq!(live_holder(&held, Some(at("2027-01-01T10:00:47Z"))), None);
     assert_eq!(live_holder(&held, Some(at("2027-01-01T10:00:59Z"))), None);
     assert_eq!(live_holder(&held, Some(at("2027-01-01T10:01:00Z"))), None);
     assert_eq!(live_holder(&held, Some(at("2027-01-01T11:00:00Z"))), None);
@@ -409,9 +413,13 @@ fn only_a_live_lease_names_its_holder() {
         live_holder(&lease(Some("controller-0"), Some(0), fresh()), now),
         None
     );
-    // A duration the margin leaves no deadline in.
+    // A duration no election writes, below or above what it resolves to.
     assert_eq!(
         live_holder(&lease(Some("controller-0"), Some(12), fresh()), now),
+        None
+    );
+    assert_eq!(
+        live_holder(&lease(Some("controller-0"), Some(301), fresh()), now),
         None
     );
     assert_eq!(
@@ -423,4 +431,77 @@ fn only_a_live_lease_names_its_holder() {
         None
     );
     assert_eq!(live_holder(&Lease::default(), now), None);
+}
+
+/// The election's identity is the pod's hostname, which the kubelet cuts
+/// to 63 characters and trims of a trailing `-` or `.`: a holder whose pod
+/// name is longer still reads as that pod.
+#[test]
+fn a_holder_is_matched_by_the_hostname_the_kubelet_gives_its_pod() {
+    let short = "space-cluster-controller-665f667bb-g67nf";
+    assert_eq!(kubelet_hostname(short, None), Some(short));
+    let long = format!("{}-665f667bb-g67nf", "a".repeat(60));
+    let cut = long.get(..63).expect("ASCII");
+    assert_eq!(kubelet_hostname(&long, None), Some(cut));
+    let at_dash = format!("{}-.b-665f667bb-g67nf", "a".repeat(61));
+    assert_eq!(
+        kubelet_hostname(&at_dash, None),
+        at_dash.get(..61),
+        "a cut ending in '-' or '.' is trimmed of them"
+    );
+    assert_eq!(kubelet_hostname(&"-".repeat(70), None), None);
+    assert_eq!(kubelet_hostname(&long, Some("named")), Some("named"));
+    let on = controller_spec(CONTROLLER_CONTAINER, vec![], false);
+    assert!(executes(&long, Some(&on), Some(cut)));
+    assert!(
+        !executes(&long, Some(&on), Some(&long)),
+        "not the untruncated name"
+    );
+    assert_eq!(acts(&long, Some(&on), Some(cut)), Acts::Holding);
+    let unelected = controller_spec(
+        CONTROLLER_CONTAINER,
+        vec![switch(LEADER_ELECTION_ENABLED_ENV, "false")],
+        false,
+    );
+    assert_eq!(acts("any", Some(&unelected), None), Acts::Unelected);
+}
+
+/// A holder's pod is an executor only while the holding stands when the
+/// executors are judged, after every other read: past its stop, or with no
+/// clock to judge it by, it is none; an unelected executor stays one.
+#[tokio::test(start_paused = true)]
+async fn a_holder_executes_only_while_its_holding_stands_when_judged() {
+    let second: jiff::Timestamp = "2027-01-01T10:00:00Z".parse().expect("a timestamp");
+    let (_, clock) = super::super::floor::stamped(async { Ok::<_, ()>(()) }, |()| Some(second))
+        .await
+        .expect("answered");
+    let stops = second
+        .checked_add(jiff::SignedDuration::from_secs(10))
+        .expect("in range");
+    let seen = Seen {
+        ready_controllers: vec![2],
+        holder_levels: vec![3],
+        holding: Some(Holding { stops, clock }),
+        ..Seen::default()
+    };
+    // The clock's latest is the stamped second's end: 9 s of room left.
+    assert_eq!(seen.executors(), vec![2, 3]);
+    tokio::time::advance(std::time::Duration::from_secs(8)).await;
+    assert_eq!(seen.executors(), vec![2, 3]);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        seen.executors(),
+        vec![2],
+        "the holding stops as the reads run on"
+    );
+    let unclocked = Seen {
+        holding: Some(Holding { stops, clock: None }),
+        ..seen.clone()
+    };
+    assert_eq!(unclocked.executors(), vec![2]);
+    let unheld = Seen {
+        holding: None,
+        ..seen
+    };
+    assert_eq!(unheld.executors(), vec![2]);
 }

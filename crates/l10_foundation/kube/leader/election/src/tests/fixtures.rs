@@ -40,6 +40,9 @@ pub(super) struct FakeStore {
     /// call fails so a test can change the category mid-run without touching
     /// the cadence — which is how the interleaving cases are written.
     shape: Mutex<InjectedFailure>,
+    /// The instant each call that confirmed this holder wrote the lease:
+    /// where the apiserver stamps its `renewTime`, after the call's latency.
+    stamps: Mutex<Vec<tokio::time::Instant>>,
 }
 
 /// The error shapes a lease call can fail with, as the loop sees them. Named for
@@ -108,6 +111,11 @@ impl FakeStore {
         *self.shape.lock().expect("lock") = shape;
     }
 
+    /// The last instant a call that confirmed its caller wrote the lease.
+    pub(super) fn last_stamp(&self) -> Option<tokio::time::Instant> {
+        self.stamps.lock().expect("lock").last().copied()
+    }
+
     pub(super) fn set_latency(&self, latency: Duration) {
         self.latency_ms.store(
             u64::try_from(latency.as_millis()).expect("test latency fits"),
@@ -142,13 +150,20 @@ impl LeaseStore for FakeStore {
             return Err(self.shape.lock().expect("lock").to_error());
         }
         let mut holder = self.holder.lock().expect("lock");
-        match holder.as_deref() {
+        let confirmed = match holder.as_deref() {
             None => {
                 *holder = Some(identity.to_string());
-                Ok(true)
+                true
             }
-            Some(current) => Ok(current == identity),
+            Some(current) => current == identity,
+        };
+        if confirmed {
+            self.stamps
+                .lock()
+                .expect("lock")
+                .push(tokio::time::Instant::now());
         }
+        Ok(confirmed)
     }
 
     async fn release(&self, _lease_name: &str, identity: &str) -> Result<(), LeaseError> {

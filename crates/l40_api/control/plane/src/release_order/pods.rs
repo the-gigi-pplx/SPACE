@@ -24,7 +24,7 @@ use std::fmt;
 use pplx_space_postgres_pool::release::Session;
 use pplx_space_postgres_pool::release::{CLUSTER_CONTROLLER, UNSTAMPED_LEVEL};
 
-use pplx_space_kube_leader_election::RENEW_DEADLINE_MARGIN;
+use pplx_space_kube_leader_election::acting_past_renewal;
 
 use super::Role;
 
@@ -91,6 +91,9 @@ pub(crate) struct PairPod {
     /// `Lease` holder or without an election. Only a controller pod can; an
     /// API pod never does.
     pub(crate) executes: bool,
+    /// Whether it runs them as the `Lease` holder ([`Acts::Holding`]), so
+    /// only while the holding stands ([`Seen::executors`]).
+    pub(crate) by_lease: bool,
 }
 
 /// The switch that turns the cluster controller's public-operation
@@ -109,32 +112,31 @@ pub const CONTROLLER_LEASE: &str = "cluster-controller";
 /// clock: neither admission policy judges it, and nothing persists it.
 pub(crate) const CLOCK_PROBE: &str = "space-release-clock";
 
-/// The Lease's holder while it provably still acts when the apiserver's
-/// clock reads at most `now`: the second the apiserver stamped on the
-/// holder's last renewal (the managed-fields entry that owns
-/// `spec.renewTime`) plus the holder's renew deadline, the Lease's duration
-/// less the election's [`RENEW_DEADLINE_MARGIN`], is still ahead. A holder
-/// that can't renew stops its reconcilers at that deadline, measured from
-/// before the renewal the stamp records, so past it the Lease still names a
-/// holder that may already have stopped dispatching. An expired Lease is no
-/// evidence that anyone dispatches, and neither is one with no holder, a
-/// duration that leaves no deadline, no renewal stamp, or a clock that
-/// wasn't read. Both times are the apiserver's, so no clock skew makes a
-/// stopped holder look active.
-pub(crate) fn live_holder(
+/// The Lease's holder and the apiserver time it surely acts until: the
+/// second the apiserver stamped on the holder's last renewal (the
+/// managed-fields entry that owns `spec.renewTime`) plus what the election
+/// guarantees a holder acts past the stamp of the call that last confirmed
+/// it, for the Lease's duration ([`acting_past_renewal`]: the renew
+/// deadline less the renew interval every confirming call is cut off at).
+/// A holder that can't renew stops its reconcilers at its deadline,
+/// measured from before the call the stamp records, so past this bound the
+/// Lease may name a holder that has stopped dispatching. A Lease with no
+/// holder, a duration no election writes, or no renewal stamp names none.
+/// The stamp is the apiserver's, and so is the clock it is judged against
+/// ([`Seen::executors`]), so no clock skew makes a stopped holder look
+/// active.
+pub(crate) fn holding(
     lease: &k8s_openapi::api::coordination::v1::Lease,
-    now: Option<jiff::Timestamp>,
-) -> Option<String> {
+) -> Option<(String, jiff::Timestamp)> {
     let spec = lease.spec.as_ref()?;
     let holder = spec
         .holder_identity
         .as_deref()
         .map(str::trim)
         .filter(|holder| !holder.is_empty())?;
-    let acting = u64::try_from(spec.lease_duration_seconds?)
-        .ok()?
-        .checked_sub(RENEW_DEADLINE_MARGIN.as_secs())
-        .filter(|secs| *secs > 0)?;
+    let acting = acting_past_renewal(std::time::Duration::from_secs(
+        u64::try_from(spec.lease_duration_seconds?).ok()?,
+    ))?;
     let renewed = lease
         .metadata
         .managed_fields
@@ -152,9 +154,20 @@ pub(crate) fn live_holder(
         .filter_map(|entry| entry.time.as_ref().map(|time| time.0))
         .max()?;
     let stops = renewed
-        .checked_add(jiff::SignedDuration::from_secs(i64::try_from(acting).ok()?))
+        .checked_add(jiff::SignedDuration::try_from(acting).ok()?)
         .ok()?;
-    (stops > now?).then(|| holder.to_owned())
+    Some((holder.to_owned(), stops))
+}
+
+/// The Lease's [`holding`] holder while the apiserver's clock reads at most
+/// `now`, short of its stop; none with no clock.
+#[cfg(test)]
+pub(crate) fn live_holder(
+    lease: &k8s_openapi::api::coordination::v1::Lease,
+    now: Option<jiff::Timestamp>,
+) -> Option<String> {
+    let (holder, stops) = holding(lease)?;
+    (stops > now?).then_some(holder)
 }
 
 /// How both controller switches read `raw` (`None`: unset): `1` or `true`
@@ -228,36 +241,78 @@ pub(crate) fn spec_dispatches(spec: Option<&k8s_openapi::api::core::v1::PodSpec>
     spec_var(spec, DISPATCHER_ENABLED_ENV).is_some_and(dispatcher_enabled)
 }
 
-/// Whether a controller pod (`name`, `spec`) runs the dispatcher now, with
+/// The longest hostname the kubelet gives a pod.
+const HOSTNAME_MAX_LEN: usize = 63;
+
+/// The hostname the kubelet gives a pod named `name` whose spec sets
+/// `hostname` (or none): that, or else the pod's name, cut to
+/// [`HOSTNAME_MAX_LEN`] with any `-` or `.` the cut leaves at its end
+/// trimmed, as the kubelet truncates it. `None` for one that cut leaves
+/// empty, which the kubelet refuses to run.
+pub(crate) fn kubelet_hostname<'a>(name: &'a str, hostname: Option<&'a str>) -> Option<&'a str> {
+    let full = hostname.unwrap_or(name);
+    if full.len() <= HOSTNAME_MAX_LEN {
+        return Some(full);
+    }
+    let cut = full.get(..HOSTNAME_MAX_LEN)?.trim_end_matches(['-', '.']);
+    (!cut.is_empty()).then_some(cut)
+}
+
+/// How a controller pod runs the reconcilers, the dispatcher among them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Acts {
+    /// It doesn't dispatch now, or its spec can't show that it does.
+    No,
+    /// Its spec turns the election off, so it runs them as long as it runs.
+    Unelected,
+    /// It holds the [`CONTROLLER_LEASE`], so it runs them while that stands.
+    Holding,
+}
+
+/// How a controller pod (`name`, `spec`) runs the dispatcher now, with
 /// `holder` holding the [`CONTROLLER_LEASE`]: its spec turns the dispatcher
 /// on, and it runs the reconcilers, either as the holder (the election's
-/// identity is its hostname, which the kubelet sets from the spec's
-/// `hostname` or else the pod's name, unless the container's env sets
-/// `HOSTNAME`) or because its spec turns the election off. A warm standby
-/// runs nothing, and what the spec can't show reads as not running.
+/// identity is its hostname, which the kubelet derives from the spec's
+/// `hostname` or else the pod's name ([`kubelet_hostname`]), unless the
+/// container's env sets `HOSTNAME`) or because its spec turns the election
+/// off. A warm standby runs nothing, and what the spec can't show reads as
+/// not running.
+pub(crate) fn acts(
+    name: &str,
+    spec: Option<&k8s_openapi::api::core::v1::PodSpec>,
+    holder: Option<&str>,
+) -> Acts {
+    if !spec_dispatches(spec) {
+        return Acts::No;
+    }
+    match spec_var(spec, LEADER_ELECTION_ENABLED_ENV).map(leader_election_enabled) {
+        Some(false) => Acts::Unelected,
+        Some(true) => {
+            let identity = match spec_var(spec, "HOSTNAME") {
+                Some(Some(hostname)) => Some(hostname.trim()),
+                Some(None) => {
+                    kubelet_hostname(name, spec.and_then(|spec| spec.hostname.as_deref()))
+                }
+                None => None,
+            };
+            if identity.is_some_and(|identity| holder == Some(identity)) {
+                Acts::Holding
+            } else {
+                Acts::No
+            }
+        }
+        None => Acts::No,
+    }
+}
+
+/// Whether a controller pod runs the dispatcher now ([`acts`]).
+#[cfg(test)]
 pub(crate) fn executes(
     name: &str,
     spec: Option<&k8s_openapi::api::core::v1::PodSpec>,
     holder: Option<&str>,
 ) -> bool {
-    if !spec_dispatches(spec) {
-        return false;
-    }
-    match spec_var(spec, LEADER_ELECTION_ENABLED_ENV).map(leader_election_enabled) {
-        Some(false) => true,
-        Some(true) => {
-            let identity = match spec_var(spec, "HOSTNAME") {
-                Some(Some(hostname)) => Some(hostname.trim()),
-                Some(None) => Some(
-                    spec.and_then(|spec| spec.hostname.as_deref())
-                        .unwrap_or(name),
-                ),
-                None => None,
-            };
-            identity.is_some_and(|identity| holder == Some(identity))
-        }
-        None => false,
-    }
+    acts(name, spec, holder) != Acts::No
 }
 
 impl PairPod {
@@ -318,9 +373,46 @@ pub(crate) struct Seen {
     /// The releases they run, as [`pair_sessions`] reads them.
     pub(crate) running: Vec<Session>,
     /// The level of each Ready cluster-controller pod that runs the
-    /// dispatcher now ([`PairPod::executes`]), the positive evidence that an
-    /// executor of that release runs.
+    /// dispatcher with its election off ([`Acts::Unelected`]), the positive
+    /// evidence that an executor of that release runs.
     pub(crate) ready_controllers: Vec<u32>,
+    /// The level of each Ready cluster-controller pod that runs it as the
+    /// `Lease` holder ([`Acts::Holding`]): evidence only while
+    /// [`Self::holding`] stands.
+    pub(crate) holder_levels: Vec<u32>,
+    /// Until when the `Lease` holder surely acts, and the apiserver's clock
+    /// read after the `Lease` was.
+    pub(crate) holding: Option<Holding>,
+}
+
+/// The apiserver time the `Lease` holder surely acts until ([`holding`]),
+/// and the apiserver's clock a probe read after the `Lease` was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Holding {
+    pub(crate) stops: jiff::Timestamp,
+    pub(crate) clock: Option<super::floor::ServerClock>,
+}
+
+impl Seen {
+    /// The levels of the Ready controllers that execute, judged when this
+    /// is called: a holder's only while the apiserver's clock can't yet read
+    /// its stop. Judged after every other read, so the holder acted
+    /// throughout them, not only when the `Lease` was read.
+    pub(crate) fn executors(&self) -> Vec<u32> {
+        let stands = self.holding.is_some_and(|holding| {
+            holding
+                .clock
+                .and_then(|clock| clock.latest())
+                .is_some_and(|now| holding.stops > now)
+        });
+        let mut levels = self.ready_controllers.clone();
+        if stands {
+            levels.extend(&self.holder_levels);
+        }
+        levels.sort_unstable();
+        levels.dedup();
+        levels
+    }
 }
 
 /// [`pair_sessions`], and the levels of the Ready controller pods that
@@ -334,16 +426,21 @@ pub(crate) fn pair_seen(
     controllers: &[PairPod],
 ) -> Result<Seen, PodsError> {
     let running = pair_sessions(role, own, level, api, controllers)?;
-    let mut ready_controllers = controllers
-        .iter()
-        .filter(|pod| pod.ready && pod.executes && !pod.finished)
-        .map(PairPod::level)
-        .collect::<Result<Vec<_>, _>>()?;
-    ready_controllers.sort_unstable();
-    ready_controllers.dedup();
+    let executing = |by_lease: bool| -> Result<Vec<u32>, PodsError> {
+        let mut levels = controllers
+            .iter()
+            .filter(|pod| pod.ready && pod.executes && !pod.finished && pod.by_lease == by_lease)
+            .map(PairPod::level)
+            .collect::<Result<Vec<_>, _>>()?;
+        levels.sort_unstable();
+        levels.dedup();
+        Ok(levels)
+    };
     Ok(Seen {
         running,
-        ready_controllers,
+        ready_controllers: executing(false)?,
+        holder_levels: executing(true)?,
+        holding: None,
     })
 }
 
@@ -451,22 +548,27 @@ impl PairPods {
         level: u32,
         executors: bool,
     ) -> Result<Seen, PodsError> {
-        let holder = if executors {
-            self.live_holder().await?
+        let lease = if executors {
+            self.holding().await?
         } else {
             None
         };
         let api = self.list(&self.api_selector, None).await?;
         let controllers = self
-            .list(&self.controller_selector, Some(holder.as_deref()))
+            .list(
+                &self.controller_selector,
+                Some(lease.as_ref().map(|(holder, _)| holder.as_str())),
+            )
             .await?;
-        pair_seen(role, &self.own, level, &api, &controllers)
+        let mut seen = pair_seen(role, &self.own, level, &api, &controllers)?;
+        seen.holding = lease.map(|(_, holding)| holding);
+        Ok(seen)
     }
 
-    /// The controller Lease's [`live_holder`], judged against the latest
-    /// the apiserver's clock can read once the Lease was read: a dry-run
-    /// [`CLOCK_PROBE`] made after it, whose creation the apiserver stamps.
-    async fn live_holder(&self) -> Result<Option<String>, PodsError> {
+    /// The controller Lease's [`holding`], with the apiserver's clock a
+    /// dry-run [`CLOCK_PROBE`] made after the Lease was read stamps, which
+    /// [`Seen::executors`] judges it against.
+    async fn holding(&self) -> Result<Option<(String, Holding)>, PodsError> {
         let Some(lease) = bounded(self.leases.get_opt(CONTROLLER_LEASE)).await? else {
             return Ok(None);
         };
@@ -488,7 +590,7 @@ impl PairPods {
             },
         )
         .await?;
-        Ok(live_holder(&lease, clock.and_then(|clock| clock.latest())))
+        Ok(holding(&lease).map(|(holder, stops)| (holder, Holding { stops, clock })))
     }
 
     /// The pods `selector` names; `holder` is the controller `Lease`'s
@@ -510,8 +612,7 @@ impl PairPods {
                 let terminating = pod.metadata.deletion_timestamp.is_some();
                 let labels = pod.metadata.labels.unwrap_or_default();
                 let name = pod.metadata.name.unwrap_or_default();
-                let executes =
-                    holder.is_some_and(|holder| executes(&name, pod.spec.as_ref(), holder));
+                let acts = holder.map_or(Acts::No, |holder| acts(&name, pod.spec.as_ref(), holder));
                 let status = pod.status.unwrap_or_default();
                 let ready = status
                     .conditions
@@ -526,7 +627,8 @@ impl PairPods {
                         .phase
                         .is_some_and(|phase| phase == "Succeeded" || phase == "Failed"),
                     ready: ready && !terminating,
-                    executes,
+                    executes: acts != Acts::No,
+                    by_lease: acts == Acts::Holding,
                 }
             })
             .collect())

@@ -388,6 +388,44 @@ pub const MAX_LEASE_TTL: Duration = Duration::from_secs(300);
 /// attempts. Requests below this are bumped up with a warning.
 pub const MIN_LEASE_TTL: Duration = Duration::from_secs(RENEW_DEADLINE_MARGIN.as_secs() + 6);
 
+/// The renew deadline and the renewal cadence a resolved `lease_ttl` gives:
+/// the deadline the TTL less [`RENEW_DEADLINE_MARGIN`], the cadence a third
+/// of it (never below 1s). [`Timings`] and [`acting_past_renewal`] both take
+/// them from here, so the election and what reads its Lease can't disagree.
+fn renewal_timings(lease_ttl: Duration) -> (Duration, Duration) {
+    let renew_deadline = lease_ttl.saturating_sub(RENEW_DEADLINE_MARGIN);
+    let renew_interval = (renew_deadline / 3).max(Duration::from_secs(1));
+    (renew_deadline, renew_interval)
+}
+
+/// How long past the apiserver's stamp of a holder's last confirmed renewal
+/// (or winning acquisition) the holder surely still acts, for a Lease whose
+/// duration is `lease_ttl`; `None` for a duration no election here writes
+/// (outside `MIN_LEASE_TTL..=MAX_LEASE_TTL`).
+///
+/// The holder acts until its renew deadline past the instant before the
+/// call that last confirmed it, and every such call is cut off at the renew
+/// interval: one that hasn't answered by then confirms nothing. The stamp
+/// lands during the call, so no more than the interval after that instant,
+/// and the holder acts at least the deadline less the interval past it.
+#[must_use]
+pub fn acting_past_renewal(lease_ttl: Duration) -> Option<Duration> {
+    if !(MIN_LEASE_TTL..=MAX_LEASE_TTL).contains(&lease_ttl) {
+        return None;
+    }
+    let (renew_deadline, renew_interval) = renewal_timings(lease_ttl);
+    renew_deadline
+        .checked_sub(renew_interval)
+        .filter(|acting| !acting.is_zero())
+}
+
+// Even at the shortest TTL a holder acts for a while past its stamp:
+// 6s of deadline less 2s of cadence.
+const _: () = assert!(
+    (MIN_LEASE_TTL.as_secs() - RENEW_DEADLINE_MARGIN.as_secs())
+        > (MIN_LEASE_TTL.as_secs() - RENEW_DEADLINE_MARGIN.as_secs()) / 3
+);
+
 /// The election's settings, resolved once by the caller through [`Self::new`],
 /// which takes the lease name, the kill-switch, the identity and the requested
 /// TTL and budget. [`Self::retry_interval`] is this crate's default; callers
@@ -630,9 +668,8 @@ impl Timings {
                  unreplaced and floors the liveness budget out of reach; clamping"
             );
         }
-        let renew_deadline = lease_ttl - RENEW_DEADLINE_MARGIN;
         // Aim for ~3 renewal attempts before the deadline; never below 1s.
-        let renew_interval = (renew_deadline / 3).max(Duration::from_secs(1));
+        let (renew_deadline, renew_interval) = renewal_timings(lease_ttl);
         // The retry interval is capped three ways, because it is doing three jobs.
         //
         // 1. `MAX_RETRY_INTERVAL`, which holds the cadence-based grace floor to
@@ -948,9 +985,12 @@ where
                 // slow.
                 let issued_at = Instant::now();
                 // Bound the call so a half-open connection can't wedge a
-                // standby's acquisition loop indefinitely.
+                // standby's acquisition loop indefinitely, and at the renew
+                // interval, as every call that can confirm leadership is:
+                // what reads the Lease counts on the stamp of a winning call
+                // landing within it ([`acting_past_renewal`]).
                 let attempt = timeout(
-                    config.retry_interval,
+                    config.retry_interval.min(config.renew_interval),
                     store.acquire_or_renew(&config.lease_name, &config.identity, config.lease_ttl),
                 )
                 .await;
@@ -1036,7 +1076,8 @@ where
                     // every failure here, not only to the ones that timed out.
                     tracing::warn!(
                         reason = failure.as_str(),
-                        attempt_timeout_secs = config.retry_interval.as_secs_f64(),
+                        attempt_timeout_secs =
+                            config.retry_interval.min(config.renew_interval).as_secs_f64(),
                         "leader-election acquisition failed; retrying"
                     );
                 }
@@ -1533,7 +1574,11 @@ async fn renew_loop<S>(
             _ = ticker.tick() => {
                 let issued_at = Instant::now();
                 // Race the query against the deadline (and cancellation) so a
-                // hung query can't keep us acting past the deadline.
+                // hung query can't keep us acting past the deadline, and cut
+                // it off at the renew interval: a renewal that answers later
+                // confirms nothing, so the stamp of every one that confirms
+                // lands within the interval of the instant the deadline is
+                // anchored on ([`acting_past_renewal`]).
                 let renewal = tokio::select! {
                     biased;
                     _ = leader_token.cancelled() => return,
@@ -1548,7 +1593,8 @@ async fn renew_loop<S>(
                         );
                         return;
                     }
-                    r = store.acquire_or_renew(&config.lease_name, &config.identity, config.lease_ttl) => r,
+                    _ = sleep_until(issued_at + config.renew_interval) => Err(None),
+                    r = store.acquire_or_renew(&config.lease_name, &config.identity, config.lease_ttl) => r.map_err(Some),
                 };
                 match renewal {
                     Ok(true) => {
@@ -1577,15 +1623,28 @@ async fn renew_loop<S>(
                     // behaviour here — retry until the deadline, then resign.
                     Err(err) => {
                         // Classified once: two calls could disagree after an edit,
-                        // and the counter and the log line must not.
-                        let reason = err.classify().as_str();
+                        // and the counter and the log line must not. A call cut
+                        // off at the renew interval got no answer, as a dead
+                        // connection gets none.
+                        let reason = err
+                            .as_ref()
+                            .map_or(LeaseFailure::Unreachable, LeaseError::classify)
+                            .as_str();
                         marker.set(false);
                         observer.renew_failed(reason);
-                        tracing::warn!(
-                            error = %err,
-                            reason,
-                            "lease renewal failed; will retry before the deadline"
-                        );
+                        match err {
+                            Some(err) => tracing::warn!(
+                                error = %err,
+                                reason,
+                                "lease renewal failed; will retry before the deadline"
+                            ),
+                            None => tracing::warn!(
+                                reason,
+                                call_limit_secs = config.renew_interval.as_secs_f64(),
+                                "lease renewal unanswered within the renew interval; will retry \
+                                 before the deadline"
+                            ),
+                        }
                     }
                 }
             }

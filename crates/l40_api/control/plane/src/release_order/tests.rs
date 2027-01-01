@@ -33,6 +33,7 @@ fn ready_controller(level: u32) -> Evidence {
     Evidence::Listed(pods::Seen {
         running: Vec::new(),
         ready_controllers: vec![level],
+        ..pods::Seen::default()
     })
 }
 
@@ -450,8 +451,9 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {
         level: level.map(str::to_owned),
         finished: false,
         ready: false,
-        // The controller that holds the Lease, its dispatcher on.
+        // A controller whose evidence its pod carries, its dispatcher on.
         executes: true,
+        by_lease: false,
     }
 }
 
@@ -663,6 +665,7 @@ async fn a_stalled_read_ends_at_its_budget_and_the_replica_reads_again() -> Test
         pods::Seen {
             running: Vec::new(),
             ready_controllers: vec![release::READER_LEVEL],
+            ..pods::Seen::default()
         },
     );
     let started = tokio::time::timeout(
@@ -708,6 +711,7 @@ async fn a_replica_records_its_floor_only_once_no_older_release_runs() -> TestRe
     let base = pods::Seen {
         running: vec![at(CONTROLLER, 1)],
         ready_controllers: vec![3],
+        ..pods::Seen::default()
     };
     let mut held = floored(base, None, 0);
     let started = tokio::time::timeout(
@@ -726,6 +730,7 @@ async fn a_replica_records_its_floor_only_once_no_older_release_runs() -> TestRe
         pods::Seen {
             running: vec![at(CONTROLLER, 3)],
             ready_controllers: vec![3],
+            ..pods::Seen::default()
         },
         None,
         0,
@@ -749,6 +754,7 @@ async fn the_confirming_read_waits_out_creations_admitted_before_the_floor() -> 
         pods::Seen {
             running: vec![at(CONTROLLER, 3)],
             ready_controllers: vec![3],
+            ..pods::Seen::default()
         },
         None,
         0,
@@ -773,6 +779,7 @@ async fn a_replica_that_cannot_record_its_floor_holds() -> TestResult {
         pods::Seen {
             running: Vec::new(),
             ready_controllers: vec![3],
+            ..pods::Seen::default()
         },
         None,
         u32::MAX,
@@ -816,6 +823,7 @@ async fn a_replica_below_the_floor_holds_and_a_raise_keeps_a_higher_floor() -> T
     let seen = pods::Seen {
         running: Vec::new(),
         ready_controllers: vec![3],
+        ..pods::Seen::default()
     };
     let mut above = floored(seen.clone(), Some(release::READER_LEVEL + 1), 0);
     let started = tokio::time::timeout(
@@ -843,6 +851,7 @@ async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() ->
     let running = |levels: &[u32]| pods::Seen {
         running: levels.iter().map(|level| at(CONTROLLER, *level)).collect(),
         ready_controllers: Vec::new(),
+        ..pods::Seen::default()
     };
     let level = release::READER_LEVEL;
     let mut none = floored(running(&[level]), None, 0);

@@ -923,6 +923,25 @@ Evidence is kept outside this repository, grouped as follows:
   read a recorded level as the admission policy does: in both releases
   one `parse_level`, one or more ASCII digits and nothing else, now reads
   both the floor's record and a pod's level label.
+  `round173.txt` (at `1eb721e451`) asked that the gate's holder bound
+  hold for a renewal the apiserver stamps late in a slow call, since the
+  holder's deadline counts from the instant before the call: every call
+  that can confirm leadership, renewal or winning acquisition, is now cut
+  off at the renew interval, so a stamp lands within that interval of the
+  instant the deadline counts from, and the gate counts a holder until
+  its stamp plus `acting_past_renewal`, the election's deadline less that
+  interval, one function in the election both sides use. The holder's
+  evidence is judged against the apiserver's clock after every other
+  read, so a holding that ran out while they ran counts for nothing. Its
+  P2 asked that a holder whose pod name is over 63 characters still read
+  as that pod: the gate now names a pod as the kubelet names its host,
+  cut to 63 characters and trimmed of a trailing `-` or `.`. Its other P1
+  is round158's deployment confirmation. `round174-n.txt` (N at
+  `d5e8875bf4`) asked that the level 2 label not reach the base's pods;
+  its base is an intermediate commit of the N branch, not a release: the
+  previous releases a deploy or rollback meets are the contract's
+  `release_base` and the pinned N, and the chart tests hold both to the
+  fixture.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

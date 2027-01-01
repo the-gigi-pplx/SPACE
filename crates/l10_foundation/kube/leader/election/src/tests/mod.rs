@@ -828,6 +828,115 @@ async fn renew_deadline_is_anchored_before_the_call_not_after_it() {
     leadership.abandon().await;
 }
 
+/// What reads the Lease counts on the holder acting for
+/// [`super::acting_past_renewal`] past the stamp of the call that last
+/// confirmed it, whatever that call's latency: a call that answers within
+/// the renew interval confirms and moves the deadline, one that answers
+/// later confirms nothing. Measured on the paused clock at the default
+/// timings (ttl 60 / deadline 48 / renew 16) with renewals answering after
+/// each latency below, then failing.
+#[tokio::test(start_paused = true)]
+async fn the_holder_acts_past_its_last_stamp_whatever_the_renewal_latency() {
+    let ttl = Duration::from_secs(60);
+    let acting =
+        super::acting_past_renewal(ttl).expect("the default TTL is one the election writes");
+    assert_eq!(
+        super::renewal_timings(ttl),
+        (Duration::from_secs(48), Duration::from_secs(16))
+    );
+    for latency in [0, 1, 7, 15, 16, 17, 30, 47] {
+        let latency = Duration::from_secs(latency);
+        let store = std::sync::Arc::new(FakeStore::default());
+        let mut config = test_config("me");
+        config.lease_ttl = ttl;
+        config.renew_deadline = Duration::from_secs(48);
+        config.renew_interval = Duration::from_secs(16);
+        config.retry_interval = Duration::from_secs(8);
+        let Campaign::Elected(leadership) =
+            super::campaign(store.clone(), config, observer(), CancellationToken::new()).await
+        else {
+            panic!("a free lease must be won");
+        };
+        let token = leadership.token();
+        store.set_latency(latency);
+        let failing = store.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(100)).await;
+            failing.set_fail_every(1);
+        });
+        tokio::time::timeout(Duration::from_secs(900), token.cancelled())
+            .await
+            .expect("the deadline must resign the holder");
+        let resigned = tokio::time::Instant::now();
+        let stamp = store.last_stamp().expect("the acquire stamped the lease");
+        assert!(
+            resigned >= stamp + acting,
+            "at {latency:?} of renewal latency the holder stopped {:?} past its last stamp, \
+             short of the {acting:?} what reads the Lease counts on",
+            resigned - stamp
+        );
+        leadership.abandon().await;
+    }
+}
+
+/// A renewal that answers only after the renew interval confirms nothing:
+/// the holder keeps the deadline its last confirmed call bought, and resigns
+/// there, rather than extending it from a call whose stamp may have landed
+/// up to its whole latency later.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_answered_past_the_renew_interval_confirms_nothing() {
+    let store = std::sync::Arc::new(FakeStore::default());
+    let mut config = test_config("me");
+    config.lease_ttl = Duration::from_secs(60);
+    config.renew_deadline = Duration::from_secs(48);
+    config.renew_interval = Duration::from_secs(16);
+    config.retry_interval = Duration::from_secs(8);
+    let start = tokio::time::Instant::now();
+    let Campaign::Elected(leadership) =
+        super::campaign(store.clone(), config, observer(), CancellationToken::new()).await
+    else {
+        panic!("a free lease must be won");
+    };
+    let token = leadership.token();
+    store.set_latency(Duration::from_secs(17));
+    tokio::time::timeout(Duration::from_secs(600), token.cancelled())
+        .await
+        .expect("the acquire's deadline must resign the holder");
+    assert_eq!(
+        start.elapsed(),
+        Duration::from_secs(48),
+        "no renewal answering past the renew interval may move the deadline"
+    );
+    leadership.abandon().await;
+}
+
+/// The bound past the stamp is positive at every TTL the election writes,
+/// is the deadline less the cadence the election derives, and is absent for
+/// a duration the election never writes, so what reads a foreign Lease
+/// counts no holder from it.
+#[test]
+fn acting_past_renewal_is_the_deadline_less_the_cadence_for_every_written_ttl() {
+    for secs in super::MIN_LEASE_TTL.as_secs()..=super::MAX_LEASE_TTL.as_secs() {
+        let ttl = Duration::from_secs(secs);
+        let (deadline, interval) = super::renewal_timings(ttl);
+        let acting = super::acting_past_renewal(ttl).expect("a written TTL");
+        assert_eq!(acting, deadline - interval, "{secs}s");
+        assert!(!acting.is_zero() && acting < deadline, "{secs}s");
+    }
+    for secs in [
+        0,
+        1,
+        super::MIN_LEASE_TTL.as_secs() - 1,
+        super::MAX_LEASE_TTL.as_secs() + 1,
+    ] {
+        assert_eq!(
+            super::acting_past_renewal(Duration::from_secs(secs)),
+            None,
+            "{secs}s"
+        );
+    }
+}
+
 /// The outcome-to-action mapping, which the caller only carries out. The one that
 /// matters is `LeaseUnreachable -> ExitNonZero`: routing it to a clean exit, or
 /// onto the run-unconditionally path, type-checks and reads plausibly, and the
@@ -1372,7 +1481,13 @@ async fn campaign_prefers_shutdown_over_a_budget_spent_in_the_same_iteration() {
         Duration::from_secs(6_000),
         super::campaign(
             store,
-            budgeted_config("me", Duration::from_secs(600)),
+            // Each attempt runs its whole cut-off, the lesser of the retry
+            // and renew intervals, so the budget is spent in the iteration
+            // that also sees the shutdown: both at 2s here.
+            LeaderElectionConfig {
+                renew_interval: Duration::from_secs(2),
+                ..budgeted_config("me", Duration::from_secs(600))
+            },
             observer(),
             shutdown,
         ),

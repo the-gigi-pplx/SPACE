@@ -406,6 +406,7 @@ impl Evidence {
             Self::Declared => Ok(pods::Seen {
                 running: Vec::new(),
                 ready_controllers: vec![release::READER_LEVEL],
+                ..pods::Seen::default()
             }),
             #[cfg(test)]
             Self::Listed(seen) | Self::Floored { seen, .. } => Ok(seen.clone()),
@@ -572,8 +573,8 @@ fn current_controller_hold(rules: Rules, role: Role, ready: &[u32]) -> Option<Ho
 /// the evidence has exited before the rows are read. The database facts are
 /// read on one connection.
 async fn read(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<Hold>, ReadError> {
-    let seen = evidence.seen(role).await.map_err(ReadError::Pods)?;
-    let mut sessions = seen.running;
+    let mut seen = evidence.seen(role).await.map_err(ReadError::Pods)?;
+    let mut sessions = std::mem::take(&mut seen.running);
     let mut conn = db.acquire().await?;
     sessions.extend(release::space_sessions(&mut conn).await?);
     sessions.sort_by(|a, b| (a.level, &a.service).cmp(&(b.level, &b.service)));
@@ -585,7 +586,8 @@ async fn read(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<Hold>,
     };
     drop(conn);
     let recorded = evidence.floor().await?;
-    let mut found: Vec<Hold> = current_controller_hold(RULES, role, &seen.ready_controllers)
+    // Judged last, so a holder's evidence stood through every read above.
+    let mut found: Vec<Hold> = current_controller_hold(RULES, role, &seen.executors())
         .into_iter()
         .collect();
     found.extend(holds(RULES, role, release::READER_LEVEL, &sessions, work));
