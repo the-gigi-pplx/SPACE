@@ -462,6 +462,7 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
         ("controller_pods_env", pods::CONTROLLER_PODS_ENV),
         ("floor_config_map", floor::CONFIG_MAP),
         ("floor_level_key", floor::LEVEL_KEY),
+        ("floor_probe", floor::PROBE),
     ] {
         assert_eq!(contract[key].as_str(), Some(name), "{key}");
     }

@@ -1286,6 +1286,18 @@ pub async fn run_reconcilers(
         shutdown_token.child_token(),
     )));
 
+    // A release that drains a rollback takes the release floor down once
+    // nothing newer needs it (`release_order::clear_floor_once_unneeded`), as
+    // the lease holder, like every loop here; the delete is conditional on
+    // the version it read. Any other release returns at once.
+    {
+        let db = Db::from(pool.clone());
+        let token = shutdown_token.child_token();
+        handles.push(tokio::spawn(async move {
+            pplx_space_control_plane::release_order::clear_floor_once_unneeded(&db, &token).await;
+        }));
+    }
+
     // Add future reconcilers above this line (snapshot retention, ...).
 
     // Supervise the spawned tasks. A reconciler loop runs until its shutdown

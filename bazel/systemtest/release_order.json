@@ -9,6 +9,7 @@
     "dispatcher_enabled_env": "SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED",
     "floor_config_map": "space-release-floor",
     "floor_level_key": "level",
+    "floor_probe": "space-release-floor-probe",
     "gating": ["space-cluster-controller"],
     "floor_grants": {
       "space-cluster-controller": ["get", "delete"]

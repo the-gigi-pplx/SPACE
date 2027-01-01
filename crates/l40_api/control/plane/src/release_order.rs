@@ -585,7 +585,8 @@ const CLEAR_EVERY: Duration = Duration::from_secs(30);
 
 /// Take the release floor down once nothing needs it: run by a cluster
 /// controller whose rules drain a rollback (this release), after its own
-/// order is met, for as long as it runs. A release that doesn't drain
+/// order is met, among the reconcilers the lease holder runs, until
+/// `shutdown` (its leadership's) fires. A release that doesn't drain
 /// returns at once, so it never lowers a floor a newer release recorded.
 /// Outside a pod there is no floor.
 pub async fn clear_floor_once_unneeded(db: &Db, shutdown: &CancellationToken) {

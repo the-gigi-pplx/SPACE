@@ -11,9 +11,11 @@
 //! rollback removes it. Two readers enforce it:
 //!
 //! - The apiserver. The api chart's `release-floor` admission policy
-//!   refuses any pair Deployment whose pod template's reader level is
+//!   refuses any pair pod, and any pair Deployment whose pod template,
 //!   below the floor. That covers a rollback to a release that predates the
-//!   gate and so can't check the floor itself.
+//!   gate and so can't check the floor itself, however it comes about (a
+//!   Deployment rolled back, or an old ReplicaSet scaled up): every replica
+//!   runs in a pod its creation admitted.
 //! - Every gated replica. A replica whose own level is below the floor
 //!   holds ([`super::Hold::BelowFloor`]). Here only the cluster controller
 //!   gates; N's API relies on the policy.
@@ -35,6 +37,15 @@ pub(crate) const CONFIG_MAP: &str = "space-release-floor";
 
 /// The key that holds the floor: a reader level.
 pub(crate) const LEVEL_KEY: &str = "level";
+
+/// The ConfigMap a newer release creates as a dry run, one level below the
+/// floor it records, to learn that admission enforces the floor. This
+/// release records no floor, but its chart's admission policy judges the
+/// probe, since a newer controller can roll out beside this release's api
+/// chart.
+/// Only the contract test reads it here.
+#[cfg(test)]
+pub(crate) const PROBE: &str = "space-release-floor-probe";
 
 /// How long one apiserver call may take before it fails: the kube client
 /// sets no read timeout.

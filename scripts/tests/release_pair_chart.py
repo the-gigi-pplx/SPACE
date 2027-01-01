@@ -14,15 +14,19 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   exactly the pair's API and controller pods, and a ServiceAccount that may
   list pods in its namespace;
 - each Deployment in `contract.floor_grants` has a ServiceAccount that may
-  use the floor as its rules do (read it, record it, or take it down);
+  use the floor as its rules do (read it, record it, or take it down), and
+  each in `contract.lease_readers` one that may read the controller `Lease`
+  whose holder is the controller that dispatches;
 - where the pair installs as several charts (the Kind harness, each chart
   its own release and rollout), each of those grants comes from the
   Deployment's own chart, so a chart that rolls first never waits on a
   grant only another chart's new version renders;
 - the cluster controller runs in the container whose env the gate reads for
-  its dispatcher switch, set there as a literal;
-- the floor's admission policy guards every pair Deployment, reads the
-  ConfigMap the gate writes, and fails closed.
+  its dispatcher and election switches, set there as literals;
+- the floor's admission policy guards every pair pod's creation and every
+  pair Deployment, judges the probe the gate creates to learn that it
+  enforces the floor, reads the ConfigMap the gate writes, and fails
+  closed.
 
 `assert_release_pair` checks one render (one install's documents together;
 a document from a chart of its own carries that chart under `CHART_KEY`),
@@ -55,6 +59,7 @@ API_PAIR = {"space-api", "space-admin-api", "space-internal-api"}
 # by the control plane's release-order tests.
 GATING = set(CONTRACT["gating"])
 FLOOR_GRANTS = CONTRACT["floor_grants"]
+LEASE_READERS = set(CONTRACT.get("lease_readers", []))
 HEALTHZ_STARTUP = {"space-api", "space-admin-api"}
 # The chart a document came from, where the pair installs as several.
 CHART_KEY = "__chart__"
@@ -134,10 +139,14 @@ def _grants(documents: list[dict], namespace: str, account: str) -> list[dict]:
 
 
 def _allowed(
-    rules: list[dict], resource: str, verb: str, name: str | None = None
+    rules: list[dict],
+    resource: str,
+    verb: str,
+    name: str | None = None,
+    group: str = "",
 ) -> bool:
     return any(
-        "" in (rule.get("apiGroups") or [])
+        group in (rule.get("apiGroups") or [])
         and resource in (rule.get("resources") or [])
         and (verb in rule.get("verbs", []) or "*" in rule.get("verbs", []))
         and (
@@ -200,18 +209,27 @@ def assert_release_pair(
                 account,
                 f"can't {verb} the floor",
             )
+        if name in LEASE_READERS:
+            assert _allowed(
+                rules,
+                "leases",
+                "get",
+                CONTRACT["controller_lease"],
+                "coordination.k8s.io",
+            ), (*at, account, "can't read the controller Lease")
         if name == "space-cluster-controller":
             containers = {
                 container["name"]: container for container in pod["containers"]
             }
             controller = containers.get(CONTRACT["controller_container"])
             assert controller is not None, (*at, sorted(containers))
-            switch = _env(controller).get(CONTRACT["dispatcher_enabled_env"])
-            if switch is not None:
-                # What the spec can't show reads as off to the gate.
-                assert "valueFrom" not in switch and "$(" not in switch.get(
-                    "value", ""
-                ), (*at, switch)
+            for key in ("dispatcher_enabled_env", "leader_election_enabled_env"):
+                switch = _env(controller).get(CONTRACT.get(key, ""))
+                if switch is not None:
+                    # What the spec can't show reads as not executing.
+                    assert "valueFrom" not in switch and "$(" not in switch.get(
+                        "value", ""
+                    ), (*at, switch)
         if name not in GATING:
             continue
         assert _allowed(rules, "pods", "list"), (*at, account, "can't list pods")
@@ -255,17 +273,26 @@ def _assert_floor_policy(
     assert policy["failurePolicy"] == "Fail", where
     assert policy["paramKind"] == {"apiVersion": "v1", "kind": "ConfigMap"}, where
     rules = policy["matchConstraints"]["resourceRules"]
-    assert any(
-        "apps" in rule["apiGroups"]
-        and "deployments" in rule["resources"]
-        and {"CREATE", "UPDATE"} <= set(rule["operations"])
-        for rule in rules
-    ), where
+
+    def guards(group: str, resource: str, operations: set[str]) -> bool:
+        return any(
+            group in rule["apiGroups"]
+            and resource in rule["resources"]
+            and operations <= set(rule["operations"])
+            for rule in rules
+        )
+
+    assert guards("apps", "deployments", {"CREATE", "UPDATE"}), where
+    # Every replica runs in a pod its creation admitted.
+    assert guards("", "pods", {"CREATE"}), where
     (condition,) = policy["matchConditions"]
-    guarded = set(
-        json.loads(re.search(r"in (\[[^\]]*\])", condition["expression"]).group(1))
-    )
-    assert guarded == names, (where, guarded, names)
+    lists = re.findall(r"in (\[[^\]]*\])", condition["expression"])
+    assert len(lists) >= 2, (where, condition)
+    for guarded in (set(json.loads(found)) for found in lists):
+        assert guarded == names, (where, guarded, names)
+    if "floor_probe" in CONTRACT:
+        assert guards("", "configmaps", {"CREATE"}), where
+        assert f"'{CONTRACT['floor_probe']}'" in condition["expression"], where
     text = json.dumps(policy)
     assert (
         CONTRACT["level_label"] in text

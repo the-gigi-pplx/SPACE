@@ -123,7 +123,7 @@ ensure_port_forward() {
   # forward to $KCTX rather than reusing whatever happens to be listening on the
   # local port (which may belong to another cluster's `tilt up`).
   if [[ "$SPACE_API_URL_EXPLICIT" == "1" ]]; then
-    if curl -fsS -o /dev/null "${SPACE_API_URL%/}/healthz" 2>/dev/null; then
+    if curl -fsS -o /dev/null "${SPACE_API_URL%/}/readyz" 2>/dev/null; then
       log "using caller-provided api at $SPACE_API_URL"
       return
     fi
@@ -134,7 +134,7 @@ ensure_port_forward() {
     >"$RESULTS_DIR/port-forward.log" 2>&1 &
   PF_PIDS+=("$!")
   for _ in $(seq 1 30); do
-    curl -fsS -o /dev/null "${SPACE_API_URL%/}/healthz" 2>/dev/null && { log "api up at $SPACE_API_URL"; return; }
+    curl -fsS -o /dev/null "${SPACE_API_URL%/}/readyz" 2>/dev/null && { log "api up at $SPACE_API_URL"; return; }
     sleep 1
   done
   die "space-api did not become reachable at $SPACE_API_URL (context $KCTX)"
