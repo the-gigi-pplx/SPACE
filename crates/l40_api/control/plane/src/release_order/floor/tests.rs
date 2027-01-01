@@ -159,6 +159,49 @@ fn only_the_floor_policys_denial_at_the_floor_proves_it_enforced() {
     );
 }
 
+/// Only the membership policy's own refusal of its probe proves it in
+/// force: an RBAC `403`, the floor policy's, another policy's, or a refusal
+/// that isn't a `403` says nothing about membership.
+#[test]
+fn refused_by_membership() {
+    let probe = membership_probe();
+    assert_eq!(probe.metadata.name.as_deref(), Some(MEMBERSHIP_PROBE));
+    assert_eq!(probe.data, None);
+    let vap = |policy: &str, message: &str| {
+        format!(
+            "configmaps \"{MEMBERSHIP_PROBE}\" is forbidden: ValidatingAdmissionPolicy \
+             '{policy}' with binding '{policy}' denied request: {message}"
+        )
+    };
+    let ours = vap("space-space-release-membership", MEMBERSHIP_DENIAL);
+    assert!(super::refused_by_membership(403, &ours));
+    assert!(!super::refused_by_membership(409, &ours), "not a refusal");
+    assert!(
+        !super::refused_by_membership(
+            403,
+            &vap("space-space-release-floor", &denial("2", "ConfigMap", 1))
+        ),
+        "the floor policy's"
+    );
+    assert!(
+        !super::refused_by_membership(
+            403,
+            &vap("require-team-label", "every ConfigMap needs a team label")
+        ),
+        "another admission policy"
+    );
+    assert!(
+        !super::refused_by_membership(
+            403,
+            "configmaps is forbidden: User \"system:serviceaccount:space:api\" cannot create \
+             resource"
+        ),
+        "RBAC"
+    );
+    assert_eq!(answered(None), "admitted");
+    assert_eq!(answered(Some((403, "no".to_owned()))), "403: no");
+}
+
 /// The probe asks every apiserver in the slice at its own address, IPv6
 /// included, whatever its conditions; a slice that names no apiserver or no
 /// port answers nothing.

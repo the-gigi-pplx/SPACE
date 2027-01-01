@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `5872c43655`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `4c00b0c813`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -346,7 +346,7 @@ reconciler), it waits while:
 | Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`5872c43655`) deployed everywhere first, because N is its rollback floor.
+(`4c00b0c813`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -506,8 +506,15 @@ runs: each pair chart starts its binary with the level's flag
 template beside the label), a binary refuses a flag that isn't its own
 level's (`release::running_at`, before it does anything else), and the
 base binary, which predates the flag, exits on it as an unknown argument.
-The policy refuses a labelled pod or template none of whose containers
-carries its level's flag. So an image-only rollback (`kubectl set image`,
+The api chart's second, param-less pair policy (`release-membership`)
+holds that binding whether or not a floor is recorded: it refuses any
+creation or update of a labelled pair pod or template whose service
+container doesn't carry its level's flag, and any update that moves a pod
+or template into or out of the pair, which the gate's selectors and the
+floor's clear find pods by. It always refuses its own dry-run probe
+(`contract.membership_probe`), and a raise holds until every apiserver
+refuses that probe with `contract.membership_denial`, as it does the
+floor's. So an image-only rollback (`kubectl set image`,
 or an in-place pod update) to the base under a chart at or above the floor
 admits a pod whose binary never starts; `maxUnavailable: 0` keeps the old
 replicas serving, and nothing the base misreads is read. The flag is
@@ -581,6 +588,13 @@ first). It reads the floor first and deletes on that version, so a
 replica that raises it in between makes the delete fail and the
 controller reads again; one that raised it before runs by then, so the
 pod list shows it. After that the rollback from N to the base is allowed.
+The schema stays at N's through it: N's three migrations only add two
+nullable columns and an index the base doesn't read, so the base runs
+over them, but the base's migrator refuses a database whose history holds
+migrations it doesn't know. So the rollback moves the pair's Deployments
+to the base first, without the base's migration Job; once no N pod runs,
+N's migrator runs `down` once per N migration, newest first; only then
+may the base's migrator run (KinD F14).
 Release N+1's rules don't drain, so its controller never clears a floor.
 
 Each chart grants its own gate: the controller chart renders the
@@ -791,6 +805,30 @@ Evidence is kept outside this repository, grouped as follows:
   to stop before it serves. The full gate also found the three service
   binaries reaching the level flag through the storage layer; they reach
   it through their API crate now.
+  `round162.txt` (at `563bf50bea`) raised two P1s, both fixed. The
+  harness put `-A` before the kubectl subcommand, where kubectl refuses
+  it: one function now builds every command line, `-A` after `get`, and a
+  test runs both forms through a real kubectl. The contender's namespaces
+  left out the sandboxes, where the API's chart also grants its identity:
+  they now include them, and a test renders the chart and feeds its grants
+  to the contender's identity. `round163-n.txt` (N at `5872c43655`) raised
+  a P1 and two P2s, fixed in N and here: the floor binds the level label to
+  each member's named service container only, the startup listener owns
+  its connections and its stop waits for every one of them, and the
+  contract names the level the binaries are built at, held by a unit test
+  and by the chart check. `round165-n.txt` (N at `0b39210e7b`) raised a
+  P1, fixed in N and here: membership was held by the floor policy, which
+  refuses nothing before a floor is recorded, so a pair pod relabelled out
+  before the raise ran unseen. Membership is now its own policy with no
+  parameter, in force from install, and a raise holds until every
+  apiserver refuses its dry-run membership probe with the policy's own
+  denial. `round166-n.txt` (N at `bcf664065f`) raised a P1 and a P2, fixed
+  in N and here: the label-to-binary binding was the floor policy's too,
+  so before a floor a running base pod could take a level label its
+  binary doesn't run. The pair policy now holds every invariant that
+  needs no floor, the binding included, and the floor policy judges only
+  the level against the floor. The rollback past N now takes N's
+  migrations down before the base's migrator runs.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

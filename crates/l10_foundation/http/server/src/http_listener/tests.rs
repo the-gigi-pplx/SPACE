@@ -64,3 +64,37 @@ async fn a_starting_listener_fails_liveness_past_its_deadline() {
     );
     assert_eq!(live_at(now).await, "HTTP/1.1 503 Service Unavailable");
 }
+
+#[tokio::test]
+async fn a_stalled_connection_is_dropped_within_the_stop_budget() {
+    use tokio::io::AsyncReadExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let starting = answer_while_starting(&listener).unwrap();
+    // A connection that never sends its request.
+    let mut stalled = TcpStream::connect(address).await.unwrap();
+    // Let the startup listener take it before it stops.
+    assert_eq!(get(address, "/healthz").await, "HTTP/1.1 200 OK");
+    let began = tokio::time::Instant::now();
+    starting.stop().await;
+    assert!(began.elapsed() < STOP_BUDGET + std::time::Duration::from_secs(1));
+    // The startup listener no longer holds it: it reads the close.
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        stalled.read_to_end(&mut rest),
+    )
+    .await
+    .expect("the stalled connection is closed by stop()");
+    assert!(closed.is_err() || rest.is_empty());
+}
+
+#[test]
+fn only_a_get_of_healthz_is_a_liveness_probe() {
+    assert!(is_healthz(b"GET /healthz HTTP/1.1\r\n\r\n"));
+    assert!(is_healthz(b"GET /healthz?x=1 HTTP/1.1\r\n\r\n"));
+    assert!(!is_healthz(b"POST /healthz HTTP/1.1\r\n\r\n"));
+    assert!(!is_healthz(b"GET /healthzz HTTP/1.1\r\n\r\n"));
+    assert!(!is_healthz(b"GET /readyz HTTP/1.1\r\n\r\n"));
+    assert!(!is_healthz(b""));
+}

@@ -31,6 +31,16 @@
 //! replica holds. A cluster without the policy never refuses the probe, so
 //! a release that needs the floor never goes ready there.
 //!
+//! What needs no floor is held apart from it: the api chart's
+//! `release-membership` policy, which reads no floor, refuses any update
+//! that moves a pod or a Deployment into or out of the pair, and any pair
+//! pod or template whose level label its service container's flag doesn't
+//! match, from the moment it is installed. A floor recorded later so covers
+//! every pod that was a pair pod when it was created, at the level its
+//! binary runs. The same raise asks every apiserver
+//! to refuse a dry-run [`MEMBERSHIP_PROBE`] with [`MEMBERSHIP_DENIAL`], and
+//! holds until each does.
+//!
 //! A pod creation an apiserver admitted just before it enforced the floor
 //! may still be on its way to storage, so the pod list a replica confirms
 //! its order with must come after every such creation is stored. An
@@ -66,6 +76,14 @@ pub(crate) const LEVEL_KEY: &str = "level";
 /// admission policy refuses: created only as a dry run, to learn that the
 /// policy enforces the floor.
 pub(crate) const PROBE: &str = "space-release-floor-probe";
+
+/// The ConfigMap whose creation the pair's membership policy always
+/// refuses, with [`MEMBERSHIP_DENIAL`]: created only as a dry run, to learn
+/// that the policy is in force.
+pub(crate) const MEMBERSHIP_PROBE: &str = "space-release-membership-probe";
+
+/// The membership policy's refusal of its [`MEMBERSHIP_PROBE`].
+pub(crate) const MEMBERSHIP_DENIAL: &str = "the release pair's membership policy refuses its probe";
 
 /// The EndpointSlice each apiserver keeps its own address in:
 /// `default/kubernetes`, the slice of the `kubernetes` Service.
@@ -117,6 +135,14 @@ pub(crate) enum FloorError {
          enforcing it there yet, or isn't installed ({2})"
     )]
     Unenforced(u32, String, String),
+    /// An apiserver accepted the membership probe, or refused it other
+    /// than with [`MEMBERSHIP_DENIAL`]: a pod there could leave the pair
+    /// unrefused.
+    #[error(
+        "the apiserver at {0} doesn't refuse a {MEMBERSHIP_PROBE} as the release-membership \
+         admission policy does: the policy isn't in force there yet, or isn't installed ({1})"
+    )]
+    MembershipUnenforced(String, String),
     #[error("probing the release floor's admission ({PROBE}) failed: {0}")]
     Probe(String),
 }
@@ -279,6 +305,33 @@ pub(crate) fn probe(floor: u32) -> ConfigMap {
     }
 }
 
+/// The probe that tests the membership policy: a ConfigMap it always
+/// refuses.
+pub(crate) fn membership_probe() -> ConfigMap {
+    ConfigMap {
+        metadata: ObjectMeta {
+            name: Some(MEMBERSHIP_PROBE.to_owned()),
+            ..ObjectMeta::default()
+        },
+        ..ConfigMap::default()
+    }
+}
+
+/// Whether an apiserver's refusal of the [`membership_probe`] is the
+/// membership policy's: a `403` carrying [`MEMBERSHIP_DENIAL`].
+pub(crate) fn refused_by_membership(code: u16, message: &str) -> bool {
+    code == 403 && message.contains(MEMBERSHIP_DENIAL)
+}
+
+/// What an apiserver refused a probe with, as a reason the policy isn't
+/// enforcing.
+fn answered(refusal: Option<(u16, String)>) -> String {
+    refusal.map_or_else(
+        || "admitted".to_owned(),
+        |(code, message)| format!("{code}: {message}"),
+    )
+}
+
 fn is_status(error: &kube::Error, code: u16) -> bool {
     matches!(error, kube::Error::Api(status) if status.code == code)
 }
@@ -433,9 +486,11 @@ impl FloorStore {
         Ok(fence)
     }
 
-    /// Whether every apiserver refuses a pod below `floor` now: each, asked
-    /// at its own address, must refuse a dry-run [`probe`] one level below
-    /// it, which nothing persists, with the floor policy's [`denial`].
+    /// Whether every apiserver refuses a pod below `floor`, and a pod
+    /// leaving the pair, now: each, asked at its own address, must refuse a
+    /// dry-run [`probe`] one level below it, which nothing persists, with
+    /// the floor policy's [`denial`], and a dry-run [`membership_probe`]
+    /// with [`MEMBERSHIP_DENIAL`].
     async fn enforced(&self, floor: u32) -> Result<(), FloorError> {
         let slice = bounded(self.slices.get(APISERVER_SLICE))
             .await
@@ -449,30 +504,13 @@ impl FloorStore {
             let client = kube::Client::try_from(config)
                 .map_err(|error| FloorError::Probe(format!("{url}: {error}")))?;
             let maps = kube::Api::<ConfigMap>::default_namespaced(client);
-            let params = PostParams {
-                dry_run: true,
-                ..PostParams::default()
-            };
-            match tokio::time::timeout(CALL_BUDGET, maps.create(&params, &probe(floor))).await {
-                Ok(Err(kube::Error::Api(status)))
-                    if refused_by_floor(status.code, &status.message, floor) => {}
-                Ok(Ok(_)) => {
-                    return Err(FloorError::Unenforced(floor, url, "admitted".to_owned()));
-                }
-                Ok(Err(kube::Error::Api(status))) => {
-                    return Err(FloorError::Unenforced(
-                        floor,
-                        url,
-                        format!("{}: {}", status.code, status.message),
-                    ));
-                }
-                Ok(Err(error)) => return Err(FloorError::Probe(format!("{url}: {error}"))),
-                Err(_) => {
-                    return Err(FloorError::Probe(format!(
-                        "{url}: no answer within {}s",
-                        CALL_BUDGET.as_secs()
-                    )));
-                }
+            match ask(&maps, &url, &probe(floor)).await? {
+                Some((code, message)) if refused_by_floor(code, &message, floor) => {}
+                refusal => return Err(FloorError::Unenforced(floor, url, answered(refusal))),
+            }
+            match ask(&maps, &url, &membership_probe()).await? {
+                Some((code, message)) if refused_by_membership(code, &message) => {}
+                refusal => return Err(FloorError::MembershipUnenforced(url, answered(refusal))),
             }
         }
         Ok(())
@@ -501,6 +539,28 @@ impl FloorStore {
                 CALL_BUDGET.as_secs()
             ))),
         }
+    }
+}
+
+/// Ask an apiserver to create `probe` as a dry run, which nothing
+/// persists: `None` if it admitted it, else the status it refused it with.
+async fn ask(
+    maps: &kube::Api<ConfigMap>,
+    url: &str,
+    probe: &ConfigMap,
+) -> Result<Option<(u16, String)>, FloorError> {
+    let params = PostParams {
+        dry_run: true,
+        ..PostParams::default()
+    };
+    match tokio::time::timeout(CALL_BUDGET, maps.create(&params, probe)).await {
+        Ok(Ok(_)) => Ok(None),
+        Ok(Err(kube::Error::Api(status))) => Ok(Some((status.code, status.message))),
+        Ok(Err(error)) => Err(FloorError::Probe(format!("{url}: {error}"))),
+        Err(_) => Err(FloorError::Probe(format!(
+            "{url}: no answer within {}s",
+            CALL_BUDGET.as_secs()
+        ))),
     }
 }
 

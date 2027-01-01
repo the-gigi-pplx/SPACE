@@ -12,7 +12,13 @@ budget is bounded, survives one stalled read, and looks nothing up.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
@@ -29,6 +35,7 @@ from space_smoke.adapters import (
     KindConfig,
     KindHarness,
     _LeaseOwnership,
+    kubectl_argv,
     kubectl_namespace_guard,
     refused_contender_identity,
     refused_contender_pod,
@@ -339,13 +346,13 @@ class RefusedContenderIdentityTest(unittest.TestCase):
         with self.assertRaises(SmokeConfigurationError):
             harness._apply_refused_contender_identity()
         self.assertEqual([command[3:6] for command, _ in executor.calls], [
-            ("-A", "get", "rolebindings"), ("-n", "space", "get"),
-            ("-A", "get", "roles"), ("-n", "space", "get"),
+            ("get", "-A", "rolebindings"), ("-n", "space", "get"),
+            ("get", "-A", "roles"), ("-n", "space", "get"),
         ])
 
     def test_cleanup_deletes_only_in_its_namespaces(self) -> None:
         done = CommandResult(("kubectl",), 0, "", "")
-        executor = _Executor(*[done] * 5)
+        executor = _Executor(*[done] * (3 + len(REFUSED_CONTENDER_NAMESPACES)))
         harness = KindHarness(cast(Any, executor), KindConfig())
         harness.remove_refused_contender(wait=False)
         commands = [command for command, _ in executor.calls]
@@ -356,6 +363,74 @@ class RefusedContenderIdentityTest(unittest.TestCase):
             sorted((command[4], command[6]) for command in commands if command[6] == "rolebindings,roles"),
             sorted((namespace, "rolebindings,roles") for namespace in REFUSED_CONTENDER_NAMESPACES),
         )
+
+
+class RefusedContenderChartTest(unittest.TestCase):
+    """The contender's namespaces cover every grant the API's chart renders."""
+
+    def test_the_api_charts_grants_are_all_rendered_for_the_contender(self) -> None:
+        if shutil.which("helm") is None:
+            self.skipTest("helm renders the chart")
+        root = Path(__file__).resolve().parents[2]
+        sys.path.insert(0, str(root / "scripts/tests"))
+        try:
+            from kind_chart_render import render
+        finally:
+            sys.path.pop(0)
+        documents = render(root / "infra/space/kind/charts/space-api-local", "space-api")
+        cluster_kinds = ("ClusterRole", "ClusterRoleBinding")
+        for document in documents:
+            if document.get("kind") in ("Role", "RoleBinding"):
+                document["metadata"].setdefault("namespace", "space")
+        bindings = [d for d in documents if d.get("kind") in ("RoleBinding", "ClusterRoleBinding")]
+        roles = {
+            (d["kind"], "" if d["kind"] in cluster_kinds else d["metadata"]["namespace"], d["metadata"]["name"]): d
+            for d in documents if d.get("kind") in ("Role", "ClusterRole")
+        }
+        granted = {
+            b["metadata"]["namespace"] for b in bindings
+            if b["kind"] == "RoleBinding" and any(
+                s.get("kind") == "ServiceAccount" and s.get("name") == "space-api"
+                for s in b.get("subjects") or []
+            )
+        }
+        self.assertTrue(granted, "the chart grants the API's identity somewhere")
+        self.assertLessEqual(granted, set(REFUSED_CONTENDER_NAMESPACES))
+        rendered = refused_contender_identity(bindings, roles)
+        self.assertEqual(
+            {d["metadata"]["namespace"] for d in rendered if d["kind"] == "RoleBinding"}, granted
+        )
+
+
+class KubectlArgvTest(unittest.TestCase):
+    """Every command line the harness builds parses under a real kubectl."""
+
+    def test_both_forms_parse(self) -> None:
+        kubectl = shutil.which("kubectl")
+        if kubectl is None:
+            self.skipTest("a real kubectl parses the command line")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config"
+            config.write_text(json.dumps({
+                "apiVersion": "v1", "kind": "Config", "current-context": "ctx",
+                "clusters": [{"name": "c", "cluster": {"server": "https://127.0.0.1:1"}}],
+                "users": [{"name": "u", "user": {"token": "t"}}],
+                "contexts": [{"name": "ctx", "context": {"cluster": "c", "user": "u"}}],
+            }))
+            for all_namespaces in (True, False):
+                args = ("get", "rolebindings", "-o", "json")
+                kubectl_namespace_guard(args, "space", (), all_namespaces)
+                argv = kubectl_argv("ctx", args, "space", all_namespaces)
+                result = subprocess.run(
+                    [kubectl, *argv[1:], "--request-timeout=2s"],
+                    env={**os.environ, "KUBECONFIG": str(config)},
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                # It got as far as the (absent) apiserver: the line parsed.
+                self.assertNotEqual(result.returncode, 0)
+                for refusal in ("unknown", "cannot be placed"):
+                    self.assertNotIn(refusal, result.stderr.lower(), (argv, result.stderr))
+                self.assertIn("127.0.0.1:1", result.stderr, (argv, result.stderr))
 
 
 class KubectlNamespaceGuardTest(unittest.TestCase):

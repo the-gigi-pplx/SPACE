@@ -1113,8 +1113,10 @@ REFUSED_CONTENDER_SELECTOR = f"app.kubernetes.io/name={REFUSED_CONTENDER_NAME}"
 # and the Role the API's chart grants for reading them.
 APISERVER_NAMESPACE = "default"
 # The namespaces the refused contender's identity is rendered in and
-# cleaned up from: its own and the apiserver's. Any other is refused.
-REFUSED_CONTENDER_NAMESPACES = (KIND_NAMESPACE, APISERVER_NAMESPACE)
+# cleaned up from: every namespace the API's chart grants its identity in
+# (its own, the sandboxes' and the apiserver's), which a test holds to the
+# rendered chart. Any other is refused.
+REFUSED_CONTENDER_NAMESPACES = (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE, APISERVER_NAMESPACE)
 REFUSED_CONTENDER_SERVICE_ACCOUNT = REFUSED_CONTENDER_NAME
 REFUSED_CONTENDER_SOURCE_ACCOUNT = "space-api"
 REFUSED_CONTENDER_GATE_CONTAINER = "space-smoke-gate"
@@ -2246,13 +2248,7 @@ class KindHarness:
         if on_dispatch is not None:
             on_dispatch()
         return self.executor.run(
-            [
-                "kubectl",
-                "--context",
-                self.config.context,
-                *(("-A",) if all_namespaces else ("-n", namespace)),
-                *args,
-            ],
+            kubectl_argv(self.config.context, args, namespace, all_namespaces),
             input_text=input_text,
             timeout=timeout,
         )
@@ -14403,6 +14399,23 @@ def _reaches_leases(rule: Mapping[str, Any]) -> bool:
 
 
 _KUBECTL_NAMESPACE_FLAGS = ("-n", "--namespace", "-A", "--all-namespaces")
+
+
+def kubectl_argv(
+    context: str, args: Sequence[str], namespace: str, all_namespaces: bool
+) -> list[str]:
+    """The kubectl command line for a call that kubectl_namespace_guard passed.
+
+    `-n` is a global flag and goes before the subcommand; `-A` is a flag of
+    `get` (the only verb the guard lets read every namespace) and goes after
+    it, where kubectl parses it. A test runs both forms through a real
+    kubectl.
+    """
+
+    if all_namespaces:
+        verb, *rest = args
+        return ["kubectl", "--context", context, verb, "-A", *rest]
+    return ["kubectl", "--context", context, "-n", namespace, *args]
 
 
 def kubectl_namespace_guard(

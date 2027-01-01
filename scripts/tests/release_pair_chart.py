@@ -186,11 +186,34 @@ def _env(container: dict) -> dict[str, dict]:
     return {entry["name"]: entry for entry in container.get("env") or []}
 
 
+def _service_containers(documents: list[dict]) -> dict[str, str]:
+    """The pair policy's member -> service container map."""
+    policies = [
+        d
+        for d in documents
+        if d.get("kind") == "ValidatingAdmissionPolicy"
+        and "release-membership" in d["metadata"]["name"]
+    ]
+    assert len(policies) == 1, ("one pair policy", len(policies))
+    (policy,) = policies
+    variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+    maps = re.findall(r"(\{[^}]*\})", variables.get("serviceContainer", ""))
+    assert len(maps) == 2 and maps[0] == maps[1], maps
+    return json.loads(maps[0])
+
+
 def assert_release_pair(
     documents: list[dict], where: str, namespace: str = "space"
 ) -> None:
     pair = pair_deployments(documents)
     names = {_template_labels(deployment).get(NAME_LABEL) for deployment in pair}
+    service_containers = _service_containers(documents) if LEVEL_FLAG else {}
+    if LEVEL_FLAG:
+        assert set(service_containers) == names, (where, service_containers, names)
+        assert (
+            service_containers["space-cluster-controller"]
+            == CONTRACT["controller_container"]
+        ), (where, service_containers)
     assert PAIR <= names, (where, names)
     assert GATING <= names and set(FLOOR_GRANTS) <= names, (where, GATING, FLOOR_GRANTS)
     api_labels = [
@@ -213,15 +236,28 @@ def assert_release_pair(
         pod = deployment["spec"]["template"]["spec"]
         main = pod["containers"][0]
         if LEVEL_FLAG:
-            # The label names the binary only if the binary is started with
-            # it: one at another level refuses the flag, one before the
-            # levels doesn't know it.
+            # The label names the binary only if the service's own container
+            # is started with it: one at another level refuses the flag, one
+            # before the levels doesn't know it, and a flag on another
+            # container binds nothing. The level is the one this release's
+            # binaries are built at, or they refuse their own flag.
             level = _template_labels(deployment).get(CONTRACT["level_label"])
+            assert level == str(CONTRACT["reader_level"]), (*at, level)
             claim = f"{LEVEL_FLAG}={level}"
-            assert level and any(
-                claim in (container.get("args") or [])
-                for container in pod["containers"]
-            ), (*at, "no container starts with", claim)
+            service = {c["name"]: c for c in pod["containers"]}.get(
+                service_containers.get(name, "")
+            )
+            assert service is not None, (
+                *at,
+                "no service container",
+                service_containers,
+            )
+            assert claim in (service.get("args") or []), (
+                *at,
+                service["name"],
+                "doesn't start with",
+                claim,
+            )
         assert main.get("readinessProbe"), (*at, "no readiness probe")
         for container in pod["containers"]:
             for probe in ("startupProbe", "livenessProbe"):
@@ -317,6 +353,103 @@ def assert_release_pair(
     _assert_floor_policy(documents, where, names, namespace)
 
 
+def _assert_membership_policy(
+    documents: list[dict], where: str, names: set[str], namespace: str
+) -> None:
+    """No update moves a pod or template into or out of the pair, floor or not."""
+    policies = [
+        d
+        for d in documents
+        if d.get("kind") == "ValidatingAdmissionPolicy"
+        and "release-membership" in d["metadata"]["name"]
+    ]
+    assert len(policies) == 1, (where, [p["metadata"]["name"] for p in policies])
+    policy = policies[0]["spec"]
+    assert policy["failurePolicy"] == "Fail", where
+    # It reads no floor, so it holds before one is recorded.
+    assert "paramKind" not in policy, where
+    rules = policy["matchConstraints"]["resourceRules"]
+    # Every pair pod or template it admits, created or updated, is bound.
+    for group, resource, operation in (
+        ("apps", "deployments", "CREATE"),
+        ("apps", "deployments", "UPDATE"),
+        ("", "pods", "CREATE"),
+        ("", "pods", "UPDATE"),
+        ("", "configmaps", "CREATE"),
+    ):
+        assert any(
+            group in rule["apiGroups"]
+            and resource in rule["resources"]
+            and operation in rule["operations"]
+            for rule in rules
+        ), (where, resource, operation)
+    (condition,) = policy["matchConditions"]
+    expression = " ".join(condition["expression"].split())
+    lists = re.findall(r"in (\[[^\]]*\])", expression)
+    assert len(lists) == 4, (where, condition)
+    for guarded in (set(json.loads(found)) for found in lists):
+        assert guarded == names, (where, guarded, names)
+    # A pair object as it was is matched too: an update out of the pair is judged.
+    for old in (
+        "oldObject.metadata.labels['app.kubernetes.io/name'] in",
+        "oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] in",
+    ):
+        assert old in expression, (where, old)
+    assert f"'{CONTRACT['membership_probe']}'" in expression, where
+    validations = [
+        (" ".join(v["expression"].split()), " ".join(v.get("message", "").split()))
+        for v in policy["validations"]
+    ]
+    assert (
+        "object.kind != 'ConfigMap'",
+        CONTRACT["membership_denial"],
+    ) in validations, (
+        where,
+        validations,
+    )
+    assert any(
+        expression
+        == "object.kind == 'ConfigMap' || variables.member == variables.oldMember"
+        for expression, _ in validations
+    ), (where, validations)
+    # A claimed level is bound to the service container's flag, judged on
+    # the object as it is, so no floor and no earlier state is needed.
+    variables = {
+        v["name"]: " ".join(v["expression"].split()) for v in policy["variables"]
+    }
+    bound = variables.get("bound", "")
+    assert bound.startswith("variables.levelLabel == '' ||"), (where, bound)
+    assert f"a == '{LEVEL_FLAG}=' + variables.levelLabel" in bound, (where, bound)
+    assert "c.name == variables.serviceContainer" in bound, (where, bound)
+    assert f"'{CONTRACT['level_label']}'" in variables.get("levelLabel", ""), where
+    assert variables.get("oldMember", "").startswith(
+        "oldObject == null ? variables.member"
+    ), (where, variables.get("oldMember"))
+    assert any(
+        expression == "object.kind == 'ConfigMap' || variables.bound"
+        for expression, _ in validations
+    ), (where, validations)
+    bindings = [
+        d
+        for d in documents
+        if d.get("kind") == "ValidatingAdmissionPolicyBinding"
+        and d["spec"]["policyName"] == policies[0]["metadata"]["name"]
+    ]
+    assert len(bindings) == 1, where
+    for kept in (policies[0], bindings[0]):
+        annotations = kept["metadata"].get("annotations") or {}
+        assert annotations.get("helm.sh/resource-policy") == "keep", (
+            where,
+            kept["kind"],
+        )
+    binding = bindings[0]["spec"]
+    assert "paramRef" not in binding, where
+    assert binding["validationActions"] == ["Deny"], where
+    assert binding["matchResources"]["namespaceSelector"]["matchLabels"] == {
+        "kubernetes.io/metadata.name": namespace
+    }, where
+
+
 def _assert_floor_policy(
     documents: list[dict], where: str, names: set[str], namespace: str
 ) -> None:
@@ -357,23 +490,14 @@ def _assert_floor_policy(
         variables = {
             v["name"]: " ".join(v["expression"].split()) for v in policy["variables"]
         }
-        assert f"a == '{LEVEL_FLAG}=' + string(variables.level)" in variables.get(
-            "bound", ""
-        ), (where, variables.get("bound"))
         assert "oldObject.spec.containers.map(c, c.image)" in variables.get(
             "judged", ""
         ), where
-        assert any(
-            " ".join(v["expression"].split()) == "!variables.judged || variables.bound"
-            for v in policy["validations"]
-        ), where
-        # A pair object as it was is matched too, and none leaves the pair.
-        assert condition["expression"].count("oldObject != null") == 2, where
-        assert any(
-            " ".join(v["expression"].split())
-            == "variables.member == variables.oldMember"
-            for v in policy["validations"]
-        ), where
+        # The floor judges a pair object as it is, and only its level: the
+        # pair policy holds every object's place in the pair and binds its
+        # label to its binary, with no floor recorded.
+        assert "oldObject" not in condition["expression"], where
+        _assert_membership_policy(documents, where, names, namespace)
     if "floor_denial" in CONTRACT:
         validation = policy["validations"][0]
         template = CONTRACT["floor_denial"].replace(

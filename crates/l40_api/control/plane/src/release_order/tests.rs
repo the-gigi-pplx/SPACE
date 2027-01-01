@@ -561,6 +561,8 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
         ("floor_config_map", floor::CONFIG_MAP),
         ("floor_level_key", floor::LEVEL_KEY),
         ("floor_probe", floor::PROBE),
+        ("membership_probe", floor::MEMBERSHIP_PROBE),
+        ("membership_denial", floor::MEMBERSHIP_DENIAL),
         ("reader_level_flag", release::READER_LEVEL_FLAG),
         (
             "apiserver_request_timeout_env",
@@ -569,6 +571,11 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
     ] {
         assert_eq!(contract[key].as_str(), Some(name), "{key}");
     }
+    // The level every pair chart labels its pods with, and starts them at.
+    assert_eq!(
+        contract["reader_level"].as_u64(),
+        Some(u64::from(release::READER_LEVEL))
+    );
     // The floor policy's denial, which a raise's probe must get back, and
     // the slice it reads the apiservers from.
     assert_eq!(

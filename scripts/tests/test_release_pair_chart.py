@@ -161,7 +161,10 @@ def test_the_builder_release_runs_no_pair():
         d
         for d in documents
         if d.get("kind") == "ValidatingAdmissionPolicy"
-        and "release-floor" in d["metadata"]["name"]
+        and any(
+            part in d["metadata"]["name"]
+            for part in ("release-floor", "release-membership")
+        )
     ]
 
 
@@ -169,10 +172,20 @@ def _deployment(documents, name):
     return next(d for d in pair_deployments(documents) if d["metadata"]["name"] == name)
 
 
-def _drop_validation(docs: list[dict], needle: str) -> None:
-    validations = next(d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy")[
-        "spec"
-    ]["validations"]
+def _policy(
+    docs: list[dict],
+    which: str = "release-floor",
+    kind: str = "ValidatingAdmissionPolicy",
+) -> dict:
+    return next(
+        d for d in docs if d.get("kind") == kind and which in d["metadata"]["name"]
+    )
+
+
+def _drop_validation(
+    docs: list[dict], needle: str, which: str = "release-floor"
+) -> None:
+    validations = _policy(docs, which)["spec"]["validations"]
     validations[:] = [v for v in validations if needle not in v["expression"]]
 
 
@@ -242,13 +255,38 @@ def _no_lease_read(documents):
 
 def _policy_without(resource):
     def mutate(documents):
-        policy = next(
-            d for d in documents if d.get("kind") == "ValidatingAdmissionPolicy"
-        )["spec"]
+        policy = _policy(documents)["spec"]
         rules = policy["matchConstraints"]["resourceRules"]
         rules[:] = [rule for rule in rules if resource not in rule["resources"]]
 
     return mutate
+
+
+def _flag_on_a_sidecar(documents):
+    # The service container runs without the flag; a sidecar carries it.
+    spec = _deployment(documents, "space-cluster-controller")["spec"]["template"][
+        "spec"
+    ]
+    flag = CONTRACT["reader_level_flag"] + "="
+    claims = []
+    for container in spec["containers"]:
+        claims += [a for a in container.get("args") or [] if a.startswith(flag)]
+        container["args"] = [
+            a for a in container.get("args") or [] if not a.startswith(flag)
+        ]
+    spec["containers"].append({"name": "sidecar", "image": "busybox", "args": claims})
+
+
+def _level_off_the_build(documents):
+    # Label and flag agree, but at a level no binary of this release runs.
+    deployment = _deployment(documents, "space-internal-api")
+    template = deployment["spec"]["template"]
+    template["metadata"]["labels"][CONTRACT["level_label"]] = "9"
+    flag = CONTRACT["reader_level_flag"] + "="
+    for container in template["spec"]["containers"]:
+        container["args"] = [
+            flag + "9" if a.startswith(flag) else a for a in container.get("args") or []
+        ]
 
 
 # This release's floor grants, each taken away: derived from the contract,
@@ -299,9 +337,9 @@ MUTATIONS = {
     ),
     **(
         {
-            "denial without the floor": lambda docs: next(
-                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
-            )["spec"]["validations"][0].update(
+            "denial without the floor": lambda docs: _policy(docs)["spec"][
+                "validations"
+            ][0].update(
                 messageExpression="'the release floor refuses this ' + object.kind"
             )
         }
@@ -338,30 +376,82 @@ MUTATIONS = {
             ],
             "pod updates unjudged": lambda docs: [
                 rule.update(operations=["CREATE"])
-                for rule in next(
-                    d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
-                )["spec"]["matchConstraints"]["resourceRules"]
+                for rule in _policy(docs)["spec"]["matchConstraints"]["resourceRules"]
                 if "pods" in rule["resources"]
             ],
-            "binding unchecked": lambda docs: _drop_validation(docs, "variables.bound"),
-            "membership unchecked": lambda docs: _drop_validation(
-                docs, "variables.oldMember"
+            "binding unchecked": lambda docs: _drop_validation(
+                docs, "variables.bound", "release-membership"
             ),
+            "binding waits for the floor": lambda docs: [
+                rule.update(operations=["UPDATE"])
+                for rule in _policy(docs, "release-membership")["spec"][
+                    "matchConstraints"
+                ]["resourceRules"]
+                if "pods" in rule["resources"]
+            ],
+            "binding of unlabelled pods": lambda docs: [
+                v.update(
+                    expression=v["expression"].replace(
+                        "variables.levelLabel == ''", "false"
+                    )
+                )
+                for v in _policy(docs, "release-membership")["spec"]["variables"]
+                if v["name"] == "bound"
+            ],
+            "flag on a sidecar": _flag_on_a_sidecar,
+            "binding by any container": lambda docs: [
+                v.update(
+                    expression=v["expression"].replace(
+                        "c.name == variables.serviceContainer", "true"
+                    )
+                )
+                for v in _policy(docs, "release-membership")["spec"]["variables"]
+                if v["name"] == "bound"
+            ],
+            "level off the build": _level_off_the_build,
+            "membership unchecked": lambda docs: _drop_validation(
+                docs, "variables.oldMember", "release-membership"
+            ),
+            "membership probe admitted": lambda docs: _drop_validation(
+                docs, "object.kind != 'ConfigMap'", "release-membership"
+            ),
+            "membership reads the floor": lambda docs: _policy(
+                docs, "release-membership", "ValidatingAdmissionPolicyBinding"
+            )["spec"].update(
+                paramRef={
+                    "name": CONTRACT["floor_config_map"],
+                    "parameterNotFoundAction": "Allow",
+                }
+            ),
+            "membership policy not kept": lambda docs: _policy(
+                docs, "release-membership"
+            )["metadata"].pop("annotations"),
+            "membership binding not kept": lambda docs: _policy(
+                docs, "release-membership", "ValidatingAdmissionPolicyBinding"
+            )["metadata"].pop("annotations"),
+            "no membership policy": _drop(
+                "ValidatingAdmissionPolicy", "release-membership"
+            ),
+            "membership of pods unjudged": lambda docs: [
+                rule.update(operations=["CREATE"])
+                for rule in _policy(docs, "release-membership")["spec"][
+                    "matchConstraints"
+                ]["resourceRules"]
+                if "pods" in rule["resources"]
+            ],
             "membership left unmatched": lambda docs: [
                 condition.update(
-                    expression=condition["expression"].split(" || (oldObject != null")[
-                        0
-                    ]
+                    expression=condition["expression"].replace("oldObject.", "object.")
                 )
-                for condition in next(
-                    d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
-                )["spec"]["matchConditions"]
+                for condition in _policy(docs, "release-membership")["spec"][
+                    "matchConditions"
+                ]
             ],
-            "policy not kept": lambda docs: next(
-                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
-            )["metadata"].pop("annotations"),
-            "policy binding not kept": lambda docs: next(
-                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicyBinding"
+            "policy not kept": lambda docs: _policy(docs)["metadata"].pop(
+                "annotations"
+            ),
+            "policy binding not kept": lambda docs: _policy(
+                docs, kind="ValidatingAdmissionPolicyBinding"
             )["metadata"].pop("annotations"),
         }
         if "reader_level_flag" in CONTRACT
@@ -452,9 +542,9 @@ MUTATIONS = {
     ],
     "no floor policy": _drop("ValidatingAdmissionPolicy", "release-floor"),
     "no floor binding": _drop("ValidatingAdmissionPolicyBinding", "release-floor"),
-    "policy fails open": lambda docs: next(
-        d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
-    )["spec"].update(failurePolicy="Ignore"),
+    "policy fails open": lambda docs: _policy(docs)["spec"].update(
+        failurePolicy="Ignore"
+    ),
 }
 
 

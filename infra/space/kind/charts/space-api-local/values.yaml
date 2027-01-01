@@ -318,6 +318,14 @@ releaseFloor:
     - space-admin-api
     - space-internal-api
     - space-cluster-controller
+  # Each one's service container, whose binary its level label names and
+  # which must start with that level's flag (a chart test keeps it equal to
+  # the rendered Deployments').
+  serviceContainers:
+    space-api: api
+    space-admin-api: api
+    space-internal-api: internal-api
+    space-cluster-controller: cluster-controller
 
 # Lifetime of the projected node-api tokens, as deployed; the kubelet
 # refreshes them at 80% of that.
