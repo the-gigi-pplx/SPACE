@@ -31,7 +31,8 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   it runs;
 - the floor's admission policy guards every pair pod's creation and every
   pair Deployment, judges again a pod whose update swaps its image or level,
-  refuses a labelled pod none of whose containers carries the flag, is kept
+  refuses a labelled pod none of whose containers carries the flag, matches
+  a pair object as it was and refuses one that leaves the pair, is kept
   by Helm past the release that installs it, judges
   the probe the gate creates to learn that it
   enforces the floor, refuses it with the denial the gate matches
@@ -290,6 +291,16 @@ def assert_release_pair(
             "value"
         )
         assert api_selector and controller_selector, (*at, "no pod selectors")
+        # The admission fence is the cluster's request deadline, which the
+        # chart sets; the gate refuses anything but whole seconds in 1..3600.
+        timeout_env = CONTRACT.get("apiserver_request_timeout_env")
+        if timeout_env:
+            timeout = (env.get(timeout_env) or {}).get("value", "")
+            assert timeout.isdigit() and 1 <= int(timeout) <= 3600, (
+                *at,
+                timeout_env,
+                timeout,
+            )
         assert all(_selects(api_selector, labels) for labels in api_labels), (
             *at,
             api_selector,
@@ -354,6 +365,13 @@ def _assert_floor_policy(
         ), where
         assert any(
             " ".join(v["expression"].split()) == "!variables.judged || variables.bound"
+            for v in policy["validations"]
+        ), where
+        # A pair object as it was is matched too, and none leaves the pair.
+        assert condition["expression"].count("oldObject != null") == 2, where
+        assert any(
+            " ".join(v["expression"].split())
+            == "variables.member == variables.oldMember"
             for v in policy["validations"]
         ), where
     if "floor_denial" in CONTRACT:

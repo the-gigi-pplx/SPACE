@@ -1109,6 +1109,12 @@ RELEASE_ORDER_CONTROLLER_PODS_ENV = "SPACE_RELEASE_ORDER_CONTROLLER_PODS"
 LEASE_APISERVER_TEST_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL"
 BUDGET_CONTENDER_NAME = "space-cluster-controller-budget"
 REFUSED_CONTENDER_SELECTOR = f"app.kubernetes.io/name={REFUSED_CONTENDER_NAME}"
+# The apiserver's namespace: its `kubernetes` Service and EndpointSlices,
+# and the Role the API's chart grants for reading them.
+APISERVER_NAMESPACE = "default"
+# The namespaces the refused contender's identity is rendered in and
+# cleaned up from: its own and the apiserver's. Any other is refused.
+REFUSED_CONTENDER_NAMESPACES = (KIND_NAMESPACE, APISERVER_NAMESPACE)
 REFUSED_CONTENDER_SERVICE_ACCOUNT = REFUSED_CONTENDER_NAME
 REFUSED_CONTENDER_SOURCE_ACCOUNT = "space-api"
 REFUSED_CONTENDER_GATE_CONTAINER = "space-smoke-gate"
@@ -2223,9 +2229,14 @@ class KindHarness:
         timeout: float | None = None,
         namespace: str = KIND_NAMESPACE,
         on_dispatch: Callable[[], None] | None = None,
+        also_allow: tuple[str, ...] = (),
+        all_namespaces: bool = False,
     ) -> CommandResult:
-        if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE):
-            raise ValueError(f"refusing kubectl in namespace {namespace!r}")
+        # The namespace is this call's alone: the smoke's two, or one the
+        # caller names in `also_allow` (the apiserver's `default`), never one
+        # smuggled in through the arguments. Reading every namespace is only
+        # a `get`.
+        kubectl_namespace_guard(args, namespace, also_allow, all_namespaces)
         deadline = _KUBECTL_DEADLINE.get()
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -2239,8 +2250,7 @@ class KindHarness:
                 "kubectl",
                 "--context",
                 self.config.context,
-                "-n",
-                namespace,
+                *(("-A",) if all_namespaces else ("-n", namespace)),
                 *args,
             ],
             input_text=input_text,
@@ -12308,7 +12318,7 @@ console.log(JSON.stringify({
 
         listed = {
             kind: json.loads(_require_ok(
-                self.kubectl("get", kind, *(("-A",) if namespaced else ()), "-o", "json", timeout=30),
+                self.kubectl("get", kind, "-o", "json", timeout=30, all_namespaces=namespaced),
                 f"read the {kind}",
             )).get("items") or []
             for kind, namespaced in (
@@ -12322,6 +12332,8 @@ console.log(JSON.stringify({
             for kind, items in (("Role", listed["roles"]), ("ClusterRole", listed["clusterroles"]))
             for role in items
         }
+        # Refuses a grant outside REFUSED_CONTENDER_NAMESPACES before
+        # anything is applied.
         documents = refused_contender_identity(
             [*listed["rolebindings"], *listed["clusterrolebindings"]], roles
         )
@@ -12332,10 +12344,11 @@ console.log(JSON.stringify({
         for namespace, items in sorted(by_namespace.items()):
             _require_ok(
                 self.kubectl(
-                    *(("-n", namespace) if namespace != KIND_NAMESPACE else ()),
                     "apply", "-f", "-",
                     input_text=json.dumps({"apiVersion": "v1", "kind": "List", "items": items}),
                     timeout=30,
+                    namespace=namespace,
+                    also_allow=REFUSED_CONTENDER_NAMESPACES,
                 ),
                 f"apply the refused contender's identity in {namespace}",
             )
@@ -12385,17 +12398,22 @@ console.log(JSON.stringify({
             ),
             "delete the refused leader-election contender",
         )
-        # Its identity, wherever it was rendered, by the label every part of
-        # it carries (refused_contender_identity).
-        for kinds, scope in (
-            ("serviceaccounts", ()), ("rolebindings,roles", ("-A",)),
-            ("clusterrolebindings,clusterroles", ()),
+        # Its identity, by the label every part of it carries and only in
+        # the namespaces it may be rendered in (refused_contender_identity):
+        # the ServiceAccount in the smoke's, the namespaced grants in each of
+        # REFUSED_CONTENDER_NAMESPACES, and the cluster-wide ones.
+        for kinds, namespace in (
+            ("serviceaccounts", KIND_NAMESPACE),
+            *(("rolebindings,roles", namespace) for namespace in REFUSED_CONTENDER_NAMESPACES),
+            ("clusterrolebindings,clusterroles", KIND_NAMESPACE),
         ):
             _require_ok(
                 self.kubectl(
-                    "delete", kinds, *scope, "-l", REFUSED_CONTENDER_SELECTOR,
+                    "delete", kinds, "-l", REFUSED_CONTENDER_SELECTOR,
                     "--ignore-not-found", "--wait=false",
                     timeout=60 if wait else CLEANUP_REQUEST_SECONDS,
+                    namespace=namespace,
+                    also_allow=REFUSED_CONTENDER_NAMESPACES,
                 ),
                 "delete the refused contender's identity",
             )
@@ -12457,7 +12475,10 @@ console.log(JSON.stringify({
 
         service = json.loads(
             _require_ok(
-                self.kubectl("-n", "default", "get", "service", "kubernetes", "-o", "json", timeout=15),
+                self.kubectl(
+                    "get", "service", "kubernetes", "-o", "json", timeout=15,
+                    namespace=APISERVER_NAMESPACE, also_allow=(APISERVER_NAMESPACE,),
+                ),
                 "read the kubernetes Service",
             )
             or "{}"
@@ -12465,8 +12486,9 @@ console.log(JSON.stringify({
         slices = json.loads(
             _require_ok(
                 self.kubectl(
-                    "-n", "default", "get", "endpointslices",
+                    "get", "endpointslices",
                     "-l", "kubernetes.io/service-name=kubernetes", "-o", "json", timeout=15,
+                    namespace=APISERVER_NAMESPACE, also_allow=(APISERVER_NAMESPACE,),
                 ),
                 "read the kubernetes Service's endpoints",
             )
@@ -14380,6 +14402,31 @@ def _reaches_leases(rule: Mapping[str, Any]) -> bool:
     return bool({"coordination.k8s.io", "*"} & set(groups)) and bool({"leases", "*"} & set(resources))
 
 
+_KUBECTL_NAMESPACE_FLAGS = ("-n", "--namespace", "-A", "--all-namespaces")
+
+
+def kubectl_namespace_guard(
+    args: Sequence[str], namespace: str, also_allow: Sequence[str], all_namespaces: bool
+) -> None:
+    """Refuse a kubectl call outside the namespaces it is allowed.
+
+    The smoke's own two, or one the call names in `also_allow`; every
+    namespace only for a `get`. A namespace flag among the arguments (before
+    a `--`) is refused, so the call's namespace is the one checked.
+    """
+
+    before = list(args)[: list(args).index("--")] if "--" in args else list(args)
+    for arg in before:
+        if arg in _KUBECTL_NAMESPACE_FLAGS or arg.startswith(("--namespace=", "-n=")):
+            raise ValueError(f"refusing a namespace flag in kubectl arguments: {arg!r}")
+    if all_namespaces:
+        if before[:1] != ["get"]:
+            raise ValueError(f"refusing kubectl {before[:1]} across every namespace")
+        return
+    if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE, *also_allow):
+        raise ValueError(f"refusing kubectl in namespace {namespace!r}")
+
+
 def refused_contender_identity(
     bindings: Sequence[Mapping[str, Any]],
     roles: Mapping[tuple[str, str, str], Mapping[str, Any]],
@@ -14395,8 +14442,10 @@ def refused_contender_identity(
     nothing is left). Derived from the live grants, so a grant a chart adds
     to the API's identity reaches the contender's too, a Lease read among
     them excepted. A rule that reaches Leases through `*` with other
-    resources can't be narrowed, so it is refused. Every document carries
-    REFUSED_CONTENDER_SELECTOR's label, which its cleanup deletes by.
+    resources can't be narrowed, so it is refused, and so is a namespaced
+    grant outside REFUSED_CONTENDER_NAMESPACES, which its cleanup doesn't
+    reach. Every document carries REFUSED_CONTENDER_SELECTOR's label, which
+    its cleanup deletes by.
     """
 
     label_key, label_value = REFUSED_CONTENDER_SELECTOR.split("=", 1)
@@ -14422,6 +14471,11 @@ def refused_contender_identity(
             for subject in binding.get("subjects") or []
         ):
             continue
+        if namespace and namespace not in REFUSED_CONTENDER_NAMESPACES:
+            raise SmokeConfigurationError(
+                f"{meta.get('name')} grants {REFUSED_CONTENDER_SOURCE_ACCOUNT} in {namespace!r}, "
+                f"outside {REFUSED_CONTENDER_NAMESPACES}: the contender's identity isn't rendered there"
+            )
         ref = binding.get("roleRef") or {}
         key = (ref.get("kind") or "", namespace if ref.get("kind") == "Role" else "", ref.get("name") or "")
         role = roles.get(key)

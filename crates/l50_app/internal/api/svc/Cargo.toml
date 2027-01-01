@@ -39,7 +39,6 @@ clap = { workspace = true, features = ["derive"] }
 
 # internal
 pplx-space-internal-api-server = { workspace = true }
-pplx-space-postgres-pool = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }
 pplx-space-tokio-runtime = { workspace = true }

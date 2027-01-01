@@ -115,6 +115,10 @@ spec:
               value: "app.kubernetes.io/name in (space-api,space-admin-api,space-internal-api)"
             - name: SPACE_RELEASE_ORDER_CONTROLLER_PODS
               value: "app.kubernetes.io/name=space-cluster-controller"
+            # The gate's admission fence: this cluster's apiserver request
+            # deadline (values.yaml, releaseOrder).
+            - name: SPACE_RELEASE_ORDER_APISERVER_REQUEST_TIMEOUT_SECONDS
+              value: {{ required "releaseOrder.apiserverRequestTimeoutSeconds is the cluster's apiserver --request-timeout in seconds" .Values.releaseOrder.apiserverRequestTimeoutSeconds | quote }}
             - name: SPACE_K8S_NODE_NAME
               valueFrom:
                 fieldRef:

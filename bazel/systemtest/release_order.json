@@ -11,10 +11,11 @@
   "contract": {
     "level_label": "space.pplx.net/reader-level",
     "reader_level_flag": "--reader-level",
-    "release_n": {"commit": "059515a036", "floor_policy_sha256": "e7bdae7fdeb89da1243f4b443bbcb3636c33da7f501a48cc045031ed2fedfc1e"},
+    "release_n": {"commit": "5872c43655", "floor_policy_sha256": "6df49662dfe799ff9818aba87f7ac313e97c39f24d339251d75e7b181291459b"},
     "pod_name_env": "SPACE_K8S_POD_NAME",
     "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
     "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
+    "apiserver_request_timeout_env": "SPACE_RELEASE_ORDER_APISERVER_REQUEST_TIMEOUT_SECONDS",
     "controller_container": "cluster-controller",
     "dispatcher_enabled_env": "SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED",
     "leader_election_enabled_env": "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED",

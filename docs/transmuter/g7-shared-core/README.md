@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `059515a036`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `5872c43655`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -346,7 +346,7 @@ reconciler), it waits while:
 | Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`059515a036`) deployed everywhere first, because N is its rollback floor.
+(`5872c43655`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -546,15 +546,19 @@ still be on its way to storage, so the confirming pod list must come after
 every such creation is stored. An apiserver ends every non-watch request
 within its request deadline (`--request-timeout`, a minute by default,
 which also caps a client's own `timeout`), so a replica waits a fence
-(`ADMISSION_FENCE`, the deadline and a margin) past the moment every
+(`admission_fence`: the deadline and a margin) past the moment every
 apiserver first enforced the floor's level (`fencing`) before that read.
 The first replica to see the level enforced records that moment on the
 apiserver's clock (the `release-floor-enforced-since` annotation: its
 write's server time plus what passed since), and a later replica waits
 only what is left of the fence (`floor::fence_left`), so only the first
 rollout after a raise pays it. A raise to a higher level drops the record.
-An apiserver configured with a longer request deadline than the fence
-assumes needs a longer fence. A cluster without the policy never
+The deadline is the cluster's, not assumed: every gating chart renders
+it (`releaseOrder.apiserverRequestTimeoutSeconds`, 60 unless the cluster
+sets another, as `SPACE_RELEASE_ORDER_APISERVER_REQUEST_TIMEOUT_SECONDS`,
+`contract.apiserver_request_timeout_env`), a chart test holds every gating
+pod to a whole number of seconds from 1 to 3600, and a pod without one
+refuses to start (`StartRefused::RequestTimeout`). A cluster without the policy never
 refuses the probe, so N+1 never goes ready there; the N that N+1 pins
 renders it. The contract names that N (`release_n`: its commit and the
 digest of the policy it renders); a chart test holds every pin in these
@@ -772,6 +776,21 @@ Evidence is kept outside this repository, grouped as follows:
   policy and binding, and the liveness-deadline test gives each deadline
   its own socket; the Kubernetes client stays a dependency of every
   control-plane build, since every deployed binary's gate reads its pods.
+  `round160.txt` (at `cd8fa28e82`) raised a P1 and a P2, both fixed. The
+  fence assumed a minute's request deadline: it is now the deadline the
+  gating charts render for their cluster, and a pod without a readable one
+  refuses to start. The leader-election smoke applied the refused
+  contender's grants in `default` by passing a namespace flag past the
+  harness's namespace check: the check now refuses a namespace among the
+  arguments, a call names any namespace beyond the smoke's own (only the
+  apiserver's `default`), the contender's identity refuses a grant outside
+  its two namespaces before anything is applied, and its cleanup deletes
+  only there. `round161-n.txt` (N at `059515a036`) raised a P1 and a P2,
+  fixed in N and here: the floor policy now holds a pair pod's membership
+  while the floor stands, and the service waits for the startup listener
+  to stop before it serves. The full gate also found the three service
+  binaries reaching the level flag through the storage layer; they reach
+  it through their API crate now.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

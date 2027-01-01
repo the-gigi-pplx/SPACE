@@ -18,7 +18,8 @@
 # levels exits on the unknown flag. So an image-only rollback under a chart
 # at or above the floor admits a pod whose old binary never starts. A pod
 # updated in place (its image, or its level label) is judged as a created
-# one; any other pod update isn't. It also refuses a pair
+# one; any other pod update isn't, and no update may move a pod or template
+# into or out of the pair (its name label) while the floor stands. It also refuses a pair
 # Deployment whose pod template moves below the floor, so such a rollout
 # is refused at once rather than stalled, though an update that keeps the
 # template's level (a scale, a restart, the Deployment controller's own
@@ -62,17 +63,25 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE"]
         resources: ["configmaps"]
+  # A pair object as it is, or as it was: an update that takes a pod or a
+  # template out of the pair is judged too (and refused, below).
   matchConditions:
     - name: pair-object
       expression: >-
         object.kind == 'ConfigMap' ? object.metadata.name == '{{ $probe }}'
         : object.kind == 'Pod'
-          ? has(object.metadata.labels)
+          ? (has(object.metadata.labels)
             && 'app.kubernetes.io/name' in object.metadata.labels
-            && object.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }}
-          : has(object.spec.template.metadata.labels)
+            && object.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+            || (oldObject != null && has(oldObject.metadata.labels)
+            && 'app.kubernetes.io/name' in oldObject.metadata.labels
+            && oldObject.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+          : (has(object.spec.template.metadata.labels)
             && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
-            && object.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }}
+            && object.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+            || (oldObject != null && has(oldObject.spec.template.metadata.labels)
+            && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
+            && oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
   variables:
     # A pod or template without the label runs a release before the levels:
     # the oldest, as the gate reads an unlabelled pod. The probe carries its
@@ -114,6 +123,30 @@ spec:
         || variables.level != variables.oldLevel
         || (object.kind == 'Pod'
           && object.spec.containers.map(c, c.image) != oldObject.spec.containers.map(c, c.image))
+    # A pod's or template's place in the pair, now and before an update
+    # ('' without one): the name the gate's selectors and the floor's clear
+    # find it by.
+    - name: member
+      expression: >-
+        object.kind == 'Pod'
+        ? (has(object.metadata.labels) && 'app.kubernetes.io/name' in object.metadata.labels
+          ? object.metadata.labels['app.kubernetes.io/name'] : '')
+        : object.kind == 'Deployment'
+          ? (has(object.spec.template.metadata.labels)
+            && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
+            ? object.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
+          : ''
+    - name: oldMember
+      expression: >-
+        oldObject == null ? variables.member
+        : object.kind == 'Pod'
+          ? (has(oldObject.metadata.labels) && 'app.kubernetes.io/name' in oldObject.metadata.labels
+            ? oldObject.metadata.labels['app.kubernetes.io/name'] : '')
+          : object.kind == 'Deployment'
+            ? (has(oldObject.spec.template.metadata.labels)
+              && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
+              ? oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
+            : ''
     # The containers that run the level the label claims.
     - name: containers
       expression: >-
@@ -143,6 +176,16 @@ spec:
         'the release floor (ConfigMap {{ $configMap }}) is recorded: this ' + object.kind
         + ' claims reader level ' + string(variables.level) + ' but no container starts with --reader-level='
         + string(variables.level) + ', so nothing binds its label to the binary it runs'
+      reason: Forbidden
+    # A pair pod or template keeps its place while the floor stands: one
+    # relabelled out of the pair would run unseen by the gate and by the
+    # floor's clear.
+    - expression: >-
+        variables.member == variables.oldMember
+      messageExpression: >-
+        'the release floor (ConfigMap {{ $configMap }}) is recorded: this ' + object.kind
+        + ' is pair member ' + variables.oldMember + ' and may not become ' + variables.member
+        + ' while the floor stands'
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

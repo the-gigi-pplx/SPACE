@@ -258,6 +258,30 @@ fn a_single_version_run_is_declared_outside_a_pod_only() {
     );
 }
 
+/// The fence is the chart's request deadline plus the margin, and only a
+/// whole number of seconds from 1 to an hour is one: anything else refuses.
+#[test]
+fn the_fence_is_the_charts_request_deadline_or_a_refusal() {
+    assert_eq!(admission_fence(Some("60")), Ok(Duration::from_secs(75)));
+    assert_eq!(admission_fence(Some(" 180 ")), Ok(Duration::from_secs(195)));
+    assert_eq!(admission_fence(Some("3600")), Ok(Duration::from_secs(3615)));
+    for value in [
+        None,
+        Some(""),
+        Some("0"),
+        Some("3601"),
+        Some("1m"),
+        Some("-5"),
+        Some("60.5"),
+    ] {
+        assert_eq!(
+            admission_fence(value),
+            Err(StartRefused::RequestTimeout(value.map(str::to_owned))),
+            "{value:?}"
+        );
+    }
+}
+
 /// A base session that connects between the two clean reads keeps an N+1
 /// replica from latching until it goes.
 #[tokio::test]
@@ -379,7 +403,11 @@ async fn a_held_replica_ends_on_shutdown() -> TestResult {
             Role::ClusterController,
             CONTROLLER,
             &shutdown,
-            TIMING,
+            Timing {
+                poll: POLL,
+                read: READ_BUDGET,
+                fence: Duration::ZERO,
+            },
             &mut no_pods(),
         )
         .await
@@ -534,6 +562,10 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
         ("floor_level_key", floor::LEVEL_KEY),
         ("floor_probe", floor::PROBE),
         ("reader_level_flag", release::READER_LEVEL_FLAG),
+        (
+            "apiserver_request_timeout_env",
+            APISERVER_REQUEST_TIMEOUT_ENV,
+        ),
     ] {
         assert_eq!(contract[key].as_str(), Some(name), "{key}");
     }
@@ -718,8 +750,8 @@ async fn the_confirming_read_waits_out_creations_admitted_before_the_floor() -> 
     assert!(await_with(&db, Role::Api, "test", &shutdown, timing, &mut clean).await);
     assert_eq!(recorded_floor(&clean), Some(2));
     assert!(started.elapsed() >= fence, "started inside the fence");
-    // The fence is the apiserver's request deadline and a margin past it.
-    assert!(ADMISSION_FENCE > Duration::from_secs(60));
+    // The fence is the chart's request deadline and a margin past it.
+    assert!(admission_fence(Some("60"))? > Duration::from_secs(60));
     Ok(())
 }
 

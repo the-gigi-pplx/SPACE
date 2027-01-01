@@ -39,6 +39,5 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 # internal
 pplx-space-cluster-controller-server = { workspace = true }
-pplx-space-postgres-pool = { workspace = true }
 pplx-space-service-host = { workspace = true }
 pplx-space-service-lifecycle = { workspace = true }

@@ -22,8 +22,10 @@ pub fn nodelay(listener: TcpListener) -> NodelayListener {
 
 /// Keeps a bound listener answering until the service's own router serves on
 /// it: `GET /healthz` is 200 (the process runs) and every other request is
-/// 503 (it can't take traffic yet). Dropping the guard stops it; the
-/// connections that arrive later queue for the router.
+/// 503 (it can't take traffic yet). [`Starting::stop`] hands the socket to
+/// the router: it returns once this listener has stopped accepting and
+/// every connection it took is closed, so no request after it is answered
+/// here. Dropping the guard only signals it to stop.
 ///
 /// A service binds before it waits on anything (its release order, its
 /// state). Until its router serves, the kernel only queues connections, so
@@ -36,8 +38,13 @@ pub fn nodelay(listener: TcpListener) -> NodelayListener {
 #[must_use = "the listener stops answering when the guard drops"]
 pub struct Starting {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
+    served: Option<tokio::task::JoinHandle<()>>,
     live_until: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
+
+/// How long [`Starting::stop`] lets the startup listener finish the
+/// requests it took before it drops their connections.
+const STOP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Starting {
     /// Answer `/healthz` with 503 from `deadline` on, so liveness restarts a
@@ -45,6 +52,24 @@ impl Starting {
     /// nothing.
     pub fn live_until(&self, deadline: tokio::time::Instant) {
         let _ = self.live_until.set(deadline);
+    }
+
+    /// Stop answering, and return only once this listener accepts nothing
+    /// more and holds no connection: from then on every connection reaches
+    /// the service's router. Requests still in flight get
+    /// [`STOP_BUDGET`] to finish; past it their connections are dropped.
+    pub async fn stop(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(mut served) = self.served.take()
+            && tokio::time::timeout(STOP_BUDGET, &mut served)
+                .await
+                .is_err()
+        {
+            served.abort();
+            let _ = served.await;
+        }
     }
 }
 
@@ -82,7 +107,7 @@ pub fn answer_while_starting(listener: &TcpListener) -> std::io::Result<Starting
     let app = axum::Router::new()
         .route("/healthz", axum::routing::get(healthz))
         .fallback(|| async { (http::StatusCode::SERVICE_UNAVAILABLE, "starting") });
-    tokio::spawn(async move {
+    let served = tokio::spawn(async move {
         let served = axum::serve(nodelay(handle), app)
             .with_graceful_shutdown(async {
                 let _ = stopped.await;
@@ -94,6 +119,7 @@ pub fn answer_while_starting(listener: &TcpListener) -> std::io::Result<Starting
     });
     Ok(Starting {
         stop: Some(stop),
+        served: Some(served),
         live_until,
     })
 }

@@ -26,7 +26,7 @@ struct Cli {
     listen: String,
 
     /// The reader level this pod is labelled with
-    /// (`pplx_space_postgres_pool::release::READER_LEVEL_FLAG`): the binary
+    /// (`pplx_space_internal_api_server::reader_level::READER_LEVEL_FLAG`): the binary
     /// refuses to run at any other, so the label names the binary it runs.
     #[arg(long)]
     reader_level: Option<u32>,
@@ -40,7 +40,7 @@ impl From<Cli> for InternalApiRunConfig {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    pplx_space_postgres_pool::release::running_at(cli.reader_level)?;
+    pplx_space_internal_api_server::reader_level::running_at(cli.reader_level)?;
     pplx_space_tokio_runtime::build_multi_thread_runtime()
         .context("failed to configure cluster-api Tokio runtime")?
         .block_on(async {

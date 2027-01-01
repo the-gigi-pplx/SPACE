@@ -77,30 +77,56 @@ const POLL: Duration = Duration::from_secs(2);
 /// (`answer_while_starting`) and no probe restarts it.
 const READ_BUDGET: Duration = Duration::from_secs(30);
 
-/// How long a replica waits, once every apiserver enforces the floor it
-/// recorded, before the read that confirms no older pod runs. A pod
-/// creation admitted before the floor took effect may still be on its way
-/// to storage; an apiserver ends every non-watch request within its request
-/// deadline (`--request-timeout`, a minute by default, which also caps a
-/// client's own `timeout`), so once this has passed every creation admitted
-/// before the floor is stored, and the confirming pod list sees it. The
-/// margin covers the storage write that a request's deadline cancels.
-const ADMISSION_FENCE: Duration = Duration::from_secs(75);
+/// The setting every gating chart renders: its cluster's apiserver request
+/// deadline (`--request-timeout`), in whole seconds. A replica waits that
+/// plus [`FENCE_MARGIN`], once every apiserver enforces the floor it
+/// recorded, before the read that confirms no older pod runs: a pod creation
+/// admitted before the floor took effect may still be on its way to storage,
+/// and an apiserver ends every non-watch request within that deadline (which
+/// also caps a client's own `timeout`), so once it has passed every creation
+/// admitted before the floor is stored and the confirming pod list sees it.
+/// The fence is bound to the cluster the chart deploys to, not assumed: a
+/// pod without it, or with a value outside [`MAX_REQUEST_TIMEOUT`], refuses
+/// to start ([`StartRefused::RequestTimeout`]).
+pub const APISERVER_REQUEST_TIMEOUT_ENV: &str =
+    "SPACE_RELEASE_ORDER_APISERVER_REQUEST_TIMEOUT_SECONDS";
 
-/// The gate's clock: [`POLL`], [`READ_BUDGET`] and [`ADMISSION_FENCE`] in
-/// production; tests shorten them.
+/// What the fence adds to the request deadline: the storage write that a
+/// request's deadline cancels.
+const FENCE_MARGIN: Duration = Duration::from_secs(15);
+
+/// The longest request deadline the gate waits out. A cluster set past it
+/// is one whose first enforcement would hold a rollout for longer than an
+/// hour, which the gate refuses rather than wait on.
+const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// The admission fence for a pod whose chart set
+/// [`APISERVER_REQUEST_TIMEOUT_ENV`] to `value`: the deadline plus
+/// [`FENCE_MARGIN`]. Unset, unreadable, zero or past
+/// [`MAX_REQUEST_TIMEOUT`] refuses.
+pub(crate) fn admission_fence(value: Option<&str>) -> Result<Duration, StartRefused> {
+    let refused = || StartRefused::RequestTimeout(value.map(str::to_owned));
+    let seconds: u64 = value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(refused)?
+        .parse()
+        .map_err(|_| refused())?;
+    let deadline = Duration::from_secs(seconds);
+    if deadline.is_zero() || deadline > MAX_REQUEST_TIMEOUT {
+        return Err(refused());
+    }
+    Ok(deadline + FENCE_MARGIN)
+}
+
+/// The gate's clock: [`POLL`], [`READ_BUDGET`] and the [`admission_fence`]
+/// in production; tests shorten them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
     poll: Duration,
     read: Duration,
     fence: Duration,
 }
-
-const TIMING: Timing = Timing {
-    poll: POLL,
-    read: READ_BUDGET,
-    fence: ADMISSION_FENCE,
-};
 
 /// The setting a run outside a pod sets (to `true`) to declare that one
 /// release runs, in place of the pod list: a developer's processes or a
@@ -127,6 +153,13 @@ pub enum StartRefused {
     /// [`SINGLE_VERSION_ENV`] set to something other than `true` or `false`.
     #[error("{SINGLE_VERSION_ENV} is {0:?}; set it to true or false, or leave it unset")]
     Unreadable(String),
+    /// A pod whose chart didn't set [`APISERVER_REQUEST_TIMEOUT_ENV`] to a
+    /// whole number of seconds from 1 to an hour.
+    #[error(
+        "{APISERVER_REQUEST_TIMEOUT_ENV} is {0:?}: set it in the chart to the cluster's \
+         apiserver --request-timeout in whole seconds, from 1 to 3600"
+    )]
+    RequestTimeout(Option<String>),
 }
 
 /// How a starting replica proves the order.
@@ -189,7 +222,7 @@ pub(crate) struct Rules {
 
 /// Release N+1's rules: the deploy gate.
 ///
-/// `oldest_peer: 2` requires release N (`059515a036`, reader level 2) to be
+/// `oldest_peer: 2` requires release N (`5872c43655`, reader level 2) to be
 /// deployed everywhere before any N+1 replica starts; N is N+1's rollback
 /// floor. N ships and is confirmed deployed as a separate release before
 /// N+1, as the release-pair process requires (AGENTS.md, "Do not remove
@@ -601,8 +634,21 @@ pub async fn await_release_order(
             "{SINGLE_VERSION_ENV} declares a single-version run; checking the release order without the pods"
         );
     }
+    // Only a pod's pods are admitted, so only the pods' gate has a fence,
+    // and it reads it before anything else.
+    let fence = match gate {
+        Gate::Pods => {
+            admission_fence(std::env::var(APISERVER_REQUEST_TIMEOUT_ENV).ok().as_deref())?
+        }
+        Gate::Nothing | Gate::SingleVersion => Duration::ZERO,
+    };
+    let timing = Timing {
+        poll: POLL,
+        read: READ_BUDGET,
+        fence,
+    };
     Ok(match evidence(gate) {
-        Some(mut evidence) => await_with(db, role, service, shutdown, TIMING, &mut evidence).await,
+        Some(mut evidence) => await_with(db, role, service, shutdown, timing, &mut evidence).await,
         None => true,
     })
 }

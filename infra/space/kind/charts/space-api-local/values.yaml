@@ -397,3 +397,11 @@ nodeCensusResidency: "true"
 # Optional static object-store credentials + signing region for `MemoryDrop::from_env`.
 snapshotRegion: ""
 snapshotCredentialsSecretName: ""
+
+# The release-order gate's admission fence: the cluster's apiserver request
+# deadline (`--request-timeout`, a minute unless the cluster sets it), in
+# whole seconds from 1 to 3600. Set it to the cluster's value: the gate waits
+# it out, once, before it trusts that no pod admitted below the floor is
+# still on its way to storage, and refuses to start on a value it can't read.
+releaseOrder:
+  apiserverRequestTimeoutSeconds: 60

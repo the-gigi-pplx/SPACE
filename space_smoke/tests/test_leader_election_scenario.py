@@ -22,12 +22,14 @@ from space_smoke.adapters import (
     LEASE_TTL_ENV,
     LIVENESS_BUDGET_ENV,
     REFUSED_CONTENDER_NAME,
+    REFUSED_CONTENDER_NAMESPACES,
     REFUSED_CONTENDER_SELECTOR,
     REFUSED_CONTENDER_SERVICE_ACCOUNT,
     RELEASE_ORDER_CONTROLLER_PODS_ENV,
     KindConfig,
     KindHarness,
     _LeaseOwnership,
+    kubectl_namespace_guard,
     refused_contender_identity,
     refused_contender_pod,
     task_exit,
@@ -319,6 +321,68 @@ class RefusedContenderIdentityTest(unittest.TestCase):
             refused_contender_identity(bindings, {("Role", "space", "all"): {"rules": [wildcard]}})
         with self.assertRaises(SmokeConfigurationError):
             refused_contender_identity(bindings, {})
+
+    def test_a_grant_outside_its_namespaces_is_refused_before_anything_is_applied(self) -> None:
+        bindings = [self.binding("RoleBinding", "elsewhere", "kube-system", "Role", "elsewhere")]
+        roles = {("Role", "kube-system", "elsewhere"): {"rules": [self.PODS]}}
+        with self.assertRaises(SmokeConfigurationError):
+            refused_contender_identity(bindings, roles)
+        # Through the harness: it reads the grants, then applies nothing.
+        listing = CommandResult(("kubectl",), 0, json.dumps({"items": bindings}), "")
+        role_list = CommandResult(("kubectl",), 0, json.dumps({"items": [
+            {"kind": "Role", "metadata": {"namespace": "kube-system", "name": "elsewhere"},
+             "rules": [self.PODS]},
+        ]}), "")
+        empty = CommandResult(("kubectl",), 0, json.dumps({"items": []}), "")
+        executor = _Executor(listing, empty, role_list, empty)
+        harness = KindHarness(cast(Any, executor), KindConfig())
+        with self.assertRaises(SmokeConfigurationError):
+            harness._apply_refused_contender_identity()
+        self.assertEqual([command[3:6] for command, _ in executor.calls], [
+            ("-A", "get", "rolebindings"), ("-n", "space", "get"),
+            ("-A", "get", "roles"), ("-n", "space", "get"),
+        ])
+
+    def test_cleanup_deletes_only_in_its_namespaces(self) -> None:
+        done = CommandResult(("kubectl",), 0, "", "")
+        executor = _Executor(*[done] * 5)
+        harness = KindHarness(cast(Any, executor), KindConfig())
+        harness.remove_refused_contender(wait=False)
+        commands = [command for command, _ in executor.calls]
+        self.assertTrue(all(command[3:4] == ("-n",) for command in commands), commands)
+        self.assertLessEqual({command[4] for command in commands}, set(REFUSED_CONTENDER_NAMESPACES))
+        self.assertTrue(all("-A" not in command for command in commands), commands)
+        self.assertEqual(
+            sorted((command[4], command[6]) for command in commands if command[6] == "rolebindings,roles"),
+            sorted((namespace, "rolebindings,roles") for namespace in REFUSED_CONTENDER_NAMESPACES),
+        )
+
+
+class KubectlNamespaceGuardTest(unittest.TestCase):
+    """A kubectl call runs only in the namespaces it names and is allowed."""
+
+    def test_the_smokes_namespaces_and_only_a_named_extra(self) -> None:
+        kubectl_namespace_guard(("get", "pods"), "space", (), False)
+        kubectl_namespace_guard(("get", "pods"), "sandboxes", (), False)
+        kubectl_namespace_guard(("apply", "-f", "-"), "default", ("default",), False)
+        with self.assertRaises(ValueError):
+            kubectl_namespace_guard(("apply", "-f", "-"), "default", (), False)
+        with self.assertRaises(ValueError):
+            kubectl_namespace_guard(("apply", "-f", "-"), "kube-system", ("default",), False)
+
+    def test_no_namespace_through_the_arguments(self) -> None:
+        for args in (("-n", "kube-system", "apply"), ("apply", "--namespace=x"),
+                     ("delete", "roles", "-A"), ("delete", "roles", "--all-namespaces")):
+            with self.assertRaises(ValueError, msg=str(args)):
+                kubectl_namespace_guard(args, "space", (), False)
+        # After `--` the arguments are the command's own.
+        kubectl_namespace_guard(("exec", "pod", "--", "iptables", "-A", "x"), "space", (), False)
+
+    def test_every_namespace_only_to_read(self) -> None:
+        kubectl_namespace_guard(("get", "roles"), "space", (), True)
+        for verb in ("delete", "apply", "patch"):
+            with self.assertRaises(ValueError, msg=verb):
+                kubectl_namespace_guard((verb, "roles"), "space", (), True)
 
 
 if __name__ == "__main__":
