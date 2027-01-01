@@ -550,9 +550,9 @@ pub(super) async fn wait_for_pod_absence(
 /// initial `LIST` populates the store. The HTTP `/readyz` probe gates the
 /// Service endpoint on this flag, so kube-apiserver does not see traffic on
 /// a freshly-spawned API replica before its cache is warm. Returns
-/// immediately — the boot budget is enforced by the Kubernetes startup probe
-/// (which restarts the pod after `failureThreshold * periodSeconds`), not by
-/// an inline timeout here.
+/// immediately: the API enforces the boot budget (`BOOT_BUDGET`,
+/// crates/l40_api/api/src/run.rs, which exits so the pod restarts), not an
+/// inline timeout here.
 pub fn start(
     client: Client,
     namespace: String,

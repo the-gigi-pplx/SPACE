@@ -66,16 +66,14 @@ preStopSleepSeconds: 5
 # first two.
 terminationGracePeriodSeconds: 180
 
-# The boot budget the Pod reflector leaves to Kubernetes (`start`,
-# crates/l40_api/substrate/kubernetes/src/pod_reflector.rs): a
-# replica whose reflector never completes its initial LIST stays NotReady
-# until restarted. Startup blocks up to 30 s on the node caches before serving
-# (STORE_READY_TIMEOUT, crates/l40_api/substrate/kubernetes/src/caches.rs),
-# then the LIST runs. Before any of that the release-order gate holds an API
-# up to 60 s after a database start and 30 s more to confirm
-# (crates/l40_api/control/plane/src/release_order.rs), so a fresh install that
-# starts Postgres and the API together needs about 90 s before booting; 36 x
-# 5 s covers both before the kubelet restarts the container.
+# How long the process may take to answer /healthz, which it does from its
+# bind, within a second of starting, and through its release-order hold
+# (crates/l40_api/control/plane/src/release_order.rs). It isn't a boot budget:
+# a replica whose pod reflector never completes its initial LIST
+# (crates/l40_api/substrate/kubernetes/src/pod_reflector.rs) exits
+# BOOT_BUDGET after its hold ends (crates/l40_api/api/src/run.rs) and is
+# restarted, while one holding on its release order stays up, unready, for as
+# long as the hold lasts.
 startupProbe:
   periodSeconds: 5
   failureThreshold: 36

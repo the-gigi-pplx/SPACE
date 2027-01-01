@@ -58,8 +58,8 @@ GATED_RENDERS = (
 def test_every_gated_deployment_rolls_with_its_old_replicas_serving():
     # A gated replica is Ready only once its release order is met, so the
     # replicas it replaces must stay until then: with one replica as with
-    # several, on every surface. Any Deployment whose pods carry the reader
-    # level is gated, so none can Recreate.
+    # several, on every surface. Every Deployment whose pods carry the reader
+    # level runs the gate or is read by it, so none can Recreate.
     gated = set()
     for chart, args in GATED_RENDERS:
         for document in render(chart, "space", *args):
@@ -75,6 +75,31 @@ def test_every_gated_deployment_rolls_with_its_old_replicas_serving():
             assert strategy["rollingUpdate"]["maxUnavailable"] == 0, (name, args)
             assert strategy["rollingUpdate"]["maxSurge"] not in (0, "0", "0%"), (name, args)
     assert {"space-api", "space-admin-api", "space-internal-api", "space-cluster-controller"} <= gated, gated
+
+
+def test_no_gated_replica_is_restarted_for_holding():
+    # A gated replica holds unready for as long as its release order is unmet,
+    # so nothing that restarts a container may read readiness: no startup or
+    # liveness probe on /readyz. The API answers /healthz from its bind and
+    # bounds its own boot after the hold (BOOT_BUDGET,
+    # crates/l40_api/api/src/run.rs).
+    probed = set()
+    for chart, args in GATED_RENDERS:
+        for document in render(chart, "space", *args):
+            if document.get("kind") != "Deployment":
+                continue
+            labels = document["spec"]["template"]["metadata"].get("labels") or {}
+            if READER_LEVEL_LABEL not in labels:
+                continue
+            for container in document["spec"]["template"]["spec"]["containers"]:
+                for probe in ("startupProbe", "livenessProbe"):
+                    spec = container.get(probe)
+                    if spec is None:
+                        continue
+                    probed.add((document["metadata"]["name"], probe))
+                    path = (spec.get("httpGet") or {}).get("path")
+                    assert path != "/readyz", (document["metadata"]["name"], probe, args)
+    assert ("space-api", "startupProbe") in probed, probed
 
 
 # The release-order gate's declared single-version mode

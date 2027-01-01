@@ -176,6 +176,32 @@ pub enum RunApiError {
     Activation(#[from] tonic::Status),
     #[error("the API server exited with an error: {0}")]
     Serve(#[source] std::io::Error),
+    #[error(
+        "the pod cache wasn't warm {0:?} after the release order was met; exiting to be restarted"
+    )]
+    BootBudget(Duration),
+}
+
+/// How long a replica may take, once its release order is met, to warm its
+/// pod cache (`/readyz`) before it exits to be restarted.
+///
+/// The kubelet can't tell a replica holding on its release order from one
+/// whose cache never warms: both are unready. So the chart's startup probe
+/// checks only liveness, which a replica answers from its bind
+/// (`answer_while_starting`), and this budget, counted from the end of the
+/// hold, restarts the stuck one. A hold of any length restarts nothing.
+const BOOT_BUDGET: Duration = Duration::from_secs(180);
+
+/// Resolve with [`RunApiError::BootBudget`] if `ready` is still false at
+/// `deadline`; once it is true, never resolve.
+async fn boot_budget(ready: impl Fn() -> bool, deadline: tokio::time::Instant) -> RunApiError {
+    while !ready() {
+        if tokio::time::Instant::now() >= deadline {
+            return RunApiError::BootBudget(BOOT_BUDGET);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    std::future::pending().await
 }
 
 /// Mirror `shutdown` onto the token the service itself runs off, raising
@@ -258,13 +284,20 @@ pub async fn run_with(
             listen: config.listen.clone(),
             source,
         })?;
+    // Live and unready from the bind until the router below serves, so a
+    // replica holding on its release order isn't restarted for it.
+    let starting = pplx_space_http_server::http_listener::answer_while_starting(&listener)
+        .map_err(|source| RunApiError::BindListener {
+            listen: config.listen.clone(),
+            source,
+        })?;
     let pool = connect_space_user_pool_lazy(&config.database_url, service_name)
         .map_err(RunApiError::SpaceUserPool)?;
     let credentials_pool = CredentialsPool::connect_lazy(&config.database_url, service_name)
         .map_err(RunApiError::CredentialsPool)?;
     tracing::info!("prepared lazy space_user and space_creds API database pools");
-    // Hold this replica, before it builds its state or serves, so before
-    // `/readyz` can answer, until the releases connected beside it are ones
+    // Hold this replica, before it builds its state or serves, so while
+    // `/readyz` answers 503, until the releases connected beside it are ones
     // it can run beside (`release_order`).
     if !pplx_space_control_plane::release_order::await_release_order(
         &pplx_space_postgres_pool::Db::from(pool.clone()),
@@ -277,6 +310,7 @@ pub async fn run_with(
         tracing::info!("{service_name} asked to shut down before its release order was met");
         return Ok(());
     }
+    let boot_deadline = tokio::time::Instant::now() + BOOT_BUDGET;
     let drain_signal = pplx_space_service_lifecycle::DrainSignal::new();
     let shutdown_token = drain_before_shutdown(drain_signal.clone(), shutdown);
     let task_tracker = TaskTracker::new();
@@ -326,6 +360,7 @@ pub async fn run_with(
         crate::ingress_activation::server(&state, task_tracker.clone(), shutdown_token.clone())
             .await?;
 
+    let readiness = state.readiness.clone();
     let app = match config.surface {
         ApiSurface::Public => crate::routes::router(state),
         ApiSurface::Shared => crate::routes::shared_host_router(state),
@@ -349,6 +384,7 @@ pub async fn run_with(
     };
     // Connect info gives request handlers the TCP peer address — the
     // ECW request log falls back to it when `X-Forwarded-For` is absent.
+    drop(starting);
     let server = axum::serve(
         pplx_space_http_server::http_listener::nodelay(listener),
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -357,7 +393,12 @@ pub async fn run_with(
     let tracked_server = {
         let shutdown_token = shutdown_token.clone();
         async move {
-            let http = async { server.await.map_err(RunApiError::Serve) };
+            let http = async {
+                tokio::select! {
+                    served = server => served.map_err(RunApiError::Serve),
+                    stuck = boot_budget(|| readiness.is_ready(), boot_deadline) => Err(stuck),
+                }
+            };
             let activation = async { activation_server.await.map_err(RunApiError::Activation) };
             tokio::pin!(http, activation);
             let result = tokio::select! {

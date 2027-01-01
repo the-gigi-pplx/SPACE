@@ -381,8 +381,9 @@ never a missing pod or session, so an API can't latch and queue `ecw`
 work while the controller Deployment is briefly absent or not Ready. The check then latches. It is
 not a readiness probe, so a straggler that starts later can't take live
 replicas out of service. While a replica waits, the ones it would
-replace keep serving: every gated Deployment (the shared, admin and
-internal APIs and the controller) rolls with `maxUnavailable: 0` at every
+replace keep serving: every Deployment the gate runs in or reads (the
+shared and admin APIs and the controller run it; the internal API is
+read) rolls with `maxUnavailable: 0` at every
 replica count and autoscaling setting, where the single-replica admin API
 and a non-autoscaled API used to `Recreate`; a chart render test checks
 every Deployment whose pods carry the reader-level label, and
@@ -391,9 +392,18 @@ the work it waits on. A held replica logs each reason when the reasons
 change and at most every 30 s while they don't, and counts each held poll
 in `release_order.held` by `service` and `reason` (`older_peer`,
 `no_current_controller`, `older_controller`, `newer_api`, `rollback_work`,
-`confirming`, `read_failed`). A held API replica fails its startup probe
-after the boot budget (180 s) and restarts into the same check; a held
-controller has no startup probe and waits. A wrong order therefore stalls
+`confirming`, `read_failed`). A held replica is live and unready, and
+nothing restarts it for holding: the API answers `/healthz` (and 503
+elsewhere) on its listener from the bind until its router serves
+(`answer_while_starting`, `crates/l10_foundation/http/server`), its
+startup probe checks `/healthz`, and the budget for warming its pod cache
+runs in the process from the end of the hold (`BOOT_BUDGET`, 180 s, in
+`crates/l40_api/api/src/run.rs`). The controller has no startup or
+liveness probe. A chart test checks that no reader-level Deployment's
+startup or liveness probe reads `/readyz`. Before this, the startup probe
+read `/readyz`, so the kubelet restarted a held API replica after 180 s
+with a growing backoff, and each restart reset the two clean reads and
+delayed the start after the order was fixed by up to the backoff. A wrong order therefore stalls
 the rollout with the old replicas serving, and the rollout resumes on its
 own once the order is right.
 
@@ -515,7 +525,22 @@ Evidence is kept outside this repository, grouped as follows:
   fix, and the full gate (fmt, clippy, the arch check, workspace nextest and
   Bazel).
 - `codex/`: Codex review rounds against the base, each finding fixed or
-  answered. `round142.txt` (at `1f6862477d`) raised no P1 and two
+  answered. `round146.txt` (at `0f783d001c`) raised no code defect: its
+  P1 asks a maintainer to confirm that N is deployed everywhere and is
+  the rollback floor before N+1's unconditional supersede, which is the
+  deploy gate's first row and the release-pair process (above), and its
+  P2 (scope the pod selectors to a Helm instance) can't arise, because
+  the charts' fixed resource names allow one installation per namespace.
+  `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
+  and the shared API with autoscaling off, still rolled with `Recreate`,
+  so a held N+1 replica left that surface with none serving; the P2 (a
+  controller with its dispatcher switched off reads as an executor) is a
+  residual. `round144.txt` (at `51464e4edf`) raised two P1s, fixed: the
+  leader-election smoke's contenders couldn't pass the gate (their own
+  pod outside the inherited selector, and the whole apiserver taken away
+  rather than the election's). `round143.txt` (at `c721d08f0e`) raised one
+  P1, fixed: a connected controller session counted as an executor before
+  the controller could reach its `Lease`. `round142.txt` (at `1f6862477d`) raised no P1 and two
   P2s, both answered: a connect whose re-read fails answers a wake's `412`
   as not found, as main does, and a requeued or reclaimed wake whose
   restore already superseded the suspend reads as past the fence (both
@@ -757,10 +782,10 @@ Production code at N+1 (tests, docs and snapshots excluded):
 
 | Against | Files | Lines |
 |---|---|---|
-| main `a229e69e8f` | 437 | +32668/−11773 (net +20895) |
-| base `907b1f03d0` | 84 | +5420/−1123 (net +4297) |
-| release N `b12a56477b` | 69 | +4453/−1493 (net +2960) |
-| the previous N+1 head `0ce7f46a0b` | 20 | +459/−205 (net +254) |
+| main `a229e69e8f` | 439 | +32725/−11788 (net +20937) |
+| base `907b1f03d0` | 87 | +5477/−1138 (net +4339) |
+| release N `b831a755f8` | 73 | +4509/−1589 (net +2920) |
+| the previous N+1 head `0ce7f46a0b` | 26 | +706/−410 (net +296) |
 
 Against the previous N+1 head, the Tiltfile and launcher reading the
 spec's order file, the internal API in that order, an 8 MiB stack for
@@ -771,13 +796,17 @@ scans and its lock step, the controller's rolling strategy at every
 replica count, settling a wake from the row as it reads after its
 upload lookup, the API's hold on a Ready controller pod at its
 level, raising a queued marked row a join takes, the pods reader in every
-build and the row's proof of a superseding wake's fence add 254
-production lines, and tests +359/−65. Release N
-`b12a56477b` is +1382/−45 production lines over the base (net +1337: the
+build, the row's proof of a superseding wake's fence, the refusal to
+start without pod evidence (and the sessions-only evidence, restart
+window and confirm gap it deletes), the election contenders' selector and
+`Lease`-only apiserver hook, and every API Deployment's rolling strategy
+add 296 production lines, and tests +557/−175. Release N
+`b831a755f8` is +1464/−45 production lines over the base (net +1419: the
 readers, the ecw caller attribution, the connect, resume and pause holds,
 the repair wake, the two new columns, the claim filter and the startup
-order gate with its pod evidence, the Bazel test stack) and +635/−90 over the previous N
-`ee27a27fb4`. Tests against the base are +1129/−3. The charts count as production lines here.
+order gate with its pod evidence and its refusal without it, the Bazel
+test stack), +101/−19 over the earlier N `b12a56477b` and +720/−93 over
+`ee27a27fb4`. Tests against the base are +1185/−3. The charts count as production lines here.
 
 Moving supersede into the engine was a net reduction of 535 production
 lines against the switch-free head: it deletes the in-request connect wake, the

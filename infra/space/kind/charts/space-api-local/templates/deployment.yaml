@@ -364,11 +364,15 @@ spec:
             preStop:
               sleep:
                 seconds: {{ .Values.preStopSleepSeconds | int }}
-          # The boot budget (values.yaml). Liveness and readiness start once
-          # it passes.
+          # Liveness only: a replica answers /healthz from its bind, through
+          # its release-order hold, so a hold of any length is unready and
+          # never restarted. The budget for warming the pod cache runs in the
+          # process from the end of the hold (BOOT_BUDGET,
+          # crates/l40_api/api/src/run.rs). Liveness and readiness start once
+          # this passes (values.yaml).
           startupProbe:
             httpGet:
-              path: /readyz
+              path: /healthz
               port: http
             periodSeconds: {{ .Values.startupProbe.periodSeconds }}
             failureThreshold: {{ .Values.startupProbe.failureThreshold }}
