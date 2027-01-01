@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `653af4256f`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `8a4b1ba17b`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -391,7 +391,7 @@ reconciler), it waits while:
 | N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FROM public_operations WHERE state IN ('queued', 'running') AND requires_level > 2` reads anything but 0 (N+1 marks its wakes, resumes and `ecw` operations) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`653af4256f`) deployed everywhere first, because N is its rollback floor.
+(`8a4b1ba17b`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -496,8 +496,9 @@ checks are the `contract` in `bazel/systemtest/release_order.json`, which
 a control-plane test holds equal to the gate's constants
 (`the_gate_reads_the_names_the_charts_render`). Each requirement has a
 mutation the check must refuse. The smokes and stack checks wait for the
-API on `/readyz`, since `/healthz` answers from the bind while it holds,
-and a test reads every such wait.
+API on `/readyz`, since `/healthz` answers from the bind while it holds.
+A controller whose dispatcher switch is a literal off is refused too,
+since it would hold every API.
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease

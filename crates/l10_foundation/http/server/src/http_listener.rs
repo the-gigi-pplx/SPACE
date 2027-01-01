@@ -91,11 +91,8 @@ impl Drop for Starting {
 /// It accepts on a second handle to the same socket, so the listener stays
 /// the service's to serve on.
 pub fn answer_while_starting(listener: &TcpListener) -> std::io::Result<Starting> {
-    #[cfg(unix)]
-    let owned = std::os::fd::AsFd::as_fd(listener).try_clone_to_owned()?;
-    #[cfg(windows)]
-    let owned = std::os::windows::io::AsSocket::as_socket(listener).try_clone_to_owned()?;
-    let handle = std::net::TcpListener::from(owned);
+    use std::os::fd::AsFd;
+    let handle = std::net::TcpListener::from(listener.as_fd().try_clone_to_owned()?);
     handle.set_nonblocking(true)?;
     let handle = TcpListener::from_std(handle)?;
     let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();

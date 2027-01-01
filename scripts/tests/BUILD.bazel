@@ -576,11 +576,8 @@ space_py_test(
     timeout = "moderate",
     srcs = ["test_release_pair_chart.py"],
     data = [
-        "lib/bootstrap-kind-stack.sh",
-        "run-local-smokes.sh",
         "//:cluster_chart",
         "//:kind_charts",
-        "//bazel/systemtest:verify-stack.sh",
     ],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [

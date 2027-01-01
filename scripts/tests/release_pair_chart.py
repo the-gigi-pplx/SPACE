@@ -33,6 +33,8 @@ CONTRACT = json.loads((REPO_ROOT / "bazel/systemtest/release_order.json").read_t
     "contract"
 ]
 LEVEL_LABEL = CONTRACT["level_label"]
+# The values `release_order::dispatcher_enabled` reads as off.
+DISPATCHER_OFF = {"0", "false", "False", "FALSE"}
 NAME_LABEL = "app.kubernetes.io/name"
 PAIR = {
     "space-api",
@@ -271,5 +273,7 @@ def assert_release_pair(
                 assert "valueFrom" not in switch and "$(" not in switch.get(
                     "value", ""
                 ), (*at, switch)
+                # Off holds every API (`release_order::dispatcher_enabled`).
+                assert switch.get("value") not in DISPATCHER_OFF, (*at, switch)
             else:
                 assert not controller.get("envFrom"), (*at, "envFrom may set it")
