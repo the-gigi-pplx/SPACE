@@ -175,9 +175,9 @@ pub(crate) fn fence_left(
     fence.saturating_sub(passed)
 }
 
-/// The apiserver's clock at the last write of `configmap`: the latest time
-/// among its managed fields, which the apiserver stamps on each write, to
-/// the second (rounded up, so it is never early).
+/// The second the apiserver last wrote `configmap` in: the latest time
+/// among its managed fields, which the apiserver stamps, truncated to the
+/// second, on each write.
 fn written_at(configmap: &ConfigMap) -> Option<jiff::Timestamp> {
     configmap
         .metadata
@@ -186,7 +186,57 @@ fn written_at(configmap: &ConfigMap) -> Option<jiff::Timestamp> {
         .flatten()
         .filter_map(|entry| entry.time.as_ref().map(|time| time.0))
         .max()
-        .and_then(|at| at.checked_add(jiff::SignedDuration::from_secs(1)).ok())
+}
+
+/// The apiserver's clock as one call read it: the second the apiserver
+/// stamped on its answer, and the local instants just before the call was
+/// sent and just after its answer arrived. The apiserver stamped it between
+/// the two, so [`Self::earliest`] and [`Self::latest`] bound its clock now
+/// however long the call or its answer took. Only [`stamped`] builds one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ServerClock {
+    second: jiff::Timestamp,
+    sent: tokio::time::Instant,
+    answered: tokio::time::Instant,
+}
+
+impl ServerClock {
+    /// No later than the apiserver's clock now: the stamped second plus
+    /// what passed since the answer arrived.
+    pub(crate) fn earliest(&self) -> Option<jiff::Timestamp> {
+        let passed = jiff::SignedDuration::try_from(self.answered.elapsed()).ok()?;
+        self.second.checked_add(passed).ok()
+    }
+
+    /// No earlier than the apiserver's clock now: the end of the stamped
+    /// second plus what passed since the call was sent.
+    pub(crate) fn latest(&self) -> Option<jiff::Timestamp> {
+        let passed = jiff::SignedDuration::try_from(self.sent.elapsed()).ok()?;
+        self.second
+            .checked_add(jiff::SignedDuration::from_secs(1))
+            .ok()?
+            .checked_add(passed)
+            .ok()
+    }
+}
+
+/// Make `call` (a future, which sends nothing until it is awaited) and read
+/// the apiserver's clock from its answer with `stamp`. It is the only way
+/// to build a [`ServerClock`], so no clock can start after its call went
+/// out or stop before its answer came back.
+pub(crate) async fn stamped<T, E>(
+    call: impl std::future::Future<Output = Result<T, E>>,
+    stamp: impl FnOnce(&T) -> Option<jiff::Timestamp>,
+) -> Result<(T, Option<ServerClock>), E> {
+    let sent = tokio::time::Instant::now();
+    let answer = call.await?;
+    let answered = tokio::time::Instant::now();
+    let clock = stamp(&answer).map(|second| ServerClock {
+        second,
+        sent,
+        answered,
+    });
+    Ok((answer, clock))
 }
 
 /// What a newer release left behind that keeps the floor up.
@@ -437,9 +487,13 @@ impl FloorStore {
                     },
                     "data": data,
                 });
-                bounded(
-                    self.maps
-                        .patch(CONFIG_MAP, &PatchParams::default(), &Patch::Merge(&patch)),
+                stamped(
+                    bounded(self.maps.patch(
+                        CONFIG_MAP,
+                        &PatchParams::default(),
+                        &Patch::Merge(&patch),
+                    )),
+                    written_at,
                 )
                 .await
             }
@@ -449,37 +503,41 @@ impl FloorStore {
                     data: Some(data),
                     ..ConfigMap::default()
                 };
-                bounded(self.maps.create(&PostParams::default(), &configmap)).await
+                stamped(
+                    bounded(self.maps.create(&PostParams::default(), &configmap)),
+                    written_at,
+                )
+                .await
             }
         };
-        let written = written.map_err(FloorError::Write)?;
-        let written_at = written_at(&written);
-        let clock = tokio::time::Instant::now();
+        let (written, clock) = written.map_err(FloorError::Write)?;
         tracing::info!(floor, pod = self.own, "release floor recorded");
         self.enforced(floor).await?;
         tracing::info!(floor, pod = self.own, "release floor enforced");
         if since.is_some() {
-            return Ok(fence_left(since, written_at, fence));
+            return Ok(fence_left(
+                since,
+                clock.and_then(|clock| clock.earliest()),
+                fence,
+            ));
         }
-        // The first to see this level enforced: record when, on the
-        // apiserver's clock (its write's time plus what passed here since),
-        // conditional on the version just written. If another write won
-        // the race, nothing is recorded and this replica waits the fence.
-        if let Some(enforced) = written_at.and_then(|at| {
-            let passed = jiff::SignedDuration::try_from(clock.elapsed()).ok()?;
-            at.checked_add(passed).ok()
-        }) {
+        // The first to see this level enforced: record when, as the latest
+        // the apiserver's clock can read now (from before its write was
+        // sent), conditional on the version just written. If another write
+        // won the race, nothing is recorded and this replica waits the
+        // fence.
+        if let Some(enforced) = clock.and_then(|clock| clock.latest()) {
             let patch = serde_json::json!({ "metadata": {
                 "resourceVersion": written.metadata.resource_version,
                 "annotations": { ENFORCED_SINCE: enforced.to_string() },
             }});
-            let stamped = bounded(self.maps.patch(
+            let noted = bounded(self.maps.patch(
                 CONFIG_MAP,
                 &PatchParams::default(),
                 &Patch::Merge(&patch),
             ))
             .await;
-            if let Err(error) = stamped {
+            if let Err(error) = noted {
                 tracing::info!(floor, %error, "release floor's enforcement not recorded; waiting the whole fence");
             }
         }

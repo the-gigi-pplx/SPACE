@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import NamedTuple
 
 from kind_chart_render import REPO_ROOT
 
@@ -186,8 +187,10 @@ def _env(container: dict) -> dict[str, dict]:
     return {entry["name"]: entry for entry in container.get("env") or []}
 
 
-def _service_containers(documents: list[dict]) -> dict[str, str]:
-    """The pair policy's member -> service container map."""
+def _service_containers(
+    documents: list[dict], variable: str = "serviceContainer"
+) -> dict[str, str]:
+    """The pair policy's member -> service container (or command) map."""
     policies = [
         d
         for d in documents
@@ -197,9 +200,133 @@ def _service_containers(documents: list[dict]) -> dict[str, str]:
     assert len(policies) == 1, ("one pair policy", len(policies))
     (policy,) = policies
     variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
-    maps = re.findall(r"(\{[^}]*\})", variables.get("serviceContainer", ""))
+    maps = re.findall(r"(\{[^}]*\})", variables.get(variable, ""))
     assert len(maps) == 2 and maps[0] == maps[1], maps
     return json.loads(maps[0])
+
+
+class Binding(NamedTuple):
+    """What the pair policy knows a member by: its service container, the
+    binary that container runs, and the ServiceAccount it runs as."""
+
+    containers: dict[str, str]
+    commands: dict[str, str]
+    accounts: dict[str, str]
+
+
+POD_SPEC_KINDS = {
+    "Pod",
+    "Deployment",
+    "ReplicaSet",
+    "StatefulSet",
+    "DaemonSet",
+    "Job",
+    "CronJob",
+}
+
+
+def _pod_spec(document: dict) -> dict | None:
+    """The pod spec a workload starts its pods from (None for no workload)."""
+    kind = document.get("kind")
+    if kind not in POD_SPEC_KINDS:
+        return None
+    if kind == "Pod":
+        return document.get("spec") or {}
+    spec = document.get("spec") or {}
+    if kind == "CronJob":
+        spec = (spec.get("jobTemplate") or {}).get("spec") or {}
+    return (spec.get("template") or {}).get("spec") or {}
+
+
+def _account(pod: dict) -> str:
+    return pod.get("serviceAccountName") or pod.get("serviceAccount") or ""
+
+
+def runs_binary(pod: dict, binaries: set[str]) -> list[dict]:
+    """The containers, init containers included, that name a pair binary
+    anywhere in their command or arguments (so a wrapper runs it too)."""
+    return [
+        c
+        for c in (pod.get("containers") or []) + (pod.get("initContainers") or [])
+        if any(
+            b in a
+            for a in (c.get("command") or []) + (c.get("args") or [])
+            for b in binaries
+        )
+    ]
+
+
+def pair_policy_admits(deployment: dict, binding: Binding) -> bool:
+    """What the pair policy admits of a Deployment, on create: what it runs
+    agrees with the member its label names (one that runs as a member's
+    account or runs a member's binary is that member, runs as its account,
+    and runs a binary only as its service container's whole command), and
+    a level it claims is the one that container is started with. No level
+    is the oldest release, as the gate reads it."""
+    labels = _template_labels(deployment)
+    name = labels.get(NAME_LABEL) or ""
+    pod = deployment["spec"]["template"]["spec"]
+    account = _account(pod)
+    running = runs_binary(pod, set(binding.commands.values()))
+    if account in set(binding.accounts.values()) or running:
+        if name not in binding.accounts or account != binding.accounts[name]:
+            return False
+        if any(
+            c["name"] != binding.containers[name]
+            or c.get("command") != [binding.commands[name]]
+            for c in running
+        ):
+            return False
+    level = labels.get(LEVEL_LABEL)
+    if level is None or name not in binding.containers:
+        return True
+    containers = pod["containers"]
+    service = {c["name"]: c for c in containers}.get(binding.containers[name])
+    return (
+        service is not None
+        and service.get("command") == [binding.commands[name]]
+        and (service.get("args") or [None])[0] == f"{LEVEL_FLAG}={level}"
+    )
+
+
+def service_binding(documents: list[dict]) -> Binding:
+    """The pair policy's member -> service container, command and account."""
+    return Binding(
+        _service_containers(documents),
+        _service_containers(documents, "serviceCommand"),
+        _service_containers(documents, "identified"),
+    )
+
+
+def trimmed(deployment: dict) -> dict:
+    """What the pair policy reads of a Deployment, and no more: a previous
+    release's pair, kept as a fixture so the check of it is hermetic."""
+    labels = _template_labels(deployment)
+    pod = deployment["spec"]["template"]["spec"]
+
+    def container(c: dict) -> dict:
+        return {k: c[k] for k in ("name", "command", "args") if k in c}
+
+    spec = {"containers": [container(c) for c in pod.get("containers") or []]}
+    if pod.get("initContainers"):
+        spec["initContainers"] = [container(c) for c in pod["initContainers"]]
+    for key in ("serviceAccountName", "serviceAccount"):
+        if key in pod:
+            spec[key] = pod[key]
+    return {
+        "kind": "Deployment",
+        "metadata": {"name": deployment["metadata"]["name"]},
+        "spec": {
+            "template": {
+                "metadata": {
+                    "labels": {
+                        k: labels[k] for k in (NAME_LABEL, LEVEL_LABEL) if k in labels
+                    }
+                },
+                "spec": spec,
+            }
+        },
+    }
 
 
 def assert_release_pair(
@@ -208,8 +335,30 @@ def assert_release_pair(
     pair = pair_deployments(documents)
     names = {_template_labels(deployment).get(NAME_LABEL) for deployment in pair}
     service_containers = _service_containers(documents) if LEVEL_FLAG else {}
+    service_commands = (
+        _service_containers(documents, "serviceCommand") if LEVEL_FLAG else {}
+    )
+    service_accounts = (
+        _service_containers(documents, "identified") if LEVEL_FLAG else {}
+    )
     if LEVEL_FLAG:
         assert set(service_containers) == names, (where, service_containers, names)
+        assert set(service_commands) == names, (where, service_commands, names)
+        assert set(service_accounts) == names, (where, service_accounts, names)
+        # Nothing else renders a workload that runs as a member's account or
+        # runs a member's binary: the pair policy refuses it, for the pair
+        # is known by what it runs.
+        binaries = set(service_commands.values())
+        for document in documents:
+            pod = _pod_spec(document)
+            if pod is None or any(document is d for d in pair):
+                continue
+            at = (where, document["kind"], document["metadata"]["name"])
+            assert _account(pod) not in set(service_accounts.values()), (
+                *at,
+                _account(pod),
+            )
+            assert not runs_binary(pod, binaries), (*at, "runs a pair binary")
         assert (
             service_containers["space-cluster-controller"]
             == CONTRACT["controller_container"]
@@ -236,6 +385,18 @@ def assert_release_pair(
         pod = deployment["spec"]["template"]["spec"]
         main = pod["containers"][0]
         if LEVEL_FLAG:
+            # It runs as the account the pair policy knows it by, and runs a
+            # pair binary only as its service container's whole command.
+            assert _account(pod) == service_accounts.get(name), (
+                *at,
+                _account(pod),
+                service_accounts.get(name),
+            )
+            assert all(
+                c["name"] == service_containers.get(name)
+                and c.get("command") == [service_commands.get(name)]
+                for c in runs_binary(pod, set(service_commands.values()))
+            ), (*at, "a pair binary off the service container")
             # The label names the binary only if the service's own container
             # is started with it: one at another level refuses the flag, one
             # before the levels doesn't know it, and a flag on another
@@ -252,7 +413,15 @@ def assert_release_pair(
                 "no service container",
                 service_containers,
             )
-            assert claim in (service.get("args") or []), (
+            # Its whole command is the member's binary, and the flag is its
+            # first argument: a wrapper command could drop it.
+            assert service.get("command") == [service_commands.get(name)], (
+                *at,
+                service["name"],
+                service.get("command"),
+                service_commands.get(name),
+            )
+            assert (service.get("args") or [None])[0] == claim, (
                 *at,
                 service["name"],
                 "doesn't start with",
@@ -383,19 +552,14 @@ def _assert_membership_policy(
             and operation in rule["operations"]
             for rule in rules
         ), (where, resource, operation)
+    # Every pod and Deployment is judged, labelled or not (a member is known
+    # by what it runs), and of ConfigMaps only the probe.
     (condition,) = policy["matchConditions"]
     expression = " ".join(condition["expression"].split())
-    lists = re.findall(r"in (\[[^\]]*\])", expression)
-    assert len(lists) == 4, (where, condition)
-    for guarded in (set(json.loads(found)) for found in lists):
-        assert guarded == names, (where, guarded, names)
-    # A pair object as it was is matched too: an update out of the pair is judged.
-    for old in (
-        "oldObject.metadata.labels['app.kubernetes.io/name'] in",
-        "oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] in",
-    ):
-        assert old in expression, (where, old)
-    assert f"'{CONTRACT['membership_probe']}'" in expression, where
+    assert expression == (
+        "object.kind != 'ConfigMap' || object.metadata.name == "
+        f"'{CONTRACT['membership_probe']}'"
+    ), (where, expression)
     validations = [
         (" ".join(v["expression"].split()), " ".join(v.get("message", "").split()))
         for v in policy["validations"]
@@ -407,20 +571,119 @@ def _assert_membership_policy(
         where,
         validations,
     )
-    assert any(
+    guarded = json.dumps(sorted(names))
+    held = [
         expression
-        == "object.kind == 'ConfigMap' || variables.member == variables.oldMember"
         for expression, _ in validations
-    ), (where, validations)
+        if expression.startswith(
+            "object.kind == 'ConfigMap' || variables.member == variables.oldMember"
+        )
+    ]
+    assert len(held) == 1, (where, validations)
+    lists = re.findall(r"in (\[[^\]]*\])", held[0])
+    assert (
+        held[0]
+        == (
+            "object.kind == 'ConfigMap' || variables.member == variables.oldMember"
+            f" || (!(variables.member in {lists[0] if lists else ''})"
+            f" && !(variables.oldMember in {lists[0] if lists else ''}))"
+        )
+        and len(lists) == 2
+    ), (where, held[0])
+    assert all(json.dumps(sorted(json.loads(found))) == guarded for found in lists), (
+        where,
+        lists,
+        names,
+    )
     # A claimed level is bound to the service container's flag, judged on
     # the object as it is, so no floor and no earlier state is needed.
     variables = {
         v["name"]: " ".join(v["expression"].split()) for v in policy["variables"]
     }
     bound = variables.get("bound", "")
-    assert bound.startswith("variables.levelLabel == '' ||"), (where, bound)
-    assert f"a == '{LEVEL_FLAG}=' + variables.levelLabel" in bound, (where, bound)
-    assert "c.name == variables.serviceContainer" in bound, (where, bound)
+    prefix = re.match(
+        r"variables\.levelLabel == '' \|\| !\(variables\.member in (\[[^\]]*\])\) \|\|",
+        bound,
+    )
+    assert prefix and set(json.loads(prefix.group(1))) == names, (where, bound)
+    # What a pod runs names its member: the account it runs as (either
+    # field) and every container, init containers too, that names a pair
+    # binary in its command or arguments; exactly these, so no weaker form
+    # passes.
+    accounts = _service_containers(documents, "identified")
+    compact = {"separators": (",", ":"), "sort_keys": True}
+    binaries = json.dumps(
+        sorted(set(_service_containers(documents, "serviceCommand").values())),
+        **compact,
+    )
+
+    def of_pod(field: str, pod: str) -> str:
+        return (
+            f"(has({pod}.{field}Name) ? {pod}.{field}Name"
+            f" : has({pod}.{field}) ? {pod}.{field} : '')"
+        )
+
+    def every(pod: str) -> str:
+        return (
+            f"{pod}.containers + (has({pod}.initContainers)"
+            f" ? {pod}.initContainers : [])"
+        )
+
+    names_binary = "c.{0}.exists(a, " + binaries + ".exists(b, a.contains(b)))"
+    for variable, expected in (
+        (
+            "account",
+            "object.kind == 'Pod' ? "
+            + of_pod("serviceAccount", "object.spec")
+            + " : object.kind == 'Deployment' ? "
+            + of_pod("serviceAccount", "object.spec.template.spec")
+            + " : ''",
+        ),
+        (
+            "everyContainer",
+            "object.kind == 'Pod' ? "
+            + every("object.spec")
+            + " : object.kind == 'Deployment' ? "
+            + every("object.spec.template.spec")
+            + " : []",
+        ),
+        (
+            "runsBinary",
+            "variables.everyContainer.filter(c, (has(c.command) && "
+            + names_binary.format("command")
+            + ") || (has(c.args) && "
+            + names_binary.format("args")
+            + "))",
+        ),
+    ):
+        assert variables.get(variable) == expected, (
+            where,
+            variable,
+            variables.get(variable),
+        )
+    # One that runs as a member's account or runs a member's binary is that
+    # member, runs as its account, and runs a binary only as its service
+    # container's whole command: exactly that, so no weaker form passes.
+    by_account = json.dumps(accounts, **compact)
+    assert variables.get("identified") == (
+        f"(!(variables.account in {json.dumps(sorted(set(accounts.values())), **compact)})"
+        " && size(variables.runsBinary) == 0)"
+        f" || (variables.member in {by_account}"
+        f" && variables.account == {by_account}[variables.member]"
+        " && variables.runsBinary.all(c, c.name == variables.serviceContainer"
+        " && has(c.command) && c.command == [variables.serviceCommand]))"
+    ), (where, variables.get("identified"))
+    assert any(
+        expression == "object.kind == 'ConfigMap' || variables.identified"
+        for expression, _ in validations
+    ), (where, validations)
+    for clause in (
+        "c.name == variables.serviceContainer",
+        "has(c.command) && c.command == [variables.serviceCommand]",
+        "has(c.args) && size(c.args) > 0",
+        f"c.args[0] == '{LEVEL_FLAG}=' + variables.levelLabel",
+    ):
+        assert clause in bound, (where, clause, bound)
     assert f"'{CONTRACT['level_label']}'" in variables.get("levelLabel", ""), where
     assert variables.get("oldMember", "").startswith(
         "oldObject == null ? variables.member"
@@ -500,6 +763,20 @@ def _assert_floor_policy(
         _assert_membership_policy(documents, where, names, namespace)
     if "floor_denial" in CONTRACT:
         validation = policy["validations"][0]
+        # The floor refuses a judged request below it, and a floor that
+        # isn't an unsigned level (as the gate reads it) refuses every one.
+        key = CONTRACT["floor_level_key"]
+        judged = "!variables.judged || " if LEVEL_FLAG else ""
+        predicate = (
+            f"{judged}(has(params.data) && '{key}' in params.data"
+            f" && params.data['{key}'].matches('^[0-9]+$')"
+            f" && variables.level >= int(params.data['{key}']))"
+        )
+        assert " ".join(validation["expression"].split()) == predicate, (
+            where,
+            validation["expression"],
+            predicate,
+        )
         template = CONTRACT["floor_denial"].replace(
             "{config_map}", CONTRACT["floor_config_map"]
         )

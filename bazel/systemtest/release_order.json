@@ -9,12 +9,13 @@
     ["space-cluster-controller"]
   ],
   "contract": {
+    "release_base": {"commit": "907b1f03d0"},
     "level_label": "space.pplx.net/reader-level",
     "reader_level": 3,
     "membership_probe": "space-release-membership-probe",
     "membership_denial": "the release pair's membership policy refuses its probe",
     "reader_level_flag": "--reader-level",
-    "release_n": {"commit": "4c00b0c813", "floor_policy_sha256": "d4a3e09f114599384959e3e47ff3ee825291120d4d0d4cf792b1db921a8872c6"},
+    "release_n": {"commit": "7e70ed0391", "floor_policy_sha256": "409b512a49fa07b23ff3e58c971484f619ef68328f933c78180e3255ba14dccf"},
     "pod_name_env": "SPACE_K8S_POD_NAME",
     "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
     "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",

@@ -298,9 +298,8 @@ fn a_replica_waits_only_what_is_left_of_the_fence() {
     assert_eq!(fence_left(Some(later(10)), Some(since), fence), fence);
 }
 
-/// The record of when the floor was enforced is read back, and the
-/// apiserver's clock at a write is its latest managed-field time, rounded
-/// up so it is never early.
+/// The record of when the floor was enforced is read back, and the second
+/// the apiserver wrote it in is its latest managed-field time.
 #[test]
 fn the_enforcement_record_and_the_write_clock_read_back() {
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ManagedFieldsEntry, Time};
@@ -327,9 +326,44 @@ fn the_enforcement_record_and_the_write_clock_read_back() {
         data: Some(BTreeMap::from([(LEVEL_KEY.to_owned(), "2".to_owned())])),
         ..ConfigMap::default()
     };
-    assert_eq!(written_at(&map), Some(at("2027-01-01T10:00:06Z")));
+    assert_eq!(written_at(&map), Some(at("2027-01-01T10:00:05Z")));
     assert_eq!(
         recorded(map).map(|recorded| recorded.enforced_since),
         Ok(Some(at("2027-01-01T10:00:00Z")))
     );
+}
+
+/// A clock read from a call bounds the apiserver's clock however long the
+/// call and its answer were in flight: the latest counts from before the
+/// call went out, to the end of the stamped second, the earliest from the
+/// answer's arrival, at the stamped second.
+#[tokio::test(start_paused = true)]
+async fn the_server_clock_bounds_the_apiserver_clock_however_slow_the_call() {
+    let at = |text: &str| -> jiff::Timestamp { text.parse().expect("a timestamp") };
+    let (answer, clock) = stamped(
+        async {
+            // The call in flight, stamped, then its answer in flight.
+            tokio::time::sleep(Duration::from_secs(7)).await;
+            let answer = at("2027-01-01T10:00:05Z");
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Ok::<_, String>(answer)
+        },
+        |answer| Some(*answer),
+    )
+    .await
+    .expect("answered");
+    assert_eq!(answer, at("2027-01-01T10:00:05Z"));
+    let clock = clock.expect("stamped");
+    assert_eq!(clock.earliest(), Some(at("2027-01-01T10:00:05Z")));
+    assert_eq!(clock.latest(), Some(at("2027-01-01T10:00:17Z")));
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(clock.earliest(), Some(at("2027-01-01T10:00:08Z")));
+    assert_eq!(clock.latest(), Some(at("2027-01-01T10:00:20Z")));
+    // An answer with no stamp reads no clock, and a failed call none.
+    let (_, none) = stamped(async { Ok::<_, String>(()) }, |()| None)
+        .await
+        .expect("answered");
+    assert_eq!(none, None);
+    let refused = stamped(async { Err::<(), _>("refused".to_owned()) }, |()| None).await;
+    assert_eq!(refused, Err("refused".to_owned()));
 }

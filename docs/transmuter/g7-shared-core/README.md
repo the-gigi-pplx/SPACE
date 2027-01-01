@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `4c00b0c813`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `7e70ed0391`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -346,7 +346,7 @@ reconciler), it waits while:
 | Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`4c00b0c813`) deployed everywhere first, because N is its rollback floor.
+(`7e70ed0391`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -394,7 +394,12 @@ container through the parser the controller's own config uses
 disagree, and whatever the spec can't show (a `valueFrom`, a `$(...)`
 reference, or no entry beside an `envFrom` source) reads as not
 executing. The holder is matched on the election's identity, the pod's
-hostname (`release_order::pods::executes`). The controller stays
+hostname (`release_order::pods::executes`), and counts only while its
+`Lease` is live on the apiserver's clock: the second the apiserver
+stamped on the holder's last renewal plus the `Lease`'s duration must be
+ahead of the latest that clock can read, from a dry-run ConfigMap
+(`space-release-clock`) the apiserver stamps (`pods::live_holder`). An
+expired `Lease` is no evidence that anyone dispatches. The controller stays
 Ready with its dispatcher off: making it unready would stall, under
 `maxUnavailable: 0`, the very rollout that switches the dispatcher off,
 so the old dispatching pods would keep running. With no Ready, dispatching controller at its
@@ -511,7 +516,13 @@ holds that binding whether or not a floor is recorded: it refuses any
 creation or update of a labelled pair pod or template whose service
 container doesn't carry its level's flag, and any update that moves a pod
 or template into or out of the pair, which the gate's selectors and the
-floor's clear find pods by. It always refuses its own dry-run probe
+floor's clear find pods by. It identifies a member by what it runs as
+well as by its label: every pod and Deployment in the namespace is
+judged, and one that runs as a member's ServiceAccount
+(`releaseFloor.serviceAccounts`, which hold the pair's grants) or runs a
+member's binary in any container must be labelled as that member, run
+as its account, and run a binary only as its service container's whole
+command. It always refuses its own dry-run probe
 (`contract.membership_probe`), and a raise holds until every apiserver
 refuses that probe with `contract.membership_denial`, as it does the
 floor's. So an image-only rollback (`kubectl set image`,
@@ -556,8 +567,10 @@ which also caps a client's own `timeout`), so a replica waits a fence
 (`admission_fence`: the deadline and a margin) past the moment every
 apiserver first enforced the floor's level (`fencing`) before that read.
 The first replica to see the level enforced records that moment on the
-apiserver's clock (the `release-floor-enforced-since` annotation: its
-write's server time plus what passed since), and a later replica waits
+apiserver's clock (the `release-floor-enforced-since` annotation: the
+end of the second the apiserver stamped on its write plus everything
+that passed since that write was sent, `floor::ServerClock::latest`, so
+a slow answer never makes it early), and a later replica waits
 only what is left of the fence (`floor::fence_left`), so only the first
 rollout after a raise pays it. A raise to a higher level drops the record.
 The deadline is the cluster's, not assumed: every gating chart renders
@@ -829,6 +842,40 @@ Evidence is kept outside this repository, grouped as follows:
   needs no floor, the binding included, and the floor policy judges only
   the level against the floor. The rollback past N now takes N's
   migrations down before the base's migrator runs.
+  `round167-n.txt` (N at `4c00b0c813`) raised a P1 and two P2s, fixed in
+  N and here: the binding now pins the service container's whole command
+  and the flag as its first argument, and a floor that isn't an unsigned
+  level refuses every judged request. `round168.txt` (at `eb54691bf3`)
+  raised two P1s, a P2 and a P3. The first P1 asks that N be confirmed
+  deployed everywhere as the rollback target before this ships, which
+  is a deployment step the plan already names. The second is fixed: the
+  fence's start was the write's server time plus what passed after its
+  answer arrived, so a slow answer made it early. Every server-clock
+  reading now comes from one helper (`floor::stamped`) that starts the
+  local clock before the call is sent, and the fence's start takes the
+  latest bound. The P2 is fixed: an expired `Lease` still named its
+  holder as an executor; the holder now counts only while the `Lease` is
+  live on the apiserver's clock. The P3 is fixed: two patch backups were
+  checked in; they are gone, and ports now run with no backups.
+  `round169-n.txt` (N at `0042657240`) read the review base `b12a56477b`,
+  an unreleased step of N, as a deployed release; the base is
+  `907b1f03d0` (`contract.release_base`), whose pair claims no level.
+  Both here and in N the chart test now renders every previous release's
+  pair charts from the commit itself (the base's and the pinned N's
+  here) and holds each Deployment to the binding's admission.
+  `round170-n.txt` (N at `74b44b22df`) raised two findings, both
+  addressed here and in N. The first asked for identity by what runs: the
+  pair policy now judges every pod and Deployment and identifies a member
+  by its account and its binaries as well as its label, and the chart
+  check holds each rendered pair Deployment to its account and every
+  other workload in any render off the pair's accounts and binaries, with
+  a mutation per weakened clause. The second: the previous-release check
+  read the commits from the checkout, which Bazel's runfiles don't have;
+  what each previous release renders of the pair is now declared data
+  (`scripts/tests/fixtures/previous_releases.json`, the base's and the
+  pinned N's, regenerated on each re-pin) that the check always reads,
+  and a second check holds it to each commit's own render wherever the
+  checkout has it.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

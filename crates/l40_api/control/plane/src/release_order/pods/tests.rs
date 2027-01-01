@@ -330,3 +330,79 @@ fn both_controller_switches_parse_as_the_controller_reads_them() {
         assert!(!dispatcher_enabled(Some(raw)), "{raw}");
     }
 }
+
+/// Only a Lease whose holder's last renewal, as the apiserver stamped it,
+/// is within its duration of the apiserver's clock names a holder: an
+/// expired one, one renewed only by another writer, one with no holder or
+/// duration, and one judged with no clock name none.
+#[test]
+fn only_a_live_lease_names_its_holder() {
+    use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
+        FieldsV1, ManagedFieldsEntry, ObjectMeta, Time,
+    };
+    let at = |text: &str| -> jiff::Timestamp { text.parse().expect("a timestamp") };
+    let entry = |time: &str, fields: serde_json::Value| ManagedFieldsEntry {
+        time: Some(Time(at(time))),
+        fields_v1: Some(FieldsV1(fields)),
+        ..ManagedFieldsEntry::default()
+    };
+    let renewal = || serde_json::json!({ "f:spec": { "f:renewTime": {}, "f:holderIdentity": {} } });
+    let annotation = || serde_json::json!({ "f:metadata": { "f:annotations": { "f:note": {} } } });
+    let lease = |holder: Option<&str>, secs: Option<i32>, fields: Vec<ManagedFieldsEntry>| Lease {
+        metadata: ObjectMeta {
+            managed_fields: Some(fields),
+            ..ObjectMeta::default()
+        },
+        spec: Some(LeaseSpec {
+            holder_identity: holder.map(str::to_owned),
+            lease_duration_seconds: secs,
+            ..LeaseSpec::default()
+        }),
+    };
+    let held = lease(
+        Some("controller-0"),
+        Some(60),
+        vec![
+            entry("2027-01-01T10:00:00Z", renewal()),
+            entry("2027-01-01T09:00:00Z", annotation()),
+        ],
+    );
+    assert_eq!(
+        live_holder(&held, Some(at("2027-01-01T10:00:59Z"))),
+        Some("controller-0".to_owned())
+    );
+    assert_eq!(live_holder(&held, Some(at("2027-01-01T10:01:00Z"))), None);
+    assert_eq!(live_holder(&held, Some(at("2027-01-01T11:00:00Z"))), None);
+    assert_eq!(live_holder(&held, None), None);
+    // Another writer's later write doesn't renew it.
+    let touched = lease(
+        Some("controller-0"),
+        Some(60),
+        vec![
+            entry("2027-01-01T09:00:00Z", renewal()),
+            entry("2027-01-01T10:00:00Z", annotation()),
+        ],
+    );
+    assert_eq!(
+        live_holder(&touched, Some(at("2027-01-01T10:00:30Z"))),
+        None
+    );
+    let now = Some(at("2027-01-01T10:00:30Z"));
+    let fresh = || vec![entry("2027-01-01T10:00:00Z", renewal())];
+    assert_eq!(live_holder(&lease(None, Some(60), fresh()), now), None);
+    assert_eq!(live_holder(&lease(Some(" "), Some(60), fresh()), now), None);
+    assert_eq!(
+        live_holder(&lease(Some("controller-0"), None, fresh()), now),
+        None
+    );
+    assert_eq!(
+        live_holder(&lease(Some("controller-0"), Some(0), fresh()), now),
+        None
+    );
+    assert_eq!(
+        live_holder(&lease(Some("controller-0"), Some(60), vec![]), now),
+        None
+    );
+    assert_eq!(live_holder(&Lease::default(), now), None);
+}

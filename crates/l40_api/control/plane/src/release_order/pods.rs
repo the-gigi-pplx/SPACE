@@ -103,6 +103,51 @@ pub const LEADER_ELECTION_ENABLED_ENV: &str = "SPACE_CLUSTER_CONTROLLER_LEADER_E
 /// that runs the reconcilers, the dispatcher among them.
 pub const CONTROLLER_LEASE: &str = "cluster-controller";
 
+/// The dry-run ConfigMap whose creation the apiserver stamps with its own
+/// clock: neither admission policy judges it, and nothing persists it.
+pub(crate) const CLOCK_PROBE: &str = "space-release-clock";
+
+/// The Lease's holder while it provably still holds it when the
+/// apiserver's clock reads at most `now`: the second the apiserver stamped
+/// on the holder's last renewal (the managed-fields entry that owns
+/// `spec.renewTime`) plus the Lease's duration is still ahead. An expired
+/// Lease is no evidence that anyone dispatches, and neither is one with no
+/// holder, no duration or no renewal stamp, or a clock that wasn't read.
+/// Both times are the apiserver's, so no clock skew makes an expired Lease
+/// look held.
+pub(crate) fn live_holder(
+    lease: &k8s_openapi::api::coordination::v1::Lease,
+    now: Option<jiff::Timestamp>,
+) -> Option<String> {
+    let spec = lease.spec.as_ref()?;
+    let holder = spec
+        .holder_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|holder| !holder.is_empty())?;
+    let duration = spec.lease_duration_seconds.filter(|secs| *secs > 0)?;
+    let renewed = lease
+        .metadata
+        .managed_fields
+        .iter()
+        .flatten()
+        .filter(|entry| {
+            entry.fields_v1.as_ref().is_some_and(|fields| {
+                fields
+                    .0
+                    .get("f:spec")
+                    .and_then(|spec| spec.get("f:renewTime"))
+                    .is_some()
+            })
+        })
+        .filter_map(|entry| entry.time.as_ref().map(|time| time.0))
+        .max()?;
+    let expires = renewed
+        .checked_add(jiff::SignedDuration::from_secs(i64::from(duration)))
+        .ok()?;
+    (expires > now?).then(|| holder.to_owned())
+}
+
 /// How both controller switches read `raw` (`None`: unset): `1` or `true`
 /// (any case of `true`) turns one on, `0` or `false` turns it off, and
 /// anything else keeps the default, on.
@@ -341,6 +386,8 @@ pub(crate) fn pair_sessions(
 pub(crate) struct PairPods {
     pods: kube::Api<k8s_openapi::api::core::v1::Pod>,
     leases: kube::Api<k8s_openapi::api::coordination::v1::Lease>,
+    /// Where the [`CLOCK_PROBE`] is asked.
+    clocks: kube::Api<k8s_openapi::api::core::v1::ConfigMap>,
     /// The release floor, on the same client.
     pub(crate) floor: super::floor::FloorStore,
     api_selector: String,
@@ -378,6 +425,7 @@ impl PairPods {
         Ok(Self {
             pods,
             leases: kube::Api::default_namespaced(client.clone()),
+            clocks: kube::Api::default_namespaced(client.clone()),
             floor: super::floor::FloorStore::new(client, config, own.clone()),
             api_selector,
             controller_selector,
@@ -395,10 +443,7 @@ impl PairPods {
         executors: bool,
     ) -> Result<Seen, PodsError> {
         let holder = if executors {
-            bounded(self.leases.get_opt(CONTROLLER_LEASE))
-                .await?
-                .and_then(|lease| lease.spec)
-                .and_then(|spec| spec.holder_identity)
+            self.live_holder().await?
         } else {
             None
         };
@@ -407,6 +452,34 @@ impl PairPods {
             .list(&self.controller_selector, Some(holder.as_deref()))
             .await?;
         pair_seen(role, &self.own, level, &api, &controllers)
+    }
+
+    /// The controller Lease's [`live_holder`], judged against the latest
+    /// the apiserver's clock can read once the Lease was read: a dry-run
+    /// [`CLOCK_PROBE`] made after it, whose creation the apiserver stamps.
+    async fn live_holder(&self) -> Result<Option<String>, PodsError> {
+        let Some(lease) = bounded(self.leases.get_opt(CONTROLLER_LEASE)).await? else {
+            return Ok(None);
+        };
+        let params = kube::api::PostParams {
+            dry_run: true,
+            ..kube::api::PostParams::default()
+        };
+        let probe = k8s_openapi::api::core::v1::ConfigMap {
+            metadata: kube::api::ObjectMeta {
+                name: Some(CLOCK_PROBE.to_owned()),
+                ..kube::api::ObjectMeta::default()
+            },
+            ..k8s_openapi::api::core::v1::ConfigMap::default()
+        };
+        let (_, clock) = super::floor::stamped(
+            bounded(self.clocks.create(&params, &probe)),
+            |answer: &k8s_openapi::api::core::v1::ConfigMap| {
+                answer.metadata.creation_timestamp.as_ref().map(|at| at.0)
+            },
+        )
+        .await?;
+        Ok(live_holder(&lease, clock.and_then(|clock| clock.latest())))
     }
 
     /// The pods `selector` names; `holder` is the controller `Lease`'s
