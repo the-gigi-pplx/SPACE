@@ -20,7 +20,11 @@ from kind_chart_render import (
     REPO_ROOT,
     render,
 )
-from release_pair_chart import assert_release_pair, pair_deployments
+from release_pair_chart import (
+    FLOOR_GRANTS,
+    assert_release_pair,
+    pair_deployments,
+)
 
 INTERNAL_API_CHART = KIND_DIR / "charts/space-internal-api-local"
 CLUSTER_DIR = REPO_ROOT / "infra/space/cluster"
@@ -143,7 +147,49 @@ def _env_set(deployment, name, entry):
     return mutate
 
 
+def _no_floor_binding(deployment):
+    def mutate(documents):
+        spec = _deployment(documents, deployment)["spec"]["template"]["spec"]
+        account = spec.get("serviceAccountName", "default")
+        documents[:] = [
+            d
+            for d in documents
+            if not (
+                d.get("kind") == "RoleBinding"
+                and d["roleRef"]["name"].endswith("release-floor")
+                and any(s.get("name") == account for s in d.get("subjects") or [])
+            )
+        ]
+
+    return mutate
+
+
+def _no_floor_verb(verb):
+    def mutate(documents):
+        for d in documents:
+            if d.get("kind") in ("Role", "ClusterRole"):
+                for rule in d.get("rules") or []:
+                    if "configmaps" in rule.get("resources", []):
+                        rule["verbs"] = [v for v in rule["verbs"] if v != verb]
+
+    return mutate
+
+
+# This release's floor grants, each taken away: derived from the contract,
+# so the same cases hold whichever release's chart this is.
+FLOOR_MUTATIONS = {
+    **{
+        f"no floor grant for {deployment}": _no_floor_binding(deployment)
+        for deployment in FLOOR_GRANTS
+    },
+    **{
+        f"floor can't {verb}": _no_floor_verb(verb)
+        for verb in sorted({verb for verbs in FLOOR_GRANTS.values() for verb in verbs})
+    },
+}
+
 MUTATIONS = {
+    **FLOOR_MUTATIONS,
     "recreate": lambda docs: _deployment(docs, "space-internal-api")["spec"].update(
         strategy={"type": "Recreate"}
     ),
@@ -162,7 +208,7 @@ MUTATIONS = {
     "liveness on readyz": lambda docs: _main(docs, "space-cluster-controller").update(
         livenessProbe={"httpGet": {"path": "/readyz", "port": 1}}
     ),
-    "no pod name": _env_set("space-api", "SPACE_K8S_POD_NAME", None),
+    "no pod name": _env_set("space-cluster-controller", "SPACE_K8S_POD_NAME", None),
     "selector misses admin": _env_set(
         "space-cluster-controller",
         "SPACE_RELEASE_ORDER_API_PODS",
@@ -171,11 +217,11 @@ MUTATIONS = {
             "value": "app.kubernetes.io/name in (space-api,space-internal-api)",
         },
     ),
-    "selector reaches the controller": _env_set(
-        "space-admin-api",
-        "SPACE_RELEASE_ORDER_API_PODS",
+    "selector reaches the api": _env_set(
+        "space-cluster-controller",
+        "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
         {
-            "name": "SPACE_RELEASE_ORDER_API_PODS",
+            "name": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
             "value": "app.kubernetes.io/instance=space",
         },
     ),
@@ -193,10 +239,6 @@ MUTATIONS = {
     "no pods list for the controller": _drop(
         "RoleBinding", "cluster-controller-node-service-pods"
     ),
-    "no floor grant for the controller": _drop(
-        "RoleBinding", "cluster-controller-release-floor"
-    ),
-    "no floor grant for the api": _drop("RoleBinding", "space-release-floor"),
     "no floor policy": _drop("ValidatingAdmissionPolicy", "release-floor"),
     "no floor binding": _drop("ValidatingAdmissionPolicyBinding", "release-floor"),
     "policy fails open": lambda docs: next(

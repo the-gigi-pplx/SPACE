@@ -9,10 +9,12 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   replicas serving (`maxUnavailable: 0`, a nonzero surge), has a readiness
   probe, and no probe that restarts a container reads readiness;
 - the public and admin API answer `/healthz` to their startup probe;
-- each gating Deployment (the API, the admin API, the cluster controller)
-  gets its pod name and both pod selectors, selectors that reach exactly the
-  pair's API and controller pods, and a ServiceAccount that may list pods
-  and record the floor in its namespace;
+- each gating Deployment (`contract.gating`: those whose rules read the
+  pods) gets its pod name and both pod selectors, selectors that reach
+  exactly the pair's API and controller pods, and a ServiceAccount that may
+  list pods in its namespace;
+- each Deployment in `contract.floor_grants` has a ServiceAccount that may
+  use the floor as its rules do (read it, record it, or take it down);
 - the cluster controller runs in the container whose env the gate reads for
   its dispatcher switch, set there as a literal;
 - the floor's admission policy guards every pair Deployment, reads the
@@ -43,7 +45,11 @@ PAIR = {
     "space-cluster-controller",
 }
 API_PAIR = {"space-api", "space-admin-api", "space-internal-api"}
-GATING = {"space-api", "space-admin-api", "space-cluster-controller"}
+# The Deployments that run the gate on the pods, and the floor verbs each
+# Deployment's ServiceAccount needs: this release's, derived from its rules
+# by the control plane's release-order tests.
+GATING = set(CONTRACT["gating"])
+FLOOR_GRANTS = CONTRACT["floor_grants"]
 HEALTHZ_STARTUP = {"space-api", "space-admin-api"}
 
 
@@ -146,6 +152,7 @@ def assert_release_pair(
     pair = pair_deployments(documents)
     names = {_template_labels(deployment).get(NAME_LABEL) for deployment in pair}
     assert PAIR <= names, (where, names)
+    assert GATING <= names and set(FLOOR_GRANTS) <= names, (where, GATING, FLOOR_GRANTS)
     api_labels = [
         _template_labels(d)
         for d in pair
@@ -173,8 +180,32 @@ def assert_release_pair(
         if name in HEALTHZ_STARTUP:
             startup = (main.get("startupProbe") or {}).get("httpGet") or {}
             assert startup.get("path") == "/healthz", (*at, main.get("startupProbe"))
+        account = pod.get("serviceAccountName", "default")
+        rules = _grants(
+            documents, deployment["metadata"].get("namespace", namespace), account
+        )
+        floor = CONTRACT["floor_config_map"]
+        for verb in FLOOR_GRANTS.get(name, []):
+            assert _allowed(rules, "configmaps", verb, floor), (
+                *at,
+                account,
+                f"can't {verb} the floor",
+            )
+        if name == "space-cluster-controller":
+            containers = {
+                container["name"]: container for container in pod["containers"]
+            }
+            controller = containers.get(CONTRACT["controller_container"])
+            assert controller is not None, (*at, sorted(containers))
+            switch = _env(controller).get(CONTRACT["dispatcher_enabled_env"])
+            if switch is not None:
+                # What the spec can't show reads as off to the gate.
+                assert "valueFrom" not in switch and "$(" not in switch.get(
+                    "value", ""
+                ), (*at, switch)
         if name not in GATING:
             continue
+        assert _allowed(rules, "pods", "list"), (*at, account, "can't list pods")
         env = _env(main)
         pod_name = env.get(CONTRACT["pod_name_env"]) or {}
         assert (pod_name.get("valueFrom") or {}).get("fieldRef", {}).get(
@@ -198,30 +229,6 @@ def assert_release_pair(
         assert not any(
             _selects(controller_selector, labels) for labels in api_labels
         ), (*at, controller_selector)
-        account = pod.get("serviceAccountName", "default")
-        rules = _grants(
-            documents, deployment["metadata"].get("namespace", namespace), account
-        )
-        assert _allowed(rules, "pods", "list"), (*at, account, "can't list pods")
-        floor = CONTRACT["floor_config_map"]
-        for verb in ("get", "patch", "create"):
-            assert _allowed(rules, "configmaps", verb, floor), (
-                *at,
-                account,
-                f"can't {verb} the floor",
-            )
-        if name == "space-cluster-controller":
-            containers = {
-                container["name"]: container for container in pod["containers"]
-            }
-            controller = containers.get(CONTRACT["controller_container"])
-            assert controller is not None, (*at, sorted(containers))
-            switch = _env(controller).get(CONTRACT["dispatcher_enabled_env"])
-            if switch is not None:
-                # What the spec can't show reads as off to the gate.
-                assert "valueFrom" not in switch and "$(" not in switch.get(
-                    "value", ""
-                ), (*at, switch)
     _assert_floor_policy(documents, where, names, namespace)
 
 

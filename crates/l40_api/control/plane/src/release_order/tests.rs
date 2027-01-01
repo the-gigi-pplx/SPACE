@@ -512,6 +512,46 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
     ] {
         assert_eq!(contract[key].as_str(), Some(name), "{key}");
     }
+    // The Deployments whose rules read the pods, and what each does with
+    // the floor, derived from this release's rules.
+    let services = |role| match role {
+        Role::Api => vec![API, "space-admin-api"],
+        Role::ClusterController => vec![CONTROLLER],
+    };
+    let mut gating: Vec<&str> = [Role::Api, Role::ClusterController]
+        .into_iter()
+        .filter(|role| needs_pods(RULES, *role))
+        .flat_map(services)
+        .collect();
+    gating.sort_unstable();
+    let mut listed = serde_json::from_value::<Vec<String>>(contract["gating"].clone())?;
+    listed.sort_unstable();
+    assert_eq!(listed, gating);
+    let mut grants = std::collections::BTreeMap::new();
+    for role in [Role::Api, Role::ClusterController] {
+        let mut verbs = Vec::new();
+        if needs_pods(RULES, role) {
+            verbs.push("get");
+            if floor_to_record(RULES).is_some() {
+                verbs.extend(["patch", "create"]);
+            }
+        }
+        if controller_drains(RULES, role) {
+            verbs.push("delete");
+        }
+        if !verbs.is_empty() {
+            grants.insert(services(role)[0].to_owned(), verbs);
+        }
+    }
+    let listed: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_value(contract["floor_grants"].clone())?;
+    assert_eq!(
+        listed,
+        grants
+            .into_iter()
+            .map(|(service, verbs)| (service, verbs.into_iter().map(str::to_owned).collect()))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    );
     Ok(())
 }
 
