@@ -12,6 +12,13 @@ exports_files([
     "configuration.md",
 ])
 
+# The G7 docs name the release N that N+1 pins; the release-pair chart test
+# holds them to the contract's pin.
+exports_files(
+    ["transmuter/g7-shared-core/README.md"],
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
 filegroup(
     name = "srcs",
     srcs = [

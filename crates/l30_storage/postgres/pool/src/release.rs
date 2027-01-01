@@ -22,6 +22,42 @@ pub const READER_LEVEL: u32 = 3;
 /// The level a bare service name, from a release before the stamp, reads as.
 pub const UNSTAMPED_LEVEL: u32 = 1;
 
+/// The flag a pair pod's chart starts each binary with to name the reader
+/// level it labels the pod with (`--reader-level=<level>`), which binds the
+/// label to the binary the pod runs: a binary at another level refuses it
+/// ([`running_at`]), and one that predates the levels doesn't know the flag,
+/// so it exits before it reads anything. The floor's admission policy
+/// refuses a labelled pod that doesn't carry it.
+pub const READER_LEVEL_FLAG: &str = "--reader-level";
+
+/// A pod claims a reader level this binary doesn't run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OtherLevel {
+    pub claimed: u32,
+}
+
+impl std::fmt::Display for OtherLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "this binary runs reader level {READER_LEVEL}, not the {} its pod claims              ({READER_LEVEL_FLAG}); the pod's image and chart are from different releases",
+            self.claimed
+        )
+    }
+}
+
+impl std::error::Error for OtherLevel {}
+
+/// Whether this binary may run where its pod claims `claimed`
+/// ([`READER_LEVEL_FLAG`]; `None` when it claims nothing): only at its own
+/// level. Called before the binary does anything else.
+pub fn running_at(claimed: Option<u32>) -> Result<(), OtherLevel> {
+    match claimed {
+        Some(claimed) if claimed != READER_LEVEL => Err(OtherLevel { claimed }),
+        _ => Ok(()),
+    }
+}
+
 /// The cluster controller's service name.
 pub const CLUSTER_CONTROLLER: &str = "space-cluster-controller";
 

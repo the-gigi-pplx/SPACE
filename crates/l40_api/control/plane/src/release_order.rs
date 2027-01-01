@@ -177,7 +177,7 @@ pub(crate) struct Rules {
 
 /// Release N+1's rules: the deploy gate.
 ///
-/// `oldest_peer: 2` requires release N (`5a77670403`, reader level 2) to be
+/// `oldest_peer: 2` requires release N (`1b0ce13078`, reader level 2) to be
 /// deployed everywhere before any N+1 replica starts; N is N+1's rollback
 /// floor. N ships and is confirmed deployed as a separate release before
 /// N+1, as the release-pair process requires (AGENTS.md, "Do not remove
@@ -285,6 +285,15 @@ fn needs_pods(rules: Rules, role: Role) -> bool {
         || controller_drains(rules, role)
 }
 
+/// Whether a `role` replica judges which controller executes, so it reads
+/// the controller [`pods::CONTROLLER_LEASE`]'s holder. Only a replica that
+/// judges it reads it: a reader that needs no executor needs no `Lease`
+/// access to pass its order, and its identity's `Lease` grants stay what its
+/// own election needs.
+fn needs_executors(rules: Rules, role: Role) -> bool {
+    role == Role::Api && rules.api_needs_controller_at.is_some()
+}
+
 /// The floor a release records before it goes ready ([`floor`]): the
 /// oldest release it may run beside, when that is newer than any release
 /// the floor could name, so a rollback below it is refused.
@@ -334,7 +343,7 @@ impl Evidence {
             Self::Pods(pairs) => {
                 Self::pairs(pairs)
                     .await?
-                    .seen(role, release::READER_LEVEL)
+                    .seen(role, release::READER_LEVEL, needs_executors(RULES, role))
                     .await
             }
             Self::Declared => Ok(pods::Seen {
@@ -493,7 +502,7 @@ fn holds(
 fn current_controller_hold(rules: Rules, role: Role, ready: &[u32]) -> Option<Hold> {
     let level = rules
         .api_needs_controller_at
-        .filter(|_| role == Role::Api)?;
+        .filter(|_| needs_executors(rules, role))?;
     (!ready.iter().any(|ready| *ready >= level)).then_some(Hold::NoCurrentController { level })
 }
 

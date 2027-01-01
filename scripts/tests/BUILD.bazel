@@ -581,6 +581,8 @@ space_py_test(
         "//:cluster_chart",
         "//:kind_charts",
         "//bazel/systemtest:verify-stack.sh",
+        "//crates/l40_api/control/plane:src/release_order.rs",
+        "//docs:transmuter/g7-shared-core/README.md",
     ],
     system_tools = ["//bazel/system_tools:helm"],
     deps = [

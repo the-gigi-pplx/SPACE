@@ -386,12 +386,22 @@ impl PairPods {
     }
 
     /// What the pair's pods show now, seen from a `role` replica at
-    /// `level`.
-    pub(crate) async fn seen(&self, role: Role, level: u32) -> Result<Seen, PodsError> {
-        let lease = bounded(self.leases.get_opt(CONTROLLER_LEASE)).await?;
-        let holder = lease
-            .and_then(|lease| lease.spec)
-            .and_then(|spec| spec.holder_identity);
+    /// `level`; which controller executes only when it judges `executors`
+    /// (otherwise no pod counts as executing, and the `Lease` isn't read).
+    pub(crate) async fn seen(
+        &self,
+        role: Role,
+        level: u32,
+        executors: bool,
+    ) -> Result<Seen, PodsError> {
+        let holder = if executors {
+            bounded(self.leases.get_opt(CONTROLLER_LEASE))
+                .await?
+                .and_then(|lease| lease.spec)
+                .and_then(|spec| spec.holder_identity)
+        } else {
+            None
+        };
         let api = self.list(&self.api_selector, None).await?;
         let controllers = self
             .list(&self.controller_selector, Some(holder.as_deref()))

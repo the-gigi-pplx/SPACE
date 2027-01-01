@@ -97,8 +97,9 @@ roleRef:
 # What the controller's release-order gate reads and writes, in this chart:
 # the pair's pods, and the release floor (ConfigMap space-release-floor; the
 # api chart's templates/release-floor.yaml renders its admission policy). It
-# records the floor before it goes ready, as the API does, and reads the
-# Lease's holder through the lease Role above. A grant the gate needs that another chart rendered would be missing
+# records the floor before it goes ready, as the API does. It judges no
+# executor, so it doesn't read the Lease; only its election does, through the
+# lease Role above. A grant the gate needs that another chart rendered would be missing
 # while the controller rolls first, and the controller, holding unready,
 # would stall its own rollout; so each chart grants its own gate.
 apiVersion: rbac.authorization.k8s.io/v1

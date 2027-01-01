@@ -10,7 +10,15 @@
 # removes it. This policy refuses, while it is recorded, every pair pod
 # created below it, however its creation comes about (a Deployment rolled
 # back, an old ReplicaSet scaled up, a pod made by hand): the release that
-# predates the gate can't check the floor itself. It also refuses a pair
+# predates the gate can't check the floor itself. A pod's level is its
+# label, and the label is bound to the binary it runs: the policy refuses a
+# labelled pod or template none of whose containers starts with that
+# level's flag (`--reader-level=<level>`, release.rs READER_LEVEL_FLAG), and
+# a binary refuses a flag not its own level's, while one that predates the
+# levels exits on the unknown flag. So an image-only rollback under a chart
+# at or above the floor admits a pod whose old binary never starts. A pod
+# updated in place (its image, or its level label) is judged as a created
+# one; any other pod update isn't. It also refuses a pair
 # Deployment whose pod template moves below the floor, so such a rollout
 # is refused at once rather than stalled, though an update that keeps the
 # template's level (a scale, a restart, the Deployment controller's own
@@ -40,7 +48,7 @@ spec:
         resources: ["deployments"]
       - apiGroups: [""]
         apiVersions: ["v1"]
-        operations: ["CREATE"]
+        operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
       - apiGroups: [""]
         apiVersions: ["v1"]
@@ -73,25 +81,60 @@ spec:
           : ('space.pplx.net/reader-level' in object.spec.template.metadata.labels
             && object.spec.template.metadata.labels['space.pplx.net/reader-level'].matches('^[0-9]+$')
             ? int(object.spec.template.metadata.labels['space.pplx.net/reader-level']) : 1)
-    # A Deployment update's old template level; -1 for anything else.
+    # An update's old level (a Deployment's template, or a pod's); -1 for a
+    # creation.
     - name: oldLevel
       expression: >-
-        object.kind != 'Deployment' || oldObject == null ? -1
-        : has(oldObject.spec.template.metadata.labels)
-          && 'space.pplx.net/reader-level' in oldObject.spec.template.metadata.labels
-          && oldObject.spec.template.metadata.labels['space.pplx.net/reader-level'].matches('^[0-9]+$')
-        ? int(oldObject.spec.template.metadata.labels['space.pplx.net/reader-level']) : 1
+        oldObject == null ? -1
+        : object.kind == 'Pod'
+          ? (has(oldObject.metadata.labels)
+            && 'space.pplx.net/reader-level' in oldObject.metadata.labels
+            && oldObject.metadata.labels['space.pplx.net/reader-level'].matches('^[0-9]+$')
+            ? int(oldObject.metadata.labels['space.pplx.net/reader-level']) : 1)
+          : (has(oldObject.spec.template.metadata.labels)
+            && 'space.pplx.net/reader-level' in oldObject.spec.template.metadata.labels
+            && oldObject.spec.template.metadata.labels['space.pplx.net/reader-level'].matches('^[0-9]+$')
+            ? int(oldObject.spec.template.metadata.labels['space.pplx.net/reader-level']) : 1)
+    # Whether this request changes what runs, and so is judged: a creation,
+    # an update that moves the level, or a pod update that swaps an image.
+    # A Deployment update that keeps its template's level (a scale, a
+    # restart, the Deployment controller's own writes) and any other pod
+    # update (status, finalizers, owner references) aren't.
+    - name: judged
+      expression: >-
+        oldObject == null
+        || variables.level != variables.oldLevel
+        || (object.kind == 'Pod'
+          && object.spec.containers.map(c, c.image) != oldObject.spec.containers.map(c, c.image))
+    # The containers that run the level the label claims.
+    - name: containers
+      expression: >-
+        object.kind == 'Pod' ? object.spec.containers
+        : object.kind == 'Deployment' ? object.spec.template.spec.containers : []
+    # Whether a container starts with the labelled level's flag.
+    - name: bound
+      expression: >-
+        object.kind == 'ConfigMap'
+        || variables.containers.exists(c, has(c.args)
+          && c.args.exists(a, a == '--reader-level=' + string(variables.level)))
   validations:
-    # `||` absorbs an error on its other side, so a Deployment update that
-    # keeps its level is allowed even beside an unreadable floor; anything
-    # else is refused then.
+    # `||` absorbs an error on its other side, so a request that isn't
+    # judged is allowed even beside an unreadable floor; a judged one is
+    # refused then.
     - expression: >-
-        variables.level == variables.oldLevel
+        !variables.judged
         || variables.level >= int(params.data['level'])
       messageExpression: >-
         'the release floor (ConfigMap {{ $configMap }}) is ' + params.data['level']
         + ': this ' + object.kind + ' runs reader level ' + string(variables.level)
         + ', a release that misreads what a newer one wrote. Roll back to a release at or above the floor'
+      reason: Forbidden
+    - expression: >-
+        !variables.judged || variables.bound
+      messageExpression: >-
+        'the release floor (ConfigMap {{ $configMap }}) is recorded: this ' + object.kind
+        + ' claims reader level ' + string(variables.level) + ' but no container starts with --reader-level='
+        + string(variables.level) + ', so nothing binds its label to the binary it runs'
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -113,12 +156,14 @@ spec:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
+
 ---
 # What this chart's release-order gate reads and writes beyond the pods:
 # this release's API replicas read the floor and record it (probing
 # admission with a dry-run create) before they go ready, and read which
 # controller holds the Lease, the one that dispatches. The controller chart
-# grants its own controller the same. `create` can't be narrowed by name.
+# grants its own controller the floor's part. `create` can't be narrowed by
+# name.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

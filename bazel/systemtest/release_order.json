@@ -10,6 +10,8 @@
   ],
   "contract": {
     "level_label": "space.pplx.net/reader-level",
+    "reader_level_flag": "--reader-level",
+    "release_n": {"commit": "1b0ce13078", "floor_policy_sha256": "cc40515a417005323470f7fe1acebd25d13b333f4461581423ce3fc107951ebb"},
     "pod_name_env": "SPACE_K8S_POD_NAME",
     "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
     "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
@@ -23,7 +25,7 @@
     "floor_denial": "the release floor (ConfigMap {config_map}) is {floor}: this {kind} runs reader level {level}",
     "apiserver_slice": {"namespace": "default", "name": "kubernetes"},
     "gating": ["space-api", "space-admin-api", "space-cluster-controller"],
-    "lease_readers": ["space-api", "space-admin-api", "space-cluster-controller"],
+    "lease_readers": ["space-api", "space-admin-api"],
     "floor_grants": {
       "space-api": ["get", "patch", "create"],
       "space-cluster-controller": ["get", "patch", "create"]

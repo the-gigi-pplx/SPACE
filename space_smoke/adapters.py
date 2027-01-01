@@ -1091,9 +1091,12 @@ def run_api_key_name(purpose: str) -> str:
 
 
 _LIVENESS_BUDGET_VALUE = re.compile(r"[1-9][0-9]{0,3}")
-# A third contender: the controller's own pod template under the API's
-# ServiceAccount, which carries the substrate's pod and node RBAC but no
-# `leases` grant, so its substrate builds and every lease call is a 403. It
+# A third contender: the controller's own pod template under an identity of
+# its own, REFUSED_CONTENDER_SERVICE_ACCOUNT, derived from the API's
+# (REFUSED_CONTENDER_SOURCE_ACCOUNT) as every grant the API's has but those
+# that can reach a Lease (refused_contender_identity): its substrate builds,
+# its release-order gate reads what it judges, and every lease call is a
+# 403, whatever Lease read the API's own gate is granted. It
 # gets its own `app.kubernetes.io/name`, so no selector of the healthy
 # Deployment's, nor KIND_CONTROLLER_SELECTOR, overlaps it. It is a bare Pod
 # bound to a healthy replica's node, and an init container holds it until the
@@ -1106,7 +1109,8 @@ RELEASE_ORDER_CONTROLLER_PODS_ENV = "SPACE_RELEASE_ORDER_CONTROLLER_PODS"
 LEASE_APISERVER_TEST_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL"
 BUDGET_CONTENDER_NAME = "space-cluster-controller-budget"
 REFUSED_CONTENDER_SELECTOR = f"app.kubernetes.io/name={REFUSED_CONTENDER_NAME}"
-REFUSED_CONTENDER_SERVICE_ACCOUNT = "space-api"
+REFUSED_CONTENDER_SERVICE_ACCOUNT = REFUSED_CONTENDER_NAME
+REFUSED_CONTENDER_SOURCE_ACCOUNT = "space-api"
 REFUSED_CONTENDER_GATE_CONTAINER = "space-smoke-gate"
 REFUSED_CONTENDER_GATE_DIR = "/space-smoke-gate"
 # The chain that cuts one controller pod off from the apiserver, in that pod's
@@ -12221,6 +12225,10 @@ console.log(JSON.stringify({
         document["metadata"]["name"] = BUDGET_CONTENDER_NAME
         document["metadata"]["labels"]["app.kubernetes.io/name"] = BUDGET_CONTENDER_NAME
         spec = document["spec"]
+        # Its Lease client never reaches an apiserver, so what its identity
+        # may do with a Lease doesn't matter; it runs as the API's, which
+        # outlives the refused contender's identity.
+        spec["serviceAccountName"] = REFUSED_CONTENDER_SOURCE_ACCOUNT
         if spec.get("hostNetwork"):
             raise SmokeConfigurationError("budget control requires a pod-local network namespace")
         spec["restartPolicy"] = "Never"
@@ -12255,16 +12263,6 @@ console.log(JSON.stringify({
     def place_refused_contender(self, *, liveness_budget: str, lease_ttl: str) -> None:
         self._require_isolated_kind("placing a refused leader-election contender")
         timings = _contender_timings(liveness_budget, lease_ttl)
-        account = f"system:serviceaccount:{KIND_NAMESPACE}:{REFUSED_CONTENDER_SERVICE_ACCOUNT}"
-        for verb in ("get", "update"):
-            allowed = self.kubectl(
-                "auth", "can-i", verb, "leases.coordination.k8s.io", "--as", account, timeout=15
-            )
-            if allowed.stdout.strip() != "no":
-                raise SmokeConfigurationError(
-                    f"{REFUSED_CONTENDER_SERVICE_ACCOUNT} may {verb} Leases "
-                    f"({allowed.stdout.strip() or allowed.detail()}); its lease calls would not be refused"
-                )
         result = self.kubectl(
             "get", "deploy", self._controller_deployment(), "-o", "json", timeout=15
         )
@@ -12277,6 +12275,20 @@ console.log(JSON.stringify({
         # A contender a killed run left behind would start the budget window
         # from its own, older container.
         self.remove_refused_contender()
+        self._apply_refused_contender_identity()
+        account = f"system:serviceaccount:{KIND_NAMESPACE}:{REFUSED_CONTENDER_SERVICE_ACCOUNT}"
+        # Asked of the controller's Lease by name, so a grant narrowed to it
+        # by `resourceNames` is seen too.
+        for verb in ("get", "update"):
+            allowed = self.kubectl(
+                "auth", "can-i", verb, f"leases.coordination.k8s.io/{CONTROLLER_LEASE_NAME}",
+                "--as", account, timeout=15,
+            )
+            if allowed.stdout.strip() != "no":
+                raise SmokeConfigurationError(
+                    f"{REFUSED_CONTENDER_SERVICE_ACCOUNT} may {verb} Leases "
+                    f"({allowed.stdout.strip() or allowed.detail()}); its lease calls would not be refused"
+                )
         _require_ok(
             self.kubectl(
                 "create", "-f", "-",
@@ -12290,6 +12302,43 @@ console.log(JSON.stringify({
             if time.monotonic() > deadline:
                 raise RuntimeError("the refused contender's gate container never started")
             time.sleep(2)
+
+    def _apply_refused_contender_identity(self) -> None:
+        """Render the contender's identity from the live grants of the API's."""
+
+        listed = {
+            kind: json.loads(_require_ok(
+                self.kubectl("get", kind, *(("-A",) if namespaced else ()), "-o", "json", timeout=30),
+                f"read the {kind}",
+            )).get("items") or []
+            for kind, namespaced in (
+                ("rolebindings", True), ("clusterrolebindings", False),
+                ("roles", True), ("clusterroles", False),
+            )
+        }
+        roles = {
+            (role.get("kind") or kind, (role.get("metadata") or {}).get("namespace") or "",
+             (role.get("metadata") or {}).get("name") or ""): role
+            for kind, items in (("Role", listed["roles"]), ("ClusterRole", listed["clusterroles"]))
+            for role in items
+        }
+        documents = refused_contender_identity(
+            [*listed["rolebindings"], *listed["clusterrolebindings"]], roles
+        )
+        by_namespace: dict[str, list[dict[str, Any]]] = {}
+        for document in documents:
+            namespace = (document.get("metadata") or {}).get("namespace") or KIND_NAMESPACE
+            by_namespace.setdefault(namespace, []).append(document)
+        for namespace, items in sorted(by_namespace.items()):
+            _require_ok(
+                self.kubectl(
+                    *(("-n", namespace) if namespace != KIND_NAMESPACE else ()),
+                    "apply", "-f", "-",
+                    input_text=json.dumps({"apiVersion": "v1", "kind": "List", "items": items}),
+                    timeout=30,
+                ),
+                f"apply the refused contender's identity in {namespace}",
+            )
 
     def release_refused_contender(self) -> None:
         # A plain retry of the read, which kubectl can briefly fail.
@@ -12336,6 +12385,20 @@ console.log(JSON.stringify({
             ),
             "delete the refused leader-election contender",
         )
+        # Its identity, wherever it was rendered, by the label every part of
+        # it carries (refused_contender_identity).
+        for kinds, scope in (
+            ("serviceaccounts", ()), ("rolebindings,roles", ("-A",)),
+            ("clusterrolebindings,clusterroles", ()),
+        ):
+            _require_ok(
+                self.kubectl(
+                    "delete", kinds, *scope, "-l", REFUSED_CONTENDER_SELECTOR,
+                    "--ignore-not-found", "--wait=false",
+                    timeout=60 if wait else CLEANUP_REQUEST_SECONDS,
+                ),
+                "delete the refused contender's identity",
+            )
         if not wait:
             return
         deadline = time.monotonic() + 120
@@ -14309,6 +14372,88 @@ def task_exit(line: str) -> tuple[str, int, float] | None:
         )
     except (TypeError, ValueError):
         return None
+
+
+def _reaches_leases(rule: Mapping[str, Any]) -> bool:
+    groups = rule.get("apiGroups") or []
+    resources = rule.get("resources") or []
+    return bool({"coordination.k8s.io", "*"} & set(groups)) and bool({"leases", "*"} & set(resources))
+
+
+def refused_contender_identity(
+    bindings: Sequence[Mapping[str, Any]],
+    roles: Mapping[tuple[str, str, str], Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """The refused contender's identity: every grant of the API's, none that reaches a Lease.
+
+    `bindings` are the cluster's RoleBindings and ClusterRoleBindings, and
+    `roles` its Roles and ClusterRoles keyed by (kind, namespace, name),
+    namespace "" for a ClusterRole. Each binding of
+    REFUSED_CONTENDER_SOURCE_ACCOUNT gets a twin binding
+    REFUSED_CONTENDER_SERVICE_ACCOUNT, to the same role when none of its
+    rules reaches a Lease and otherwise to a copy without them (none when
+    nothing is left). Derived from the live grants, so a grant a chart adds
+    to the API's identity reaches the contender's too, a Lease read among
+    them excepted. A rule that reaches Leases through `*` with other
+    resources can't be narrowed, so it is refused. Every document carries
+    REFUSED_CONTENDER_SELECTOR's label, which its cleanup deletes by.
+    """
+
+    label_key, label_value = REFUSED_CONTENDER_SELECTOR.split("=", 1)
+
+    def metadata(name: str, namespace: str) -> dict[str, Any]:
+        return {
+            "name": name,
+            **({"namespace": namespace} if namespace else {}),
+            "labels": {label_key: label_value},
+        }
+
+    documents: list[dict[str, Any]] = [{
+        "apiVersion": "v1", "kind": "ServiceAccount",
+        "metadata": metadata(REFUSED_CONTENDER_SERVICE_ACCOUNT, KIND_NAMESPACE),
+    }]
+    for binding in bindings:
+        meta = binding.get("metadata") or {}
+        namespace = meta.get("namespace") or ""
+        if not any(
+            subject.get("kind") == "ServiceAccount"
+            and subject.get("name") == REFUSED_CONTENDER_SOURCE_ACCOUNT
+            and (subject.get("namespace") or namespace) == KIND_NAMESPACE
+            for subject in binding.get("subjects") or []
+        ):
+            continue
+        ref = binding.get("roleRef") or {}
+        key = (ref.get("kind") or "", namespace if ref.get("kind") == "Role" else "", ref.get("name") or "")
+        role = roles.get(key)
+        if role is None:
+            raise SmokeConfigurationError(f"{meta.get('name')} binds {key}, which doesn't exist")
+        rules = list(role.get("rules") or [])
+        kept = [rule for rule in rules if not _reaches_leases(rule)]
+        for rule in rules:
+            if _reaches_leases(rule) and "*" in (rule.get("resources") or []):
+                raise SmokeConfigurationError(
+                    f"{key} grants every resource of {rule.get('apiGroups')}; its Lease grant can't be dropped"
+                )
+        if not kept:
+            continue
+        twin = f"{REFUSED_CONTENDER_NAME}-{meta.get('name')}"
+        if kept != rules:
+            copy_kind = "Role" if namespace else "ClusterRole"
+            documents.append({
+                "apiVersion": "rbac.authorization.k8s.io/v1", "kind": copy_kind,
+                "metadata": metadata(twin, namespace), "rules": kept,
+            })
+            ref = {"apiGroup": "rbac.authorization.k8s.io", "kind": copy_kind, "name": twin}
+        documents.append({
+            "apiVersion": "rbac.authorization.k8s.io/v1", "kind": binding.get("kind"),
+            "metadata": metadata(twin, namespace),
+            "subjects": [{
+                "kind": "ServiceAccount", "name": REFUSED_CONTENDER_SERVICE_ACCOUNT,
+                "namespace": KIND_NAMESPACE,
+            }],
+            "roleRef": dict(ref),
+        })
+    return documents
 
 
 def refused_contender_pod(

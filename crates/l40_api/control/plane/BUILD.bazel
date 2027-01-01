@@ -5,6 +5,13 @@ exports_files(
     visibility = ["//bazel:__pkg__"],
 )
 
+# Its docs name the release N that N+1 pins; the release-pair chart test
+# holds them to the contract's pin.
+exports_files(
+    ["src/release_order.rs"],
+    visibility = ["//scripts/tests:__pkg__"],
+)
+
 space_rust_library(
     name = "lib",
     srcs = [

@@ -22,10 +22,13 @@ from space_smoke.adapters import (
     LEASE_TTL_ENV,
     LIVENESS_BUDGET_ENV,
     REFUSED_CONTENDER_NAME,
+    REFUSED_CONTENDER_SELECTOR,
+    REFUSED_CONTENDER_SERVICE_ACCOUNT,
     RELEASE_ORDER_CONTROLLER_PODS_ENV,
     KindConfig,
     KindHarness,
     _LeaseOwnership,
+    refused_contender_identity,
     refused_contender_pod,
     task_exit,
 )
@@ -250,6 +253,72 @@ class RefusedContenderPodTest(unittest.TestCase):
         self.assertEqual(env["X"], "1")
         self.assertEqual(sum(e["name"] == RELEASE_ORDER_CONTROLLER_PODS_ENV
                              for e in pod["spec"]["containers"][0]["env"]), 1)
+
+
+class RefusedContenderIdentityTest(unittest.TestCase):
+    """The contender's identity has every grant of the API's but any reaching a Lease."""
+
+    API = {"kind": "ServiceAccount", "name": "space-api", "namespace": "space"}
+    LEASE = {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
+             "resourceNames": ["cluster-controller"], "verbs": ["get"]}
+    FLOOR = {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"]}
+    PODS = {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]}
+
+    def binding(self, kind: str, name: str, namespace: str, ref_kind: str, ref: str,
+                subject: dict[str, str] | None = None) -> dict[str, Any]:
+        return {"kind": kind, "metadata": {"name": name, **({"namespace": namespace} if namespace else {})},
+                "subjects": [subject or self.API], "roleRef": {"kind": ref_kind, "name": ref}}
+
+    def identity(self) -> list[dict[str, Any]]:
+        bindings = [
+            self.binding("RoleBinding", "space-release-floor", "space", "Role", "space-release-floor"),
+            self.binding("RoleBinding", "space-api-pods", "space", "Role", "space-api-pods"),
+            self.binding("RoleBinding", "apiservers", "default", "Role", "apiservers"),
+            self.binding("ClusterRoleBinding", "space-api-nodes", "", "ClusterRole", "space-api-nodes"),
+            self.binding("RoleBinding", "lease-only", "space", "Role", "lease-only"),
+            self.binding("RoleBinding", "other", "space", "Role", "space-api-pods",
+                         {"kind": "ServiceAccount", "name": "other", "namespace": "space"}),
+        ]
+        roles = {
+            ("Role", "space", "space-release-floor"): {"rules": [self.FLOOR, self.LEASE]},
+            ("Role", "space", "space-api-pods"): {"rules": [self.PODS]},
+            ("Role", "default", "apiservers"): {"rules": [self.FLOOR]},
+            ("ClusterRole", "", "space-api-nodes"): {"rules": [self.PODS]},
+            ("Role", "space", "lease-only"): {"rules": [self.LEASE]},
+        }
+        return refused_contender_identity(bindings, roles)
+
+    def test_every_grant_but_a_lease_reaches_the_contender(self) -> None:
+        documents = self.identity()
+        label = dict([REFUSED_CONTENDER_SELECTOR.split("=", 1)])
+        for document in documents:
+            self.assertEqual(document["metadata"]["labels"], label, document)
+        self.assertEqual(documents[0]["kind"], "ServiceAccount")
+        self.assertEqual(documents[0]["metadata"]["name"], REFUSED_CONTENDER_SERVICE_ACCOUNT)
+        bindings = {(d["metadata"].get("namespace", ""), d["roleRef"]["kind"], d["roleRef"]["name"])
+                    for d in documents if d["kind"].endswith("Binding")}
+        twin = f"{REFUSED_CONTENDER_NAME}-space-release-floor"
+        self.assertEqual(bindings, {
+            ("space", "Role", twin),
+            ("space", "Role", "space-api-pods"),
+            ("default", "Role", "apiservers"),
+            ("", "ClusterRole", "space-api-nodes"),
+        })
+        for document in documents:
+            if document["kind"].endswith("Binding"):
+                self.assertEqual(document["subjects"], [{
+                    "kind": "ServiceAccount", "name": REFUSED_CONTENDER_SERVICE_ACCOUNT, "namespace": "space",
+                }])
+        copies = [d for d in documents if d["kind"] in ("Role", "ClusterRole")]
+        self.assertEqual([(c["metadata"]["name"], c["rules"]) for c in copies], [(twin, [self.FLOOR])])
+
+    def test_a_lease_grant_it_cant_narrow_is_refused(self) -> None:
+        wildcard = {"apiGroups": ["*"], "resources": ["*"], "verbs": ["get"]}
+        bindings = [self.binding("RoleBinding", "all", "space", "Role", "all")]
+        with self.assertRaises(SmokeConfigurationError):
+            refused_contender_identity(bindings, {("Role", "space", "all"): {"rules": [wildcard]}})
+        with self.assertRaises(SmokeConfigurationError):
+            refused_contender_identity(bindings, {})
 
 
 if __name__ == "__main__":

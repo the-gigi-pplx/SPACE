@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `5a77670403`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `1b0ce13078`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -346,7 +346,7 @@ reconciler), it waits while:
 | Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`5a77670403`) deployed everywhere first, because N is its rollback floor.
+(`1b0ce13078`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -376,7 +376,9 @@ finds a Ready controller pod at level 3 and starts at once. The API's
 evidence that an executor at its level runs is a Ready controller pod at
 that level in its own pod list that runs the dispatcher now: its
 dispatcher is on and it runs the reconcilers, as the holder of the
-`cluster-controller` `Lease` (which the gate reads beside the pods) or
+`cluster-controller` `Lease` (which the gate reads beside the pods; only
+a gate that judges executors reads it, so no controller and no release
+without that rule needs the grant) or
 with its election switched off. A warm standby is Ready too but runs
 nothing, so it isn't that evidence. The controller's readiness marker is set
 only after it passed its own order and reached the `Lease` (won it, or
@@ -455,12 +457,14 @@ the API's and admin API's startup probe on `/healthz`. For each gating
 Deployment (API, admin API, controller): `SPACE_K8S_POD_NAME` from the
 downward API, both selectors, which must select exactly the pair's API
 pods and its controller pods, and a ServiceAccount that may list pods and
-record the floor in the namespace, may read the controller `Lease`, and
-may read the apiservers' `default/kubernetes` EndpointSlice (resolved
+record the floor in the namespace, may read the controller `Lease` if
+its gate judges executors (the API and the admin API), and may read the apiservers' `default/kubernetes` EndpointSlice (resolved
 through the rendered Roles and bindings). The controller runs in
 the `cluster-controller` container with literal dispatcher and election
-switches, and the floor's admission policy guards every pair pod's
-creation, every pair Deployment and the floor's probe, which it refuses
+switches, every pair Deployment starts a container with its level's flag,
+and the floor's admission policy guards every pair pod's creation and
+every update that swaps its image or level, every pair Deployment and the
+floor's probe, and refuses a labelled pod without its level's flag, which it refuses
 with the denial the gate matches. The scripts that
 wait for the API before driving it read `/readyz`, not the `/healthz` the
 API answers while it starts. A mutation test breaks each of these in turn and checks
@@ -486,14 +490,29 @@ rollback removes it.
 Two readers enforce it. The api chart's `ValidatingAdmissionPolicy`
 (`templates/release-floor.yaml`, bound to the release namespace, with the
 ConfigMap as its parameter and `failurePolicy: Fail`) refuses every pair
-pod created below the floor, the replica of a release before the gate
+pod created below the floor (or updated in place to another image or
+level), the replica of a release before the gate
 (the base), which can't check the floor itself, however its creation
 comes about: a Deployment rolled back, an old ReplicaSet scaled up, or a
 pod made by hand. It also refuses a pair Deployment whose pod template
 moves below the floor, so that rollout is refused at once rather than
 stalled; a Deployment update that keeps its level (a scale, a restart,
 the Deployment controller's writes) passes there, and its pods are judged
-as they are created. Without the ConfigMap nothing is refused. And every
+as they are created. Without the ConfigMap nothing is refused.
+
+A pod's level is its label, and the label is bound to the binary the pod
+runs: each pair chart starts its binary with the level's flag
+(`--reader-level=<level>`, `release::READER_LEVEL_FLAG`, named once per
+template beside the label), a binary refuses a flag that isn't its own
+level's (`release::running_at`, before it does anything else), and the
+base binary, which predates the flag, exits on it as an unknown argument.
+The policy refuses a labelled pod or template none of whose containers
+carries its level's flag. So an image-only rollback (`kubectl set image`,
+or an in-place pod update) to the base under a chart at or above the floor
+admits a pod whose binary never starts; `maxUnavailable: 0` keeps the old
+replicas serving, and nothing the base misreads is read. The flag is
+optional, so a launch outside the charts (a test, a bare process) claims
+no level and runs as before. And every
 gated replica holds while its own level is below the floor
 (`below_floor`), which covers a future release's floor over N+1.
 
@@ -515,8 +534,11 @@ Until then the replica holds (`floor_unrecorded`) and reads again, so no
 N+1 replica goes ready, and none writes a row the base misreads, before
 every apiserver enforces the floor. A cluster without the policy never
 refuses the probe, so N+1 never goes ready there; the N that N+1 pins
-renders it, and a chart test holds the pinned commit's policy equal to
-this tree's.
+renders it. The contract names that N (`release_n`: its commit and the
+digest of the policy it renders); a chart test holds every pin in these
+docs to the commit and this tree's policy to the digest, hermetically, and
+the pinned commit's policy to the digest wherever it is fetched, and the
+KinD lane refuses any other N or any N whose policy has another digest.
 
 The floor comes down only once nothing needs it: N's cluster controller
 (the release whose rules drain a rollback), after its own order is met,
@@ -704,6 +726,18 @@ Evidence is kept outside this repository, grouped as follows:
   that the base redelivers a superseded suspend is wrong (the base refuses
   an open under a superseded key), and the floor docs that said so are
   corrected.
+  `round156.txt` (at `7362da353e`) raised a P1 and a P2, both fixed. The
+  api chart granted the API's account `get` on the controller `Lease`, and
+  the leader-election smoke ran its refused contender as that account, so
+  the contender read the `Lease` and went ready: a gate now reads the
+  `Lease` only if it judges executors (the API's), and the smoke's refused
+  contender runs as its own account, whose grants are derived from the
+  API's live grants minus any `Lease` rule. And the pin test skipped under
+  Bazel: the pin and its policy digest are now in the contract, and the
+  docs are the test's data. `round157-n.txt` (N at `5a77670403`) raised a
+  P1 and a P2, both fixed in N and here: the level label wasn't bound to
+  the binary (the level's flag binds it now), and pod updates weren't
+  judged (an update that swaps an image or the level is judged now).
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a
@@ -1086,11 +1120,9 @@ in-progress answer under a suspend.
   that starts then holds (no dispatching controller at its level); the replicas already serving keep serving. That is the switch
   stopping all operation execution, as documented, now also read by the
   gate.
-- The rollback floor can't stop what admission doesn't see. The base and
-  main binaries don't check that their pod's reader-level label matches
-  the binary, so replacing the image of an N+ Deployment (or pod) with a
-  base image under the N+ label (`kubectl set image`) passes the policy,
-  and nothing in main can be changed to refuse it. A bare process isn't
+- The rollback floor can't stop what admission doesn't see. A pod that
+  puts its level's flag on a container other than the one running the
+  pair binary isn't told apart; no chart renders one. A bare process isn't
   covered either; it already needs a declared single-version run. The
   probe asks every apiserver the `default/kubernetes` slice lists, so an
   apiserver missing from that slice (a misconfigured control plane) isn't

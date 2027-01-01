@@ -394,6 +394,25 @@ fn every_rule_that_reads_releases_needs_the_pods() {
     assert!(needs_pods(N_RULES, Role::ClusterController));
 }
 
+/// Only a replica that judges which controller executes reads the controller
+/// `Lease`, so a controller's gate needs no `Lease` grant beyond its election's
+/// (and a contender refused every `Lease` call still passes its order).
+#[test]
+fn only_a_reader_that_judges_executors_reads_the_lease() {
+    for rules in [RULES, N_RULES] {
+        assert!(!needs_executors(rules, Role::ClusterController));
+        assert_eq!(
+            needs_executors(rules, Role::Api),
+            rules.api_needs_controller_at.is_some()
+        );
+        assert_eq!(
+            current_controller_hold(rules, Role::ClusterController, &[]),
+            None
+        );
+    }
+    assert!(needs_executors(RULES, Role::Api));
+}
+
 fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {
     pods::PairPod {
         name: name.to_owned(),
@@ -512,6 +531,7 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
         ("floor_config_map", floor::CONFIG_MAP),
         ("floor_level_key", floor::LEVEL_KEY),
         ("floor_probe", floor::PROBE),
+        ("reader_level_flag", release::READER_LEVEL_FLAG),
     ] {
         assert_eq!(contract[key].as_str(), Some(name), "{key}");
     }
@@ -546,11 +566,18 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
     let mut listed = serde_json::from_value::<Vec<String>>(contract["gating"].clone())?;
     listed.sort_unstable();
     assert_eq!(listed, gating);
-    // Every replica that reads the pods reads the controller Lease beside
-    // them (`PairPods::seen`), for the holder that dispatches.
+    // Every replica that judges which controller executes reads the
+    // controller Lease (`PairPods::seen`), for the holder that dispatches;
+    // no other gate reads it.
+    let mut lease_readers: Vec<&str> = [Role::Api, Role::ClusterController]
+        .into_iter()
+        .filter(|role| needs_executors(RULES, *role))
+        .flat_map(services)
+        .collect();
+    lease_readers.sort_unstable();
     let mut readers = serde_json::from_value::<Vec<String>>(contract["lease_readers"].clone())?;
     readers.sort_unstable();
-    assert_eq!(readers, gating);
+    assert_eq!(readers, lease_readers);
     let mut grants = std::collections::BTreeMap::new();
     for role in [Role::Api, Role::ClusterController] {
         let mut verbs = Vec::new();

@@ -8,6 +8,7 @@ over the deployable `space-cluster` umbrella: the two can't drift apart.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import subprocess
 
@@ -300,6 +301,48 @@ MUTATIONS = {
         if "floor_denial" in CONTRACT
         else {}
     ),
+    # Only a release that binds its label to its binary.
+    **(
+        {
+            "no level flag": lambda docs: [
+                container.update(
+                    args=[
+                        arg
+                        for arg in container.get("args") or []
+                        if not arg.startswith(CONTRACT["reader_level_flag"] + "=")
+                    ]
+                )
+                for container in _deployment(docs, "space-cluster-controller")["spec"][
+                    "template"
+                ]["spec"]["containers"]
+            ],
+            "flag at another level": lambda docs: [
+                container.update(
+                    args=[
+                        CONTRACT["reader_level_flag"] + "=9"
+                        if arg.startswith(CONTRACT["reader_level_flag"] + "=")
+                        else arg
+                        for arg in container.get("args") or []
+                    ]
+                )
+                for container in _deployment(docs, "space-internal-api")["spec"][
+                    "template"
+                ]["spec"]["containers"]
+            ],
+            "pod updates unjudged": lambda docs: [
+                rule.update(operations=["CREATE"])
+                for rule in next(
+                    d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
+                )["spec"]["matchConstraints"]["resourceRules"]
+                if "pods" in rule["resources"]
+            ],
+            "binding unchecked": lambda docs: next(
+                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
+            )["spec"]["validations"].pop(),
+        }
+        if "reader_level_flag" in CONTRACT
+        else {}
+    ),
     # Only a release whose gate reads the election counts on it.
     **(
         {
@@ -412,29 +455,56 @@ def _policy_of(text: str) -> str:
     return text.split("\n---\n# What this chart's release-order gate", 1)[0].rstrip()
 
 
-@pytest.mark.skipif(
-    not README.exists() or "apiserver_slice" not in CONTRACT,
-    reason="only N+1, which pins N, with its docs in the tree",
-)
-def test_the_pinned_release_n_is_one_commit_that_installs_this_floor_policy():
+def _digest(text: str) -> str:
+    return hashlib.sha256(_policy_of(text).encode()).hexdigest()
+
+
+# The release N this release pins (`contract.release_n`, N+1 only): the
+# commit deployed everywhere first, and the digest of the floor policy it
+# renders, which N+1's probe is judged by.
+RELEASE_N = CONTRACT.get("release_n")
+
+
+@pytest.mark.skipif(not RELEASE_N, reason="only N+1 pins a release N")
+def test_the_pinned_release_n_is_one_commit_that_renders_this_floor_policy():
     # N+1 goes ready only once N's api chart's policy refuses its probe, so
-    # the N it names must be one commit everywhere, and that commit must
-    # render the policy this tree's probe matches (the KinD lane refuses any
-    # other N too).
+    # the N it names must be one commit everywhere, and the policy that
+    # commit renders must be this tree's. Hermetic: the contract carries the
+    # pin and the policy's digest, and the docs that name the pin are this
+    # test's data.
+    pin = RELEASE_N["commit"]
     readme = README.read_text()
-    (pin,) = re.findall(r"^\| N \| `([0-9a-f]{10,40})`", readme, re.M)
-    named = re.findall(r"`([0-9a-f]{10})`\) deployed everywhere first", readme)
+    named = re.findall(r"^\| N \| `([0-9a-f]{10,40})`", readme, re.M)
+    named += re.findall(r"`([0-9a-f]{10})`\) deployed everywhere first", readme)
     named += re.findall(
         r"requires release N \(`([0-9a-f]{10})`", RELEASE_ORDER.read_text()
     )
-    assert named and set(named) == {pin}, (pin, named)
+    assert len(named) >= 3 and set(named) == {pin}, (pin, named)
+    ours = (REPO_ROOT / FLOOR_POLICY).read_text()
+    assert _digest(ours) == RELEASE_N["floor_policy_sha256"], pin
+
+
+@pytest.mark.skipif(not RELEASE_N, reason="only N+1 pins a release N")
+def test_the_pinned_commit_renders_the_policy_its_digest_names():
+    # Where the pinned commit is at hand (a checkout that fetched N's
+    # branch; the KinD lane checks the same of the N it deploys), what it
+    # renders must be what the digest names. A commit that is there but
+    # doesn't render the policy fails.
+    pin = RELEASE_N["commit"]
+    if not (REPO_ROOT / ".git").exists():
+        pytest.skip("no checkout to read the pinned commit from")
+    present = subprocess.run(
+        ["git", "cat-file", "-e", f"{pin}^{{commit}}"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+    )
+    if present.returncode != 0:
+        pytest.skip(f"the pinned commit {pin} isn't fetched into this checkout")
     git = subprocess.run(
         ["git", "show", f"{pin}:{FLOOR_POLICY}"],
         cwd=REPO_ROOT,
         capture_output=True,
         text=True,
     )
-    if git.returncode != 0:
-        pytest.skip(f"the pinned commit isn't in this checkout: {git.stderr.strip()}")
-    ours = (REPO_ROOT / FLOOR_POLICY).read_text()
-    assert _policy_of(git.stdout) == _policy_of(ours), pin
+    assert git.returncode == 0, (pin, git.stderr)
+    assert _digest(git.stdout) == RELEASE_N["floor_policy_sha256"], pin

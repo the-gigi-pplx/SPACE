@@ -22,6 +22,12 @@ struct Cli {
     /// Namespace of the leadership `Lease`; the downward-API pod namespace.
     #[arg(long, env = "POD_NAMESPACE", default_value = DEFAULT_LEASE_NAMESPACE)]
     pod_namespace: String,
+
+    /// The reader level this pod is labelled with
+    /// (`pplx_space_postgres_pool::release::READER_LEVEL_FLAG`): the binary
+    /// refuses to run at any other, so the label names the binary it runs.
+    #[arg(long)]
+    reader_level: Option<u32>,
 }
 
 impl From<Cli> for ClusterControllerConfig {
@@ -40,6 +46,7 @@ impl From<Cli> for ClusterControllerConfig {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    pplx_space_postgres_pool::release::running_at(cli.reader_level)?;
     let telemetry = pplx_space_service_host::init_service(SERVICE_NAME)?;
     let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
 

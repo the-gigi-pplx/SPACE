@@ -39,6 +39,12 @@ struct Cli {
     /// pools.
     #[arg(long, env = "POSTGRES_CONNECTION_STRING", hide_env_values = true)]
     postgres_connection_string: String,
+
+    /// The reader level this pod is labelled with
+    /// (`pplx_space_postgres_pool::release::READER_LEVEL_FLAG`): the binary
+    /// refuses to run at any other, so the label names the binary it runs.
+    #[arg(long)]
+    reader_level: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -74,7 +80,9 @@ impl From<Cli> for ApiRunConfig {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = ApiRunConfig::from(Cli::parse());
+    let cli = Cli::parse();
+    pplx_space_postgres_pool::release::running_at(cli.reader_level)?;
+    let config = ApiRunConfig::from(cli);
     let telemetry = pplx_space_service_host::init_service(config.service_name())?;
     let shutdown_token = pplx_space_service_lifecycle::shutdown::shutdown_token();
 
