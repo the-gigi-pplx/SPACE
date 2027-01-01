@@ -138,6 +138,41 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ .Release.Name }}-cluster-controller-release-order
+---
+# The apiservers' own EndpointSlice (default/kubernetes), which the
+# controller reads when it records the floor, to ask every apiserver
+# whether it enforces it (the api chart grants its API the same). The slice
+# lives in `default`, so this Role does too.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-cluster-controller-apiservers
+  namespace: default
+  labels:
+    app.kubernetes.io/name: space-cluster-controller
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    resourceNames: ["kubernetes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-cluster-controller-apiservers
+  namespace: default
+  labels:
+    app.kubernetes.io/name: space-cluster-controller
+    app.kubernetes.io/instance: {{ .Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-cluster-controller-apiservers
 {{- if eq (.Values.reconcilers.nodeDrain.env.SPACE_NODE_DRAIN_TERMINATOR_KIND | default "aws") "kube-delete" }}
 ---
 # kube-delete terminator backend: cluster-controller-only delete on

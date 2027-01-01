@@ -265,6 +265,41 @@ MUTATIONS = {
         else {}
     ),
     "policy misses pods": _policy_without("pods"),
+    **(
+        {
+            "no apiserver read": lambda docs: [
+                d["rules"].__setitem__(
+                    slice(None),
+                    [
+                        rule
+                        for rule in d.get("rules") or []
+                        if "endpointslices" not in rule.get("resources", [])
+                    ],
+                )
+                for d in docs
+                if d.get("kind") in ("Role", "ClusterRole") and d.get("rules")
+            ],
+            "apiserver read in the pair's namespace": lambda docs: [
+                d["metadata"].update(namespace="space")
+                for d in docs
+                if d.get("kind") in ("Role", "RoleBinding")
+                and d["metadata"].get("namespace") == "default"
+            ],
+        }
+        if "apiserver_slice" in CONTRACT
+        else {}
+    ),
+    **(
+        {
+            "denial without the floor": lambda docs: next(
+                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
+            )["spec"]["validations"][0].update(
+                messageExpression="'the release floor refuses this ' + object.kind"
+            )
+        }
+        if "floor_denial" in CONTRACT
+        else {}
+    ),
     # Only a release whose gate reads the election counts on it.
     **(
         {
@@ -365,3 +400,41 @@ def test_the_pair_check_refuses_each_broken_render(mutation):
     MUTATIONS[mutation](documents)
     with pytest.raises(AssertionError):
         assert_release_pair(documents, mutation)
+
+
+README = REPO_ROOT / "docs/transmuter/g7-shared-core/README.md"
+RELEASE_ORDER = REPO_ROOT / "crates/l40_api/control/plane/src/release_order.rs"
+FLOOR_POLICY = "infra/space/kind/charts/space-api-local/templates/release-floor.yaml"
+
+
+def _policy_of(text: str) -> str:
+    # The policy and its binding: what N+1's probe is judged by.
+    return text.split("\n---\n# What this chart's release-order gate", 1)[0].rstrip()
+
+
+@pytest.mark.skipif(
+    not README.exists() or "apiserver_slice" not in CONTRACT,
+    reason="only N+1, which pins N, with its docs in the tree",
+)
+def test_the_pinned_release_n_is_one_commit_that_installs_this_floor_policy():
+    # N+1 goes ready only once N's api chart's policy refuses its probe, so
+    # the N it names must be one commit everywhere, and that commit must
+    # render the policy this tree's probe matches (the KinD lane refuses any
+    # other N too).
+    readme = README.read_text()
+    (pin,) = re.findall(r"^\| N \| `([0-9a-f]{10,40})`", readme, re.M)
+    named = re.findall(r"`([0-9a-f]{10})`\) deployed everywhere first", readme)
+    named += re.findall(
+        r"requires release N \(`([0-9a-f]{10})`", RELEASE_ORDER.read_text()
+    )
+    assert named and set(named) == {pin}, (pin, named)
+    git = subprocess.run(
+        ["git", "show", f"{pin}:{FLOOR_POLICY}"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if git.returncode != 0:
+        pytest.skip(f"the pinned commit isn't in this checkout: {git.stderr.strip()}")
+    ours = (REPO_ROOT / FLOOR_POLICY).read_text()
+    assert _policy_of(git.stdout) == _policy_of(ours), pin

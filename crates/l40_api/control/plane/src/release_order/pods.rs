@@ -362,12 +362,23 @@ impl PairPods {
         let api_selector = required(API_PODS_ENV)?;
         let controller_selector = required(CONTROLLER_PODS_ENV)?;
         let own = required(POD_NAME_ENV)?;
-        let client = bounded(kube::Client::try_default()).await?;
+        let config = match tokio::time::timeout(CALL_BUDGET, kube::Config::infer()).await {
+            Ok(Ok(config)) => config,
+            Ok(Err(error)) => return Err(PodsError::List(error.to_string())),
+            Err(_) => {
+                return Err(PodsError::List(format!(
+                    "no configuration within {}s",
+                    CALL_BUDGET.as_secs()
+                )));
+            }
+        };
+        let client = kube::Client::try_from(config.clone())
+            .map_err(|error| PodsError::List(error.to_string()))?;
         let pods = kube::Api::default_namespaced(client.clone());
         Ok(Self {
             pods,
             leases: kube::Api::default_namespaced(client.clone()),
-            floor: super::floor::FloorStore::new(client, own.clone()),
+            floor: super::floor::FloorStore::new(client, config, own.clone()),
             api_selector,
             controller_selector,
             own,

@@ -156,3 +156,39 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ .Release.Name }}-release-floor
+---
+# The apiservers' own EndpointSlice (default/kubernetes), which this
+# release's API replicas read when they record the floor: each apiserver
+# admits through its own cache of it, so the raise asks every apiserver at
+# its address (floor::FloorStore::enforced). The slice lives in `default`,
+# so this Role does too.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-release-floor-apiservers
+  namespace: default
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    resourceNames: ["kubernetes"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-release-floor-apiservers
+  namespace: default
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Release.Namespace }}-{{ .Release.Name }}-release-floor-apiservers

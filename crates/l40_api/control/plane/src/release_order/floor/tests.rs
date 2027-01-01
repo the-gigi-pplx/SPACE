@@ -91,11 +91,12 @@ fn a_floor_that_is_not_a_level_reads_as_unreadable() {
     assert_eq!(recorded(map(None)), Err(FloorError::Unreadable(None)));
 }
 
-/// A raise counts as enforced only once admission refuses a probe one level
-/// below the floor, and only the policy's refusal counts: an RBAC `403`
-/// says nothing about the floor.
+/// A raise counts as enforced only once every apiserver refuses a probe one
+/// level below the floor, and only the floor policy's own denial at that
+/// floor counts: an RBAC `403`, another admission policy's, or the floor
+/// policy's at a lower floor says nothing about this floor.
 #[test]
-fn only_the_policy_refusing_a_below_floor_probe_proves_the_floor_enforced() {
+fn only_the_floor_policys_denial_at_the_floor_proves_it_enforced() {
     let probe = probe(2);
     assert_eq!(probe.metadata.name.as_deref(), Some(PROBE));
     assert_eq!(
@@ -112,14 +113,111 @@ fn only_the_policy_refusing_a_below_floor_probe_proves_the_floor_enforced() {
             .and_then(|data| data.get(LEVEL_KEY).cloned()),
         Some("0".to_owned())
     );
-    assert!(refused_by_policy(
-        403,
-        "configmaps \"space-release-floor-probe\" is forbidden: ValidatingAdmissionPolicy \
-         'space-space-release-floor' with binding 'space-space-release-floor' denied request"
-    ));
-    assert!(!refused_by_policy(
-        403,
-        "configmaps is forbidden: User \"system:serviceaccount:space:api\" cannot create resource"
-    ));
-    assert!(!refused_by_policy(409, "ValidatingAdmissionPolicy"));
+    let vap = |policy: &str, message: &str| {
+        format!(
+            "configmaps \"space-release-floor-probe\" is forbidden: ValidatingAdmissionPolicy \
+             '{policy}' with binding '{policy}' denied request: {message}"
+        )
+    };
+    let floor = |at: &str| {
+        vap(
+            "space-space-release-floor",
+            &format!(
+                "{}, a release that misreads what a newer one wrote. Roll back to a release at \
+                 or above the floor",
+                denial(at, "ConfigMap", 1)
+            ),
+        )
+    };
+    assert!(refused_by_floor(403, &floor("2"), 2));
+    assert!(refused_by_floor(403, &floor("3"), 2), "a higher floor");
+    assert!(!refused_by_floor(403, &floor("1"), 2), "a lower floor");
+    assert!(!refused_by_floor(403, &floor("2x"), 2), "not a level");
+    assert!(!refused_by_floor(409, &floor("2"), 2));
+    assert!(
+        !refused_by_floor(
+            403,
+            &vap("require-team-label", "every ConfigMap needs a team label"),
+            2
+        ),
+        "another admission policy"
+    );
+    assert!(
+        !refused_by_floor(
+            403,
+            "configmaps is forbidden: User \"system:serviceaccount:space:api\" cannot create \
+             resource",
+            2
+        ),
+        "RBAC"
+    );
+    assert!(
+        !refused_by_floor(403, &denial("2", "Pod", 1), 2),
+        "a pod's denial, not the probe's"
+    );
+}
+
+/// The probe asks every apiserver in the slice at its own address, IPv6
+/// included, whatever its conditions; a slice that names no apiserver or no
+/// port answers nothing.
+#[test]
+fn every_apiserver_in_the_slice_is_asked() {
+    use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort};
+    let endpoint = |address: &str, ready: bool| Endpoint {
+        addresses: vec![address.to_owned()],
+        conditions: Some(EndpointConditions {
+            ready: Some(ready),
+            ..EndpointConditions::default()
+        }),
+        ..Endpoint::default()
+    };
+    let slice = |ports: Vec<EndpointPort>, endpoints: Vec<Endpoint>| EndpointSlice {
+        address_type: "IPv4".to_owned(),
+        endpoints,
+        ports: Some(ports),
+        ..EndpointSlice::default()
+    };
+    let https = EndpointPort {
+        name: Some("https".to_owned()),
+        port: Some(6443),
+        ..EndpointPort::default()
+    };
+    assert_eq!(
+        apiservers(&slice(
+            vec![https.clone()],
+            vec![
+                endpoint("10.0.0.1", true),
+                endpoint("10.0.0.2", false),
+                endpoint("fd00::3", true)
+            ]
+        )),
+        Ok(vec![
+            "https://10.0.0.1:6443".to_owned(),
+            "https://10.0.0.2:6443".to_owned(),
+            "https://[fd00::3]:6443".to_owned(),
+        ])
+    );
+    let unnamed = EndpointPort {
+        name: None,
+        ..https.clone()
+    };
+    assert_eq!(
+        apiservers(&slice(
+            vec![unnamed.clone()],
+            vec![endpoint("10.0.0.1", true)]
+        )),
+        Ok(vec!["https://10.0.0.1:6443".to_owned()])
+    );
+    assert_eq!(
+        apiservers(&slice(
+            vec![unnamed.clone(), unnamed],
+            vec![endpoint("10.0.0.1", true)]
+        ))
+        .map_err(|error| error.contains("no https port")),
+        Err(true)
+    );
+    assert_eq!(
+        apiservers(&slice(vec![https], vec![])).map_err(|error| error.contains("no apiserver")),
+        Err(true)
+    );
 }

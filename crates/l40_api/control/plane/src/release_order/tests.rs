@@ -515,6 +515,22 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
     ] {
         assert_eq!(contract[key].as_str(), Some(name), "{key}");
     }
+    // The floor policy's denial, which a raise's probe must get back, and
+    // the slice it reads the apiservers from.
+    assert_eq!(
+        contract["floor_denial"].as_str().map(|template| template
+            .replace("{level}", "7")
+            .replace("{config_map}", floor::CONFIG_MAP)),
+        Some(floor::denial("{floor}", "{kind}", 7))
+    );
+    assert_eq!(
+        contract["apiserver_slice"]["namespace"].as_str(),
+        Some(floor::APISERVER_SLICE_NAMESPACE)
+    );
+    assert_eq!(
+        contract["apiserver_slice"]["name"].as_str(),
+        Some(floor::APISERVER_SLICE)
+    );
     // The Deployments whose rules read the pods, and what each does with
     // the floor, derived from this release's rules.
     let services = |role| match role {

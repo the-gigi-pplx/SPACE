@@ -4,8 +4,11 @@
 //!
 //! A release that writes rows an older release misreads records, before
 //! any of its replicas goes ready, the oldest release that reads them:
-//! N+1 records N (reader level 2), since a release before N redelivers a
-//! suspend that an N+1 wake superseded. The record is a ConfigMap
+//! N+1 records N (reader level 2), since a release before N claims work
+//! marked for a newer executor (it has no `requires_level` claim filter)
+//! and fails on the `ecw` rows it can't parse. (A superseded suspend's
+//! redelivery isn't one of them: every release, the base included, refuses
+//! an open under a superseded suspend's key.) The record is a ConfigMap
 //! ([`CONFIG_MAP`], key [`LEVEL_KEY`]) that no chart renders, so no Helm
 //! rollback removes it. Two readers enforce it:
 //!
@@ -18,18 +21,21 @@
 //! - Every gated replica. A replica whose own level is below the floor
 //!   holds ([`super::Hold::BelowFloor`]).
 //!
-//! The apiserver reads the floor through a cache, so a recorded floor isn't
-//! yet an enforced one. A raise returns only once admission refuses a
-//! dry-run [`PROBE`] ConfigMap one level below it, which the same policy
-//! judges against the same cached floor: from then on the apiserver that
-//! answered refuses every below-floor pod, and until then the replica
-//! holds. A cluster without the policy never refuses the probe, so a
-//! release that needs the floor never goes ready there.
+//! Each apiserver reads the floor through its own cache, so a recorded
+//! floor isn't yet an enforced one. A raise returns only once every
+//! apiserver refuses a dry-run [`PROBE`] ConfigMap one level below it, with
+//! the floor policy's own [`denial`] at that floor: the raise reads the
+//! apiservers from their `default/kubernetes` EndpointSlice and asks each
+//! at its address, so no admission path is left unasked. From then on
+//! every apiserver refuses every below-floor pod, and until then the
+//! replica holds. A cluster without the policy never refuses the probe, so
+//! a release that needs the floor never goes ready there.
 //!
 //! The floor comes down only once nothing needs it. Release N's cluster
-//! controller deletes it when no pair pod above N runs and no work marked
-//! for a newer executor remains, the state in which rolling back past N is
-//! safe. The delete is conditional on the version it read, and every raise
+//! controller deletes it when no pair pod above N runs, no work marked for
+//! any executor newer than the oldest release (the one the delete lets run
+//! again) is queued or running, and no row that release can't parse
+//! remains: the state in which rolling back past N is safe. The delete is conditional on the version it read, and every raise
 //! writes a new version, so a replica that raises the floor in between
 //! makes the delete fail, and the controller reads again.
 
@@ -37,6 +43,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use k8s_openapi::api::core::v1::ConfigMap;
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::api::{DeleteParams, ObjectMeta, Patch, PatchParams, PostParams, Preconditions};
 
 /// The ConfigMap that records the floor, in the pair's namespace.
@@ -49,6 +56,15 @@ pub(crate) const LEVEL_KEY: &str = "level";
 /// admission policy refuses: created only as a dry run, to learn that the
 /// policy enforces the floor.
 pub(crate) const PROBE: &str = "space-release-floor-probe";
+
+/// The EndpointSlice each apiserver keeps its own address in:
+/// `default/kubernetes`, the slice of the `kubernetes` Service.
+pub(crate) const APISERVER_SLICE_NAMESPACE: &str = "default";
+pub(crate) const APISERVER_SLICE: &str = "kubernetes";
+
+/// The name every apiserver's serving certificate carries, for a call made
+/// to its address.
+const APISERVER_TLS_NAME: &str = "kubernetes.default.svc";
 
 /// Which replica last raised the floor, and when.
 const RAISED_BY: &str = "space.pplx.net/release-floor-raised-by";
@@ -75,13 +91,15 @@ pub(crate) enum FloorError {
     Unreadable(Option<String>),
     #[error("recording the release floor ({CONFIG_MAP}) failed: {0}")]
     Write(String),
-    /// Admission accepted a below-floor probe: the policy isn't enforcing
-    /// the floor (not yet observed, or not installed).
+    /// An apiserver accepted a below-floor probe, or refused it other than
+    /// with the floor's [`denial`]: the floor policy isn't enforcing the
+    /// floor there (not yet observed, or not installed).
     #[error(
-        "the release floor ({CONFIG_MAP}) is recorded at {0} but admission accepted a {PROBE} \
-         below it: the release-floor admission policy isn't enforcing it yet, or isn't installed"
+        "the release floor ({CONFIG_MAP}) is recorded at {0} but the apiserver at {1} doesn't \
+         refuse a {PROBE} below it as the release-floor admission policy does: the policy isn't \
+         enforcing it there yet, or isn't installed ({2})"
     )]
-    Unenforced(u32),
+    Unenforced(u32, String, String),
     #[error("probing the release floor's admission ({PROBE}) failed: {0}")]
     Probe(String),
 }
@@ -135,10 +153,68 @@ async fn bounded<T>(
     }
 }
 
-/// Whether an apiserver refusal of the probe is the floor's admission
-/// policy's: a `403` an admission policy gave, not an RBAC one.
-pub(crate) fn refused_by_policy(code: u16, message: &str) -> bool {
-    code == 403 && message.contains("ValidatingAdmissionPolicy")
+/// The denial the floor's admission policy gives a `kind` at reader
+/// `level` below a recorded floor of `floor`: the chart's
+/// `messageExpression` renders the same text (contract `floor_denial`).
+pub(crate) fn denial(floor: &str, kind: &str, level: u32) -> String {
+    format!(
+        "the release floor (ConfigMap {CONFIG_MAP}) is {floor}: this {kind} runs reader level {level}"
+    )
+}
+
+/// Whether an apiserver's refusal of the [`probe`] for `floor` is the floor
+/// policy's, judging it against a recorded floor of at least `floor`: a
+/// `403` carrying that policy's [`denial`] of the probe. Any other refusal
+/// (RBAC, another admission policy, a floor policy that read a lower
+/// floor) says nothing about this floor.
+pub(crate) fn refused_by_floor(code: u16, message: &str, floor: u32) -> bool {
+    let (prefix, rest) = denial("\0", "ConfigMap", floor.saturating_sub(1))
+        .split_once('\0')
+        .map(|(prefix, rest)| (prefix.to_owned(), rest.to_owned()))
+        .unwrap_or_default();
+    code == 403
+        && message.split(prefix.as_str()).skip(1).any(|after| {
+            let tail = after.trim_start_matches(|c: char| c.is_ascii_digit());
+            after
+                .strip_suffix(tail)
+                .and_then(|digits| digits.parse::<u32>().ok())
+                .is_some_and(|seen| seen >= floor)
+                && tail.starts_with(rest.as_str())
+        })
+}
+
+/// Every apiserver's URL in `slice`: each endpoint's addresses on the
+/// slice's `https` port (its only port, if it names none). An endpoint is
+/// asked whatever its conditions say: an apiserver shutting down may still
+/// admit, and the apiservers drop one whose lease expired.
+pub(crate) fn apiservers(slice: &EndpointSlice) -> Result<Vec<String>, String> {
+    let ports = slice.ports.as_deref().unwrap_or_default();
+    let port = ports
+        .iter()
+        .find(|port| port.name.as_deref() == Some("https"))
+        .or(if ports.len() == 1 {
+            ports.first()
+        } else {
+            None
+        })
+        .and_then(|port| port.port)
+        .ok_or_else(|| format!("the apiserver slice names no https port: {ports:?}"))?;
+    let urls: Vec<String> = slice
+        .endpoints
+        .iter()
+        .flat_map(|endpoint| &endpoint.addresses)
+        .map(|address| {
+            if address.contains(':') {
+                format!("https://[{address}]:{port}")
+            } else {
+                format!("https://{address}:{port}")
+            }
+        })
+        .collect();
+    if urls.is_empty() {
+        return Err("the apiserver slice lists no apiserver".to_owned());
+    }
+    Ok(urls)
 }
 
 /// The probe that tests `floor`: a ConfigMap one level below it, which
@@ -180,14 +256,21 @@ fn recorded(configmap: ConfigMap) -> Result<Recorded, FloorError> {
 /// The floor's ConfigMap in this pod's namespace.
 pub(crate) struct FloorStore {
     maps: kube::Api<ConfigMap>,
+    /// The apiservers' own slice ([`APISERVER_SLICE`]).
+    slices: kube::Api<EndpointSlice>,
+    /// The client's configuration, pointed at each apiserver in turn for
+    /// the probe.
+    config: kube::Config,
     /// This replica's pod, named on every raise.
     own: String,
 }
 
 impl FloorStore {
-    pub(crate) fn new(client: kube::Client, own: String) -> Self {
+    pub(crate) fn new(client: kube::Client, config: kube::Config, own: String) -> Self {
         Self {
-            maps: kube::Api::default_namespaced(client),
+            maps: kube::Api::default_namespaced(client.clone()),
+            slices: kube::Api::namespaced(client, APISERVER_SLICE_NAMESPACE),
+            config,
             own,
         }
     }
@@ -202,7 +285,7 @@ impl FloorStore {
     }
 
     /// Raise the floor to `level`, or keep a higher one, and return once
-    /// admission enforces it ([`Self::enforced`]). Every raise writes, so it
+    /// every apiserver enforces it ([`Self::enforced`]). Every raise writes, so it
     /// changes the version a pending conditional delete names. A write that
     /// races another fails, and the replica reads again.
     pub(crate) async fn raise(&self, level: u32) -> Result<(), FloorError> {
@@ -248,27 +331,49 @@ impl FloorStore {
         Ok(())
     }
 
-    /// Whether admission refuses a pod below `floor` now: a dry-run
-    /// [`probe`] one level below it, which nothing persists, must be refused
-    /// by the floor's policy.
+    /// Whether every apiserver refuses a pod below `floor` now: each, asked
+    /// at its own address, must refuse a dry-run [`probe`] one level below
+    /// it, which nothing persists, with the floor policy's [`denial`].
     async fn enforced(&self, floor: u32) -> Result<(), FloorError> {
-        let params = PostParams {
-            dry_run: true,
-            ..PostParams::default()
-        };
-        match tokio::time::timeout(CALL_BUDGET, self.maps.create(&params, &probe(floor))).await {
-            Ok(Ok(_)) => Err(FloorError::Unenforced(floor)),
-            Ok(Err(kube::Error::Api(status)))
-                if refused_by_policy(status.code, &status.message) =>
-            {
-                Ok(())
+        let slice = bounded(self.slices.get(APISERVER_SLICE))
+            .await
+            .map_err(|error| FloorError::Probe(format!("reading the apiservers: {error}")))?;
+        for url in apiservers(&slice).map_err(FloorError::Probe)? {
+            let mut config = self.config.clone();
+            config.cluster_url = url
+                .parse()
+                .map_err(|error| FloorError::Probe(format!("{url}: {error}")))?;
+            config.tls_server_name = Some(APISERVER_TLS_NAME.to_owned());
+            let client = kube::Client::try_from(config)
+                .map_err(|error| FloorError::Probe(format!("{url}: {error}")))?;
+            let maps = kube::Api::<ConfigMap>::default_namespaced(client);
+            let params = PostParams {
+                dry_run: true,
+                ..PostParams::default()
+            };
+            match tokio::time::timeout(CALL_BUDGET, maps.create(&params, &probe(floor))).await {
+                Ok(Err(kube::Error::Api(status)))
+                    if refused_by_floor(status.code, &status.message, floor) => {}
+                Ok(Ok(_)) => {
+                    return Err(FloorError::Unenforced(floor, url, "admitted".to_owned()));
+                }
+                Ok(Err(kube::Error::Api(status))) => {
+                    return Err(FloorError::Unenforced(
+                        floor,
+                        url,
+                        format!("{}: {}", status.code, status.message),
+                    ));
+                }
+                Ok(Err(error)) => return Err(FloorError::Probe(format!("{url}: {error}"))),
+                Err(_) => {
+                    return Err(FloorError::Probe(format!(
+                        "{url}: no answer within {}s",
+                        CALL_BUDGET.as_secs()
+                    )));
+                }
             }
-            Ok(Err(error)) => Err(FloorError::Probe(error.to_string())),
-            Err(_) => Err(FloorError::Probe(format!(
-                "no answer within {}s",
-                CALL_BUDGET.as_secs()
-            ))),
         }
+        Ok(())
     }
 
     /// Take the floor down if it is still at `version`. Returns whether it

@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `b831a755f8`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `5a77670403`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -346,7 +346,7 @@ reconciler), it waits while:
 | Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`b831a755f8`) deployed everywhere first, because N is its rollback floor.
+(`5a77670403`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -455,11 +455,13 @@ the API's and admin API's startup probe on `/healthz`. For each gating
 Deployment (API, admin API, controller): `SPACE_K8S_POD_NAME` from the
 downward API, both selectors, which must select exactly the pair's API
 pods and its controller pods, and a ServiceAccount that may list pods and
-record the floor in the namespace, and may read the controller `Lease`
-(resolved through the rendered Roles and bindings). The controller runs in
+record the floor in the namespace, may read the controller `Lease`, and
+may read the apiservers' `default/kubernetes` EndpointSlice (resolved
+through the rendered Roles and bindings). The controller runs in
 the `cluster-controller` container with literal dispatcher and election
 switches, and the floor's admission policy guards every pair pod's
-creation, every pair Deployment and the floor's probe. The scripts that
+creation, every pair Deployment and the floor's probe, which it refuses
+with the denial the gate matches. The scripts that
 wait for the API before driving it read `/readyz`, not the `/healthz` the
 API answers while it starts. A mutation test breaks each of these in turn and checks
 the assertion refuses it. The names come from `contract` in
@@ -495,16 +497,26 @@ as they are created. Without the ConfigMap nothing is refused. And every
 gated replica holds while its own level is below the floor
 (`below_floor`), which covers a future release's floor over N+1.
 
-The apiserver reads the ConfigMap through a cache, so a recorded floor
-isn't yet an enforced one. A raise returns only once admission refuses a
-dry-run create of the probe ConfigMap `space-release-floor-probe` one
-level below the floor, which the same policy judges against the same
-cached floor (`FloorStore::enforced`); only the policy's refusal counts,
-not an RBAC one. Until then the replica holds (`floor_unrecorded`) and
-reads again, so no N+1 replica goes ready, and none writes a row the base
-misreads, before the apiserver it talks to enforces the floor. A cluster
-without the policy never refuses the probe, so N+1 never goes ready
-there.
+Each apiserver reads the ConfigMap through its own cache, so a recorded
+floor isn't yet an enforced one. A raise returns only once every
+apiserver refuses a dry-run create of the probe ConfigMap
+`space-release-floor-probe` one level below the floor, which the same
+policy judges against the same cached floor (`FloorStore::enforced`). The
+raise reads the apiservers from their own EndpointSlice,
+`default/kubernetes`, and asks each at its address (with the
+`kubernetes.default.svc` server name its certificate carries), so no
+admission path is left unasked; each chart grants its gate `get` on that
+slice in a Role in `default`. Only the floor policy's own denial at a
+floor at least the one recorded counts (`floor::denial`, the text of the
+policy's `messageExpression`, which the contract's `floor_denial` and a
+chart test hold together): an RBAC refusal, another admission policy's,
+or the floor policy's at a lower floor says nothing about this floor.
+Until then the replica holds (`floor_unrecorded`) and reads again, so no
+N+1 replica goes ready, and none writes a row the base misreads, before
+every apiserver enforces the floor. A cluster without the policy never
+refuses the probe, so N+1 never goes ready there; the N that N+1 pins
+renders it, and a chart test holds the pinned commit's policy equal to
+this tree's.
 
 The floor comes down only once nothing needs it: N's cluster controller
 (the release whose rules drain a rollback), after its own order is met,
@@ -525,7 +537,8 @@ Release N+1's rules don't drain, so its controller never clears a floor.
 
 Each chart grants its own gate: the controller chart renders the
 controller's Role for what its gate reads and writes (list pods, and the
-floor: `get` and `patch`, and `create`), and the api chart the API's. A
+floor: `get` and `patch`, and `create`; and, in `default`, `get` on the
+apiservers' slice), and the api chart the API's. A
 grant one chart's gate needs from another chart's Role would be missing
 while that chart rolls first, and its replica, held unready, would stall
 its own rollout. `test_release_pair_chart.py` resolves each Deployment's
@@ -675,7 +688,22 @@ Evidence is kept outside this repository, grouped as follows:
   fixed too: N's floor clear ran on every replica rather than under the
   `Lease` as every controller loop does, and the smoke runner and stack
   checks waited on `/healthz`, which the API answers while it starts (they
-  read `/readyz`, and a chart test holds them to it).
+  read `/readyz`, and a chart test holds them to it). `round154.txt` (at
+  `ac8056f45e`) raised two P1s, fixed. The pinned N (`b831a755f8`) predated
+  the floor policy, so following the upgrade from it would stall N+1's
+  controller on a probe nothing refuses: N is now pinned at the N′ head
+  that renders it, a chart test holds the pin to one commit everywhere and
+  that commit's policy to this tree's, and the KinD lane refuses to run
+  any N but the pinned one. And the probe counted any admission policy's
+  `403`, so an unrelated policy refusing the probe read as the floor
+  enforced: only the floor policy's own denial at the floor counts now.
+  `round155-n.txt` (N at `45647ef6a3`) raised two P1s. One apiserver's
+  refusal didn't prove another's cache, so the raise now asks every
+  apiserver in `default/kubernetes` (fixed). N's clear judged marked work
+  against its own level rather than the base's (fixed in N); its premise
+  that the base redelivers a superseded suspend is wrong (the base refuses
+  an open under a superseded key), and the floor docs that said so are
+  corrected.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a
@@ -953,7 +981,7 @@ check), so they ran on the uniform stacks only.
 
 ## Size
 
-Production code at N+1 (tests, docs and snapshots excluded):
+Production code at N+1, as measured at the cut whose N was `b831a755f8` (tests, docs and snapshots excluded; the floor and gate fixes since are not counted here):
 
 | Against | Files | Lines |
 |---|---|---|
@@ -1064,10 +1092,9 @@ in-progress answer under a suspend.
   base image under the N+ label (`kubectl set image`) passes the policy,
   and nothing in main can be changed to refuse it. A bare process isn't
   covered either; it already needs a declared single-version run. The
-  probe proves the floor enforced on the apiserver that answered it; with
-  several apiservers, one whose cache lags further behind than the probe's
-  answer could still admit a below-floor pod in that moment. A policy
-  removed after the floor was recorded isn't noticed. N's API runs no
+  probe asks every apiserver the `default/kubernetes` slice lists, so an
+  apiserver missing from that slice (a misconfigured control plane) isn't
+  asked. A policy removed after the floor was recorded isn't noticed. N's API runs no
   gate (its rules hold on nothing), so only the policy covers its pods.
 - A bare-process API or controller of N+1 (or N's controller) now needs
   `SPACE_RELEASE_ORDER_SINGLE_VERSION=true` to start; without it the

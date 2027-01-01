@@ -20,6 +20,8 @@
     "floor_config_map": "space-release-floor",
     "floor_level_key": "level",
     "floor_probe": "space-release-floor-probe",
+    "floor_denial": "the release floor (ConfigMap {config_map}) is {floor}: this {kind} runs reader level {level}",
+    "apiserver_slice": {"namespace": "default", "name": "kubernetes"},
     "gating": ["space-api", "space-admin-api", "space-cluster-controller"],
     "lease_readers": ["space-api", "space-admin-api", "space-cluster-controller"],
     "floor_grants": {
