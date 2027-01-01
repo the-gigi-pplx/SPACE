@@ -24,6 +24,8 @@ use std::fmt;
 use pplx_space_postgres_pool::release::Session;
 use pplx_space_postgres_pool::release::{CLUSTER_CONTROLLER, UNSTAMPED_LEVEL};
 
+use pplx_space_kube_leader_election::RENEW_DEADLINE_MARGIN;
+
 use super::Role;
 
 /// The pod label every release-pair pod carries: its release's reader level.
@@ -107,14 +109,18 @@ pub const CONTROLLER_LEASE: &str = "cluster-controller";
 /// clock: neither admission policy judges it, and nothing persists it.
 pub(crate) const CLOCK_PROBE: &str = "space-release-clock";
 
-/// The Lease's holder while it provably still holds it when the
-/// apiserver's clock reads at most `now`: the second the apiserver stamped
-/// on the holder's last renewal (the managed-fields entry that owns
-/// `spec.renewTime`) plus the Lease's duration is still ahead. An expired
-/// Lease is no evidence that anyone dispatches, and neither is one with no
-/// holder, no duration or no renewal stamp, or a clock that wasn't read.
-/// Both times are the apiserver's, so no clock skew makes an expired Lease
-/// look held.
+/// The Lease's holder while it provably still acts when the apiserver's
+/// clock reads at most `now`: the second the apiserver stamped on the
+/// holder's last renewal (the managed-fields entry that owns
+/// `spec.renewTime`) plus the holder's renew deadline, the Lease's duration
+/// less the election's [`RENEW_DEADLINE_MARGIN`], is still ahead. A holder
+/// that can't renew stops its reconcilers at that deadline, measured from
+/// before the renewal the stamp records, so past it the Lease still names a
+/// holder that may already have stopped dispatching. An expired Lease is no
+/// evidence that anyone dispatches, and neither is one with no holder, a
+/// duration that leaves no deadline, no renewal stamp, or a clock that
+/// wasn't read. Both times are the apiserver's, so no clock skew makes a
+/// stopped holder look active.
 pub(crate) fn live_holder(
     lease: &k8s_openapi::api::coordination::v1::Lease,
     now: Option<jiff::Timestamp>,
@@ -125,7 +131,10 @@ pub(crate) fn live_holder(
         .as_deref()
         .map(str::trim)
         .filter(|holder| !holder.is_empty())?;
-    let duration = spec.lease_duration_seconds.filter(|secs| *secs > 0)?;
+    let acting = u64::try_from(spec.lease_duration_seconds?)
+        .ok()?
+        .checked_sub(RENEW_DEADLINE_MARGIN.as_secs())
+        .filter(|secs| *secs > 0)?;
     let renewed = lease
         .metadata
         .managed_fields
@@ -142,10 +151,10 @@ pub(crate) fn live_holder(
         })
         .filter_map(|entry| entry.time.as_ref().map(|time| time.0))
         .max()?;
-    let expires = renewed
-        .checked_add(jiff::SignedDuration::from_secs(i64::from(duration)))
+    let stops = renewed
+        .checked_add(jiff::SignedDuration::from_secs(i64::try_from(acting).ok()?))
         .ok()?;
-    (expires > now?).then(|| holder.to_owned())
+    (stops > now?).then(|| holder.to_owned())
 }
 
 /// How both controller switches read `raw` (`None`: unset): `1` or `true`
@@ -257,7 +266,7 @@ impl PairPod {
     fn level(&self) -> Result<u32, PodsError> {
         match self.level.as_deref() {
             None => Ok(UNSTAMPED_LEVEL),
-            Some(label) => label.parse().map_err(|_| PodsError::UnreadableLevel {
+            Some(label) => super::parse_level(label).ok_or_else(|| PodsError::UnreadableLevel {
                 pod: self.name.clone(),
                 label: label.to_owned(),
             }),

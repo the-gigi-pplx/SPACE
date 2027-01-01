@@ -1094,11 +1094,11 @@ def run_api_key_name(purpose: str) -> str:
 
 _LIVENESS_BUDGET_VALUE = re.compile(r"[1-9][0-9]{0,3}")
 # A third contender: the controller's own pod template under an identity of
-# its own, REFUSED_CONTENDER_SERVICE_ACCOUNT, derived from the API's
-# (REFUSED_CONTENDER_SOURCE_ACCOUNT) as every grant the API's has but those
-# that can reach a Lease (refused_contender_identity): its substrate builds,
-# its release-order gate reads what it judges, and every lease call is a
-# 403, whatever Lease read the API's own gate is granted. It stays a
+# its own, REFUSED_CONTENDER_SERVICE_ACCOUNT, derived from the controller's
+# (the template's ServiceAccount) as every grant the controller has but
+# those that can reach a Lease (refused_contender_identity): whatever its
+# substrate and its release-order gate read, the floor included, it may
+# read as the controller does, and every lease call is a 403. It stays a
 # labelled controller member, as the release-membership policy requires of
 # a pod running the controller's binary, so the release gate counts it
 # (never ready, never the holder) and finds it under the chart's own
@@ -1122,12 +1122,11 @@ BUDGET_CONTENDER_SELECTOR = f"{SMOKE_CONTENDER_LABEL}=budget"
 # and the Role the API's chart grants for reading them.
 APISERVER_NAMESPACE = "default"
 # The namespaces the refused contender's identity is rendered in and
-# cleaned up from: every namespace the API's chart grants its identity in
-# (its own, the sandboxes' and the apiserver's), which a test holds to the
-# rendered chart. Any other is refused.
+# cleaned up from: every namespace the charts grant the controller's
+# identity in (its own, the sandboxes' and the apiserver's), which a test
+# holds to the rendered charts. Any other is refused.
 REFUSED_CONTENDER_NAMESPACES = (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE, APISERVER_NAMESPACE)
 REFUSED_CONTENDER_SERVICE_ACCOUNT = REFUSED_CONTENDER_NAME
-REFUSED_CONTENDER_SOURCE_ACCOUNT = "space-api"
 REFUSED_CONTENDER_GATE_CONTAINER = "space-smoke-gate"
 REFUSED_CONTENDER_GATE_DIR = "/space-smoke-gate"
 # The chain that cuts one controller pod off from the apiserver, in that pod's
@@ -12267,7 +12266,7 @@ console.log(JSON.stringify({
         # A contender a killed run left behind would start the budget window
         # from its own, older container.
         self.remove_refused_contender()
-        self._apply_refused_contender_identity()
+        self._apply_refused_contender_identity(template_service_account(deployment))
         account = f"system:serviceaccount:{KIND_NAMESPACE}:{REFUSED_CONTENDER_SERVICE_ACCOUNT}"
         # Asked of the controller's Lease by name, so a grant narrowed to it
         # by `resourceNames` is seen too.
@@ -12295,8 +12294,8 @@ console.log(JSON.stringify({
                 raise RuntimeError("the refused contender's gate container never started")
             time.sleep(2)
 
-    def _apply_refused_contender_identity(self) -> None:
-        """Render the contender's identity from the live grants of the API's."""
+    def _apply_refused_contender_identity(self, source: str) -> None:
+        """Render the contender's identity from the live grants of `source`, the controller's."""
 
         listed = {
             kind: json.loads(_require_ok(
@@ -12317,7 +12316,7 @@ console.log(JSON.stringify({
         # Refuses a grant outside REFUSED_CONTENDER_NAMESPACES before
         # anything is applied.
         documents = refused_contender_identity(
-            [*listed["rolebindings"], *listed["clusterrolebindings"]], roles
+            [*listed["rolebindings"], *listed["clusterrolebindings"]], roles, source
         )
         by_namespace: dict[str, list[dict[str, Any]]] = {}
         for document in documents:
@@ -14431,21 +14430,29 @@ def kubectl_namespace_guard(
         raise ValueError(f"refusing kubectl in namespace {namespace!r}")
 
 
+def template_service_account(deployment: Mapping[str, Any]) -> str:
+    """The ServiceAccount a Deployment's pods run as."""
+
+    spec = ((deployment.get("spec") or {}).get("template") or {}).get("spec") or {}
+    return str(spec.get("serviceAccountName") or spec.get("serviceAccount") or "default")
+
+
 def refused_contender_identity(
     bindings: Sequence[Mapping[str, Any]],
     roles: Mapping[tuple[str, str, str], Mapping[str, Any]],
+    source: str,
 ) -> list[dict[str, Any]]:
-    """The refused contender's identity: every grant of the API's, none that reaches a Lease.
+    """The refused contender's identity: every grant of `source`'s, none that reaches a Lease.
 
     `bindings` are the cluster's RoleBindings and ClusterRoleBindings, and
     `roles` its Roles and ClusterRoles keyed by (kind, namespace, name),
     namespace "" for a ClusterRole. Each binding of
-    REFUSED_CONTENDER_SOURCE_ACCOUNT gets a twin binding
+    `source` (the controller's account) gets a twin binding
     REFUSED_CONTENDER_SERVICE_ACCOUNT, to the same role when none of its
     rules reaches a Lease and otherwise to a copy without them (none when
     nothing is left). Derived from the live grants, so a grant a chart adds
-    to the API's identity reaches the contender's too, a Lease read among
-    them excepted. A rule that reaches Leases through `*` with other
+    to the controller's identity reaches the contender's too, a Lease grant
+    excepted. A rule that reaches Leases through `*` with other
     resources can't be narrowed, so it is refused, and so is a namespaced
     grant outside REFUSED_CONTENDER_NAMESPACES, which its cleanup doesn't
     reach. Every document carries REFUSED_CONTENDER_SELECTOR's label, which
@@ -14470,14 +14477,14 @@ def refused_contender_identity(
         namespace = meta.get("namespace") or ""
         if not any(
             subject.get("kind") == "ServiceAccount"
-            and subject.get("name") == REFUSED_CONTENDER_SOURCE_ACCOUNT
+            and subject.get("name") == source
             and (subject.get("namespace") or namespace) == KIND_NAMESPACE
             for subject in binding.get("subjects") or []
         ):
             continue
         if namespace and namespace not in REFUSED_CONTENDER_NAMESPACES:
             raise SmokeConfigurationError(
-                f"{meta.get('name')} grants {REFUSED_CONTENDER_SOURCE_ACCOUNT} in {namespace!r}, "
+                f"{meta.get('name')} grants {source} in {namespace!r}, "
                 f"outside {REFUSED_CONTENDER_NAMESPACES}: the contender's identity isn't rendered there"
             )
         ref = binding.get("roleRef") or {}
@@ -14588,9 +14595,9 @@ def budget_contender_pod(
     document["metadata"]["labels"][SMOKE_CONTENDER_LABEL] = "budget"
     spec = document["spec"]
     # Its Lease client never reaches an apiserver, so what its identity
-    # may do with a Lease doesn't matter; it runs as the API's, which
-    # outlives the refused contender's identity.
-    spec["serviceAccountName"] = REFUSED_CONTENDER_SOURCE_ACCOUNT
+    # may do with a Lease doesn't matter; it runs as the controller's own,
+    # which outlives the refused contender's identity.
+    spec["serviceAccountName"] = template_service_account(deployment)
     if spec.get("hostNetwork"):
         raise SmokeConfigurationError("budget control requires a pod-local network namespace")
     spec["restartPolicy"] = "Never"

@@ -577,6 +577,7 @@ space_py_test(
     srcs = ["test_release_pair_chart.py"],
     data = [
         "fixtures/previous_releases.json",
+        "fixtures/release_n_grants.json",
         "lib/bootstrap-kind-stack.sh",
         "run-local-smokes.sh",
         "//:cluster_chart",

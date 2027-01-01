@@ -124,6 +124,7 @@ pplx-space-guest-process = { workspace = true, features = ["serde"] }
 pplx-space-http-server = { workspace = true }
 pplx-space-ingress-admission = { workspace = true }
 pplx-space-k8s-ids = { workspace = true, features = ["serde"] }
+pplx-space-kube-leader-election = { workspace = true }
 pplx-space-rpc-contracts = { workspace = true }
 pplx-space-sandbox-pod = { workspace = true, optional = true }
 pplx-space-node-api-client = { workspace = true }

@@ -151,6 +151,7 @@ space_py_test(
 space_py_test(
     name = "test_leader_election_scenario_test",
     srcs = ["test_leader_election_scenario.py"],
+    system_tools = ["//bazel/system_tools:kubectl"],
     deps = ["//space_smoke"],
 )
 

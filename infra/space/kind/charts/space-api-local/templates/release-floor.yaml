@@ -367,11 +367,14 @@ spec:
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
 ---
 # What this chart's release-order gate reads and writes beyond the pods:
-# this release's API replicas read the floor and record it (probing
+# the API replicas that gate read the floor and record it (probing
 # admission with a dry-run create) before they go ready, and read which
 # controller holds the Lease, the one that dispatches. The controller chart
 # grants its own controller the floor's part. `create` can't be narrowed by
-# name.
+# name. Both releases of the pair render these same grants
+# (test_release_pair_chart.py holds them to the pinned release's), so
+# whichever chart a rollback or a roll leaves installed, a replica of either
+# release that restarts has what its gate needs.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

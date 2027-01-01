@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `c513e9c6da`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `d5e8875bf4`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -346,7 +346,7 @@ reconciler), it waits while:
 | Any gated replica | its level is below the recorded rollback floor (`below_floor`, below) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`c513e9c6da`) deployed everywhere first, because N is its rollback floor.
+(`d5e8875bf4`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -895,6 +895,34 @@ Evidence is kept outside this repository, grouped as follows:
   on its own (never `-nother`, `-ojson` or `-wA`) and a namespace flag in
   no form, long ones with a value included. Its other P1 is round158's
   deployment confirmation, a merge prerequisite for a maintainer.
+  `round172-n.txt` (N at `c513e9c6da`) asked that the refused
+  contender's gate be able to read the floor, which in N the API's
+  grants, its identity's source, don't: in both releases the contenders
+  now run under the controller's own account, the refused one under a
+  copy of every grant the template's ServiceAccount holds but those that
+  reach a Lease (a chart test holds the copy to exactly the controller's
+  rendered grants, the Lease ones dropped), and the budget one with only
+  its election's client pointed away from the apiserver. `round172.txt`
+  (at `888dabc167`) asked that a rollback to N keep what this release's
+  controllers need to restart while N waits on them to drain: both
+  releases now render one grant set for the pair's identities, the
+  floor's get, patch, create and delete included, and a chart check holds
+  every grant this release renders for them to what the pinned N renders
+  (`scripts/tests/fixtures/release_n_grants.json`, regenerated on each
+  re-pin and held to the commit's own render where the checkout has it).
+  Round172 also asked that the gate not count a Lease holder past its
+  renew deadline, since a holder whose renewal hangs stops dispatching
+  there while its pod may still read as ready: `live_holder` now counts it
+  until the stamped renewal plus the Lease's duration less the election's
+  own `RENEW_DEADLINE_MARGIN`, the constant the election stops by.
+  `round173-n.txt` (N at `0961a4d867`) raised no P1. Its P2 asked that
+  the check of the contender's derived grants run where Bazel runs it: it
+  moved to the chart test, whose target declares Helm and the charts, and
+  the smoke's kubectl parsing test now has kubectl declared, failing
+  rather than skipping under Bazel without it. Its P3 asked that the gate
+  read a recorded level as the admission policy does: in both releases
+  one `parse_level`, one or more ASCII digits and nothing else, now reads
+  both the floor's record and a pod's level label.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

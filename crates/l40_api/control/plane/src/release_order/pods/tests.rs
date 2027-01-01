@@ -368,10 +368,19 @@ fn only_a_live_lease_names_its_holder() {
             entry("2027-01-01T09:00:00Z", annotation()),
         ],
     );
+    // Held until the holder's renew deadline, 60 s less the election's
+    // 12 s margin, not the Lease's expiry: past it a holder whose renewal
+    // hangs has stopped dispatching while the Lease still names it.
     assert_eq!(
-        live_holder(&held, Some(at("2027-01-01T10:00:59Z"))),
+        pplx_space_kube_leader_election::RENEW_DEADLINE_MARGIN.as_secs(),
+        12
+    );
+    assert_eq!(
+        live_holder(&held, Some(at("2027-01-01T10:00:47Z"))),
         Some("controller-0".to_owned())
     );
+    assert_eq!(live_holder(&held, Some(at("2027-01-01T10:00:48Z"))), None);
+    assert_eq!(live_holder(&held, Some(at("2027-01-01T10:00:59Z"))), None);
     assert_eq!(live_holder(&held, Some(at("2027-01-01T10:01:00Z"))), None);
     assert_eq!(live_holder(&held, Some(at("2027-01-01T11:00:00Z"))), None);
     assert_eq!(live_holder(&held, None), None);
@@ -398,6 +407,15 @@ fn only_a_live_lease_names_its_holder() {
     );
     assert_eq!(
         live_holder(&lease(Some("controller-0"), Some(0), fresh()), now),
+        None
+    );
+    // A duration the margin leaves no deadline in.
+    assert_eq!(
+        live_holder(&lease(Some("controller-0"), Some(12), fresh()), now),
+        None
+    );
+    assert_eq!(
+        live_holder(&lease(Some("controller-0"), Some(-60), fresh()), now),
         None
     );
     assert_eq!(

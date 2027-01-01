@@ -96,12 +96,17 @@ roleRef:
 ---
 # What the controller's release-order gate reads and writes, in this chart:
 # the pair's pods, and the release floor (ConfigMap space-release-floor; the
-# api chart's templates/release-floor.yaml renders its admission policy). It
-# records the floor before it goes ready, as the API does. It judges no
-# executor, so it doesn't read the Lease; only its election does, through the
-# lease Role above. A grant the gate needs that another chart rendered would be missing
-# while the controller rolls first, and the controller, holding unready,
-# would stall its own rollout; so each chart grants its own gate.
+# api chart's templates/release-floor.yaml renders its admission policy). A
+# controller that gates records the floor before it goes ready, as the API
+# does, and the release before it takes the floor down once nothing needs
+# it. It judges no executor, so it doesn't read the Lease; only its election
+# does, through the lease Role above. A grant the gate needs that another
+# chart rendered would be missing while the controller rolls first, and the
+# controller, holding unready, would stall its own rollout; so each chart
+# grants its own gate. And both releases of the pair render these same
+# grants (test_release_pair_chart.py holds them to the pinned release's), so
+# whichever chart a rollback or a roll leaves installed, a controller of
+# either release that restarts has what its gate needs.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -117,7 +122,7 @@ rules:
   - apiGroups: [""]
     resources: ["configmaps"]
     resourceNames: ["space-release-floor"]
-    verbs: ["get", "patch"]
+    verbs: ["get", "patch", "delete"]
   # `create` can't be narrowed by name.
   - apiGroups: [""]
     resources: ["configmaps"]

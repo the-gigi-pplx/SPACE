@@ -15,7 +15,7 @@
     "membership_probe": "space-release-membership-probe",
     "membership_denial": "the release pair's membership policy refuses its probe",
     "reader_level_flag": "--reader-level",
-    "release_n": {"commit": "c513e9c6da", "floor_policy_sha256": "a814f09a4ddfd5eee4bc93bb2642bbec4a63ad355a914f2fe45b61d760acb0b0"},
+    "release_n": {"commit": "d5e8875bf4", "floor_policy_sha256": "a814f09a4ddfd5eee4bc93bb2642bbec4a63ad355a914f2fe45b61d760acb0b0"},
     "pod_name_env": "SPACE_K8S_POD_NAME",
     "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
     "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",

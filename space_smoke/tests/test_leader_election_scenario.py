@@ -15,7 +15,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -277,7 +276,8 @@ class RefusedContenderPodTest(unittest.TestCase):
 class RefusedContenderIdentityTest(unittest.TestCase):
     """The contender's identity has every grant of the API's but any reaching a Lease."""
 
-    API = {"kind": "ServiceAccount", "name": "space-api", "namespace": "space"}
+    SOURCE = "space-cluster-controller"
+    API = {"kind": "ServiceAccount", "name": SOURCE, "namespace": "space"}
     LEASE = {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
              "resourceNames": ["cluster-controller"], "verbs": ["get"]}
     FLOOR = {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"]}
@@ -305,7 +305,7 @@ class RefusedContenderIdentityTest(unittest.TestCase):
             ("ClusterRole", "", "space-api-nodes"): {"rules": [self.PODS]},
             ("Role", "space", "lease-only"): {"rules": [self.LEASE]},
         }
-        return refused_contender_identity(bindings, roles)
+        return refused_contender_identity(bindings, roles, self.SOURCE)
 
     def test_every_grant_but_a_lease_reaches_the_contender(self) -> None:
         documents = self.identity()
@@ -335,15 +335,17 @@ class RefusedContenderIdentityTest(unittest.TestCase):
         wildcard = {"apiGroups": ["*"], "resources": ["*"], "verbs": ["get"]}
         bindings = [self.binding("RoleBinding", "all", "space", "Role", "all")]
         with self.assertRaises(SmokeConfigurationError):
-            refused_contender_identity(bindings, {("Role", "space", "all"): {"rules": [wildcard]}})
+            refused_contender_identity(
+                bindings, {("Role", "space", "all"): {"rules": [wildcard]}}, self.SOURCE
+            )
         with self.assertRaises(SmokeConfigurationError):
-            refused_contender_identity(bindings, {})
+            refused_contender_identity(bindings, {}, self.SOURCE)
 
     def test_a_grant_outside_its_namespaces_is_refused_before_anything_is_applied(self) -> None:
         bindings = [self.binding("RoleBinding", "elsewhere", "kube-system", "Role", "elsewhere")]
         roles = {("Role", "kube-system", "elsewhere"): {"rules": [self.PODS]}}
         with self.assertRaises(SmokeConfigurationError):
-            refused_contender_identity(bindings, roles)
+            refused_contender_identity(bindings, roles, self.SOURCE)
         # Through the harness: it reads the grants, then applies nothing.
         listing = CommandResult(("kubectl",), 0, json.dumps({"items": bindings}), "")
         role_list = CommandResult(("kubectl",), 0, json.dumps({"items": [
@@ -354,7 +356,7 @@ class RefusedContenderIdentityTest(unittest.TestCase):
         executor = _Executor(listing, empty, role_list, empty)
         harness = KindHarness(cast(Any, executor), KindConfig())
         with self.assertRaises(SmokeConfigurationError):
-            harness._apply_refused_contender_identity()
+            harness._apply_refused_contender_identity(self.SOURCE)
         self.assertEqual([command[3:6] for command, _ in executor.calls], [
             ("get", "-A", "rolebindings"), ("-n", "space", "get"),
             ("get", "-A", "roles"), ("-n", "space", "get"),
@@ -375,49 +377,15 @@ class RefusedContenderIdentityTest(unittest.TestCase):
         )
 
 
-class RefusedContenderChartTest(unittest.TestCase):
-    """The contender's namespaces cover every grant the API's chart renders."""
-
-    def test_the_api_charts_grants_are_all_rendered_for_the_contender(self) -> None:
-        if shutil.which("helm") is None:
-            self.skipTest("helm renders the chart")
-        root = Path(__file__).resolve().parents[2]
-        sys.path.insert(0, str(root / "scripts/tests"))
-        try:
-            from kind_chart_render import render
-        finally:
-            sys.path.pop(0)
-        documents = render(root / "infra/space/kind/charts/space-api-local", "space-api")
-        cluster_kinds = ("ClusterRole", "ClusterRoleBinding")
-        for document in documents:
-            if document.get("kind") in ("Role", "RoleBinding"):
-                document["metadata"].setdefault("namespace", "space")
-        bindings = [d for d in documents if d.get("kind") in ("RoleBinding", "ClusterRoleBinding")]
-        roles = {
-            (d["kind"], "" if d["kind"] in cluster_kinds else d["metadata"]["namespace"], d["metadata"]["name"]): d
-            for d in documents if d.get("kind") in ("Role", "ClusterRole")
-        }
-        granted = {
-            b["metadata"]["namespace"] for b in bindings
-            if b["kind"] == "RoleBinding" and any(
-                s.get("kind") == "ServiceAccount" and s.get("name") == "space-api"
-                for s in b.get("subjects") or []
-            )
-        }
-        self.assertTrue(granted, "the chart grants the API's identity somewhere")
-        self.assertLessEqual(granted, set(REFUSED_CONTENDER_NAMESPACES))
-        rendered = refused_contender_identity(bindings, roles)
-        self.assertEqual(
-            {d["metadata"]["namespace"] for d in rendered if d["kind"] == "RoleBinding"}, granted
-        )
-
-
 class KubectlArgvTest(unittest.TestCase):
     """Every command line the harness builds parses under a real kubectl."""
 
     def test_both_forms_parse(self) -> None:
         kubectl = shutil.which("kubectl")
         if kubectl is None:
+            # Bazel declares it (system_tools), so there it must be found.
+            if os.environ.get("TEST_SRCDIR"):
+                self.fail("kubectl isn't on the PATH Bazel built for this test")
             self.skipTest("a real kubectl parses the command line")
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config"

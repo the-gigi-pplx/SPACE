@@ -6198,6 +6198,7 @@ dependencies = [
  "pplx-space-internal-api-server",
  "pplx-space-k8s-ids",
  "pplx-space-k8s-node-id",
+ "pplx-space-kube-leader-election",
  "pplx-space-metrics-emit",
  "pplx-space-native-files",
  "pplx-space-net-common",

@@ -62,6 +62,18 @@ use tokio_util::sync::CancellationToken;
 pub(crate) mod floor;
 pub(crate) mod pods;
 
+/// A release level as the floor's admission policy reads one (`^[0-9]+$`):
+/// one or more ASCII digits and nothing else, within `u32`. Every level the
+/// gate reads, the floor's record and a pod's label, is read through this,
+/// so a value the policy refuses is one the gate can't read either: no
+/// sign, no whitespace.
+pub(crate) fn parse_level(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 pub use pods::{
     CONTROLLER_LEASE, DISPATCHER_ENABLED_ENV, LEADER_ELECTION_ENABLED_ENV, dispatcher_enabled,
     leader_election_enabled,
@@ -222,7 +234,7 @@ pub(crate) struct Rules {
 
 /// Release N+1's rules: the deploy gate.
 ///
-/// `oldest_peer: 2` requires release N (`c513e9c6da`, reader level 2) to be
+/// `oldest_peer: 2` requires release N (`d5e8875bf4`, reader level 2) to be
 /// deployed everywhere before any N+1 replica starts; N is N+1's rollback
 /// floor. N ships and is confirmed deployed as a separate release before
 /// N+1, as the release-pair process requires (AGENTS.md, "Do not remove

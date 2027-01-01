@@ -394,7 +394,7 @@ fn recorded(configmap: ConfigMap) -> Result<Recorded, FloorError> {
         .cloned();
     let parsed = level
         .as_deref()
-        .and_then(|level| level.trim().parse().ok())
+        .and_then(super::parse_level)
         .ok_or(FloorError::Unreadable(level))?;
     let enforced_since = configmap
         .metadata
