@@ -343,6 +343,83 @@ def assert_release_pair(
     _assert_floor_policy(documents, where, names, namespace)
 
 
+def _assert_membership_policy(
+    documents: list[dict], where: str, names: set[str], namespace: str
+) -> None:
+    """No update moves a pod or template into or out of the pair, floor or not."""
+    policies = [
+        d
+        for d in documents
+        if d.get("kind") == "ValidatingAdmissionPolicy"
+        and "release-membership" in d["metadata"]["name"]
+    ]
+    assert len(policies) == 1, (where, [p["metadata"]["name"] for p in policies])
+    policy = policies[0]["spec"]
+    assert policy["failurePolicy"] == "Fail", where
+    # It reads no floor, so it holds before one is recorded.
+    assert "paramKind" not in policy, where
+    rules = policy["matchConstraints"]["resourceRules"]
+    for group, resource, operation in (
+        ("apps", "deployments", "UPDATE"),
+        ("", "pods", "UPDATE"),
+        ("", "configmaps", "CREATE"),
+    ):
+        assert any(
+            group in rule["apiGroups"]
+            and resource in rule["resources"]
+            and operation in rule["operations"]
+            for rule in rules
+        ), (where, resource, operation)
+    (condition,) = policy["matchConditions"]
+    expression = " ".join(condition["expression"].split())
+    lists = re.findall(r"in (\[[^\]]*\])", expression)
+    assert len(lists) == 4, (where, condition)
+    for guarded in (set(json.loads(found)) for found in lists):
+        assert guarded == names, (where, guarded, names)
+    # A pair object as it was is matched too: an update out of the pair is judged.
+    for old in (
+        "oldObject.metadata.labels['app.kubernetes.io/name'] in",
+        "oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] in",
+    ):
+        assert old in expression, (where, old)
+    assert f"'{CONTRACT['membership_probe']}'" in expression, where
+    validations = [
+        (" ".join(v["expression"].split()), " ".join(v.get("message", "").split()))
+        for v in policy["validations"]
+    ]
+    assert (
+        "object.kind != 'ConfigMap'",
+        CONTRACT["membership_denial"],
+    ) in validations, (
+        where,
+        validations,
+    )
+    assert any(
+        expression
+        == "object.kind == 'ConfigMap' || variables.member == variables.oldMember"
+        for expression, _ in validations
+    ), (where, validations)
+    bindings = [
+        d
+        for d in documents
+        if d.get("kind") == "ValidatingAdmissionPolicyBinding"
+        and d["spec"]["policyName"] == policies[0]["metadata"]["name"]
+    ]
+    assert len(bindings) == 1, where
+    for kept in (policies[0], bindings[0]):
+        annotations = kept["metadata"].get("annotations") or {}
+        assert annotations.get("helm.sh/resource-policy") == "keep", (
+            where,
+            kept["kind"],
+        )
+    binding = bindings[0]["spec"]
+    assert "paramRef" not in binding, where
+    assert binding["validationActions"] == ["Deny"], where
+    assert binding["matchResources"]["namespaceSelector"]["matchLabels"] == {
+        "kubernetes.io/metadata.name": namespace
+    }, where
+
+
 def _assert_floor_policy(
     documents: list[dict], where: str, names: set[str], namespace: str
 ) -> None:
@@ -397,13 +474,10 @@ def _assert_floor_policy(
             " ".join(v["expression"].split()) == "!variables.judged || variables.bound"
             for v in policy["validations"]
         ), where
-        # A pair object as it was is matched too, and none leaves the pair.
-        assert condition["expression"].count("oldObject != null") == 2, where
-        assert any(
-            " ".join(v["expression"].split())
-            == "variables.member == variables.oldMember"
-            for v in policy["validations"]
-        ), where
+        # The floor judges a pair object as it is: the membership policy
+        # holds every object's place in the pair.
+        assert "oldObject" not in condition["expression"], where
+        _assert_membership_policy(documents, where, names, namespace)
     if "floor_denial" in CONTRACT:
         validation = policy["validations"][0]
         template = CONTRACT["floor_denial"].replace(

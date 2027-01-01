@@ -4,6 +4,9 @@
 {{- $guarded := .Values.releaseFloor.deployments | toJson -}}
 {{- $serviceContainers := .Values.releaseFloor.serviceContainers | toJson -}}
 {{- $name := printf "%s-%s-release-floor" .Release.Namespace .Release.Name -}}
+{{- /* floor::MEMBERSHIP_PROBE and floor::MEMBERSHIP_DENIAL; a chart test keeps them in step. */ -}}
+{{- $membershipProbe := "space-release-membership-probe" -}}
+{{- $membership := printf "%s-%s-release-membership" .Release.Namespace .Release.Name -}}
 # The release pair's rollback floor (crates/l40_api/control/plane/src/release_order/floor.rs).
 # A release that writes rows an older one misreads records, before any of
 # its replicas goes ready, the oldest release that reads them, in the
@@ -20,8 +23,9 @@
 # levels exits on the unknown flag. So an image-only rollback under a chart
 # at or above the floor admits a pod whose old binary never starts. A pod
 # updated in place (its image, or its level label) is judged as a created
-# one; any other pod update isn't, and no update may move a pod or template
-# into or out of the pair (its name label) while the floor stands. It also refuses a pair
+# one; any other pod update isn't, and no update moves a pod or template
+# into or out of the pair at all (the membership policy after this one,
+# which holds with no floor recorded). It also refuses a pair
 # Deployment whose pod template moves below the floor, so such a rollout
 # is refused at once rather than stalled, though an update that keeps the
 # template's level (a scale, a restart, the Deployment controller's own
@@ -65,25 +69,19 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE"]
         resources: ["configmaps"]
-  # A pair object as it is, or as it was: an update that takes a pod or a
-  # template out of the pair is judged too (and refused, below).
+  # A pair object. No update moves an object into or out of the pair (the
+  # membership policy below), so the object as it is names its place.
   matchConditions:
     - name: pair-object
       expression: >-
         object.kind == 'ConfigMap' ? object.metadata.name == '{{ $probe }}'
         : object.kind == 'Pod'
-          ? (has(object.metadata.labels)
+          ? has(object.metadata.labels)
             && 'app.kubernetes.io/name' in object.metadata.labels
-            && object.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
-            || (oldObject != null && has(oldObject.metadata.labels)
-            && 'app.kubernetes.io/name' in oldObject.metadata.labels
-            && oldObject.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
-          : (has(object.spec.template.metadata.labels)
+            && object.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }}
+          : has(object.spec.template.metadata.labels)
             && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
-            && object.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
-            || (oldObject != null && has(oldObject.spec.template.metadata.labels)
-            && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
-            && oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+            && object.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }}
   variables:
     # A pod or template without the label runs a release before the levels:
     # the oldest, as the gate reads an unlabelled pod. The probe carries its
@@ -125,9 +123,8 @@ spec:
         || variables.level != variables.oldLevel
         || (object.kind == 'Pod'
           && object.spec.containers.map(c, c.image) != oldObject.spec.containers.map(c, c.image))
-    # A pod's or template's place in the pair, now and before an update
-    # ('' without one): the name the gate's selectors and the floor's clear
-    # find it by.
+    # A pod's or template's place in the pair ('' without one): the name
+    # the gate's selectors and the floor's clear find it by.
     - name: member
       expression: >-
         object.kind == 'Pod'
@@ -138,17 +135,6 @@ spec:
             && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
             ? object.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
           : ''
-    - name: oldMember
-      expression: >-
-        oldObject == null ? variables.member
-        : object.kind == 'Pod'
-          ? (has(oldObject.metadata.labels) && 'app.kubernetes.io/name' in oldObject.metadata.labels
-            ? oldObject.metadata.labels['app.kubernetes.io/name'] : '')
-          : object.kind == 'Deployment'
-            ? (has(oldObject.spec.template.metadata.labels)
-              && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
-              ? oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
-            : ''
     # The containers that run the level the label claims.
     - name: containers
       expression: >-
@@ -186,16 +172,6 @@ spec:
         + variables.serviceContainer + ') does not start with --reader-level='
         + string(variables.level) + ', so nothing binds its label to the binary it runs'
       reason: Forbidden
-    # A pair pod or template keeps its place while the floor stands: one
-    # relabelled out of the pair would run unseen by the gate and by the
-    # floor's clear.
-    - expression: >-
-        variables.member == variables.oldMember
-      messageExpression: >-
-        'the release floor (ConfigMap {{ $configMap }}) is recorded: this ' + object.kind
-        + ' is pair member ' + variables.oldMember + ' and may not become ' + variables.member
-        + ' while the floor stands'
-      reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -214,6 +190,114 @@ spec:
     namespace: {{ .Release.Namespace }}
     # No floor recorded: nothing to refuse.
     parameterNotFoundAction: Allow
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: {{ .Release.Namespace }}
+
+---
+# The release pair's membership: no update moves a pod or a pod template
+# into or out of the pair (its `app.kubernetes.io/name` among the guarded
+# members), or from one member to another. The gate's selectors, the
+# floor's clear and the floor policy above all find a pair pod by that
+# label, so a running pod relabelled out of the pair would run on unseen
+# by every one of them, and one relabelled into it would be counted for a
+# release it doesn't run. Unlike the floor, this holds with no floor
+# recorded, from the moment this chart installs it: it reads no parameter.
+# It also always refuses the dry-run probe ConfigMap named above, which is
+# how the release that records the floor learns that this apiserver
+# enforces membership too. Helm keeps it, as it keeps the floor policy.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $membership }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["deployments"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["pods"]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["configmaps"]
+  # A pair object as it is or as it was.
+  matchConditions:
+    - name: pair-object
+      expression: >-
+        object.kind == 'ConfigMap' ? object.metadata.name == '{{ $membershipProbe }}'
+        : object.kind == 'Pod'
+          ? (has(object.metadata.labels)
+            && 'app.kubernetes.io/name' in object.metadata.labels
+            && object.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+            || (has(oldObject.metadata.labels)
+            && 'app.kubernetes.io/name' in oldObject.metadata.labels
+            && oldObject.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+          : (has(object.spec.template.metadata.labels)
+            && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
+            && object.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+            || (has(oldObject.spec.template.metadata.labels)
+            && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
+            && oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+  variables:
+    # The object's place in the pair now and before the update ('' for none).
+    - name: member
+      expression: >-
+        object.kind == 'Pod'
+        ? (has(object.metadata.labels) && 'app.kubernetes.io/name' in object.metadata.labels
+          ? object.metadata.labels['app.kubernetes.io/name'] : '')
+        : object.kind == 'Deployment'
+          ? (has(object.spec.template.metadata.labels)
+            && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
+            ? object.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
+          : ''
+    - name: oldMember
+      expression: >-
+        object.kind == 'Pod'
+        ? (has(oldObject.metadata.labels) && 'app.kubernetes.io/name' in oldObject.metadata.labels
+          ? oldObject.metadata.labels['app.kubernetes.io/name'] : '')
+        : object.kind == 'Deployment'
+          ? (has(oldObject.spec.template.metadata.labels)
+            && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
+            ? oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
+          : ''
+  validations:
+    - expression: >-
+        object.kind != 'ConfigMap'
+      message: >-
+        the release pair's membership policy refuses its probe
+      reason: Forbidden
+    - expression: >-
+        object.kind == 'ConfigMap' || variables.member == variables.oldMember
+      messageExpression: >-
+        'the release pair holds its members: this ' + object.kind + ' is '
+        + (variables.oldMember == '' ? 'no pair member' : 'pair member ' + variables.oldMember)
+        + ' and may not become ' + (variables.member == '' ? 'none' : variables.member)
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $membership }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    app.kubernetes.io/name: space-api
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  policyName: {{ $membership }}
+  validationActions: ["Deny"]
   matchResources:
     namespaceSelector:
       matchLabels:

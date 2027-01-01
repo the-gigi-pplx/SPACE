@@ -396,6 +396,14 @@ Evidence is kept outside this repository, grouped as follows:
   dropped. The chart's level was never compared with the level the
   binaries are built at: the contract now names it, a unit test holds it
   to the compiled level, and the chart check holds every pair label to it.
+  `round165-n.txt` (at `0b39210e7b`) raised a P1, fixed. Membership was
+  held by the floor policy, which reads the floor and so refuses nothing
+  before one is recorded: a pair pod relabelled out of the pair before the
+  raise ran on unseen by the gate. Membership is now its own policy, with
+  no parameter, in force from the moment this chart installs it, and it
+  always refuses a dry-run membership probe, so the release that records
+  the floor can learn that every apiserver enforces it. The floor policy
+  judges a pair object as it is.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
