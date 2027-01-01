@@ -196,6 +196,34 @@ impl LeaseError {
     }
 }
 
+/// Which of the election's two writes a call is. A write either confirms a
+/// term it is already in or asks for one, and the Lease records which: an
+/// acquisition stamps a fresh `acquireTime` even when this identity is
+/// already the recorded holder, and only a renewal keeps it. Only the
+/// renewal loop renews, and it runs only once an acquisition was answered,
+/// so a Lease renewed after its `acquireTime` shows its holder confirmed
+/// its term ([`holder_confirmed`]); one the holder wrote only to acquire
+/// may record a write whose answer it never saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaseWrite {
+    /// A campaign's attempt to take, or take back, the lease.
+    Acquire,
+    /// A confirmed holder's renewal.
+    Renew,
+}
+
+/// Whether `spec` shows its holder confirmed its term: renewed after it was
+/// acquired ([`LeaseWrite`]). Both times are the holder's own stamps, so no
+/// clock but its own orders them, and a renewal within the acquisition's
+/// second shows nothing until the next.
+#[must_use]
+pub fn holder_confirmed(spec: &k8s_openapi::api::coordination::v1::LeaseSpec) -> bool {
+    match (spec.acquire_time.as_ref(), spec.renew_time.as_ref()) {
+        (Some(acquired), Some(renewed)) => renewed.0 > acquired.0,
+        _ => false,
+    }
+}
+
 /// Persistence backend for the leader-election lease. Abstracted as a trait so
 /// the election loop can be unit-tested against an in-memory fake without a
 /// Kubernetes apiserver; the production impl is [`KubeLeaseStore`].
@@ -205,12 +233,13 @@ impl LeaseError {
 pub trait LeaseStore {
     /// Acquire the lease if it is free/expired, or renew it if we already hold
     /// it. Returns `Ok(true)` iff we now hold a valid lease that expires `ttl`
-    /// from now.
+    /// from now. `write` says which the caller means ([`LeaseWrite`]).
     fn acquire_or_renew(
         &self,
         lease_name: &str,
         identity: &str,
         ttl: Duration,
+        write: LeaseWrite,
     ) -> impl std::future::Future<Output = Result<bool, LeaseError>> + Send;
 
     /// Best-effort release: mark the lease free iff we still hold it, letting a
@@ -267,6 +296,7 @@ impl LeaseStore for KubeLeaseStore {
         lease_name: &str,
         identity: &str,
         ttl: Duration,
+        write: LeaseWrite,
     ) -> Result<bool, LeaseError> {
         let existing = self.api.get_opt(lease_name).await?;
         let elapsed = self.observe(
@@ -283,7 +313,7 @@ impl LeaseStore for KubeLeaseStore {
                         name: Some(lease_name.to_string()),
                         ..Default::default()
                     },
-                    spec: Some(renewed_spec(None, identity, ttl, now_unix()?)?),
+                    spec: Some(renewed_spec(None, identity, ttl, now_unix()?, write)?),
                 };
                 match self.api.create(&PostParams::default(), &lease).await {
                     Ok(_) => Ok(true),
@@ -308,7 +338,7 @@ impl LeaseStore for KubeLeaseStore {
                 if !takeable(holder, identity, elapsed, lease_duration) {
                     return Ok(false);
                 }
-                let spec = renewed_spec(existing.spec.as_ref(), identity, ttl, now_unix()?)?;
+                let spec = renewed_spec(existing.spec.as_ref(), identity, ttl, now_unix()?, write)?;
                 existing.spec = Some(spec);
                 match self
                     .api
@@ -388,19 +418,23 @@ fn renewed_spec(
     identity: &str,
     ttl: Duration,
     now_unix: i64,
+    write: LeaseWrite,
 ) -> Result<LeaseSpec, LeaseError> {
     let now = unix_to_micro_time(now_unix)?;
     let held_by_us = previous.and_then(|s| s.holder_identity.as_deref()) == Some(identity);
-    let (acquire_time, lease_transitions) = if held_by_us {
-        (
-            previous
-                .and_then(|s| s.acquire_time.clone())
-                .or_else(|| Some(now.clone())),
-            previous.and_then(|s| s.lease_transitions),
-        )
+    // A renewal of our own term keeps when it began; every acquisition,
+    // our own recorded term's included, begins one now ([`LeaseWrite`]).
+    let acquire_time = match write {
+        LeaseWrite::Renew if held_by_us => previous
+            .and_then(|s| s.acquire_time.clone())
+            .or_else(|| Some(now.clone())),
+        LeaseWrite::Renew | LeaseWrite::Acquire => Some(now.clone()),
+    };
+    // Transitions count changes of holder, not terms.
+    let lease_transitions = if held_by_us {
+        previous.and_then(|s| s.lease_transitions)
     } else {
-        let prev = previous.and_then(|s| s.lease_transitions).unwrap_or(0);
-        (Some(now.clone()), Some(prev + 1))
+        Some(previous.and_then(|s| s.lease_transitions).unwrap_or(0) + 1)
     };
     Ok(LeaseSpec {
         holder_identity: Some(identity.to_string()),

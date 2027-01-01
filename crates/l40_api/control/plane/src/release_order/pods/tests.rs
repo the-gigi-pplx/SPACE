@@ -335,12 +335,13 @@ fn both_controller_switches_parse_as_the_controller_reads_them() {
 /// Only a Lease whose holder's last renewal, as the apiserver stamped it,
 /// is within its duration of the apiserver's clock names a holder: an
 /// expired one, one renewed only by another writer, one with no holder or
-/// duration, and one judged with no clock name none.
+/// duration, one whose holder hasn't confirmed its term, and one judged
+/// with no clock name none.
 #[test]
 fn only_a_live_lease_names_its_holder() {
     use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::{
-        FieldsV1, ManagedFieldsEntry, ObjectMeta, Time,
+        FieldsV1, ManagedFieldsEntry, MicroTime, ObjectMeta, Time,
     };
     let at = |text: &str| -> jiff::Timestamp { text.parse().expect("a timestamp") };
     let entry = |time: &str, fields: serde_json::Value| ManagedFieldsEntry {
@@ -358,6 +359,9 @@ fn only_a_live_lease_names_its_holder() {
         spec: Some(LeaseSpec {
             holder_identity: holder.map(str::to_owned),
             lease_duration_seconds: secs,
+            // Renewed after it was acquired: a confirmed term.
+            acquire_time: Some(MicroTime(at("2027-01-01T09:59:00Z"))),
+            renew_time: Some(MicroTime(at("2027-01-01T10:00:00Z"))),
             ..LeaseSpec::default()
         }),
     };
@@ -413,6 +417,20 @@ fn only_a_live_lease_names_its_holder() {
         live_holder(&lease(Some("controller-0"), Some(0), fresh()), now),
         None
     );
+    // A holder that wrote only to acquire, or renewed within that second:
+    // its winning write may have gone unanswered, so it may not dispatch.
+    for renewed in ["2027-01-01T09:59:00Z", "2027-01-01T09:58:00Z"] {
+        let mut unconfirmed = held.clone();
+        if let Some(spec) = unconfirmed.spec.as_mut() {
+            spec.renew_time = Some(MicroTime(at(renewed)));
+        }
+        assert_eq!(live_holder(&unconfirmed, now), None, "renewed {renewed}");
+    }
+    let mut unstamped = held.clone();
+    if let Some(spec) = unstamped.spec.as_mut() {
+        spec.acquire_time = None;
+    }
+    assert_eq!(live_holder(&unstamped, now), None);
     // A duration no election writes, below or above what it resolves to.
     assert_eq!(
         live_holder(&lease(Some("controller-0"), Some(12), fresh()), now),

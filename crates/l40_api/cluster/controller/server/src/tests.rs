@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use super::*;
 use crate::leader_election::{
     CampaignAction, ControllerElectionMetrics, DEFAULT_LEASE_FAILURE_GRACE, DEFAULT_LEASE_TTL,
-    LeaderElectionConfig, LeaseError, LeaseStore, ReconcilerAuthority, campaign,
+    LeaderElectionConfig, LeaseError, LeaseStore, LeaseWrite, ReconcilerAuthority, campaign,
 };
 
 /// One lease, held by whoever took it first until it's handed over.
@@ -22,6 +22,7 @@ impl LeaseStore for Lease {
         _lease_name: &str,
         identity: &str,
         _ttl: Duration,
+        _write: LeaseWrite,
     ) -> Result<bool, LeaseError> {
         let mut holder = self.0.lock().expect("lease");
         Ok(holder.get_or_insert_with(|| identity.to_owned()) == identity)

@@ -399,7 +399,11 @@ hostname (`release_order::pods::executes`), and counts only while its
 stamped on the holder's last renewal plus the `Lease`'s duration must be
 ahead of the latest that clock can read, from a dry-run ConfigMap
 (`space-release-clock`) the apiserver stamps (`pods::live_holder`). An
-expired `Lease` is no evidence that anyone dispatches. The controller stays
+expired `Lease` is no evidence that anyone dispatches, and neither is one
+whose holder hasn't confirmed its term: every acquisition stamps a fresh
+`acquireTime` and only the renewal loop, which runs once an acquisition
+was answered, keeps it, so the holder counts only once the `Lease` shows a
+renewal after its acquisition (`holder_confirmed`). The controller stays
 Ready with its dispatcher off: making it unready would stall, under
 `maxUnavailable: 0`, the very rollout that switches the dispatcher off,
 so the old dispatching pods would keep running. With no Ready, dispatching controller at its
@@ -954,6 +958,13 @@ Evidence is kept outside this repository, grouped as follows:
   the standby's next attempt, within its retry interval, renews as the
   holder and is elected, so the gate's count stands for the holder that
   then dispatches. Its other P1 is round158's deployment confirmation.
+  `round175.txt` (at `931d8344e6`) asked that the gate count only a
+  holder that confirmed its leadership, since a standby whose winning
+  write went unanswered is named on the `Lease` without dispatching: every
+  acquisition now stamps a fresh `acquireTime`, the recorded holder's own
+  included, only renewals keep it, and the gate counts a holder only once
+  the `Lease` is renewed after it was acquired. This also answers
+  round174's P2. Its other P1 is round158's deployment confirmation.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

@@ -10,7 +10,7 @@ use std::time::Duration;
 use pplx_space_durations::PositiveDuration;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{LeaseError, LeaseStore};
+use crate::store::{LeaseError, LeaseStore, LeaseWrite};
 use crate::{Campaign, ElectionObserver, LeaderElectionConfig};
 
 /// In-memory [`LeaseStore`] modelling only current ownership (expiry semantics
@@ -43,6 +43,8 @@ pub(super) struct FakeStore {
     /// The instant each call that confirmed this holder wrote the lease:
     /// where the apiserver stamps its `renewTime`, after the call's latency.
     stamps: Mutex<Vec<tokio::time::Instant>>,
+    /// Which write each call was, in call order.
+    writes: Mutex<Vec<LeaseWrite>>,
 }
 
 /// The error shapes a lease call can fail with, as the loop sees them. Named for
@@ -111,6 +113,11 @@ impl FakeStore {
         *self.shape.lock().expect("lock") = shape;
     }
 
+    /// Which write each call was, in call order.
+    pub(super) fn writes(&self) -> Vec<LeaseWrite> {
+        self.writes.lock().expect("lock").clone()
+    }
+
     /// The last instant a call that confirmed its caller wrote the lease.
     pub(super) fn last_stamp(&self) -> Option<tokio::time::Instant> {
         self.stamps.lock().expect("lock").last().copied()
@@ -130,7 +137,9 @@ impl LeaseStore for FakeStore {
         _lease_name: &str,
         identity: &str,
         _ttl: Duration,
+        write: LeaseWrite,
     ) -> Result<bool, LeaseError> {
+        self.writes.lock().expect("writes").push(write);
         // Counted before the hang check on purpose: a hung call is still a call,
         // and `calls()` is what proves the loop kept polling. Incrementing after
         // would leave the counter at 0 forever in hang mode.

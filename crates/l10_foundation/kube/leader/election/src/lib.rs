@@ -132,8 +132,10 @@
 //! * **A slow acquisition that lands anyway.** `acquire_or_renew` is a read
 //!   followed by a write. If the pair outruns `retry_interval` but the write
 //!   still lands, the apiserver records this replica as holder while [`campaign`]
-//!   discards the timed-out result and keeps contending. It then *renews* that
-//!   lease on later attempts (the store lets the recorded holder re-take), so
+//!   discards the timed-out result and keeps contending. It then re-takes that
+//!   lease on later attempts (the store lets the recorded holder re-take, each
+//!   such write an acquisition, [`LeaseWrite::Acquire`], so the Lease never
+//!   shows the term confirmed until the renewal loop runs), so
 //!   peers get a valid denial, report Ready and reset their budgets — a fleet
 //!   that is Ready with no reconciler running, until this replica's own budget
 //!   ends it. Pre-existing in the acquisition path; the budget is what eventually
@@ -191,7 +193,9 @@ use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use tokio_util::sync::CancellationToken;
 
-pub use store::{KubeLeaseStore, LeaseError, LeaseFailure, LeaseStore};
+pub use store::{
+    KubeLeaseStore, LeaseError, LeaseFailure, LeaseStore, LeaseWrite, holder_confirmed,
+};
 
 /// How long a freshly acquired/renewed lease stays valid (the `Lease`'s
 /// `leaseDurationSeconds`) — a standby may take it over only this long after the
@@ -991,7 +995,12 @@ where
                 // landing within it ([`acting_past_renewal`]).
                 let attempt = timeout(
                     config.retry_interval.min(config.renew_interval),
-                    store.acquire_or_renew(&config.lease_name, &config.identity, config.lease_ttl),
+                    store.acquire_or_renew(
+                        &config.lease_name,
+                        &config.identity,
+                        config.lease_ttl,
+                        LeaseWrite::Acquire,
+                    ),
                 )
                 .await;
                 // Every failure shape collapses to one `LeaseFailure`, and the
@@ -1594,7 +1603,12 @@ async fn renew_loop<S>(
                         return;
                     }
                     _ = sleep_until(issued_at + config.renew_interval) => Err(None),
-                    r = store.acquire_or_renew(&config.lease_name, &config.identity, config.lease_ttl) => r.map_err(Some),
+                    r = store.acquire_or_renew(
+                        &config.lease_name,
+                        &config.identity,
+                        config.lease_ttl,
+                        LeaseWrite::Renew,
+                    ) => r.map_err(Some),
                 };
                 match renewal {
                     Ok(true) => {

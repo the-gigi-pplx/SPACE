@@ -1,4 +1,4 @@
-use super::{LeaseError, LeaseFailure, takeable};
+use super::{LeaseError, LeaseFailure, LeaseWrite, holder_confirmed, renewed_spec, takeable};
 use std::time::Duration;
 
 const TTL: Duration = Duration::from_secs(30);
@@ -237,4 +237,37 @@ fn api_error(code: u16) -> LeaseError {
         code,
         ..Default::default()
     })))
+}
+
+/// An acquisition begins a term whoever the recorded holder is, so a Lease
+/// this identity wrote only to acquire never shows a confirmed term; a
+/// renewal of its own term keeps when the term began, and shows it
+/// confirmed once it lands in a later second. Transitions count holders.
+#[test]
+fn only_a_renewal_of_its_own_term_shows_the_holder_confirmed() {
+    let acquired = renewed_spec(None, "me", TTL, 100, LeaseWrite::Acquire).expect("spec");
+    assert!(!holder_confirmed(&acquired));
+    assert_eq!(acquired.lease_transitions, Some(1));
+    let same_second =
+        renewed_spec(Some(&acquired), "me", TTL, 100, LeaseWrite::Renew).expect("spec");
+    assert!(
+        !holder_confirmed(&same_second),
+        "a renewal in the acquisition's second"
+    );
+    let renewed = renewed_spec(Some(&acquired), "me", TTL, 105, LeaseWrite::Renew).expect("spec");
+    assert!(holder_confirmed(&renewed));
+    assert_eq!(renewed.acquire_time, acquired.acquire_time);
+    assert_eq!(renewed.lease_transitions, Some(1));
+    // The recorded holder acquiring again, as a campaign whose winning
+    // write went unanswered does: a new term, still unconfirmed.
+    let retaken = renewed_spec(Some(&renewed), "me", TTL, 110, LeaseWrite::Acquire).expect("spec");
+    assert!(!holder_confirmed(&retaken));
+    assert_eq!(retaken.lease_transitions, Some(1), "the same holder");
+    // A renewal of a term another identity now holds begins one.
+    let taken = renewed_spec(Some(&renewed), "peer", TTL, 110, LeaseWrite::Renew).expect("spec");
+    assert!(!holder_confirmed(&taken));
+    assert_eq!(taken.lease_transitions, Some(2));
+    let mut unstamped = renewed.clone();
+    unstamped.acquire_time = None;
+    assert!(!holder_confirmed(&unstamped));
 }

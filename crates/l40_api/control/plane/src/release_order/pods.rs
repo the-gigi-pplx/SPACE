@@ -24,7 +24,7 @@ use std::fmt;
 use pplx_space_postgres_pool::release::Session;
 use pplx_space_postgres_pool::release::{CLUSTER_CONTROLLER, UNSTAMPED_LEVEL};
 
-use pplx_space_kube_leader_election::acting_past_renewal;
+use pplx_space_kube_leader_election::{acting_past_renewal, holder_confirmed};
 
 use super::Role;
 
@@ -121,14 +121,18 @@ pub(crate) const CLOCK_PROBE: &str = "space-release-clock";
 /// A holder that can't renew stops its reconcilers at its deadline,
 /// measured from before the call the stamp records, so past this bound the
 /// Lease may name a holder that has stopped dispatching. A Lease with no
-/// holder, a duration no election writes, or no renewal stamp names none.
-/// The stamp is the apiserver's, and so is the clock it is judged against
-/// ([`Seen::executors`]), so no clock skew makes a stopped holder look
-/// active.
+/// holder, a duration no election writes, or no renewal stamp names none,
+/// and so does one whose holder hasn't confirmed its term
+/// ([`holder_confirmed`]: renewed after it acquired): a campaign whose
+/// winning write went unanswered keeps contending with no reconciler
+/// running, and only the renewal loop, which runs once an acquisition was
+/// answered, renews. The stamp is the apiserver's, and so is the clock it
+/// is judged against ([`Seen::executors`]), so no clock skew makes a
+/// stopped holder look active.
 pub(crate) fn holding(
     lease: &k8s_openapi::api::coordination::v1::Lease,
 ) -> Option<(String, jiff::Timestamp)> {
-    let spec = lease.spec.as_ref()?;
+    let spec = lease.spec.as_ref().filter(|spec| holder_confirmed(spec))?;
     let holder = spec
         .holder_identity
         .as_deref()

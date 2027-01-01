@@ -2029,3 +2029,36 @@ fn new_refuses_a_lease_name_that_is_not_an_object_name() {
         );
     }
 }
+
+/// Only the renewal loop renews: every campaign attempt is an acquisition,
+/// the ones after a failed or unanswered attempt included, and every write
+/// once elected a renewal. What reads the Lease takes a renewal after the
+/// acquisition as the holder's confirmation of its term.
+#[tokio::test(start_paused = true)]
+async fn only_a_confirmed_holder_renews() {
+    use crate::store::LeaseWrite;
+    let store = std::sync::Arc::new(FakeStore::default());
+    store.set_fail_once();
+    let Campaign::Elected(leadership) = super::campaign(
+        store.clone(),
+        test_config("me"),
+        observer(),
+        CancellationToken::new(),
+    )
+    .await
+    else {
+        panic!("a free lease must be won");
+    };
+    let elected = store.writes();
+    assert_eq!(elected, vec![LeaseWrite::Acquire, LeaseWrite::Acquire]);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let writes = store.writes();
+    assert!(writes.len() > elected.len() + 1, "{writes:?}");
+    assert!(
+        writes[elected.len()..]
+            .iter()
+            .all(|write| *write == LeaseWrite::Renew),
+        "{writes:?}"
+    );
+    leadership.abandon().await;
+}
