@@ -1,6 +1,7 @@
 {
   "_comment": "What the release pair's charts and its gate share, for this release (N). The control plane's release_order tests hold its constants and the gating and floor grants its rules derive equal to `contract`, and scripts/tests/test_release_pair_chart.py holds every chart's render to it.",
   "contract": {
+    "release_base": {"commit": "907b1f03d0"},
     "level_label": "space.pplx.net/reader-level",
     "reader_level": 2,
     "membership_probe": "space-release-membership-probe",

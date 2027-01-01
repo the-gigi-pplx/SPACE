@@ -204,6 +204,34 @@ def _service_containers(
     return json.loads(maps[0])
 
 
+def bound_or_unlabelled(
+    deployment: dict, service_containers: dict, service_commands: dict
+) -> bool:
+    """What the pair policy's binding admits of a pair Deployment: one that
+    claims no level (the oldest release, as the gate reads it), or one whose
+    service container runs the member's binary as its whole command with
+    the level's flag first."""
+    labels = _template_labels(deployment)
+    level = labels.get(LEVEL_LABEL)
+    if level is None:
+        return True
+    name = labels.get(NAME_LABEL)
+    containers = deployment["spec"]["template"]["spec"]["containers"]
+    service = {c["name"]: c for c in containers}.get(service_containers.get(name))
+    return (
+        service is not None
+        and service.get("command") == [service_commands.get(name)]
+        and (service.get("args") or [None])[0] == f"{LEVEL_FLAG}={level}"
+    )
+
+
+def service_binding(documents: list[dict]) -> tuple[dict, dict]:
+    """The pair policy's member -> service container and -> command maps."""
+    return _service_containers(documents), _service_containers(
+        documents, "serviceCommand"
+    )
+
+
 def assert_release_pair(
     documents: list[dict], where: str, namespace: str = "space"
 ) -> None:

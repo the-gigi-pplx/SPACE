@@ -440,6 +440,16 @@ Evidence is kept outside this repository, grouped as follows:
   gate holds. And the chart check now pins the floor's predicate itself,
   with mutations for one that always allows and one that reads a negative
   floor; `kind/cel-<sha>/` drives both policies on a real apiserver.
+  `round169-n.txt` (at `0042657240`) raised a P1, answered: it reads the
+  review base `b12a56477b` as a deployed release whose Deployments claim
+  level 2 without the flag. That commit is an unreleased step of N
+  itself; the release N is deployed over is `907b1f03d0`
+  (`contract.release_base`), whose pair Deployments claim no level and
+  so are the oldest release, which the binding admits. The chart test now
+  renders every previous release's pair charts from the commit itself and
+  holds each Deployment to the binding's admission (the base's here, the
+  base's and N's in N+1), so a previous release the policy would refuse
+  fails the gate; pointed at `b12a56477b` it refuses all four.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

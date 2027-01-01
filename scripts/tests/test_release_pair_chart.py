@@ -27,8 +27,13 @@ from release_pair_chart import (
     CONTRACT,
     FLOOR_GRANTS,
     LEASE_READERS,
+    LEVEL_FLAG,
+    NAME_LABEL,
+    PAIR,
     assert_release_pair,
+    bound_or_unlabelled,
     pair_deployments,
+    service_binding,
 )
 
 INTERNAL_API_CHART = KIND_DIR / "charts/space-internal-api-local"
@@ -663,3 +668,91 @@ def test_the_pinned_commit_renders_the_policy_its_digest_names():
     )
     assert git.returncode == 0, (pin, git.stderr)
     assert _digest(git.stdout) == RELEASE_N["floor_policy_sha256"], pin
+
+
+# The releases this one must admit the pods of, rolled back to or still
+# running beside it: the release it is deployed over (`release_base`), and
+# for N+1 the pinned N.
+PREVIOUS = [
+    release["commit"]
+    for release in (CONTRACT.get("release_base"), CONTRACT.get("release_n"))
+    if release
+]
+
+
+@pytest.mark.skipif(not (PREVIOUS and LEVEL_FLAG), reason="no binding to hold")
+@pytest.mark.parametrize("commit", PREVIOUS)
+def test_every_previous_release_renders_pods_the_pair_policy_admits(commit, tmp_path):
+    # The pair policy stays installed (Helm keeps it) under a rollback and
+    # beside an older chart still rolling, so every pair Deployment a
+    # previous release renders must be one its binding admits, or that
+    # release could never replace a pod again. Read from the commit itself
+    # where the checkout has it.
+    if not (REPO_ROOT / ".git").exists():
+        pytest.skip("no checkout to read the previous release from")
+    present = subprocess.run(
+        ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+    )
+    if present.returncode != 0:
+        pytest.skip(f"the previous release {commit} isn't fetched into this checkout")
+    archive = subprocess.run(
+        ["git", "archive", commit, "infra/space/kind/charts"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=True,
+    )
+    subprocess.run(["tar", "-x", "-C", str(tmp_path)], input=archive.stdout, check=True)
+    charts = tmp_path / "infra/space/kind/charts"
+    rendered = [
+        document
+        for chart in KIND_MIXES
+        for document in render(charts / chart.name, "space")
+    ]
+    deployments = [
+        d
+        for d in rendered
+        if d.get("kind") == "Deployment"
+        and (d["spec"]["template"]["metadata"].get("labels") or {}).get(NAME_LABEL)
+        in PAIR
+    ]
+    names = {
+        d["spec"]["template"]["metadata"]["labels"][NAME_LABEL] for d in deployments
+    }
+    assert names == PAIR, (commit, names)
+    containers, commands = service_binding(_kind_pair())
+    refused = [
+        d["metadata"]["name"]
+        for d in deployments
+        if not bound_or_unlabelled(d, containers, commands)
+    ]
+    assert not refused, (commit, refused)
+
+
+def test_the_binding_model_refuses_a_level_its_binary_is_not_started_with():
+    # The model the previous-release check applies, against this release's
+    # own pair: it admits each as rendered, and refuses each once its flag
+    # is dropped or a wrapper runs its binary; unlabelled, it admits it.
+    documents = _kind_pair()
+    containers, commands = service_binding(documents)
+    for deployment in pair_deployments(documents):
+        assert bound_or_unlabelled(deployment, containers, commands)
+        name = deployment["spec"]["template"]["metadata"]["labels"][NAME_LABEL]
+        for broken in ("flag", "wrapper"):
+            copy = yaml.safe_load(yaml.safe_dump(deployment))
+            for container in copy["spec"]["template"]["spec"]["containers"]:
+                if container["name"] != containers[name]:
+                    continue
+                if broken == "flag":
+                    container["args"] = container["args"][1:]
+                else:
+                    container["command"] = ["/bin/sh", "-c", *container["command"]]
+            assert not bound_or_unlabelled(copy, containers, commands), (name, broken)
+        unlabelled = yaml.safe_load(yaml.safe_dump(deployment))
+        del unlabelled["spec"]["template"]["metadata"]["labels"][
+            CONTRACT["level_label"]
+        ]
+        for container in unlabelled["spec"]["template"]["spec"]["containers"]:
+            container.pop("args", None)
+        assert bound_or_unlabelled(unlabelled, containers, commands), name
