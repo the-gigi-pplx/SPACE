@@ -942,6 +942,18 @@ Evidence is kept outside this repository, grouped as follows:
   previous releases a deploy or rollback meets are the contract's
   `release_base` and the pinned N, and the chart tests hold both to the
   fixture.
+  `round174.txt` (at `2060342c82`) asked that the native recovery smoke
+  that kills every API pod with the controller stopped not wait for the
+  replacements before it restores the controller, which the gate holds
+  until a current controller is Ready: the kill now returns the pods it
+  ended, the scenario restores the controller before it awaits their
+  replacements, and the recovery control refuses any wait for API
+  replicas while it has the controller stopped, so a scenario in that
+  order fails at once rather than timing out. Its P2 asked about a
+  standby's acquisition the apiserver applies but whose answer is lost:
+  the standby's next attempt, within its retry interval, renews as the
+  holder and is elected, so the gate's count stands for the holder that
+  then dispatches. Its other P1 is round158's deployment confirmation.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

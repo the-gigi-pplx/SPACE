@@ -161,6 +161,11 @@ def _help_flag_for_env(help_text: str, env: str) -> str | None:
     return None
 
 
+# The API Deployments whose starting replicas the release-order gate holds
+# until a current cluster controller is Ready.
+GATED_API_DEPLOYMENTS = frozenset({"space-api", "space-admin-api"})
+
+
 class NativeRecoveryControl:
     """Bounded faults restricted to an explicitly acknowledged local Kind cluster."""
 
@@ -192,6 +197,9 @@ class NativeRecoveryControl:
 
     # Injectable so unit tests can observe the retry backoff without waiting.
     _sleep = staticmethod(time.sleep)
+    # Whether this control has the controller scaled to none: while it does,
+    # no starting API replica can go Ready.
+    _controller_stopped = False
 
     def _json(self, *args: str) -> dict:
         result = self.harness.kubectl(*args, timeout=15)
@@ -257,7 +265,18 @@ class NativeRecoveryControl:
                 raise SmokeConfigurationError(f"selector for {name} includes an unowned pod")
         return pods
 
+    def _require_api_can_start(self, name: str) -> None:
+        """Refuse to wait for starting API replicas while the controller is
+        stopped: the release-order gate holds an API replica unready until a
+        current controller is Ready, so the wait could only time out.
+        """
+        if name in GATED_API_DEPLOYMENTS and self._controller_stopped:
+            raise SmokeConfigurationError(
+                f"{name} replicas can't go ready while the controller is stopped; restore it first"
+            )
+
     def _wait(self, name: str, count: int, *, replaced: set[str] | None = None) -> None:
+        self._require_api_can_start(name)
         deadline = time.monotonic() + ROLLOUT_TIMEOUT
         while time.monotonic() < deadline:
             deployment = self._deployment(name)
@@ -358,6 +377,8 @@ class NativeRecoveryControl:
         )
         if result.returncode:
             raise SmokeConfigurationError(f"replica update failed for {name}; concurrent changes are not overwritten")
+        if name == "space-cluster-controller":
+            self._controller_stopped = replicas == 0
         self._wait(name, replicas)
 
     def stop_controller(self) -> None:
@@ -674,9 +695,11 @@ class NativeRecoveryControl:
         before = self.begin_restart(name)
         self._wait(name, self._captures[name].replicas, replaced=before)
 
-    def kill(self, name: str) -> None:
+    def kill(self, name: str) -> set[str]:
         """Force-delete `name`'s pods, as a node loss or OOM kill ends them:
-        no SIGTERM, no drain. Waits for the captured count of replacements.
+        no SIGTERM, no drain. Returns their UIDs without waiting for
+        replacements: a caller that stopped the controller restores it
+        before it awaits them ([`await_replacements`]).
 
         Only the API is supported: its in-flight inline executions are what
         a scenario abandons this way, to see the dispatcher re-drive them.
@@ -697,7 +720,7 @@ class NativeRecoveryControl:
             if result.returncode:
                 raise SmokeConfigurationError(f"failed to kill a captured {name} pod")
         self.context.record(f"{name}_killed_pods", len(before))
-        self._wait(name, self._captures[name].replicas, replaced=before)
+        return before
 
     def begin_restart(self, name: str) -> set[str]:
         """Delete `name`'s pods without waiting for them, returning their UIDs.
@@ -727,6 +750,7 @@ class NativeRecoveryControl:
 
         Returns the pods of `replaced` that are still terminating then.
         """
+        self._require_api_can_start(name)
         count = self._captures[name].replicas
         deadline = time.monotonic() + ROLLOUT_TIMEOUT
         while time.monotonic() < deadline:

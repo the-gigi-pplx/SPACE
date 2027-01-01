@@ -180,6 +180,31 @@ class ControllerFault(unittest.TestCase):
         self.assertEqual(kubectl.scales, [(name, 0), (name, 2)])
         self.assertEqual(waits, [(name, 0), (name, 2)])
 
+    def test_no_api_replacement_is_awaited_while_the_controller_is_stopped(self) -> None:
+        # The release-order gate holds a starting API replica until a current
+        # controller is Ready, so such a wait could only time out: it is
+        # refused before any read, and allowed again once the controller is.
+        kubectl = _Kubectl()
+        control = _control(kubectl)
+        name = "space-cluster-controller"
+        control._captures[name] = DeploymentCapture(f"deploy-{name}", 2, "x=y", "d")
+        control._captures["space-api"] = DeploymentCapture("deploy-space-api", 2, "x=y", "d")
+        real_wait = control._wait
+        control._wait = lambda target, count, **_: None  # type: ignore[method-assign]
+        control.stop_controller()
+        for api in ("space-api", "space-admin-api"):
+            with self.assertRaisesRegex(SmokeConfigurationError, "controller is stopped"):
+                real_wait(api, 2, replaced={"old"})
+            with self.assertRaisesRegex(SmokeConfigurationError, "controller is stopped"):
+                control.await_replacements(api, {"old"})
+        control.restore_controller()
+        self.assertFalse(control._controller_stopped)
+        control._pods = lambda target: [  # type: ignore[method-assign]
+            {"metadata": {"uid": uid}, "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}}
+            for uid in ("new-1", "new-2")
+        ]
+        self.assertEqual(control.await_replacements("space-api", {"old"}), set())
+
 
 class DispatcherCapacity(unittest.TestCase):
     def _check(self, replicas: int, election: str | None) -> None:
