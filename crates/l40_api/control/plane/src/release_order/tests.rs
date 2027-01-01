@@ -19,6 +19,7 @@ fn at(service: &str, level: u32) -> Session {
 /// A clock fast enough for tests.
 const FAST: Timing = Timing {
     poll: Duration::from_millis(100),
+    read: Duration::from_secs(10),
 };
 
 /// No pods beside the sessions, so the sessions alone add holds.
@@ -264,6 +265,7 @@ async fn a_peer_seen_between_the_two_clean_reads_holds() -> TestResult {
     let options: PgConnectOptions = db.database_url.parse()?;
     let timing = Timing {
         poll: Duration::from_secs(1),
+        read: Duration::from_secs(10),
     };
     let shutdown = CancellationToken::new();
     let gate = {
@@ -487,5 +489,39 @@ fn the_deployers_roll_in_the_order_the_rules_derive() -> TestResult {
     let (upgrade, rollback) = deploy_phases(RULES);
     assert_eq!(phases("upgrade")?, upgrade);
     assert_eq!(phases("rollback")?, rollback);
+    Ok(())
+}
+
+/// A read that never answers ends at the read budget and counts as a failed
+/// one, so the replica reads again and starts once a read answers: no probe
+/// restarts a held replica to end a stalled read.
+#[tokio::test]
+async fn a_stalled_read_ends_at_its_budget_and_the_replica_reads_again() -> TestResult {
+    let db = pg_test_db().await?;
+    let timing = Timing {
+        poll: Duration::from_millis(100),
+        read: Duration::from_millis(300),
+    };
+    let mut evidence = Evidence::Stalls(
+        2,
+        pods::Seen {
+            running: Vec::new(),
+            ready_controllers: vec![release::READER_LEVEL],
+        },
+    );
+    let started = tokio::time::timeout(
+        Duration::from_secs(10),
+        await_with(
+            &Db::from(db.pool.clone()),
+            Role::Api,
+            "test",
+            &CancellationToken::new(),
+            timing,
+            &mut evidence,
+        ),
+    )
+    .await?;
+    assert!(started);
+    assert!(matches!(evidence, Evidence::Stalls(0, _)));
     Ok(())
 }

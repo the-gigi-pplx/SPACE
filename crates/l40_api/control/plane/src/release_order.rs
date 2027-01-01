@@ -61,13 +61,25 @@ pub(crate) mod pods;
 /// How often a held replica reads the releases beside it again.
 const POLL: Duration = Duration::from_secs(2);
 
-/// The gate's clock: [`POLL`] in production; tests shorten it.
+/// The most one read of the releases beside a replica may take, its pod
+/// lists and its database queries together. A read past it proves nothing,
+/// like a failed one, so the replica holds and reads again: nothing else
+/// ends a stalled read, since a held replica answers liveness
+/// (`answer_while_starting`) and no probe restarts it.
+const READ_BUDGET: Duration = Duration::from_secs(30);
+
+/// The gate's clock: [`POLL`] and [`READ_BUDGET`] in production; tests
+/// shorten them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timing {
     poll: Duration,
+    read: Duration,
 }
 
-const TIMING: Timing = Timing { poll: POLL };
+const TIMING: Timing = Timing {
+    poll: POLL,
+    read: READ_BUDGET,
+};
 
 /// The setting a run outside a pod sets (to `true`) to declare that one
 /// release runs, so the order has nothing to hold on: a developer's
@@ -260,6 +272,9 @@ pub(crate) enum Evidence {
     /// A fixed pod list, for tests.
     #[cfg(test)]
     Listed(pods::Seen),
+    /// A pod list whose first `0` reads never answer, for tests.
+    #[cfg(test)]
+    Stalls(u32, pods::Seen),
 }
 
 impl Evidence {
@@ -275,6 +290,14 @@ impl Evidence {
             }
             #[cfg(test)]
             Self::Listed(seen) => Ok(seen.clone()),
+            #[cfg(test)]
+            Self::Stalls(stalls, seen) => {
+                if *stalls > 0 {
+                    *stalls -= 1;
+                    std::future::pending::<()>().await;
+                }
+                Ok(seen.clone())
+            }
         }
     }
 }
@@ -288,6 +311,8 @@ enum ReadError {
     Pods(pods::PodsError),
     #[error(transparent)]
     Level(release::UnreadableLevel),
+    #[error("the read took over {0:?}")]
+    Overran(Duration),
 }
 
 impl From<release::SessionsError> for ReadError {
@@ -460,7 +485,9 @@ pub(crate) async fn await_with(
     loop {
         let outcome = tokio::select! {
             () = shutdown.cancelled() => return false,
-            outcome = read(db, role, evidence) => outcome,
+            outcome = tokio::time::timeout(timing.read, read(db, role, evidence)) => {
+                outcome.unwrap_or(Err(ReadError::Overran(timing.read)))
+            }
         };
         match outcome {
             Ok(holds) => {

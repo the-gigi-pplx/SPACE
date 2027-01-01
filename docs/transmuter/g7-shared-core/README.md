@@ -396,10 +396,14 @@ in `release_order.held` by `service` and `reason` (`older_peer`,
 nothing restarts it for holding: the API answers `/healthz` (and 503
 elsewhere) on its listener from the bind until its router serves
 (`answer_while_starting`, `crates/l10_foundation/http/server`), its
-startup probe checks `/healthz`, and the budget for warming its pod cache
-runs in the process from the end of the hold (`BOOT_BUDGET`, 180 s, in
-`crates/l40_api/api/src/run.rs`). The controller has no startup or
-liveness probe. A chart test checks that no reader-level Deployment's
+startup probe checks `/healthz`. With no restart to end a hang, each
+bound is the process's own: every read of the hold (its pod lists and
+queries together) ends at `READ_BUDGET` (30 s) as a failed read, and from
+the end of the hold the rest of the boot, building the state, serving and
+warming the pod cache, has `BOOT_BUDGET` (180 s,
+`crates/l40_api/api/src/run.rs`): until the router serves, the startup
+listener fails `/healthz` past it, so liveness restarts the replica, and
+after, the process exits. The controller has no startup or liveness probe. A chart test checks that no reader-level Deployment's
 startup or liveness probe reads `/readyz`. Before this, the startup probe
 read `/readyz`, so the kubelet restarted a held API replica after 180 s
 with a growing backoff, and each restart reset the two clean reads and

@@ -31,10 +31,21 @@ pub fn nodelay(listener: TcpListener) -> NodelayListener {
 /// design as dead and restarts it, resetting the hold and delaying its
 /// start by the crash backoff once the hold clears. Answering here keeps
 /// liveness apart from readiness for the whole startup, however long it
-/// lasts.
+/// lasts. Because liveness then holds nothing up, whatever follows a hold
+/// needs its own bound: [`Starting::live_until`].
 #[must_use = "the listener stops answering when the guard drops"]
 pub struct Starting {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
+    live_until: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
+}
+
+impl Starting {
+    /// Answer `/healthz` with 503 from `deadline` on, so liveness restarts a
+    /// service whose router isn't serving by then. Set once; later calls do
+    /// nothing.
+    pub fn live_until(&self, deadline: tokio::time::Instant) {
+        let _ = self.live_until.set(deadline);
+    }
 }
 
 impl Drop for Starting {
@@ -55,8 +66,21 @@ pub fn answer_while_starting(listener: &TcpListener) -> std::io::Result<Starting
     handle.set_nonblocking(true)?;
     let handle = TcpListener::from_std(handle)?;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let live_until = std::sync::Arc::new(std::sync::OnceLock::new());
+    let healthz = {
+        let live_until = std::sync::Arc::clone(&live_until);
+        move || async move {
+            match live_until.get() {
+                Some(deadline) if tokio::time::Instant::now() >= *deadline => (
+                    http::StatusCode::SERVICE_UNAVAILABLE,
+                    "startup overran its budget",
+                ),
+                _ => (http::StatusCode::OK, "ok"),
+            }
+        }
+    };
     let app = axum::Router::new()
-        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route("/healthz", axum::routing::get(healthz))
         .fallback(|| async { (http::StatusCode::SERVICE_UNAVAILABLE, "starting") });
     tokio::spawn(async move {
         let served = axum::serve(nodelay(handle), app)
@@ -68,7 +92,10 @@ pub fn answer_while_starting(listener: &TcpListener) -> std::io::Result<Starting
             tracing::warn!(%error, "the startup listener stopped");
         }
     });
-    Ok(Starting { stop: Some(stop) })
+    Ok(Starting {
+        stop: Some(stop),
+        live_until,
+    })
 }
 
 #[cfg(test)]

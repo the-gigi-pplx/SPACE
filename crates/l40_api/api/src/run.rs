@@ -182,14 +182,17 @@ pub enum RunApiError {
     BootBudget(Duration),
 }
 
-/// How long a replica may take, once its release order is met, to warm its
-/// pod cache (`/readyz`) before it exits to be restarted.
+/// How long a replica may take, once its release order is met, to build its
+/// state, serve and warm its pod cache (`/readyz`) before it is restarted.
 ///
 /// The kubelet can't tell a replica holding on its release order from one
-/// whose cache never warms: both are unready. So the chart's startup probe
-/// checks only liveness, which a replica answers from its bind
+/// whose boot stalls: both are unready. So the chart's startup probe checks
+/// only liveness, which a replica answers from its bind
 /// (`answer_while_starting`), and this budget, counted from the end of the
-/// hold, restarts the stuck one. A hold of any length restarts nothing.
+/// hold, restarts the stalled one: until the router serves, the startup
+/// listener fails liveness past it (`Starting::live_until`); after, the
+/// process exits. A hold of any length restarts nothing; each of its reads
+/// has its own bound (`release_order`).
 const BOOT_BUDGET: Duration = Duration::from_secs(180);
 
 /// Resolve with [`RunApiError::BootBudget`] if `ready` is still false at
@@ -311,6 +314,7 @@ pub async fn run_with(
         return Ok(());
     }
     let boot_deadline = tokio::time::Instant::now() + BOOT_BUDGET;
+    starting.live_until(boot_deadline);
     let drain_signal = pplx_space_service_lifecycle::DrainSignal::new();
     let shutdown_token = drain_before_shutdown(drain_signal.clone(), shutdown);
     let task_tracker = TaskTracker::new();
