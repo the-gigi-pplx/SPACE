@@ -221,11 +221,23 @@ never writes one.
 - After its order is met, every N controller replica checks every 30 s
   (`clear_floor_once_unneeded`) and deletes the floor, on the version it
   read, once it is at or below level 2, no pair pod or session runs above
-  2, and no work marked for a newer executor is queued or running. A raise
-  in between changes the version and fails the delete. From then on the
-  rollback to the base is allowed.
-- The chart grants the floor to the controller's ServiceAccount only,
-  with `get` and `delete`; N's API doesn't gate and has no access.
+  2, no work marked for a newer executor is queued or running, and no
+  operation row remains, in any state, of a product the base can't parse
+  (`ecw`; `first_reader` names the first release that parses each
+  product, so a new one can't be left out). Once the floor is down the
+  base may run, and its admin list or fetch fails on such a row until
+  retention deletes it. That check reads `idx_public_operations_product`
+  (`20261231000002_public_operations_product_index`). A raise in between
+  changes the version and fails the delete. From then on the rollback to
+  the base is allowed.
+- The controller chart grants its own controller what its gate reads and
+  writes (list pods, and the floor: `get` and `delete`), in a Role of its
+  own, so the controller never waits on a grant only the api chart's new
+  version renders; N's API doesn't gate and has no access.
+- Outside a pod, `SPACE_RELEASE_ORDER_SINGLE_VERSION` stands in for the
+  pod list only: a declared controller still reads the sessions and the
+  rows, so one started on a database N+1 used waits out N+1's marked
+  work.
   `scripts/tests/test_release_pair_chart.py` holds every render, the Kind
   harness's and the deployable umbrella's, to the grants and the policy
   the release's rules need (`bazel/systemtest/release_order.json`'s
@@ -270,7 +282,22 @@ Evidence is kept outside this repository, grouped as follows:
   fix, and the full gate (fmt, clippy, the arch check, workspace nextest and
   Bazel).
 - `codex/`: Codex review rounds against the base, each finding fixed or
-  answered.
+  answered. `round150.txt` (N+1 at `3377bdfdd3`) raised two P1s and a P2. The
+  controller chart bound the api chart's floor Role, so a controller rolled
+  first would hold on a grant only the api chart's new version renders:
+  each chart now grants its own gate, and the chart test resolves each
+  Deployment's gate grants from its own chart's render. The other P1 takes
+  main for the rollback target; the pair's N is the reader release
+  (`transmuter/g7-release-n`), which renders the same policy, grants its
+  controller the floor and takes it down, so the rollback from N+1 to N
+  keeps the policy. The P2 (a dispatching standby counts while a switched-off
+  leader still holds the `Lease`) needs the dispatcher switch flipped during
+  a rollout and stays a residual. `round151-n.txt` (at `92021ed034`)
+  raised two P1s, fixed on both releases: the floor came down while settled
+  rows the base can't parse remained, and a declared single-version run
+  skipped the rows as well as the pods. Its P2 (the chart test doesn't
+  evaluate the policy's CEL) is covered by the Kind run, whose API server
+  evaluates the rendered policy on every move.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

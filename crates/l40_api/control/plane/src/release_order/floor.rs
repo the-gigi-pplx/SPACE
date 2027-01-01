@@ -66,18 +66,29 @@ pub(crate) fn below(recorded: Option<&Recorded>, level: u32) -> Option<u32> {
         .filter(|floor| level < *floor)
 }
 
+/// What a newer release left behind that keeps the floor up.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Left {
+    /// Work marked for a newer executor, queued or running.
+    pub newer_work: bool,
+    /// Rows, in any state, the oldest release misreads: once the floor is
+    /// down any release may run, and one that can't parse a retained row
+    /// fails whenever an admin read reaches it.
+    pub unreadable_rows: bool,
+}
+
 /// Whether a replica at `own` may take the floor down, given the levels of
-/// every pair pod running and whether work marked for a newer executor
-/// remains: only a floor at or below its own level, with nothing newer
-/// running and nothing left that only a newer release may run.
+/// every pair pod running and what a newer release left: only a floor at or
+/// below its own level, with nothing newer running, nothing left that only
+/// a newer release may run and no row a release below the floor misreads.
 pub(crate) fn clears(
     recorded: Option<&Recorded>,
     own: u32,
     running: impl IntoIterator<Item = u32>,
-    newer_work: bool,
+    left: Left,
 ) -> bool {
     recorded.is_some_and(|recorded| recorded.level <= own)
-        && !newer_work
+        && left == Left::default()
         && running.into_iter().all(|level| level <= own)
 }
 

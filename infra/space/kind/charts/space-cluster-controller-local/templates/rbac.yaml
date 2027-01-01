@@ -127,12 +127,33 @@ roleRef:
   name: {{ .Release.Name }}-cluster-controller-nodes-delete
 {{- end }}
 ---
-# The release floor (the api chart's templates/release-floor.yaml): the
-# controller reads it in its gate and takes it down once nothing needs it.
+# What the controller's release-order gate reads and writes, in this chart:
+# the pair's pods, and the release floor (ConfigMap space-release-floor; the
+# api chart's templates/release-floor.yaml renders its admission policy). It
+# reads the floor in its gate and takes it down once nothing needs it. A grant the gate needs that another chart rendered would be missing
+# while the controller rolls first, and the controller, holding unready,
+# would stall its own rollout; so each chart grants its own gate.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-cluster-controller-release-order
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: space-cluster-controller
+    app.kubernetes.io/instance: {{ .Release.Name }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["space-release-floor"]
+    verbs: ["get", "delete"]
+---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: {{ .Release.Name }}-cluster-controller-release-floor
+  name: {{ .Release.Name }}-cluster-controller-release-order
   namespace: {{ .Release.Namespace }}
   labels:
     app.kubernetes.io/name: space-cluster-controller
@@ -144,4 +165,4 @@ subjects:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: {{ .Values.apiReleaseName }}-release-floor
+  name: {{ .Release.Name }}-cluster-controller-release-order

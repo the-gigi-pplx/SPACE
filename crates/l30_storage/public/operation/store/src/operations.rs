@@ -274,6 +274,22 @@ pub async fn pending_rollback_work(
     Ok(PendingRollbackWork { newer })
 }
 
+/// Whether any operation row, in any state, is of one of `products`: rows a
+/// release that doesn't parse those products fails on when an admin list or
+/// fetch reads them, long after they settle, until their retention deletes
+/// them. It stops at the first such row.
+pub async fn retains_products(
+    executor: impl Executor<'_>,
+    products: &[&str],
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(sql!(
+        "SELECT EXISTS(SELECT 1 FROM public_operations WHERE api_product = ANY($1))"
+    ))
+    .bind(products)
+    .fetch_one(executor.into_sqlx())
+    .await?)
+}
+
 /// Whether `operation_id` of `org_id` is in the owner scope of `subject_id`:
 /// a native operation that subject requested, or, with no subject, one with
 /// no actor or a local actor. An `ecw` operation is in no native owner

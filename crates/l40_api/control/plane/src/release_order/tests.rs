@@ -378,7 +378,8 @@ async fn a_controller_below_the_floor_holds() -> TestResult {
 }
 
 /// Only a release that drains a rollback takes the floor down, and only
-/// once no newer pod runs and no newer work remains.
+/// once no newer pod runs, no newer work remains and no row the base
+/// misreads is retained.
 #[tokio::test]
 async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() -> TestResult {
     let db = pg_test_db().await?;
@@ -411,6 +412,27 @@ async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() ->
     );
     sqlx::query(pplx_space_sql_locator::sql!(
         "DELETE FROM public_operations WHERE requires_level = 3"
+    ))
+    .execute(&db.pool)
+    .await?;
+    // A settled row the base can't parse keeps the floor up until its
+    // retention deletes it.
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO public_operations
+             (operation_id, org_id, kind, target_type, target_id, state, api_product)
+         VALUES (gen_random_uuid(), $1, 'delete_sandbox', 'sandbox', 'sbx', 'succeeded', 'ecw')"
+    ))
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    let mut retained = floored(&[level], Some(level));
+    assert_eq!(
+        clear_once(RULES, &gate_db, &mut retained).await?,
+        Some(false)
+    );
+    assert_eq!(recorded_floor(&retained), Some(level));
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "DELETE FROM public_operations WHERE api_product = 'ecw'"
     ))
     .execute(&db.pool)
     .await?;
@@ -474,5 +496,65 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
     let listed: std::collections::BTreeMap<String, Vec<String>> =
         serde_json::from_value(contract["floor_grants"].clone())?;
     assert_eq!(listed, grants);
+    Ok(())
+}
+
+/// Every product the base can't parse keeps the floor up, and only those.
+#[test]
+fn the_floor_waits_out_every_product_the_base_cannot_parse() {
+    for product in ApiProduct::ALL {
+        assert_eq!(
+            unreadable_products().contains(&product.as_str()),
+            first_reader(product) > release::UNSTAMPED_LEVEL,
+            "{}",
+            product.as_str()
+        );
+    }
+    assert_eq!(unreadable_products(), vec!["ecw"]);
+}
+
+/// A declared single-version run replaces only the pod list: an
+/// out-of-pod controller started on a database a newer release used still
+/// waits out the work only a newer executor may run.
+#[tokio::test]
+async fn a_declared_single_version_controller_still_waits_out_newer_work() -> TestResult {
+    assert!(matches!(
+        evidence(Gate::SingleVersion),
+        Some(Evidence::Declared)
+    ));
+    assert!(matches!(evidence(Gate::Pods), Some(Evidence::Pods(None))));
+    assert!(evidence(Gate::Nothing).is_none());
+    let db = pg_test_db().await?;
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO public_operations
+             (operation_id, org_id, kind, target_type, target_id, state, requires_level)
+         VALUES (gen_random_uuid(), $1, 'wake_sandbox', 'sandbox', 'sbx', 'queued', 3)"
+    ))
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    let gate_db = Db::from(db.pool.clone());
+    let shutdown = CancellationToken::new();
+    let gate = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            await_with(
+                &gate_db,
+                Role::ClusterController,
+                CONTROLLER,
+                &shutdown,
+                Evidence::Declared,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!gate.is_finished(), "started past newer work");
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "DELETE FROM public_operations WHERE requires_level = 3"
+    ))
+    .execute(&db.pool)
+    .await?;
+    assert!(tokio::time::timeout(Duration::from_secs(10), gate).await??);
     Ok(())
 }

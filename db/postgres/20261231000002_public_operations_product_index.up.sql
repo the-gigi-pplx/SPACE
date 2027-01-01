@@ -1,0 +1,25 @@
+-- no-transaction
+-- squawk-disable-assume-in-transaction
+-- The operations of a product, for the rollback floor's retention check
+-- (operations::retains_products): a release that doesn't parse a product's
+-- rows fails on them in an admin list or fetch in any state, so the floor
+-- stays down-blocked while one remains, and a cluster controller asks every
+-- 30 s while a floor is recorded. Without this index that question reads the
+-- whole retained table each time; with it, it stops at the first row or at
+-- an empty range. Not partial on the newer products: the migration guard
+-- forbids partial indexes (see db/README.md).
+--
+-- CONCURRENTLY because public_operations takes a write on every API mutation:
+-- a plain build holds SHARE on the table and would stall them for its
+-- duration. That makes this a single-statement `-- no-transaction` migration,
+-- which the migrator does not retry. A failed build can leave an INVALID index
+-- behind with no history row. There is no IF NOT EXISTS so that a rerun fails
+-- on that index instead of skipping it and recording the migration as applied.
+-- To recover, run this migration's down statement by hand and rerun.
+--
+-- The statement must be the file's only one, so it cannot set its own lock or
+-- statement timeout and runs under the session's (see db/README.md).
+-- prefer-robust-stmts asks for the IF NOT EXISTS left out above.
+-- squawk-ignore require-lock-timeout, require-statement-timeout, prefer-robust-stmts
+CREATE INDEX CONCURRENTLY idx_public_operations_product
+    ON public.public_operations USING btree (api_product);

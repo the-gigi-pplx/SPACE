@@ -600,6 +600,41 @@ fn advisory_lock_key_matches_a_second_implementation() {
     }
 }
 
+/// A settled row still counts as retained until it is deleted: an older
+/// release's admin read fails on it in any state.
+#[tokio::test(flavor = "current_thread")]
+async fn retains_products_counts_rows_in_any_state_until_deleted() -> TestResult {
+    let db = pg_test_db().await?;
+    let target = format!("sbx_{}", Uuid::now_v7());
+    let operation = insert_queued(&db.pool, OperationKind::DeleteSandbox, &target).await?;
+    let product = format!("retained_{}", Uuid::now_v7().simple());
+    assert!(!operations::retains_products(&db.pool, &[product.as_str()]).await?);
+    for state in ["queued", "succeeded", "failed"] {
+        sqlx::query(sql!(
+            "UPDATE public_operations SET api_product = $2, state = $3
+             WHERE operation_id = $1"
+        ))
+        .bind(operation.as_uuid())
+        .bind(&product)
+        .bind(state)
+        .execute(&db.pool)
+        .await?;
+        assert!(
+            operations::retains_products(&db.pool, &[product.as_str()]).await?,
+            "{state}"
+        );
+    }
+    assert!(!operations::retains_products(&db.pool, &[]).await?);
+    sqlx::query(sql!(
+        "DELETE FROM public_operations WHERE operation_id = $1"
+    ))
+    .bind(operation.as_uuid())
+    .execute(&db.pool)
+    .await?;
+    assert!(!operations::retains_products(&db.pool, &[product.as_str()]).await?);
+    Ok(())
+}
+
 /// A rolled-back controller's drain counts the queued or running
 /// operations a newer release marked above its level (its wakes, resumes
 /// and `ecw` operations), and stops counting each once it settles. Its own

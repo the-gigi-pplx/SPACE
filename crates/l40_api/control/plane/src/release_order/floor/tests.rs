@@ -21,16 +21,45 @@ fn only_a_replica_below_the_floor_is_below_it() {
 }
 
 /// The floor comes down only at or below the clearing replica's level,
-/// with nothing newer running and no newer work left.
+/// with nothing newer running, no newer work and no row the base misreads left.
 #[test]
 fn the_floor_comes_down_only_once_nothing_needs_it() {
-    assert!(clears(Some(&at(2)), 2, [1, 2, 2], false));
-    assert!(clears(Some(&at(1)), 2, [2], false));
-    assert!(!clears(None, 2, [2], false), "nothing to take down");
-    assert!(!clears(Some(&at(2)), 2, [2, 3], false), "a newer pod runs");
-    assert!(!clears(Some(&at(2)), 2, [2], true), "newer work remains");
+    assert!(clears(Some(&at(2)), 2, [1, 2, 2], Left::default()));
+    assert!(clears(Some(&at(1)), 2, [2], Left::default()));
     assert!(
-        !clears(Some(&at(3)), 2, [2], false),
+        !clears(None, 2, [2], Left::default()),
+        "nothing to take down"
+    );
+    assert!(
+        !clears(Some(&at(2)), 2, [2, 3], Left::default()),
+        "a newer pod runs"
+    );
+    assert!(
+        !clears(
+            Some(&at(2)),
+            2,
+            [2],
+            Left {
+                newer_work: true,
+                ..Left::default()
+            }
+        ),
+        "newer work remains"
+    );
+    assert!(
+        !clears(
+            Some(&at(2)),
+            2,
+            [2],
+            Left {
+                unreadable_rows: true,
+                ..Left::default()
+            }
+        ),
+        "a row the base misreads remains"
+    );
+    assert!(
+        !clears(Some(&at(3)), 2, [2], Left::default()),
         "a newer release's floor"
     );
 }
