@@ -23,8 +23,10 @@
 //! absent. Outside a pod a replica whose rules read the releases beside it
 //! refuses to start ([`StartRefused::NoPodEvidence`]), unless the run is
 //! declared single-version ([`SINGLE_VERSION_ENV`]), which no chart sets:
-//! a developer's processes or a test run one release, so there is nothing
-//! to order.
+//! a developer's processes or a test run one release. The declaration
+//! stands in for the pod list only; the sessions and the rows still hold
+//! the replica, since a database a newer release used still carries its
+//! work.
 //!
 //! This release, N+1, starts only once no replica of a release before N
 //! remains: those can't parse an `ecw` operation. Its API also waits while
@@ -52,6 +54,7 @@ use std::time::Duration;
 
 use pplx_space_postgres_pool::Db;
 use pplx_space_postgres_pool::release::{self, Session};
+use pplx_space_public_operation_engine::public_operations::ApiProduct;
 use pplx_space_public_operation_store::operations::{self, PendingRollbackWork};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -85,8 +88,8 @@ const TIMING: Timing = Timing {
 };
 
 /// The setting a run outside a pod sets (to `true`) to declare that one
-/// release runs, so the order has nothing to hold on: a developer's
-/// processes or a test. No chart sets it (a chart test fails if one does),
+/// release runs, in place of the pod list: a developer's processes or a
+/// test. The sessions and the rows still hold the replica. No chart sets it (a chart test fails if one does),
 /// and a pod that has it refuses to start, so a rollout can't run on it.
 pub const SINGLE_VERSION_ENV: &str = "SPACE_RELEASE_ORDER_SINGLE_VERSION";
 
@@ -118,7 +121,8 @@ pub(crate) enum Gate {
     Pods,
     /// Its rules hold on nothing beside it, so it starts.
     Nothing,
-    /// A declared single-version run outside a pod, so it starts.
+    /// A declared single-version run outside a pod: the declaration stands
+    /// in for the pods, and the sessions and rows still hold it.
     SingleVersion,
 }
 
@@ -290,6 +294,11 @@ fn floor_to_record(rules: Rules) -> Option<u32> {
 pub(crate) enum Evidence {
     /// The pair's pods, the client built on the first read that can.
     Pods(Option<Box<pods::PairPods>>),
+    /// A declared single-version run outside a pod ([`Gate::SingleVersion`]):
+    /// the declaration stands in for the pod list, so no pod runs beside it
+    /// and the current controller is this release's, and there is no floor.
+    /// The sessions and the rows still hold it.
+    Declared,
     /// A fixed pod list and no floor, for tests.
     #[cfg(test)]
     Listed(pods::Seen),
@@ -325,6 +334,10 @@ impl Evidence {
                     .seen(role, release::READER_LEVEL)
                     .await
             }
+            Self::Declared => Ok(pods::Seen {
+                running: Vec::new(),
+                ready_controllers: vec![release::READER_LEVEL],
+            }),
             #[cfg(test)]
             Self::Listed(seen) | Self::Floored { seen, .. } => Ok(seen.clone()),
             #[cfg(test)]
@@ -345,6 +358,7 @@ impl Evidence {
                 let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
                 Ok(pairs.floor.read().await?)
             }
+            Self::Declared => Ok(None),
             #[cfg(test)]
             Self::Listed(_) | Self::Stalls(..) => Ok(None),
             #[cfg(test)]
@@ -362,6 +376,7 @@ impl Evidence {
                 let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
                 Ok(pairs.floor.clear(version).await?)
             }
+            Self::Declared => Ok(false),
             #[cfg(test)]
             Self::Listed(_) | Self::Stalls(..) => Ok(true),
             #[cfg(test)]
@@ -379,6 +394,7 @@ impl Evidence {
                 let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
                 Ok(pairs.floor.raise(level).await?)
             }
+            Self::Declared => Ok(()),
             #[cfg(test)]
             Self::Listed(_) | Self::Stalls(..) => Ok(()),
             #[cfg(test)]
@@ -550,25 +566,28 @@ pub async fn await_release_order(
     shutdown: &CancellationToken,
 ) -> Result<bool, StartRefused> {
     let single_version = std::env::var(SINGLE_VERSION_ENV).ok();
-    match gate(RULES, role, pods::in_pod(), single_version.as_deref())? {
-        Gate::Pods => Ok(await_with(
-            db,
-            role,
+    let gate = gate(RULES, role, pods::in_pod(), single_version.as_deref())?;
+    if gate == Gate::SingleVersion {
+        tracing::warn!(
             service,
-            shutdown,
-            TIMING,
-            &mut Evidence::Pods(None),
-        )
-        .await),
-        Gate::Nothing => Ok(true),
-        Gate::SingleVersion => {
-            tracing::warn!(
-                service,
-                level = release::READER_LEVEL,
-                "{SINGLE_VERSION_ENV} declares a single-version run; starting without the release order"
-            );
-            Ok(true)
-        }
+            level = release::READER_LEVEL,
+            "{SINGLE_VERSION_ENV} declares a single-version run; checking the release order without the pods"
+        );
+    }
+    Ok(match evidence(gate) {
+        Some(mut evidence) => await_with(db, role, service, shutdown, TIMING, &mut evidence).await,
+        None => true,
+    })
+}
+
+/// What a replica reads its order from, by its [`Gate`]: only a replica
+/// whose rules hold on nothing skips the read. A declaration replaces the
+/// pods, never the sessions or the rows.
+pub(crate) fn evidence(gate: Gate) -> Option<Evidence> {
+    match gate {
+        Gate::Pods => Some(Evidence::Pods(None)),
+        Gate::SingleVersion => Some(Evidence::Declared),
+        Gate::Nothing => None,
     }
 }
 
@@ -690,6 +709,27 @@ pub(crate) async fn await_with(
     }
 }
 
+/// The level of the first release that parses `product`'s operation rows.
+/// Every product answers, so a new one can't be left out of the floor's
+/// retention check ([`unreadable_products`]).
+const fn first_reader(product: ApiProduct) -> u32 {
+    match product {
+        ApiProduct::Native | ApiProduct::Admin => release::UNSTAMPED_LEVEL,
+        // Release N (level 2) is the first to parse `ecw`.
+        ApiProduct::Ecw => 2,
+    }
+}
+
+/// The products whose rows the oldest release, which may run once the floor
+/// is down, can't parse.
+fn unreadable_products() -> Vec<&'static str> {
+    ApiProduct::ALL
+        .into_iter()
+        .filter(|product| first_reader(*product) > release::UNSTAMPED_LEVEL)
+        .map(ApiProduct::as_str)
+        .collect()
+}
+
 /// How often a release that drains a rollback checks whether the floor may
 /// come down.
 const CLEAR_EVERY: Duration = Duration::from_secs(30);
@@ -723,7 +763,8 @@ pub async fn clear_floor_once_unneeded(db: &Db, shutdown: &CancellationToken) {
 
 /// One check: whether the floor came down (`None`: there is none).
 ///
-/// The floor is read first, then the pods and the rows. A replica that
+/// The floor is read first, then the pods and the rows: the work marked
+/// for a newer executor and the retained rows the base can't parse. A replica that
 /// raises it after the read writes a new version, so the delete, conditional
 /// on the version read, fails; one that raised it before runs by then
 /// (it raises from its own running pod), so the pod list shows it.
@@ -742,6 +783,7 @@ async fn clear_once(
     let mut conn = db.acquire().await?;
     let sessions = release::space_sessions(&mut conn).await?;
     let work = operations::pending_rollback_work(&mut conn, release::READER_LEVEL).await?;
+    let unreadable_rows = operations::retains_products(&mut conn, &unreadable_products()).await?;
     drop(conn);
     let running = seen
         .running
@@ -753,7 +795,10 @@ async fn clear_once(
             Some(&recorded),
             release::READER_LEVEL,
             running,
-            !work.is_empty(),
+            floor::Left {
+                newer_work: !work.is_empty(),
+                unreadable_rows,
+            },
         )
     {
         return Ok(Some(false));

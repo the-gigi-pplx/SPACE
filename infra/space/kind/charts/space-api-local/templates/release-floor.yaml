@@ -85,9 +85,9 @@ spec:
       matchLabels:
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
 ---
-# The floor's readers and writers: this release's API replicas and (bound
-# by the controller chart) its cluster controller record it before they
-# go ready; every gated replica reads it. `create` can't be narrowed by
+# The floor's reader and writer in this chart: this release's API
+# replicas read it and record it before they go ready (the controller
+# chart grants its own controller the same). `create` can't be narrowed by
 # name.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

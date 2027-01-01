@@ -21,6 +21,7 @@ from kind_chart_render import (
     render,
 )
 from release_pair_chart import (
+    CHART_KEY,
     FLOOR_GRANTS,
     assert_release_pair,
     pair_deployments,
@@ -68,14 +69,54 @@ KIND_RENDERS = [
     ],
 )
 def test_the_kind_pair_holds_what_its_gate_needs(varied, mix, kind):
+    assert_release_pair(
+        _kind_pair(varied, mix, kind), f"kind {varied.name} {mix} kind={kind}"
+    )
+
+
+def _kind_pair(varied=None, mix=(), kind=True) -> list[dict]:
+    # Each chart is its own release and rollout, so each document carries
+    # its chart.
     documents = []
     for chart in KIND_MIXES:
         args = (
             *(_kind_values(chart) if kind else ()),
             *(mix if chart == varied else ()),
         )
-        documents.extend(render(chart, "space", *args))
-    assert_release_pair(documents, f"kind {varied.name} {mix} kind={kind}")
+        documents.extend(
+            {**document, CHART_KEY: chart.name}
+            for document in render(chart, "space", *args)
+        )
+    return documents
+
+
+def test_a_gate_grant_from_another_chart_is_refused():
+    # The controller's gate grants, rendered by the api chart instead: the
+    # controller, rolled first, would wait on the api chart's new version.
+    documents = _kind_pair()
+    for document in documents:
+        if document.get("kind") in ("Role", "RoleBinding") and document["metadata"][
+            "name"
+        ].endswith("cluster-controller-release-order"):
+            document[CHART_KEY] = API_CHART.name
+    with pytest.raises(AssertionError):
+        assert_release_pair(documents, "grant from the api chart")
+
+
+def test_the_controller_lists_pods_through_its_own_chart():
+    # Without its own chart's pods rule, the controller's other pods grant
+    # is the api chart's Role, which the check doesn't count.
+    documents = _kind_pair()
+    assert_release_pair(documents, "kind")
+    role = next(
+        d
+        for d in documents
+        if d.get("kind") == "Role"
+        and d["metadata"]["name"].endswith("cluster-controller-release-order")
+    )
+    role["rules"] = [r for r in role["rules"] if "pods" not in r.get("resources", [])]
+    with pytest.raises(AssertionError, match="can't list pods"):
+        assert_release_pair(documents, "no own pods rule")
 
 
 def _umbrella(release: str, *extra: str) -> list[dict]:
@@ -156,7 +197,7 @@ def _no_floor_binding(deployment):
             for d in documents
             if not (
                 d.get("kind") == "RoleBinding"
-                and d["roleRef"]["name"].endswith("release-floor")
+                and d["roleRef"]["name"].endswith(("release-floor", "release-order"))
                 and any(s.get("name") == account for s in d.get("subjects") or [])
             )
         ]
@@ -236,9 +277,13 @@ MUTATIONS = {
     "controller container renamed": lambda docs: _main(
         docs, "space-cluster-controller"
     ).update(name="controller"),
-    "no pods list for the controller": _drop(
-        "RoleBinding", "cluster-controller-node-service-pods"
-    ),
+    "no pods list for the controller": lambda docs: [
+        _drop("RoleBinding", name)(docs)
+        for name in (
+            "cluster-controller-node-service-pods",
+            "cluster-controller-release-order",
+        )
+    ],
     "no floor policy": _drop("ValidatingAdmissionPolicy", "release-floor"),
     "no floor binding": _drop("ValidatingAdmissionPolicyBinding", "release-floor"),
     "policy fails open": lambda docs: next(

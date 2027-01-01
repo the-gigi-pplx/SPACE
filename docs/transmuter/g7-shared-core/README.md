@@ -320,7 +320,11 @@ services, and N's controller) refuses to start with
 evidence` and exits non-zero. A run that is single-version by design (a
 developer's processes, a test) declares it with
 `SPACE_RELEASE_ORDER_SINGLE_VERSION=true` (or `1`); the replica then logs
-a warning and starts without the order. The setting is declared, never
+a warning and reads the order without the pods. The declaration stands in
+for the pod list only (no pod runs beside it, the current controller is
+its own release, and there is no floor outside a pod): the sessions and
+the rows still hold it, so a declared controller started on a database a
+newer release used still waits out that release's marked work. The setting is declared, never
 inferred: it is refused in a pod (`DeclaredInPod`) and for any value but
 `true`, `1`, `false`, `0` or empty, and a chart test
 (`test_no_chart_declares_a_single_version_run` in
@@ -481,12 +485,28 @@ release's floor over N+1.
 The floor comes down only once nothing needs it: N's cluster controller
 (the release whose rules drain a rollback), after its own order is met,
 deletes it when the floor is at or below level 2, no pair pod or session
-runs above 2, and no work marked for a newer executor is queued or
-running. It reads the floor first and deletes on that version, so a
+runs above 2, no work marked for a newer executor is queued or running,
+and no operation row remains, in any state, of a product the base can't
+parse (`ecw`; `first_reader` in `release_order.rs` names the first
+release that parses each product, so a new product can't be left out):
+once the floor is down the base may run, and its admin list or fetch
+fails on such a row until retention deletes it. That check reads
+`idx_public_operations_product`
+(`20261231000002_public_operations_product_index`, which ships in N
+first). It reads the floor first and deletes on that version, so a
 replica that raises it in between makes the delete fail and the
 controller reads again; one that raised it before runs by then, so the
 pod list shows it. After that the rollback from N to the base is allowed.
 Release N+1's rules don't drain, so its controller never clears a floor.
+
+Each chart grants its own gate: the controller chart renders the
+controller's Role for what its gate reads and writes (list pods, and the
+floor: `get` and `patch`, and `create`), and the api chart the API's. A
+grant one chart's gate needs from another chart's Role would be missing
+while that chart rolls first, and its replica, held unready, would stall
+its own rollout. `test_release_pair_chart.py` resolves each Deployment's
+gate grants from its own chart's render in the Kind harness, where each
+chart is its own release.
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
@@ -603,7 +623,22 @@ Evidence is kept outside this repository, grouped as follows:
   the `412`. `round149.txt` (at `f873c738b8`) raised the same P1 and a
   P2 with no code change: an admission or commit that fails answers
   `503` with `Retry-After`, as main's delete does, and a retry joins or
-  follows the operation if its commit landed.
+  follows the operation if its commit landed. `round150.txt` (at `3377bdfdd3`) raised two P1s and a P2. The
+  controller chart bound the api chart's floor Role, so a controller rolled
+  first would hold on a grant only the api chart's new version renders:
+  each chart now grants its own gate, and the chart test resolves each
+  Deployment's gate grants from its own chart's render. The other P1 takes
+  main for the rollback target; the pair's N is the reader release
+  (`transmuter/g7-release-n`), which renders the same policy, grants its
+  controller the floor and takes it down, so the rollback from N+1 to N
+  keeps the policy. The P2 (a dispatching standby counts while a switched-off
+  leader still holds the `Lease`) needs the dispatcher switch flipped during
+  a rollout and stays a residual. `round151-n.txt` (N at `92021ed034`)
+  raised two P1s, fixed on both releases: the floor came down while settled
+  rows the base can't parse remained, and a declared single-version run
+  skipped the rows as well as the pods. Its P2 (the chart test doesn't
+  evaluate the policy's CEL) is covered by the Kind run, whose API server
+  evaluates the rendered policy on every move.
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a

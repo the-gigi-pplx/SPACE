@@ -15,12 +15,17 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   list pods in its namespace;
 - each Deployment in `contract.floor_grants` has a ServiceAccount that may
   use the floor as its rules do (read it, record it, or take it down);
+- where the pair installs as several charts (the Kind harness, each chart
+  its own release and rollout), each of those grants comes from the
+  Deployment's own chart, so a chart that rolls first never waits on a
+  grant only another chart's new version renders;
 - the cluster controller runs in the container whose env the gate reads for
   its dispatcher switch, set there as a literal;
 - the floor's admission policy guards every pair Deployment, reads the
   ConfigMap the gate writes, and fails closed.
 
-`assert_release_pair` checks one render (one install's documents together),
+`assert_release_pair` checks one render (one install's documents together;
+a document from a chart of its own carries that chart under `CHART_KEY`),
 so the Kind harness's charts and the deployable umbrella can't drift apart.
 The names come from `bazel/systemtest/release_order.json`'s `contract`,
 which the control plane's release-order tests hold its constants to.
@@ -51,6 +56,8 @@ API_PAIR = {"space-api", "space-admin-api", "space-internal-api"}
 GATING = set(CONTRACT["gating"])
 FLOOR_GRANTS = CONTRACT["floor_grants"]
 HEALTHZ_STARTUP = {"space-api", "space-admin-api"}
+# The chart a document came from, where the pair installs as several.
+CHART_KEY = "__chart__"
 
 
 def _template_labels(deployment: dict) -> dict:
@@ -181,8 +188,10 @@ def assert_release_pair(
             startup = (main.get("startupProbe") or {}).get("httpGet") or {}
             assert startup.get("path") == "/healthz", (*at, main.get("startupProbe"))
         account = pod.get("serviceAccountName", "default")
+        # Only what the Deployment's own chart renders.
+        own = [d for d in documents if d.get(CHART_KEY) == deployment.get(CHART_KEY)]
         rules = _grants(
-            documents, deployment["metadata"].get("namespace", namespace), account
+            own, deployment["metadata"].get("namespace", namespace), account
         )
         floor = CONTRACT["floor_config_map"]
         for verb in FLOOR_GRANTS.get(name, []):

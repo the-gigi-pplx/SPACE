@@ -1,4 +1,4 @@
-use pplx_space_db_test_fixtures::pg_test_db;
+use pplx_space_db_test_fixtures::{SEED_ORG_ID, pg_test_db};
 use pplx_space_test_env::TestResult;
 use sqlx::ConnectOptions as _;
 use sqlx::Connection as _;
@@ -714,11 +714,12 @@ async fn a_replica_below_the_floor_holds_and_a_raise_keeps_a_higher_floor() -> T
 }
 
 /// Only a release that drains a rollback takes the floor down, and only
-/// once no newer pod runs and no newer work remains.
+/// once no newer pod runs, no newer work remains and no row the base
+/// misreads is retained.
 #[tokio::test]
 async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() -> TestResult {
-    let db = pg_test_db().await?;
-    let db = Db::from(db.pool.clone());
+    let test_db = pg_test_db().await?;
+    let db = Db::from(test_db.pool.clone());
     let running = |levels: &[u32]| pods::Seen {
         running: levels.iter().map(|level| at(CONTROLLER, *level)).collect(),
         ready_controllers: Vec::new(),
@@ -736,8 +737,80 @@ async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() ->
         clear_once(RULES, &db, &mut not_draining).await?,
         Some(false)
     );
+    // A settled row the base can't parse keeps the floor up until its
+    // retention deletes it.
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO public_operations
+             (operation_id, org_id, kind, target_type, target_id, state, api_product)
+         VALUES (gen_random_uuid(), $1, 'delete_sandbox', 'sandbox', 'sbx', 'succeeded', 'ecw')"
+    ))
+    .bind(SEED_ORG_ID)
+    .execute(&test_db.pool)
+    .await?;
+    let mut retained = floored(running(&[level]), Some(level), 0);
+    assert_eq!(clear_once(N_RULES, &db, &mut retained).await?, Some(false));
+    assert_eq!(recorded_floor(&retained), Some(level));
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "DELETE FROM public_operations WHERE api_product = 'ecw'"
+    ))
+    .execute(&test_db.pool)
+    .await?;
     let mut clears = floored(running(&[level - 1, level]), Some(level), 0);
     assert_eq!(clear_once(N_RULES, &db, &mut clears).await?, Some(true));
     assert_eq!(recorded_floor(&clears), None);
+    Ok(())
+}
+
+/// Every product the base can't parse keeps the floor up, and only those.
+#[test]
+fn the_floor_waits_out_every_product_the_base_cannot_parse() {
+    for product in ApiProduct::ALL {
+        assert_eq!(
+            unreadable_products().contains(&product.as_str()),
+            first_reader(product) > release::UNSTAMPED_LEVEL,
+            "{}",
+            product.as_str()
+        );
+    }
+    assert_eq!(unreadable_products(), vec!["ecw"]);
+}
+
+/// A declared single-version run replaces only the pod list: the sessions
+/// still hold it, so an out-of-pod replica beside a connected older release
+/// waits, and starts once that release leaves.
+#[tokio::test]
+async fn a_declared_single_version_replica_still_reads_the_sessions() -> TestResult {
+    assert!(matches!(
+        evidence(Gate::SingleVersion),
+        Some(Evidence::Declared)
+    ));
+    assert!(matches!(evidence(Gate::Pods), Some(Evidence::Pods(None))));
+    assert!(evidence(Gate::Nothing).is_none());
+    let test_db = pg_test_db().await?;
+    let options: PgConnectOptions = test_db.database_url.parse()?;
+    let older = options
+        .application_name(&format!("{CONTROLLER}@{}", release::UNSTAMPED_LEVEL + 1))
+        .connect()
+        .await?;
+    let db = Db::from(test_db.pool.clone());
+    let shutdown = CancellationToken::new();
+    let gate = tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            await_with(
+                &db,
+                Role::Api,
+                "test",
+                &shutdown,
+                FAST,
+                &mut Evidence::Declared,
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!gate.is_finished(), "started beside an older controller");
+    older.close().await?;
+    assert!(tokio::time::timeout(Duration::from_secs(10), gate).await??);
     Ok(())
 }
