@@ -915,8 +915,15 @@ the corners where that took care:
   do they on a legacy `created` row; connect answers the `created` row 412,
   as on main (`timeout_and_refresh_answer_accepted_deletes_and_created_rows_as_main`,
   which passes on `907b1f03d0` too).
-- A shared connect whose fresh re-read of the row fails answers 404, as on
-  main (`an_unread_wake_refusal_answers_not_found`).
+- A shared connect whose wake is refused reads the row again and answers
+  from it, as main's wake answers from its own read of the row (not found
+  for a stopped row). When that read fails or runs out of the connect's
+  budget, it answers the read's failure (a database error, or `503`
+  "connect deadline elapsed"), as main does when its read fails, rather
+  than guessing from the refusal: a stopped row and a row missing its
+  restore context both refuse as invalid (`412`), so a guessed not found
+  would tell a client that an existing sandbox is gone (Codex
+  `round148.txt`).
 
 ## API behavior changes vs main
 

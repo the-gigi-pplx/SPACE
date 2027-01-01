@@ -642,24 +642,19 @@ async fn connect_wake(
     match tokio::time::timeout(left, look).await {
         Ok(Ok(Some(fresh))) => Err(teardown_lifecycle_connect_error(&fresh).unwrap_or(err)),
         Ok(Ok(None)) => Err(E2bApiError::not_found("Sandbox")),
-        // With no row to answer from, a wake admission refused as invalid
-        // (a row that stopped after the connect read it) answers not
-        // found, as a stopped row does.
-        Ok(Err(_)) | Err(_) => Err(unread_wake_refusal(err)),
+        // With no row to answer from, the connect answers the read's own
+        // failure, as main's wake does when its read of the row fails: a
+        // refusal can't be told apart without the row (a stopped row and a
+        // row missing its restore context both refuse as invalid), and
+        // the failure is one a client retries.
+        Ok(Err(read)) => Err(controller_error(
+            pplx_space_substrate::controller_error::db_contention_error(
+                "failed to read the sandbox after its wake was refused",
+                &read,
+            ),
+        )),
+        Err(_) => Err(controller_error(
+            crate::controllers::ControllerError::service_unavailable("connect deadline elapsed"),
+        )),
     }
 }
-
-/// A wake's refusal, answered when the connect couldn't read the row
-/// again: a wake admission refuses as invalid (`412`) only a row the
-/// connect's first read admitted that moved where no wake runs from since,
-/// a stopped one, which a connect answers not found.
-fn unread_wake_refusal(err: E2bApiError) -> E2bApiError {
-    if err.status == axum::http::StatusCode::PRECONDITION_FAILED {
-        E2bApiError::not_found("Sandbox")
-    } else {
-        err
-    }
-}
-
-#[cfg(test)]
-mod tests;
