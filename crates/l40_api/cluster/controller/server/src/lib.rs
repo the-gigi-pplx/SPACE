@@ -232,6 +232,19 @@ pub async fn run_with(
         return Ok(());
     }
 
+    // A release that drains a rollback takes the release floor down once
+    // nothing newer needs it (`release_order::clear_floor_once_unneeded`);
+    // every replica checks, since the floor outlives any one leader, and the
+    // delete is conditional. Any other release returns at once.
+    {
+        let db = pplx_space_postgres_pool::Db::from(pool.clone());
+        let shutdown = shutdown_token.clone();
+        tokio::spawn(async move {
+            pplx_space_control_plane::release_order::clear_floor_once_unneeded(&db, &shutdown)
+                .await;
+        });
+    }
+
     // Contend for cluster-controller leadership when the process runs in a
     // Kubernetes pod, where an apiserver hosts the `Lease` and a Deployment may
     // run several replicas, whichever substrate places the sandboxes, or when

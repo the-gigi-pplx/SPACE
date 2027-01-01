@@ -23,6 +23,16 @@ exports_files(
     visibility = ["//scripts/tests:__pkg__"],
 )
 
+# The control plane's release-order test holds the gate's names to the
+# contract the chart test holds every render to.
+exports_files(
+    ["release_order.json"],
+    visibility = [
+        "//crates/l40_api/control/plane:__pkg__",
+        "//scripts/tests:__pkg__",
+    ],
+)
+
 filegroup(
     name = "kind_tools",
     srcs = [

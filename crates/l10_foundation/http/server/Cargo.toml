@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 axum = { workspace = true }
 http = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["net", "rt", "sync"] }
 tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true, features = ["trace"] }
 tracing = { workspace = true }
@@ -23,4 +23,4 @@ pplx-space-observability = { workspace = true }
 pplx-space-request-id = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "net", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }

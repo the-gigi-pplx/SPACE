@@ -200,7 +200,42 @@ executor and the N controller holds and says so (`rollback_work` under
 `release_order.held`): deploy the N+1 controller again, which leads and
 drains it, then roll it back. Once N runs, no `ecw` operation is queued
 or running, so rolling back past N, to the base, needs only retained
-`ecw` rows aged out of an admin list page.
+`ecw` rows aged out of an admin list page, and the rollback floor down.
+
+### Rollback floor
+
+N+1 records N (level 2) as its rollback floor in the ConfigMap
+`space-release-floor` in the pair's namespace before any N+1 replica goes
+ready. This release reads and clears it (`release_order/floor.rs`) and
+never writes one.
+
+- The api chart renders the floor's `ValidatingAdmissionPolicy`
+  (`templates/release-floor.yaml`, `failurePolicy: Fail`, the ConfigMap as
+  its parameter), the same policy N+1 renders, so it stays in place across
+  the rollback from N+1 to N. It refuses any pair Deployment whose pod
+  template moves to a reader level below the floor: the rollback from N to
+  the base while the floor stands. A template that keeps its level is
+  never refused, and without the ConfigMap nothing is.
+- N's cluster controller holds while its own level is below a recorded
+  floor (`below_floor`), which only a later release's floor could be.
+- After its order is met, every N controller replica checks every 30 s
+  (`clear_floor_once_unneeded`) and deletes the floor, on the version it
+  read, once it is at or below level 2, no pair pod or session runs above
+  2, and no work marked for a newer executor is queued or running. A raise
+  in between changes the version and fails the delete. From then on the
+  rollback to the base is allowed.
+- The chart grants the floor to the controller's ServiceAccount only,
+  with `get` and `delete`; N's API doesn't gate and has no access.
+  `scripts/tests/test_release_pair_chart.py` holds every render, the Kind
+  harness's and the deployable umbrella's, to the grants and the policy
+  the release's rules need (`bazel/systemtest/release_order.json`'s
+  `contract`, which the release-order tests derive from the rules).
+
+The API's startup probe reads `/healthz`, which the process answers from
+its bind (`answer_while_starting`), and a replica whose pod cache doesn't
+warm within `BOOT_BUDGET` exits to be restarted, as in N+1. Every pair
+Deployment rolls with `maxUnavailable: 0`; the admin API's `Recreate` is
+gone.
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
@@ -419,6 +454,11 @@ pinned-upload settle, which the in-request ECW path didn't model.
   the budget.
 - An ambiguous commit (the store's answer lost) is answered as not
   accepted, and a retry joins the wake if it was recorded.
+- The rollback floor can't stop what admission doesn't see: a cluster
+  without `ValidatingAdmissionPolicy` (Kubernetes before 1.30), processes
+  outside a pod, or a base image set on a template that keeps its N+
+  reader label (`kubectl set image`), since the base binary doesn't check
+  its label. N's API doesn't gate, so only the policy covers it.
 
 ## E2B answers
 

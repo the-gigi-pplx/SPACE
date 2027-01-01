@@ -40,6 +40,12 @@
 //! level on its own work, so an N controller restarting beside only N
 //! doesn't wait. While it waits, the newer controller it replaces keeps
 //! leading and drains them.
+//!
+//! N+1 records a rollback floor ([`floor`]) that refuses any release below
+//! N. A gated replica below the recorded floor holds, and N's cluster
+//! controller takes the floor down once no newer pod runs and no newer
+//! work remains ([`clear_floor_once_unneeded`]), so a rollback past N is
+//! then allowed again.
 
 use std::fmt;
 use std::time::Duration;
@@ -50,6 +56,7 @@ use pplx_space_public_operation_store::operations::{self, PendingRollbackWork};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod floor;
 pub(crate) mod pods;
 
 /// How often a held replica reads the sessions again.
@@ -58,6 +65,10 @@ const POLL: Duration = Duration::from_secs(2);
 /// How often a held replica logs what it still waits on, when that hasn't
 /// changed.
 const LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// How long one check of the floor may take before it counts as failed:
+/// every apiserver call is bounded, and this bounds the database reads.
+const READ_BUDGET: Duration = Duration::from_secs(30);
 
 /// What this release requires of the releases beside it.
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +110,9 @@ pub(crate) enum Hold {
     NewerApi(Session),
     /// Work a rolled-back controller waits to see drained.
     RollbackWork(PendingRollbackWork),
+    /// The recorded rollback floor ([`floor`]) is above this release: a
+    /// newer release recorded that nothing older than it may run again.
+    BelowFloor { floor: u32 },
 }
 
 impl Hold {
@@ -110,6 +124,7 @@ impl Hold {
             Self::OlderController(_) => "older_controller",
             Self::NewerApi(_) => "newer_api",
             Self::RollbackWork(_) => "rollback_work",
+            Self::BelowFloor { .. } => "below_floor",
         }
     }
 }
@@ -139,6 +154,12 @@ impl fmt::Display for Hold {
                 f,
                 "{} operations that need a newer executor are queued or running",
                 work.newer
+            ),
+            Self::BelowFloor { floor } => write!(
+                f,
+                "the release floor ({}) is {floor}, above this release; roll forward to a \
+                 release at or above it",
+                floor::CONFIG_MAP
             ),
         }
     }
@@ -283,14 +304,21 @@ pub(crate) fn gate(
 }
 
 /// Where a replica reads which releases run beside it, besides the
-/// sessions.
+/// sessions, and the release floor.
 enum Evidence {
     /// The pair's pods as well, the client built on the first read that
     /// can.
     Pods(Option<Box<pods::PairPods>>),
-    /// A test's pod read: what it returns, and anything it does meanwhile.
+    /// A test's pod read: what it returns, and anything it does meanwhile;
+    /// no floor.
     #[cfg(test)]
     Scripted(Box<dyn FnMut() -> ScriptedRead + Send>),
+    /// A fixed pod read and a floor, for tests.
+    #[cfg(test)]
+    Floored {
+        sessions: Vec<Session>,
+        floor: Option<u32>,
+    },
 }
 
 #[cfg(test)]
@@ -299,16 +327,61 @@ type ScriptedRead = std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Sessi
 impl Evidence {
     /// The releases the pair's pods run.
     async fn pod_sessions(&mut self, role: Role) -> Result<Vec<Session>, pods::PodsError> {
-        let pairs = match self {
+        match self {
+            Self::Pods(pairs) => {
+                Self::pairs(pairs)
+                    .await?
+                    .sessions(role, release::READER_LEVEL)
+                    .await
+            }
             #[cfg(test)]
-            Self::Scripted(read) => return Ok(read().await),
-            Self::Pods(pairs) => pairs,
-        };
-        let pairs = match pairs {
+            Self::Scripted(read) => Ok(read().await),
+            #[cfg(test)]
+            Self::Floored { sessions, .. } => Ok(sessions.clone()),
+        }
+    }
+
+    async fn pairs(
+        pairs: &mut Option<Box<pods::PairPods>>,
+    ) -> Result<&pods::PairPods, pods::PodsError> {
+        Ok(match pairs {
             Some(pairs) => pairs,
             None => pairs.insert(Box::new(pods::PairPods::from_env().await?)),
-        };
-        pairs.sessions(role, release::READER_LEVEL).await
+        })
+    }
+
+    /// The floor recorded now.
+    async fn floor(&mut self) -> Result<Option<floor::Recorded>, ReadError> {
+        match self {
+            Self::Pods(pairs) => {
+                let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
+                Ok(pairs.floor.read().await?)
+            }
+            #[cfg(test)]
+            Self::Scripted(_) => Ok(None),
+            #[cfg(test)]
+            Self::Floored { floor, .. } => Ok(floor.map(|level| floor::Recorded {
+                level,
+                version: "1".to_owned(),
+            })),
+        }
+    }
+
+    /// Take the floor down if it is still at `version`; whether it is gone.
+    async fn clear(&mut self, version: &str) -> Result<bool, ReadError> {
+        match self {
+            Self::Pods(pairs) => {
+                let pairs = Self::pairs(pairs).await.map_err(ReadError::Pods)?;
+                Ok(pairs.floor.clear(version).await?)
+            }
+            #[cfg(test)]
+            Self::Scripted(_) => Ok(true),
+            #[cfg(test)]
+            Self::Floored { floor, .. } => {
+                *floor = None;
+                Ok(true)
+            }
+        }
     }
 }
 
@@ -321,6 +394,10 @@ enum ReadError {
     Pods(pods::PodsError),
     #[error(transparent)]
     Level(release::UnreadableLevel),
+    #[error(transparent)]
+    Floor(#[from] floor::FloorError),
+    #[error("the read took over {0:?}")]
+    Overran(Duration),
 }
 
 impl From<release::SessionsError> for ReadError {
@@ -349,7 +426,13 @@ async fn read_holds(db: &Db, role: Role, evidence: &mut Evidence) -> Result<Vec<
     } else {
         None
     };
-    Ok(holds(RULES, role, release::READER_LEVEL, &sessions, work))
+    let recorded = evidence.floor().await?;
+    let mut found = holds(RULES, role, release::READER_LEVEL, &sessions, work);
+    found.extend(
+        floor::below(recorded.as_ref(), release::READER_LEVEL)
+            .map(|floor| Hold::BelowFloor { floor }),
+    );
+    Ok(found)
 }
 
 /// Wait, before `service` goes ready, until the releases beside it are ones
@@ -450,6 +533,70 @@ async fn await_with(
             () = tokio::time::sleep(POLL) => {}
         }
     }
+}
+
+/// How often a release that drains a rollback checks whether the floor may
+/// come down.
+const CLEAR_EVERY: Duration = Duration::from_secs(30);
+
+/// Take the release floor down once nothing needs it: run by a cluster
+/// controller whose rules drain a rollback (this release), after its own
+/// order is met, for as long as it runs. A release that doesn't drain
+/// returns at once, so it never lowers a floor a newer release recorded.
+/// Outside a pod there is no floor.
+pub async fn clear_floor_once_unneeded(db: &Db, shutdown: &CancellationToken) {
+    if !controller_drains(RULES, Role::ClusterController) || !pods::in_pod() {
+        return;
+    }
+    let mut evidence = Evidence::Pods(None);
+    loop {
+        let outcome = tokio::select! {
+            () = shutdown.cancelled() => return,
+            outcome = tokio::time::timeout(READ_BUDGET, clear_once(RULES, db, &mut evidence)) => {
+                outcome.unwrap_or(Err(ReadError::Overran(READ_BUDGET)))
+            }
+        };
+        if let Err(error) = outcome {
+            tracing::warn!(%error, "could not check whether the release floor may come down");
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return,
+            () = tokio::time::sleep(CLEAR_EVERY) => {}
+        }
+    }
+}
+
+/// One check: whether the floor came down (`None`: there is none).
+///
+/// The floor is read first, then the pods and the rows. A replica that
+/// raises it after the read writes a new version, so the delete, conditional
+/// on the version read, fails; one that raised it before runs by then
+/// (it raises from its own running pod), so the pod list shows it.
+async fn clear_once(
+    rules: Rules,
+    db: &Db,
+    evidence: &mut Evidence,
+) -> Result<Option<bool>, ReadError> {
+    let Some(recorded) = evidence.floor().await? else {
+        return Ok(None);
+    };
+    let mut running = evidence
+        .pod_sessions(Role::ClusterController)
+        .await
+        .map_err(ReadError::Pods)?;
+    running.extend(release::space_sessions(db).await?);
+    let work = operations::pending_rollback_work(db, release::READER_LEVEL).await?;
+    if !controller_drains(rules, Role::ClusterController)
+        || !floor::clears(
+            Some(&recorded),
+            release::READER_LEVEL,
+            running.iter().map(|session| session.level),
+            !work.is_empty(),
+        )
+    {
+        return Ok(Some(false));
+    }
+    evidence.clear(&recorded.version).await.map(Some)
 }
 
 #[cfg(test)]

@@ -126,3 +126,22 @@ roleRef:
   kind: ClusterRole
   name: {{ .Release.Name }}-cluster-controller-nodes-delete
 {{- end }}
+---
+# The release floor (the api chart's templates/release-floor.yaml): the
+# controller reads it in its gate and takes it down once nothing needs it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-cluster-controller-release-floor
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: space-cluster-controller
+    app.kubernetes.io/instance: {{ .Release.Name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.serviceAccount.name }}
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Values.apiReleaseName }}-release-floor

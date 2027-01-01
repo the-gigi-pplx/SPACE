@@ -66,16 +66,15 @@ preStopSleepSeconds: 5
 # first two.
 terminationGracePeriodSeconds: 180
 
-# The boot budget the Pod reflector leaves to Kubernetes (`start`,
-# crates/l40_api/substrate/kubernetes/src/pod_reflector.rs): a
-# replica whose reflector never completes its initial LIST stays NotReady
-# until restarted. Startup blocks up to 30 s on the node caches before serving
-# (STORE_READY_TIMEOUT, crates/l40_api/substrate/kubernetes/src/caches.rs),
-# then the LIST runs; 18 x 5 s gives that three times over before the kubelet
-# restarts the container.
+# How long the process may take to answer /healthz, which it does from its
+# bind, within a second of starting. It isn't a boot budget: a replica whose
+# pod reflector never completes its initial LIST
+# (crates/l40_api/substrate/kubernetes/src/pod_reflector.rs) exits
+# BOOT_BUDGET after it binds (crates/l40_api/api/src/run.rs) and is
+# restarted.
 startupProbe:
   periodSeconds: 5
-  failureThreshold: 18
+  failureThreshold: 36
 
 # /readyz cadence. A failing replica leaves the entry Services after
 # failureThreshold x periodSeconds (15 s here). values-kind.yaml probes the
@@ -306,6 +305,17 @@ requestRateLimits:
 
 serviceAccount:
   name: space-api
+
+# The pair Deployments the release floor's admission policy guards
+# (templates/release-floor.yaml), by their pod template's
+# app.kubernetes.io/name: every Deployment whose pods carry a reader level
+# (a chart test keeps the list equal to that set).
+releaseFloor:
+  deployments:
+    - space-api
+    - space-admin-api
+    - space-internal-api
+    - space-cluster-controller
 
 # Lifetime of the projected node-api tokens, as deployed; the kubelet
 # refreshes them at 80% of that.

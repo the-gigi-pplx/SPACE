@@ -339,3 +339,140 @@ async fn marked_work_committed_while_the_pods_are_read_still_holds() -> TestResu
     );
     Ok(())
 }
+
+fn floored(levels: &[u32], floor: Option<u32>) -> Evidence {
+    Evidence::Floored {
+        sessions: levels.iter().map(|level| at(CONTROLLER, *level)).collect(),
+        floor,
+    }
+}
+
+fn recorded_floor(evidence: &Evidence) -> Option<u32> {
+    match evidence {
+        Evidence::Floored { floor, .. } => *floor,
+        _ => unreachable!("a floored evidence"),
+    }
+}
+
+/// A gated replica below the recorded floor holds; at or above it, the
+/// floor adds nothing.
+#[tokio::test]
+async fn a_controller_below_the_floor_holds() -> TestResult {
+    let db = pg_test_db().await?;
+    let db = Db::from(db.pool.clone());
+    let level = release::READER_LEVEL;
+    let mut above = floored(&[level], Some(level + 1));
+    assert_eq!(
+        read_holds(&db, Role::ClusterController, &mut above).await?,
+        vec![Hold::BelowFloor { floor: level + 1 }]
+    );
+    let mut at_floor = floored(&[level], Some(level));
+    assert_eq!(
+        read_holds(&db, Role::ClusterController, &mut at_floor).await?,
+        Vec::new()
+    );
+    let hold = Hold::BelowFloor { floor: 3 };
+    assert_eq!(hold.reason(), "below_floor");
+    assert!(hold.to_string().contains("roll forward"));
+    Ok(())
+}
+
+/// Only a release that drains a rollback takes the floor down, and only
+/// once no newer pod runs and no newer work remains.
+#[tokio::test]
+async fn only_a_draining_release_takes_the_floor_down_once_nothing_needs_it() -> TestResult {
+    let db = pg_test_db().await?;
+    let gate_db = Db::from(db.pool.clone());
+    let level = release::READER_LEVEL;
+    let mut none = floored(&[level], None);
+    assert_eq!(clear_once(RULES, &gate_db, &mut none).await?, None);
+    let mut newer = floored(&[level, level + 1], Some(level));
+    assert_eq!(clear_once(RULES, &gate_db, &mut newer).await?, Some(false));
+    assert_eq!(recorded_floor(&newer), Some(level));
+    let mut higher = floored(&[level], Some(level + 1));
+    assert_eq!(clear_once(RULES, &gate_db, &mut higher).await?, Some(false));
+    let mut not_draining = floored(&[level], Some(level));
+    assert_eq!(
+        clear_once(NEXT, &gate_db, &mut not_draining).await?,
+        Some(false)
+    );
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "INSERT INTO public_operations
+             (operation_id, org_id, kind, target_type, target_id, state, requires_level)
+         VALUES (gen_random_uuid(), $1, 'wake_sandbox', 'sandbox', 'sbx', 'queued', 3)"
+    ))
+    .bind(SEED_ORG_ID)
+    .execute(&db.pool)
+    .await?;
+    let mut newer_work = floored(&[level], Some(level));
+    assert_eq!(
+        clear_once(RULES, &gate_db, &mut newer_work).await?,
+        Some(false)
+    );
+    sqlx::query(pplx_space_sql_locator::sql!(
+        "DELETE FROM public_operations WHERE requires_level = 3"
+    ))
+    .execute(&db.pool)
+    .await?;
+    let mut clears = floored(&[level - 1, level], Some(level));
+    assert_eq!(clear_once(RULES, &gate_db, &mut clears).await?, Some(true));
+    assert_eq!(recorded_floor(&clears), None);
+    Ok(())
+}
+
+/// What the charts and the gate share, `bazel/systemtest/release_order.json`.
+const CONTRACT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../bazel/systemtest/release_order.json"
+));
+
+/// The gate reads the names the charts render, and the charts give each
+/// Deployment what this release's rules make it read and write: the chart
+/// test holds every render to the same contract.
+#[test]
+fn the_gate_reads_the_names_the_charts_render() -> TestResult {
+    let order: serde_json::Value = serde_json::from_str(CONTRACT)?;
+    let contract = &order["contract"];
+    for (key, name) in [
+        ("level_label", pods::LEVEL_LABEL),
+        ("pod_name_env", pods::POD_NAME_ENV),
+        ("api_pods_env", pods::API_PODS_ENV),
+        ("controller_pods_env", pods::CONTROLLER_PODS_ENV),
+        ("floor_config_map", floor::CONFIG_MAP),
+        ("floor_level_key", floor::LEVEL_KEY),
+    ] {
+        assert_eq!(contract[key].as_str(), Some(name), "{key}");
+    }
+    let services = |role| match role {
+        Role::Api => vec![API, "space-admin-api"],
+        Role::ClusterController => vec![CONTROLLER],
+    };
+    let mut gating: Vec<&str> = [Role::Api, Role::ClusterController]
+        .into_iter()
+        .filter(|role| needs_pods(RULES, *role))
+        .flat_map(services)
+        .collect();
+    gating.sort_unstable();
+    let mut listed = serde_json::from_value::<Vec<String>>(contract["gating"].clone())?;
+    listed.sort_unstable();
+    assert_eq!(listed, gating);
+    // This release records no floor: a gated replica reads it, and a
+    // controller that drains a rollback takes it down.
+    let mut grants = std::collections::BTreeMap::new();
+    for role in [Role::Api, Role::ClusterController] {
+        let mut verbs = Vec::new();
+        if needs_pods(RULES, role) {
+            verbs.push("get".to_owned());
+        }
+        if controller_drains(RULES, role) {
+            verbs.push("delete".to_owned());
+        }
+        if !verbs.is_empty() {
+            grants.insert(services(role)[0].to_owned(), verbs);
+        }
+    }
+    let listed: std::collections::BTreeMap<String, Vec<String>> =
+        serde_json::from_value(contract["floor_grants"].clone())?;
+    assert_eq!(listed, grants);
+    Ok(())
+}
