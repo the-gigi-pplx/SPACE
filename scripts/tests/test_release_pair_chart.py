@@ -379,6 +379,47 @@ MUTATIONS = {
                 for rule in _policy(docs)["spec"]["matchConstraints"]["resourceRules"]
                 if "pods" in rule["resources"]
             ],
+            "binding ignores the command": lambda docs: [
+                v.update(
+                    expression=v["expression"].replace(
+                        "has(c.command) && c.command == [variables.serviceCommand]",
+                        "true",
+                    )
+                )
+                for v in _policy(docs, "release-membership")["spec"]["variables"]
+                if v["name"] == "bound"
+            ],
+            "binding takes the flag anywhere": lambda docs: [
+                v.update(
+                    expression=v["expression"]
+                    .replace(
+                        "c.args[0] == ",
+                        "c.args.exists(a, a == ",
+                    )
+                    .replace("variables.levelLabel)", "variables.levelLabel))")
+                )
+                for v in _policy(docs, "release-membership")["spec"]["variables"]
+                if v["name"] == "bound"
+            ],
+            "service run by a wrapper": lambda docs: _main(
+                docs, "space-internal-api"
+            ).update(
+                command=["sh", "-c", "exec /opt/space/bin/space-internal-api-svc"]
+            ),
+            "flag not first": lambda docs: _main(docs, "space-internal-api").update(
+                args=_main(docs, "space-internal-api")["args"][1:]
+                + _main(docs, "space-internal-api")["args"][:1]
+            ),
+            "floor always allows": lambda docs: _policy(docs)["spec"]["validations"][
+                0
+            ].update(expression="true"),
+            "floor reads a negative level": lambda docs: _policy(docs)["spec"][
+                "validations"
+            ][0].update(
+                expression=_policy(docs)["spec"]["validations"][0][
+                    "expression"
+                ].replace("params.data['level'].matches('^[0-9]+$')", "true")
+            ),
             "binding unchecked": lambda docs: _drop_validation(
                 docs, "variables.bound", "release-membership"
             ),

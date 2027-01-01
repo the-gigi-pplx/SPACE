@@ -186,8 +186,10 @@ def _env(container: dict) -> dict[str, dict]:
     return {entry["name"]: entry for entry in container.get("env") or []}
 
 
-def _service_containers(documents: list[dict]) -> dict[str, str]:
-    """The pair policy's member -> service container map."""
+def _service_containers(
+    documents: list[dict], variable: str = "serviceContainer"
+) -> dict[str, str]:
+    """The pair policy's member -> service container (or command) map."""
     policies = [
         d
         for d in documents
@@ -197,7 +199,7 @@ def _service_containers(documents: list[dict]) -> dict[str, str]:
     assert len(policies) == 1, ("one pair policy", len(policies))
     (policy,) = policies
     variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
-    maps = re.findall(r"(\{[^}]*\})", variables.get("serviceContainer", ""))
+    maps = re.findall(r"(\{[^}]*\})", variables.get(variable, ""))
     assert len(maps) == 2 and maps[0] == maps[1], maps
     return json.loads(maps[0])
 
@@ -208,8 +210,12 @@ def assert_release_pair(
     pair = pair_deployments(documents)
     names = {_template_labels(deployment).get(NAME_LABEL) for deployment in pair}
     service_containers = _service_containers(documents) if LEVEL_FLAG else {}
+    service_commands = (
+        _service_containers(documents, "serviceCommand") if LEVEL_FLAG else {}
+    )
     if LEVEL_FLAG:
         assert set(service_containers) == names, (where, service_containers, names)
+        assert set(service_commands) == names, (where, service_commands, names)
         assert (
             service_containers["space-cluster-controller"]
             == CONTRACT["controller_container"]
@@ -252,7 +258,15 @@ def assert_release_pair(
                 "no service container",
                 service_containers,
             )
-            assert claim in (service.get("args") or []), (
+            # Its whole command is the member's binary, and the flag is its
+            # first argument: a wrapper command could drop it.
+            assert service.get("command") == [service_commands.get(name)], (
+                *at,
+                service["name"],
+                service.get("command"),
+                service_commands.get(name),
+            )
+            assert (service.get("args") or [None])[0] == claim, (
                 *at,
                 service["name"],
                 "doesn't start with",
@@ -409,8 +423,13 @@ def _assert_membership_policy(
     }
     bound = variables.get("bound", "")
     assert bound.startswith("variables.levelLabel == '' ||"), (where, bound)
-    assert f"a == '{LEVEL_FLAG}=' + variables.levelLabel" in bound, (where, bound)
-    assert "c.name == variables.serviceContainer" in bound, (where, bound)
+    for clause in (
+        "c.name == variables.serviceContainer",
+        "has(c.command) && c.command == [variables.serviceCommand]",
+        "has(c.args) && size(c.args) > 0",
+        f"c.args[0] == '{LEVEL_FLAG}=' + variables.levelLabel",
+    ):
+        assert clause in bound, (where, clause, bound)
     assert f"'{CONTRACT['level_label']}'" in variables.get("levelLabel", ""), where
     assert variables.get("oldMember", "").startswith(
         "oldObject == null ? variables.member"
@@ -490,6 +509,20 @@ def _assert_floor_policy(
         _assert_membership_policy(documents, where, names, namespace)
     if "floor_denial" in CONTRACT:
         validation = policy["validations"][0]
+        # The floor refuses a judged request below it, and a floor that
+        # isn't an unsigned level (as the gate reads it) refuses every one.
+        key = CONTRACT["floor_level_key"]
+        judged = "!variables.judged || " if LEVEL_FLAG else ""
+        predicate = (
+            f"{judged}(has(params.data) && '{key}' in params.data"
+            f" && params.data['{key}'].matches('^[0-9]+$')"
+            f" && variables.level >= int(params.data['{key}']))"
+        )
+        assert " ".join(validation["expression"].split()) == predicate, (
+            where,
+            validation["expression"],
+            predicate,
+        )
         template = CONTRACT["floor_denial"].replace(
             "{config_map}", CONTRACT["floor_config_map"]
         )

@@ -324,6 +324,14 @@ releaseFloor:
     space-admin-api: api
     space-internal-api: internal-api
     space-cluster-controller: cluster-controller
+  # And the binary that container runs, as its whole command: the flag
+  # binds the label only if it reaches that binary (a chart test keeps it
+  # equal to the rendered Deployments').
+  serviceCommands:
+    space-api: /space/bin/space-api-svc
+    space-admin-api: /space/bin/space-api-svc
+    space-internal-api: /opt/space/bin/space-internal-api-svc
+    space-cluster-controller: /space/bin/space-cluster-controller
 
 # Lifetime of the projected node-api tokens, as deployed; the kubelet
 # refreshes them at 80% of that.

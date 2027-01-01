@@ -264,7 +264,9 @@ never writes one.
   base binary, which predates the flag, exits on it as an unknown
   argument. The pair policy, with no floor needed, refuses any creation or
   update of a labelled pod or template whose service container doesn't
-  carry its level's flag, and the floor policy judges again, against the
+  run the member's binary as its whole command
+  (`releaseFloor.serviceCommands`) with its level's flag first, so no
+  wrapper can drop the flag, and the floor policy judges again, against the
   floor, a pod whose update swaps an image or the level label (a status,
   finalizer or owner update isn't judged). So an image-only rollback (`kubectl set image`,
   or an in-place pod update) to the base under a chart at or above the
@@ -427,6 +429,17 @@ Evidence is kept outside this repository, grouped as follows:
   base's migrator facing N's migrations; the rollback procedure above now
   takes N's `down` steps before the base's migrator runs, and the KinD
   lanes take that path.
+  `round167-n.txt` (at `4c00b0c813`) raised a P1 and two P2s, all fixed.
+  The binding read the service container's arguments but not its
+  command, so a wrapper could start an older binary without the flag:
+  the container's whole command must now be the member's binary, with the
+  flag its first argument, and the chart check holds every rendered
+  Deployment to both. A floor that isn't an unsigned level (`-1`) let
+  every pod through where the gate reads it as unreadable: the floor
+  policy now refuses every judged request beside such a floor, as the
+  gate holds. And the chart check now pins the floor's predicate itself,
+  with mutations for one that always allows and one that reads a negative
+  floor; `kind/cel-<sha>/` drives both policies on a real apiserver.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

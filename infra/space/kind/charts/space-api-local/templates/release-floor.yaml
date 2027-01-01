@@ -3,6 +3,7 @@
 {{- $probe := "space-release-floor-probe" -}}
 {{- $guarded := .Values.releaseFloor.deployments | toJson -}}
 {{- $serviceContainers := .Values.releaseFloor.serviceContainers | toJson -}}
+{{- $serviceCommands := .Values.releaseFloor.serviceCommands | toJson -}}
 {{- $name := printf "%s-%s-release-floor" .Release.Namespace .Release.Name -}}
 {{- /* floor::MEMBERSHIP_PROBE and floor::MEMBERSHIP_DENIAL; a chart test keeps them in step. */ -}}
 {{- $membershipProbe := "space-release-membership-probe" -}}
@@ -123,7 +124,9 @@ spec:
     # refused then.
     - expression: >-
         !variables.judged
-        || variables.level >= int(params.data['level'])
+        || (has(params.data) && 'level' in params.data
+          && params.data['level'].matches('^[0-9]+$')
+          && variables.level >= int(params.data['level']))
       messageExpression: >-
         'the release floor (ConfigMap {{ $configMap }}) is ' + params.data['level']
         + ': this ' + object.kind + ' runs reader level ' + string(variables.level)
@@ -158,8 +161,10 @@ spec:
 # since this policy reads no parameter. A pair pod's level is its label,
 # and the label is bound to the binary it runs: every pair pod or template
 # that carries a level label must start its service container (the
-# member's, by releaseFloor.serviceContainers) with that level's flag
-# (`--reader-level=<level>`, release.rs READER_LEVEL_FLAG), and a binary
+# member's, by releaseFloor.serviceContainers) running the member's binary
+# as its whole command (releaseFloor.serviceCommands), with that level's
+# flag as its first argument (`--reader-level=<level>`, release.rs
+# READER_LEVEL_FLAG), so the flag reaches that binary, and a binary
 # refuses a flag not its own level's, while one that predates the levels
 # exits on the unknown flag. So a pod can't claim a level its binary
 # doesn't run, and an image-only rollback admits a pod whose old binary
@@ -261,13 +266,21 @@ spec:
     - name: serviceContainer
       expression: >-
         variables.member in {{ $serviceContainers }} ? {{ $serviceContainers }}[variables.member] : ''
-    # Whether a claimed level is the one the service's container starts
-    # with: a flag on any other container binds nothing.
+    # The binary the member's service container runs ('' for none).
+    - name: serviceCommand
+      expression: >-
+        variables.member in {{ $serviceCommands }} ? {{ $serviceCommands }}[variables.member] : ''
+    # Whether a claimed level is the one the service's binary starts with:
+    # the service container runs that binary as its whole command, with the
+    # level's flag first. A flag on any other container, or one a wrapper
+    # command may drop, binds nothing.
     - name: bound
       expression: >-
         variables.levelLabel == ''
         || variables.containers.exists(c, c.name == variables.serviceContainer
-          && has(c.args) && c.args.exists(a, a == '--reader-level=' + variables.levelLabel))
+          && has(c.command) && c.command == [variables.serviceCommand]
+          && has(c.args) && size(c.args) > 0
+          && c.args[0] == '--reader-level=' + variables.levelLabel)
   validations:
     - expression: >-
         object.kind != 'ConfigMap'
@@ -286,8 +299,8 @@ spec:
       messageExpression: >-
         'the release pair binds a level to its binary: this ' + object.kind
         + ' claims reader level ' + variables.levelLabel + ' but its service container ('
-        + variables.serviceContainer + ') does not start with --reader-level='
-        + variables.levelLabel
+        + variables.serviceContainer + ') does not run ' + variables.serviceCommand
+        + ' with --reader-level=' + variables.levelLabel + ' first'
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
