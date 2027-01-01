@@ -787,7 +787,8 @@ def _previous_pair(commit: str) -> list[dict]:
     return json.loads(PREVIOUS_RELEASES.read_text())[commit]
 
 
-def _render_previous(commit: str, tmp_path) -> list[dict] | None:
+def _render_at(commit: str, tmp_path) -> list[dict] | None:
+    """The Kind pair's charts as `commit` renders them, where the checkout has it."""
     if not (REPO_ROOT / ".git").exists():
         return None
     present = subprocess.run(
@@ -805,11 +806,17 @@ def _render_previous(commit: str, tmp_path) -> list[dict] | None:
     )
     subprocess.run(["tar", "-x", "-C", str(tmp_path)], input=archive.stdout, check=True)
     charts = tmp_path / "infra/space/kind/charts"
-    rendered = [
+    return [
         document
         for chart in KIND_MIXES
         for document in render(charts / chart.name, "space")
     ]
+
+
+def _render_previous(commit: str, tmp_path) -> list[dict] | None:
+    rendered = _render_at(commit, tmp_path)
+    if rendered is None:
+        return None
     return [
         trimmed(d)
         for d in rendered
@@ -975,3 +982,96 @@ def test_the_smoke_contenders_are_members_the_pair_policy_admits():
             assert any(labels.get(k) != v for k, v in match.items()), (match, labels)
     healthy = controller["spec"]["template"]["metadata"]["labels"]
     assert _selects(KIND_CONTROLLER_SELECTOR, healthy), healthy
+
+
+# What the pinned release N's charts grant each identity of the pair, as
+# `pair_grants` reads them: declared data, regenerated on each re-pin and
+# held to the commit below where the checkout has it.
+RELEASE_N_GRANTS = Path(__file__).parent / "fixtures/release_n_grants.json"
+
+
+def pair_grants(documents: list[dict]) -> dict[str, list[list[str]]]:
+    """Every grant the rendered RBAC gives each pair Deployment's ServiceAccount.
+
+    One entry per namespace ("" for a ClusterRole's), API group, resource,
+    name ("*" for any) and verb, sorted.
+    """
+    subjects = {
+        d["spec"]["template"]["spec"].get("serviceAccountName") or "default"
+        for d in documents
+        if d.get("kind") == "Deployment"
+        and (d["spec"]["template"]["metadata"].get("labels") or {}).get(NAME_LABEL)
+        in PAIR
+    }
+
+    def namespace(document: dict) -> str:
+        return document["metadata"].get("namespace") or "space"
+
+    roles = {
+        (
+            d["kind"],
+            namespace(d) if d["kind"] == "Role" else "",
+            d["metadata"]["name"],
+        ): d
+        for d in documents
+        if d.get("kind") in ("Role", "ClusterRole")
+    }
+    grants: dict[str, set[tuple[str, ...]]] = {subject: set() for subject in subjects}
+    for binding in documents:
+        if binding.get("kind") not in ("RoleBinding", "ClusterRoleBinding"):
+            continue
+        where = namespace(binding) if binding["kind"] == "RoleBinding" else ""
+        ref = binding["roleRef"]
+        role = roles[(ref["kind"], where if ref["kind"] == "Role" else "", ref["name"])]
+        for subject in binding.get("subjects") or []:
+            if (
+                subject.get("kind") != "ServiceAccount"
+                or subject.get("name") not in subjects
+            ):
+                continue
+            grants[subject["name"]] |= {
+                (where, group, resource, name, verb)
+                for rule in role.get("rules") or []
+                for group in rule.get("apiGroups") or [""]
+                for resource in rule.get("resources") or []
+                for name in rule.get("resourceNames") or ["*"]
+                for verb in rule.get("verbs") or []
+            }
+    return {
+        subject: sorted(map(list, held)) for subject, held in sorted(grants.items())
+    }
+
+
+@pytest.mark.skipif(not RELEASE_N, reason="only N+1 pins a release N")
+def test_the_pinned_release_n_grants_the_pair_what_this_release_grants():
+    # A rollback to N replaces this release's Roles with N's while N+1's
+    # pods still run (and N's wait on them to drain what they marked), and
+    # a roll to N+1 replaces N's while N's still run: so a pod of either
+    # release that restarts under either chart holds what its gate needs
+    # only if both charts grant the pair the same.
+    fixture = json.loads(RELEASE_N_GRANTS.read_text())
+    assert fixture["commit"] == RELEASE_N["commit"]
+    assert pair_grants(_kind_pair()) == fixture["grants"]
+
+
+@pytest.mark.skipif(not RELEASE_N, reason="only N+1 pins a release N")
+def test_the_grants_fixture_is_what_the_pinned_release_renders(tmp_path):
+    rendered = _render_at(RELEASE_N["commit"], tmp_path)
+    if rendered is None:
+        pytest.skip(f"the pinned commit {RELEASE_N['commit']} isn't in this checkout")
+    assert pair_grants(rendered) == json.loads(RELEASE_N_GRANTS.read_text())["grants"]
+
+
+def test_a_grant_one_release_drops_is_one_the_pair_check_sees():
+    # The check compares every grant: a verb gone from one Role is a
+    # difference.
+    documents = _kind_pair()
+    held = pair_grants(documents)
+    for document in documents:
+        if document.get("kind") == "Role" and document["metadata"]["name"].endswith(
+            "cluster-controller-release-order"
+        ):
+            for rule in document["rules"]:
+                if "space-release-floor" in (rule.get("resourceNames") or []):
+                    rule["verbs"] = [v for v in rule["verbs"] if v != "delete"]
+    assert pair_grants(documents) != held

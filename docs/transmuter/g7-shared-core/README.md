@@ -483,6 +483,25 @@ Evidence is kept outside this repository, grouped as follows:
   `serviceAccount.name` not need a matching policy entry: the pair's
   accounts are now one list, a member may run as any of them, and the
   chart check holds every rendered pair Deployment to that list.
+  `round172-n.txt` (at `c513e9c6da`) raised one P1 and one P2. The P1
+  asked that the refused contender's gate be able to read the floor: its
+  identity was the API's, which here reads no floor, so its gate waited
+  before the election. The contenders now run as N+1's do, under the
+  controller's own account: the refused one under a copy of every grant
+  the template's ServiceAccount holds but those that reach a Lease, and
+  the budget one with only its election's client pointed away from the
+  apiserver (`SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL`, a
+  test hook), so its gate reads the cluster as the controller does. A
+  chart test holds the derived identity to exactly the controller's
+  rendered grants, the Lease ones dropped. This release also renders the
+  same gate grants as N+1 (the floor's get, patch, create and delete, the
+  apiservers' EndpointSlice, and the API's read of the controller Lease),
+  which N+1's chart check holds to this commit, so whichever chart a
+  rollback or a roll leaves installed, a restarted pod of either release
+  has what its gate needs. The P2 asked that the pair policy be judged by
+  a real CEL evaluator: the chart checks stay contract checks over the
+  rendered text, and `kind/cel-ident-n/` drives the policy, the smoke's
+  contenders included, on a real apiserver.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
