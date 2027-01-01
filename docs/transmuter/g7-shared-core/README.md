@@ -381,9 +381,11 @@ never a missing pod or session, so an API can't latch and queue `ecw`
 work while the controller Deployment is briefly absent or not Ready. The check then latches. It is
 not a readiness probe, so a straggler that starts later can't take live
 replicas out of service. While a replica waits, the ones it would
-replace keep serving: both Deployments roll with `maxUnavailable: 0` at
-every replica count (a single-replica controller included, which a chart
-render test checks), and
+replace keep serving: every gated Deployment (the shared, admin and
+internal APIs and the controller) rolls with `maxUnavailable: 0` at every
+replica count and autoscaling setting, where the single-replica admin API
+and a non-autoscaled API used to `Recreate`; a chart render test checks
+every Deployment whose pods carry the reader-level label, and
 the newer controller a rolled-back one replaces keeps leading and drains
 the work it waits on. A held replica logs each reason when the reasons
 change and at most every 30 s while they don't, and counts each held poll
@@ -854,6 +856,14 @@ in-progress answer under a suspend.
   readiness probe on the `Lease` marker, as the KinD chart has: the N+1
   API counts a Ready controller pod as a running executor, so a controller
   without that probe would read Ready once its container runs.
+- A Ready controller counts as an executor even with its operation
+  dispatcher switched off (`SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED=false`).
+  That kill switch already leaves every queued operation unexecuted at any
+  level, as its documentation says, and a rollback then holds on the
+  marked work it leaves (the safe outcome) until a dispatcher runs again;
+  it is an operator's stop, not a release-order state. The production
+  chart must gate every API and controller Deployment with
+  `maxUnavailable: 0` too, as the KinD charts now do.
 - A bare-process API or controller of N+1 (or N's controller) now needs
   `SPACE_RELEASE_ORDER_SINGLE_VERSION=true` to start; without it the
   process refuses, by design, since outside a pod it can't prove which

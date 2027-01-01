@@ -11,6 +11,7 @@ from kind_chart_render import (
 )
 
 DATA_PLANE_CHART = KIND_DIR / "charts/space-data-plane-local"
+INTERNAL_API_CHART = KIND_DIR / "charts/space-internal-api-local"
 
 
 def test_autoscalers_own_the_replica_counts():
@@ -38,19 +39,42 @@ def test_the_admin_surface_runs_apart_from_the_shared_service():
         assert not all(labels.get(key) == value for key, value in selector.items()), service
 
 
-def test_the_controller_rolls_with_its_old_replicas_leading_at_any_count():
-    # A replica is Ready only once its release order is met, so the old
-    # replicas must stay until then: with one replica as with several.
-    for replicas in ("1", "2"):
-        documents = render(
-            CLUSTER_CONTROLLER_CHART, "space", "--set", f"replicaCount={replicas}"
-        )
-        controller = object_named(documents, "Deployment", "space-cluster-controller")
-        strategy = controller["spec"]["strategy"]
-        assert strategy == {
-            "type": "RollingUpdate",
-            "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1},
-        }, replicas
+# The label every release-order-gated replica carries
+# (crates/l40_api/control/plane/src/release_order/pods.rs).
+READER_LEVEL_LABEL = "space.pplx.net/reader-level"
+
+# Value mixes that change a gated Deployment's replica count or strategy.
+GATED_RENDERS = (
+    (API_CHART, ()),
+    (API_CHART, ("--set", "autoscaling.enabled=false")),
+    (API_CHART, ("--set", "admin.replicas=2")),
+    (INTERNAL_API_CHART, ("--set", "replicas=1")),
+    (INTERNAL_API_CHART, ()),
+    (CLUSTER_CONTROLLER_CHART, ("--set", "replicaCount=1")),
+    (CLUSTER_CONTROLLER_CHART, ("--set", "replicaCount=2")),
+)
+
+
+def test_every_gated_deployment_rolls_with_its_old_replicas_serving():
+    # A gated replica is Ready only once its release order is met, so the
+    # replicas it replaces must stay until then: with one replica as with
+    # several, on every surface. Any Deployment whose pods carry the reader
+    # level is gated, so none can Recreate.
+    gated = set()
+    for chart, args in GATED_RENDERS:
+        for document in render(chart, "space", *args):
+            if document.get("kind") != "Deployment":
+                continue
+            labels = document["spec"]["template"]["metadata"].get("labels") or {}
+            if READER_LEVEL_LABEL not in labels:
+                continue
+            name = document["metadata"]["name"]
+            gated.add(name)
+            strategy = document["spec"]["strategy"]
+            assert strategy["type"] == "RollingUpdate", (name, args)
+            assert strategy["rollingUpdate"]["maxUnavailable"] == 0, (name, args)
+            assert strategy["rollingUpdate"]["maxSurge"] not in (0, "0", "0%"), (name, args)
+    assert {"space-api", "space-admin-api", "space-internal-api", "space-cluster-controller"} <= gated, gated
 
 
 # The release-order gate's declared single-version mode

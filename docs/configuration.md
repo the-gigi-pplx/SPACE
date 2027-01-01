@@ -299,8 +299,8 @@ have to change with it:
    operators open, so that a service runs out of its own pool before the
    server refuses it a connection. The Kind budget in
    `infra/space/kind/charts/space-postgres/values.yaml` is a worked example:
-   it holds 1,328 of 1,400 connections, so a controller pool of 64 there
-   (234 more) needs `max_connections` raised as well.
+   its itemized pools fill most of its `max_connections`, so a larger
+   controller pool there needs `max_connections` raised as well.
 3. **Claim cost.** Each claim reads the whole due backlog under one
    cluster-wide advisory lock, and a tick that finds the lock held claims
    nothing, so claim cost grows with the backlog, not with the slot count.

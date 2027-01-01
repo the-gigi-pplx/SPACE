@@ -45,7 +45,7 @@ server:
   #   space-api        2 pools x 100 (space_user + space_creds,
   #                    crates/l40_api/api/src/run.rs) x 4 pods (HPA maximum 3,
   #                    plus 1 rolling-update surge)                       800
-  #   space-admin-api  2 x 100 x 1 (Recreate)                              200
+  #   space-admin-api  2 x 100 x 2 (1 replica + 1 rolling-update surge)   400
   #   internal-api     (30 + 3 (template-visibility sideline pool,
   #                    crates/l40_api/internal/api/server/src/run.rs)) x 3
   #                    (2 replicas + 1 surge)                              99
@@ -54,11 +54,11 @@ server:
   #   credmgr-authority 25 (space_creds) x 3 (2 replicas + 1 surge)        75
   #   space-db-migrate one connection per step (lib.rs, bootstrap_roles.rs)  1
   #                                                                    -----
-  #                                                                     1328
+  #                                                                     1528
   # The rest is headroom for operator and harness psql sessions and the
   # superuser reserve (superuser_reserved_connections, 3). A pool-size or
   # replica change in those charts must keep this sum below the setting.
-  maxConnections: 1400
+  maxConnections: 1600
   # Logs each lock wait longer than deadlock_timeout (1 s), as the deployed
   # server does, so contention shows up in Kind's logs.
   logLockWaits: "on"
@@ -96,7 +96,7 @@ resources:
   # prepared statements, and work_mem for each sort or hash it runs), so pools
   # that grow toward their maxima must not OOM-kill the database. Against this
   # image and the migrated schema, every TLS backend that has read each table
-  # holds about 3.3 MiB, 5.3 GiB for the pod at maxConnections; 4 GiB was
+  # holds about 3.3 MiB, about 6 GiB for the pod at maxConnections; 4 GiB was
   # OOM-killed at about 1,280. The rest is headroom for prepared statements and
   # work_mem. The request stays small, so the limit reserves nothing.
   #

@@ -39,16 +39,14 @@ spec:
       app.kubernetes.io/name: {{ $name }}
       app.kubernetes.io/instance: {{ .Release.Name }}
   strategy:
-    {{- if and $shared .Values.autoscaling.enabled }}
-    # Several replicas serve behind the load-balanced entry, so a rollout
-    # replaces them one at a time instead of taking every replica down at once.
+    {{- /* A replica is Ready only once its release order is met
+    (crates/l40_api/control/plane/src/release_order.rs), so the replicas it
+    replaces keep serving until then, one replica as several, on both
+    surfaces; scripts/tests/test_kind_control_plane_ha.py checks it. */}}
     type: RollingUpdate
     rollingUpdate:
       maxSurge: {{ if kindIs "string" .Values.rollingUpdate.maxSurge }}{{ .Values.rollingUpdate.maxSurge | quote }}{{ else }}{{ .Values.rollingUpdate.maxSurge | int }}{{ end }}
       maxUnavailable: 0
-    {{- else }}
-    type: Recreate
-    {{- end }}
   template:
     metadata:
       annotations:
