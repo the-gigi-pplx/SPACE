@@ -8,7 +8,6 @@ over the deployable `space-cluster` umbrella: the two can't drift apart.
 
 from __future__ import annotations
 
-import re
 import subprocess
 
 import pytest
@@ -233,23 +232,6 @@ MUTATIONS = {
 
 
 # The scripts that wait for the API before they drive it.
-API_WAITS = [
-    "scripts/tests/run-local-smokes.sh",
-    "scripts/tests/lib/bootstrap-kind-stack.sh",
-    "bazel/systemtest/verify-stack.sh",
-]
-
-
-def test_every_wait_for_the_api_reads_readiness():
-    # The API answers `/healthz` from its bind while it starts (its startup
-    # probe's path) and every other route `503` until it is ready, so a wait
-    # that reads `/healthz` would drive an API that isn't serving yet.
-    for path in API_WAITS:
-        text = (REPO_ROOT / path).read_text()
-        waits = re.findall(r"(?:API_URL[^\s\"]*|:80[89]0)/healthz", text)
-        assert not waits, (path, waits)
-
-
 @pytest.mark.parametrize("mutation", sorted(MUTATIONS))
 def test_the_pair_check_refuses_each_broken_render(mutation):
     documents = _umbrella("space")

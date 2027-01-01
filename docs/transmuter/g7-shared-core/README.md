@@ -230,7 +230,11 @@ recovery.
 The smokes and stack checks wait for the API on `/readyz`. One chart test
 (`scripts/tests/test_release_pair_chart.py`) holds the KinD charts and the
 deployable `space-cluster` umbrella to it, with a mutation it refuses for
-each requirement.
+each requirement. The names it checks, and the reader level a pair pod's
+label must carry, are the `contract` in
+`bazel/systemtest/release_order.json`, which a control-plane test holds
+equal to the gate's constants and `release::READER_LEVEL`
+(`the_gate_reads_the_names_the_charts_render`).
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease

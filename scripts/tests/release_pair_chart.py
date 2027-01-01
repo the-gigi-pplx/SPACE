@@ -17,23 +17,20 @@ only if the chart that deploys it gives it what it reads and lets it hold:
 
 `assert_release_pair` checks one render (one install's documents together),
 so the Kind harness's charts and the deployable umbrella can't drift apart.
-The names are the ones the gate reads
-(`crates/l40_api/control/plane/src/release_order/pods.rs`).
+The names come from `bazel/systemtest/release_order.json`'s `contract`,
+which the control plane's release-order tests hold its constants to.
 """
 
 from __future__ import annotations
 
+import json
 import re
 
-CONTRACT = {
-    "level_label": "space.pplx.net/reader-level",
-    "pod_name_env": "SPACE_K8S_POD_NAME",
-    "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
-    "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
-    "controller_container": "cluster-controller",
-    # `release::READER_LEVEL`, which a chart's level label carries.
-    "reader_level": 2,
-}
+from kind_chart_render import REPO_ROOT
+
+CONTRACT = json.loads((REPO_ROOT / "bazel/systemtest/release_order.json").read_text())[
+    "contract"
+]
 LEVEL_LABEL = CONTRACT["level_label"]
 NAME_LABEL = "app.kubernetes.io/name"
 PAIR = {

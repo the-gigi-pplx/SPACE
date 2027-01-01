@@ -339,3 +339,31 @@ async fn marked_work_committed_while_the_pods_are_read_still_holds() -> TestResu
     );
     Ok(())
 }
+
+/// What the charts and the gate share, `bazel/systemtest/release_order.json`'s
+/// `contract`, which the chart test holds every render to.
+const CONTRACT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../bazel/systemtest/release_order.json"
+));
+
+/// The names the charts and the gate share are the ones the chart test
+/// holds every render to, and a chart's level label is this release's.
+#[test]
+fn the_gate_reads_the_names_the_charts_render() -> TestResult {
+    let order: serde_json::Value = serde_json::from_str(CONTRACT)?;
+    let contract = &order["contract"];
+    for (key, name) in [
+        ("level_label", pods::LEVEL_LABEL),
+        ("pod_name_env", pods::POD_NAME_ENV),
+        ("api_pods_env", pods::API_PODS_ENV),
+        ("controller_pods_env", pods::CONTROLLER_PODS_ENV),
+    ] {
+        assert_eq!(contract[key].as_str(), Some(name), "{key}");
+    }
+    assert_eq!(
+        contract["reader_level"].as_u64(),
+        Some(u64::from(release::READER_LEVEL))
+    );
+    Ok(())
+}
