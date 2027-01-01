@@ -1,0 +1,183 @@
+# One CAPD workload cluster with two worker MachineDeployments, shaped like
+# the two-node-group blue-green pair: blue carries the fleet, green is the
+# idle target at zero. Plain v1beta2 objects (no ClusterClass) so the G4
+# operator, not a topology controller, owns the MachineDeployment replicas.
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: Cluster
+metadata:
+  name: g4-w1
+  namespace: default
+spec:
+  clusterNetwork:
+    pods:
+      cidrBlocks: [10.244.0.0/16]
+    services:
+      cidrBlocks: [10.128.0.0/12]
+    serviceDomain: cluster.local
+  infrastructureRef:
+    apiGroup: infrastructure.cluster.x-k8s.io
+    kind: DevCluster
+    name: g4-w1
+  controlPlaneRef:
+    apiGroup: controlplane.cluster.x-k8s.io
+    kind: KubeadmControlPlane
+    name: g4-w1-control-plane
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: DevCluster
+metadata:
+  name: g4-w1
+  namespace: default
+spec:
+  backend:
+    docker: {}
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: DevMachineTemplate
+metadata:
+  name: g4-w1-control-plane
+  namespace: default
+spec:
+  template:
+    spec:
+      backend:
+        docker:
+          extraMounts:
+          - containerPath: /var/run/docker.sock
+            hostPath: /var/run/docker.sock
+---
+apiVersion: controlplane.cluster.x-k8s.io/v1beta2
+kind: KubeadmControlPlane
+metadata:
+  name: g4-w1-control-plane
+  namespace: default
+spec:
+  replicas: 1
+  version: v1.34.0
+  machineTemplate:
+    spec:
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: DevMachineTemplate
+        name: g4-w1-control-plane
+  kubeadmConfigSpec:
+    clusterConfiguration:
+      apiServer:
+        certSANs: [localhost, 127.0.0.1, 0.0.0.0, host.docker.internal]
+    initConfiguration:
+      nodeRegistration:
+        kubeletExtraArgs:
+        - name: eviction-hard
+          value: nodefs.available<0%,nodefs.inodesFree<0%,imagefs.available<0%
+    joinConfiguration:
+      nodeRegistration:
+        kubeletExtraArgs:
+        - name: eviction-hard
+          value: nodefs.available<0%,nodefs.inodesFree<0%,imagefs.available<0%
+---
+apiVersion: infrastructure.cluster.x-k8s.io/v1beta2
+kind: DevMachineTemplate
+metadata:
+  name: g4-w1-worker
+  namespace: default
+spec:
+  template:
+    spec:
+      backend:
+        docker: {}
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KubeadmConfigTemplate
+metadata:
+  name: g4-w1-blue
+  namespace: default
+spec:
+  template:
+    spec:
+      joinConfiguration:
+        nodeRegistration:
+          kubeletExtraArgs:
+          - name: eviction-hard
+            value: nodefs.available<0%,nodefs.inodesFree<0%,imagefs.available<0%
+          - name: node-labels
+            value: space.pplx.net/node-group=blue
+---
+apiVersion: bootstrap.cluster.x-k8s.io/v1beta2
+kind: KubeadmConfigTemplate
+metadata:
+  name: g4-w1-green
+  namespace: default
+spec:
+  template:
+    spec:
+      joinConfiguration:
+        nodeRegistration:
+          kubeletExtraArgs:
+          - name: eviction-hard
+            value: nodefs.available<0%,nodefs.inodesFree<0%,imagefs.available<0%
+          - name: node-labels
+            value: space.pplx.net/node-group=green
+          taints:
+          - key: space.pplx.net/rollout-cohort
+            value: green
+            effect: NoSchedule
+---
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineDeployment
+metadata:
+  name: g4-w1-blue
+  namespace: default
+  annotations:
+    space.pplx.net/rollout-owner: fleet-operator
+spec:
+  clusterName: g4-w1
+  replicas: 3
+  selector:
+    matchLabels:
+      space.pplx.net/node-group: blue
+  template:
+    metadata:
+      labels:
+        space.pplx.net/node-group: blue
+    spec:
+      clusterName: g4-w1
+      version: v1.34.0
+      bootstrap:
+        configRef:
+          apiGroup: bootstrap.cluster.x-k8s.io
+          kind: KubeadmConfigTemplate
+          name: g4-w1-blue
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: DevMachineTemplate
+        name: g4-w1-worker
+---
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineDeployment
+metadata:
+  name: g4-w1-green
+  namespace: default
+  annotations:
+    space.pplx.net/rollout-owner: fleet-operator
+spec:
+  clusterName: g4-w1
+  replicas: 0
+  selector:
+    matchLabels:
+      space.pplx.net/node-group: green
+  template:
+    metadata:
+      labels:
+        space.pplx.net/node-group: green
+    spec:
+      clusterName: g4-w1
+      version: v1.34.0
+      bootstrap:
+        configRef:
+          apiGroup: bootstrap.cluster.x-k8s.io
+          kind: KubeadmConfigTemplate
+          name: g4-w1-green
+      infrastructureRef:
+        apiGroup: infrastructure.cluster.x-k8s.io
+        kind: DevMachineTemplate
+        name: g4-w1-worker

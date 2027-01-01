@@ -1,0 +1,13 @@
+# Node-group intent for the rig's workload cluster. JSON-compatible YAML so the
+# prototype needs no YAML library. A PR that flips the active role and carries
+# a rollout block is the whole change request; the operator owns the
+# trajectory from there.
+{
+  "cluster": "g4-w1",
+  "node_groups": {
+    "blue":  {"provider": "capd", "provider_ref": "g4-w1-blue",  "role": "active",
+              "desired_size": 3, "min_size": 0, "max_size": 6, "spec_version": "v1.34.0"},
+    "green": {"provider": "capd", "provider_ref": "g4-w1-green", "role": "standby",
+              "desired_size": 0, "min_size": 0, "max_size": 6, "spec_version": "v1.34.0"}
+  }
+}
