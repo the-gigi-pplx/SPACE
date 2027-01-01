@@ -185,7 +185,7 @@ kind_stack_assert_host_udev() {
 }
 
 bootstrap_kind_stack__api_reachable() {
-    curl -sf -m 2 "$API_URL/healthz" >/dev/null 2>&1
+    curl -sf -m 2 "$API_URL/readyz" >/dev/null 2>&1
 }
 
 # Refuse to run if the API port is owned by a `kubectl port-forward`
@@ -851,7 +851,7 @@ bootstrap_kind_stack__wait_for_api() {
         local now
         now=$(date +%s)
         if (( now - last_log_at >= 15 )); then
-            echo "  ...waiting for $API_URL/healthz (timeout in $(( deadline - now ))s)"
+            echo "  ...waiting for $API_URL/readyz (timeout in $(( deadline - now ))s)"
             last_log_at=$now
         fi
         # As in __wait_for_job: the failure checks pace themselves.
@@ -1879,7 +1879,7 @@ bootstrap_kind_stack__bring_up() {
     fi
     deployed_mode="$(bootstrap_kind_stack__storage_mode_mismatch)" || exit 1
 
-    # curl is listed because this lib polls `/healthz` itself, not only because
+    # curl is listed because this lib polls `/readyz` itself, not only because
     # the bring-up commands need it.
     for bin in curl kind kubectl tilt; do
         if ! command -v "$bin" >/dev/null 2>&1; then
@@ -1904,7 +1904,7 @@ bootstrap_kind_stack__bring_up() {
     # - tilt down + api up  → previous tilt session was killed; the
     #   running pods reflect that session's state, NOT the current
     #   files on disk. Start tilt so file changes (Rust code, chart
-    #   values) get applied. Then wait for /healthz to re-stabilize
+    #   values) get applied. Then wait for /readyz to re-stabilize
     #   in case the api-server rolled.
     # - tilt down + api down → cold start.
     local tilt_state=absent orphan_pid=""
@@ -1975,7 +1975,7 @@ bootstrap_kind_stack__bring_up() {
             echo "         follow build progress at http://localhost:10350"
             return 0
         fi
-        echo "[bootstrap] waiting up to ${BOOTSTRAP_TIMEOUT}s for $API_URL/healthz"
+        echo "[bootstrap] waiting up to ${BOOTSTRAP_TIMEOUT}s for $API_URL/readyz"
         echo "         (first-ever build cooks the full Rust workspace; expect 10-20 min)"
         phase_ms="$(bootstrap_kind_stack__now_ms)"
         if ! bootstrap_kind_stack__wait_for_api; then

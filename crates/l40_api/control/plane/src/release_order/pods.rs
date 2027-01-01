@@ -22,7 +22,7 @@
 use std::fmt;
 
 use pplx_space_postgres_pool::release::Session;
-use pplx_space_postgres_pool::release::{CLUSTER_CONTROLLER, UNSTAMPED_LEVEL};
+use pplx_space_postgres_pool::release::{CLUSTER_CONTROLLER, UNSTAMPED_LEVEL, parse_level};
 
 use super::Role;
 
@@ -82,8 +82,66 @@ pub(crate) struct PairPod {
     /// Whether it is Ready and not terminating. A cluster controller is
     /// Ready once it has passed its own release order and reached the
     /// `Lease` (won it, or been validly denied by a peer), so a Ready one
-    /// is one that dispatches or stands by for a leader that does.
+    /// is one that dispatches or stands by for a leader that does, if its
+    /// dispatcher is on.
     pub(crate) ready: bool,
+    /// Whether its pod spec runs the operation dispatcher
+    /// ([`spec_dispatches`]). Only a controller pod can; an API pod never
+    /// does.
+    pub(crate) dispatches: bool,
+}
+
+/// The switch that turns the cluster controller's public-operation
+/// dispatcher off (the operator's stop for every queued operation).
+pub const DISPATCHER_ENABLED_ENV: &str = "SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED";
+
+/// Whether [`DISPATCHER_ENABLED_ENV`] set to `raw` (`None`: unset) runs
+/// the dispatcher. The controller's own config reads its environment
+/// through this, and the gate reads a controller pod's spec through it,
+/// so the two can't disagree: `1`, `true`, `True` or `TRUE` turns it on,
+/// `0`, `false`, `False` or `FALSE` turns it off, and anything else keeps the default,
+/// on, so a malformed value doesn't leave every create queued.
+#[must_use]
+pub fn dispatcher_enabled(raw: Option<&str>) -> bool {
+    match raw {
+        Some("1" | "true" | "True" | "TRUE") => true,
+        Some("0" | "false" | "False" | "FALSE") => false,
+        _ => true,
+    }
+}
+
+/// The cluster controller's container in its pod (the controller chart's
+/// `containers[].name`), whose env the dispatcher reads.
+pub(crate) const CONTROLLER_CONTAINER: &str = "cluster-controller";
+
+/// Whether a pod spec runs the operation dispatcher, read from its
+/// [`CONTROLLER_CONTAINER`]'s env as the process reads its own. What the
+/// spec can't show (a `valueFrom` or a `$(...)` reference, or no explicit
+/// entry beside an `envFrom` source that could set it) reads as off: the
+/// gate counts an executor only on positive evidence. The kubelet gives the
+/// last of two entries with one name.
+pub(crate) fn spec_dispatches(spec: Option<&k8s_openapi::api::core::v1::PodSpec>) -> bool {
+    let Some(container) = spec.and_then(|spec| {
+        spec.containers
+            .iter()
+            .find(|container| container.name == CONTROLLER_CONTAINER)
+    }) else {
+        return false;
+    };
+    let entry = container
+        .env
+        .iter()
+        .flatten()
+        .rev()
+        .find(|var| var.name == DISPATCHER_ENABLED_ENV);
+    match entry {
+        Some(var) if var.value_from.is_some() => false,
+        Some(var) => {
+            let value = var.value.as_deref().unwrap_or("");
+            !value.contains("$(") && dispatcher_enabled(Some(value))
+        }
+        None => container.env_from.as_ref().is_none_or(Vec::is_empty) && dispatcher_enabled(None),
+    }
 }
 
 impl PairPod {
@@ -92,7 +150,7 @@ impl PairPod {
     fn level(&self) -> Result<u32, PodsError> {
         match self.level.as_deref() {
             None => Ok(UNSTAMPED_LEVEL),
-            Some(label) => label.parse().map_err(|_| PodsError::UnreadableLevel {
+            Some(label) => parse_level(label).ok_or_else(|| PodsError::UnreadableLevel {
                 pod: self.name.clone(),
                 label: label.to_owned(),
             }),
@@ -143,12 +201,14 @@ impl fmt::Display for PodsError {
 pub(crate) struct Seen {
     /// The releases they run, as [`pair_sessions`] reads them.
     pub(crate) running: Vec<Session>,
-    /// The level of each Ready cluster-controller pod, the positive
-    /// evidence that an executor of that release runs.
+    /// The level of each Ready cluster-controller pod whose dispatcher is
+    /// on, the positive evidence that an executor of that release runs.
     pub(crate) ready_controllers: Vec<u32>,
 }
 
-/// [`pair_sessions`], and the levels of the Ready controller pods.
+/// [`pair_sessions`], and the levels of the Ready controller pods that
+/// dispatch: a controller with its dispatcher off runs no operation, so it
+/// isn't an executor, Ready or not.
 pub(crate) fn pair_seen(
     role: Role,
     own: &str,
@@ -159,7 +219,7 @@ pub(crate) fn pair_seen(
     let running = pair_sessions(role, own, level, api, controllers)?;
     let mut ready_controllers = controllers
         .iter()
-        .filter(|pod| pod.ready && !pod.finished)
+        .filter(|pod| pod.ready && pod.dispatches && !pod.finished)
         .map(PairPod::level)
         .collect::<Result<Vec<_>, _>>()?;
     ready_controllers.sort_unstable();
@@ -266,6 +326,7 @@ impl PairPods {
             .map(|pod| {
                 let terminating = pod.metadata.deletion_timestamp.is_some();
                 let labels = pod.metadata.labels.unwrap_or_default();
+                let dispatches = spec_dispatches(pod.spec.as_ref());
                 let status = pod.status.unwrap_or_default();
                 let ready = status
                     .conditions
@@ -280,6 +341,7 @@ impl PairPods {
                         .phase
                         .is_some_and(|phase| phase == "Succeeded" || phase == "Failed"),
                     ready: ready && !terminating,
+                    dispatches,
                 }
             })
             .collect())

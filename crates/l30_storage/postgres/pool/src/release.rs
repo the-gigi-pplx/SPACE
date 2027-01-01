@@ -43,6 +43,18 @@ pub(crate) fn stamped(service: &str) -> String {
     format!("{service}@{READER_LEVEL}")
 }
 
+/// A release level as written: one or more ASCII digits and nothing else,
+/// within `u32`. Every level the gate reads, a session's stamp and a pod's
+/// label, is read through this one parser, so the two can't disagree on a
+/// spelling such as `+3` or ` 3`.
+#[must_use]
+pub fn parse_level(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// One connected session's service and release level.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Session {
@@ -57,8 +69,8 @@ impl Session {
     /// safe under every rule.
     pub fn parse(application_name: &str) -> Result<Self, UnreadableLevel> {
         match application_name.rsplit_once('@') {
-            Some((service, level)) if !service.is_empty() => level.parse().map_or_else(
-                |_| {
+            Some((service, level)) if !service.is_empty() => parse_level(level).map_or_else(
+                || {
                     Err(UnreadableLevel {
                         application_name: application_name.to_owned(),
                     })

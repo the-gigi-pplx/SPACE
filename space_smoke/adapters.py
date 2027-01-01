@@ -1107,6 +1107,8 @@ LEASE_APISERVER_TEST_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_U
 BUDGET_CONTENDER_NAME = "space-cluster-controller-budget"
 REFUSED_CONTENDER_SELECTOR = f"app.kubernetes.io/name={REFUSED_CONTENDER_NAME}"
 REFUSED_CONTENDER_SERVICE_ACCOUNT = "space-api"
+# The apiserver's namespace: its `kubernetes` Service and EndpointSlices.
+APISERVER_NAMESPACE = "default"
 REFUSED_CONTENDER_GATE_CONTAINER = "space-smoke-gate"
 REFUSED_CONTENDER_GATE_DIR = "/space-smoke-gate"
 # The chain that cuts one controller pod off from the apiserver, in that pod's
@@ -2219,9 +2221,12 @@ class KindHarness:
         timeout: float | None = None,
         namespace: str = KIND_NAMESPACE,
         on_dispatch: Callable[[], None] | None = None,
+        also_allow: tuple[str, ...] = (),
     ) -> CommandResult:
-        if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE):
-            raise ValueError(f"refusing kubectl in namespace {namespace!r}")
+        # The namespace is this call's alone: the smoke's two, or one the
+        # caller names in `also_allow` (the apiserver's `default`), never one
+        # smuggled in through the arguments.
+        kubectl_namespace_guard(args, namespace, also_allow)
         deadline = _KUBECTL_DEADLINE.get()
         if deadline is not None:
             remaining = deadline - time.monotonic()
@@ -2231,14 +2236,7 @@ class KindHarness:
         if on_dispatch is not None:
             on_dispatch()
         return self.executor.run(
-            [
-                "kubectl",
-                "--context",
-                self.config.context,
-                "-n",
-                namespace,
-                *args,
-            ],
+            ["kubectl", "--context", self.config.context, "-n", namespace, *args],
             input_text=input_text,
             timeout=timeout,
         )
@@ -12394,7 +12392,10 @@ console.log(JSON.stringify({
 
         service = json.loads(
             _require_ok(
-                self.kubectl("-n", "default", "get", "service", "kubernetes", "-o", "json", timeout=15),
+                self.kubectl(
+                    "get", "service", "kubernetes", "-o", "json", timeout=15,
+                    namespace=APISERVER_NAMESPACE, also_allow=(APISERVER_NAMESPACE,),
+                ),
                 "read the kubernetes Service",
             )
             or "{}"
@@ -12402,8 +12403,9 @@ console.log(JSON.stringify({
         slices = json.loads(
             _require_ok(
                 self.kubectl(
-                    "-n", "default", "get", "endpointslices",
+                    "get", "endpointslices",
                     "-l", "kubernetes.io/service-name=kubernetes", "-o", "json", timeout=15,
+                    namespace=APISERVER_NAMESPACE, also_allow=(APISERVER_NAMESPACE,),
                 ),
                 "read the kubernetes Service's endpoints",
             )
@@ -16141,3 +16143,29 @@ def validate_loopback_environment(
             f"{scenario_id} is loopback-only "
             f"(set {remote_override_name}=1 to override)"
         )
+
+
+_KUBECTL_NAMESPACE_FLAGS = ("-n", "--namespace", "-A", "--all-namespaces")
+
+
+def kubectl_namespace_guard(
+    args: Sequence[str], namespace: str, also_allow: Sequence[str] = ()
+) -> None:
+    """Refuse a kubectl call outside the namespaces it is allowed.
+
+    The smoke's own two, or one the call names in `also_allow`. A namespace
+    flag among the arguments (before a `--`) is refused, in any spelling
+    kubectl parses, so the call's namespace is the one checked: a short
+    option is taken only on its own (`-o json`, never `-ojson` or `-wA`),
+    which leaves each namespace flag one spelling, and a long one with or
+    without its `=value`.
+    """
+
+    before = list(args)[: list(args).index("--")] if "--" in args else list(args)
+    for arg in before:
+        if len(arg) > 2 and arg[0] == "-" and arg[1] != "-":
+            raise ValueError(f"refusing an attached short option in kubectl arguments: {arg!r}")
+        if arg.split("=", 1)[0] in _KUBECTL_NAMESPACE_FLAGS:
+            raise ValueError(f"refusing a namespace flag in kubectl arguments: {arg!r}")
+    if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE, *also_allow):
+        raise ValueError(f"refusing kubectl in namespace {namespace!r}")

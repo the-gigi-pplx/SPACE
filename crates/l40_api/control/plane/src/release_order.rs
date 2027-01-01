@@ -58,6 +58,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod pods;
 
+pub use pods::{DISPATCHER_ENABLED_ENV, dispatcher_enabled};
+
 /// How often a held replica reads the releases beside it again.
 const POLL: Duration = Duration::from_secs(2);
 

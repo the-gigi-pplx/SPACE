@@ -19,15 +19,22 @@ load(
 
 # kind-node-image.sh sources this on a local registry miss; its test stubs Bazel.
 exports_files(
-    ["load-kind-nodes.sh"],
+    [
+        "load-kind-nodes.sh",
+        "verify-stack.sh",
+    ],
     visibility = ["//scripts/tests:__pkg__"],
 )
 
 # The control plane's release-order test holds the deployers' order to
-# the one its gate derives.
+# the one its gate derives, and the gate's names to the contract the
+# chart test holds every render to.
 exports_files(
     ["release_order.json"],
-    visibility = ["//crates/l40_api/control/plane:__pkg__"],
+    visibility = [
+        "//crates/l40_api/control/plane:__pkg__",
+        "//scripts/tests:__pkg__",
+    ],
 )
 
 filegroup(

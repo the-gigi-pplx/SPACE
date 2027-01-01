@@ -401,6 +401,8 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {
         level: level.map(str::to_owned),
         finished: false,
         ready: false,
+        // The chart runs every controller's dispatcher.
+        dispatches: true,
     }
 }
 
@@ -489,6 +491,25 @@ fn the_deployers_roll_in_the_order_the_rules_derive() -> TestResult {
     let (upgrade, rollback) = deploy_phases(RULES);
     assert_eq!(phases("upgrade")?, upgrade);
     assert_eq!(phases("rollback")?, rollback);
+    Ok(())
+}
+
+/// The names the charts and the gate share are the ones the chart test
+/// holds every render to (`contract` in the deploy order's file).
+#[test]
+fn the_gate_reads_the_names_the_charts_render() -> TestResult {
+    let order: serde_json::Value = serde_json::from_str(DEPLOY_ORDER)?;
+    let contract = &order["contract"];
+    for (key, name) in [
+        ("level_label", pods::LEVEL_LABEL),
+        ("pod_name_env", pods::POD_NAME_ENV),
+        ("api_pods_env", pods::API_PODS_ENV),
+        ("controller_pods_env", pods::CONTROLLER_PODS_ENV),
+        ("controller_container", pods::CONTROLLER_CONTAINER),
+        ("dispatcher_enabled_env", DISPATCHER_ENABLED_ENV),
+    ] {
+        assert_eq!(contract[key].as_str(), Some(name), "{key}");
+    }
     Ok(())
 }
 

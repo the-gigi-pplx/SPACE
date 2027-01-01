@@ -125,16 +125,15 @@ def wake_survives_api_pod_kill(
             inline_wake_state_before_kill=state,
         )
     with fixture.context.phase("api pod kill: kill every API pod mid-wake"):
-        control.kill("space-api")
-        after = operation_after_api_loss(fixture, wake)["state"]
-        fixture.context.record("inline_wake_state_after_kill", after)
-        fixture.context.verify(
-            after == "running",
-            "the wake must still be running, abandoned by its killed API pod",
-            inline_wake_state_after_kill=after,
-        )
+        killed_pods = control.kill("space-api")
+    # The replacements can't go ready before the controller does: the
+    # release-order gate holds a starting API until a current controller is
+    # Ready. The wake's second claim below proves its pod abandoned it.
     with fixture.context.phase("api pod kill: restore the dispatcher and await the re-driven wake"):
         control.restore_controller()
+        control.await_replacements("space-api", killed_pods)
+        after = operation_after_api_loss(fixture, wake)["state"]
+        fixture.context.record("inline_wake_state_after_kill", after)
         fixture.wait_operation(wake, timeout=REDRIVE_TIMEOUT)
         ran = {"claims": claims(fixture, wake), "ends": terminal_events(fixture, wake)}
         fixture.context.record("inline_wake_run", ran)

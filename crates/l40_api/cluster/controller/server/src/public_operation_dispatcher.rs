@@ -16,6 +16,7 @@ use pplx_space_control_plane::public_sandbox_operations::{
     UpdateSandboxOperationExecutor,
 };
 use pplx_space_control_plane::public_template_operations::DeleteTemplateOperationExecutor;
+use pplx_space_control_plane::release_order;
 use pplx_space_feature_flags::FeatureFlagClient;
 use pplx_space_net_common::tls_interception_exemptions::TlsInterceptionExemptions;
 use pplx_space_postgres_pool::Db;
@@ -168,9 +169,14 @@ impl ReconcilerConfig {
         Self {
             // Deliberately not a fail-closed gate: this loop is what completes
             // queued create operations, so a malformed value keeps the default
-            // (on) instead of leaving every create `queued` forever.
-            enabled: config
-                .truthy_default("SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED", default.enabled),
+            // (on) instead of leaving every create `queued` forever. The
+            // release order reads a controller pod's spec through the same
+            // parser, so it counts as an executor exactly the pods that run.
+            enabled: release_order::dispatcher_enabled(
+                env.var(release_order::DISPATCHER_ENABLED_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
             tick: config
                 .test_duration_secs("SPACE_PUBLIC_OPERATION_DISPATCHER_TICK_SECS", DEFAULT_TICK),
             claim_limit: config.test_bounded_u32(

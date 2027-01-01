@@ -26,6 +26,7 @@ from space_smoke.adapters import (
     KindConfig,
     KindHarness,
     _LeaseOwnership,
+    kubectl_namespace_guard,
     refused_contender_pod,
     task_exit,
 )
@@ -250,6 +251,32 @@ class RefusedContenderPodTest(unittest.TestCase):
         self.assertEqual(env["X"], "1")
         self.assertEqual(sum(e["name"] == RELEASE_ORDER_CONTROLLER_PODS_ENV
                              for e in pod["spec"]["containers"][0]["env"]), 1)
+
+
+class KubectlNamespaceGuardTest(unittest.TestCase):
+    """A kubectl call runs only in the namespaces it names and is allowed."""
+
+    def test_the_smokes_namespaces_and_only_a_named_extra(self) -> None:
+        kubectl_namespace_guard(("get", "pods"), "space")
+        kubectl_namespace_guard(("get", "pods"), "sandboxes")
+        kubectl_namespace_guard(("get", "service"), "default", ("default",))
+        with self.assertRaises(ValueError):
+            kubectl_namespace_guard(("apply", "-f", "-"), "default")
+        with self.assertRaises(ValueError):
+            kubectl_namespace_guard(("apply", "-f", "-"), "kube-system", ("default",))
+
+    def test_no_namespace_through_the_arguments(self) -> None:
+        # Every spelling kubectl parses: separate, `=`-joined, attached and
+        # clustered short options, and long ones with a value.
+        for args in (("-n", "kube-system", "apply"), ("apply", "--namespace=x"),
+                     ("delete", "roles", "-A"), ("delete", "roles", "--all-namespaces"),
+                     ("create", "configmap", "p", "-nother"), ("apply", "-n=other"),
+                     ("delete", "roles", "-An"), ("delete", "roles", "-wA"),
+                     ("delete", "roles", "--all-namespaces=true"), ("get", "pods", "-ojson")):
+            with self.assertRaises(ValueError, msg=str(args)):
+                kubectl_namespace_guard(args, "space")
+        # After `--` the arguments are the command's own.
+        kubectl_namespace_guard(("exec", "pod", "--", "iptables", "-A", "x"), "space")
 
 
 if __name__ == "__main__":

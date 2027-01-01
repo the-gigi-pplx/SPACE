@@ -1,5 +1,5 @@
 {
-  "_comment": "The release pair's deploy order, derived by pplx-space-release-compat's deploy_order for this release. The control plane's release_order compat tests hold this file equal to it; deployers (the Tiltfile, deploy.py) read it rather than hand-order. Each phase starts once the one before it is ready.",
+  "_comment": "The release pair's deploy order, derived by pplx-space-release-compat's deploy_order for this release. The control plane's release_order compat tests hold this file equal to it; deployers (the Tiltfile, deploy.py) read it rather than hand-order. Each phase starts once the one before it is ready. `contract` names what the charts and the gate share: the control plane's release_order tests hold its constants equal to it, and scripts/tests/test_release_pair_chart.py holds every chart's render to it.",
   "upgrade": [
     ["space-cluster-controller"],
     ["space-api", "space-admin-api", "space-internal-api"]
@@ -7,5 +7,13 @@
   "rollback": [
     ["space-api", "space-admin-api", "space-internal-api"],
     ["space-cluster-controller"]
-  ]
+  ],
+  "contract": {
+    "level_label": "space.pplx.net/reader-level",
+    "pod_name_env": "SPACE_K8S_POD_NAME",
+    "api_pods_env": "SPACE_RELEASE_ORDER_API_PODS",
+    "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
+    "controller_container": "cluster-controller",
+    "dispatcher_enabled_env": "SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED"
+  }
 }

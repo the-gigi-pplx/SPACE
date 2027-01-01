@@ -275,6 +275,56 @@ drains it, then roll it back. Once N runs, no `ecw` operation is queued
 or running, so rolling back past N, to the base, needs only retained
 `ecw` rows aged out of an admin list page.
 
+### Rolling back past N
+
+Don't roll back below N once N+1 has written rows. Nothing in the
+charts prevents it: this is an operator procedure, with detection and a
+recovery, not a mechanism. It is a rare operator error, and the base
+fails closed over the rows it can't read rather than changing them.
+
+What the base (`907b1f03d0`) does over rows N+1 wrote:
+
+- An `ecw` row it claims fails the whole claim. `claim_operations`
+  (`crates/l40_api/public/operation/engine/src/public_operations.rs`)
+  converts each claimed row with `ClaimedPublicOperation::try_from`, whose
+  `parse_stored_enum("api_product")` answers `InvalidStoredEnum` ("stored
+  public operation has invalid api_product: ecw") before the claim's
+  transaction commits, so the claim rolls back and the dispatcher logs
+  `public-operation-dispatcher claim failed`. The base's claim doesn't
+  filter on product, so while any `ecw` row is queued or running and due,
+  no operation of any product dispatches.
+- It never ages an `ecw` row out: its overdue-queued expiry
+  (`lock_overdue_queued`, `operations.rs`) filters on the product.
+- Its admin get and list of operations error on any retained `ecw` row
+  until garbage collection removes it.
+- A base ECW request can join a queued `ecw` row by sandbox
+  (`joinable_on_sandbox`) and wait out its budget.
+- Native rows N+1 wrote parse unchanged: no producer sets `repair: true`,
+  and `client_id` and the `metric_*` keys are on `ecw` rows only, so the
+  base executor's `deny_unknown_fields` never meets them.
+
+Nothing is written or deleted on the base's account: the claim that fails
+rolls back, and every other path only reads.
+
+Detect it:
+
+- the base controller logs `public-operation-dispatcher claim failed`
+  with `invalid api_product: ecw`, and queued operations of every product
+  stop advancing;
+- `SELECT count(*) FROM public_operations WHERE state IN ('queued',
+  'running') AND (api_product = 'ecw' OR requires_level > 2)` reads
+  more than 0;
+- the admin operations list answers an error.
+
+Recover by rolling forward: deploy the N+1 controller again (or the whole
+pair), which leads, claims and drains the `ecw` and marked rows. Rolling to
+N alone isn't enough while marked rows remain: N's controller holds on
+them (`rollback_work`). Then roll back as documented above (API to N,
+then the controller to N), and go below N only once the query above reads
+0. Retained terminal `ecw` rows after that make only the base's admin list
+error until garbage collection removes them; wait them out, or go below
+N only after it has.
+
 ### The order is enforced
 
 Both orders are held mechanically, at startup, from positive evidence of
@@ -369,10 +419,15 @@ install hold about 90 s, are gone. A fresh
 install rolls the controller first (the order above), so the N+1 API
 finds a Ready controller pod at level 3 and starts at once. The API's
 evidence that an executor at its level runs is a Ready controller pod at
-that level in its own pod list: the controller's readiness marker is set
-only after it passed its own order and reached the `Lease` (won it, or
-was validly denied by a peer, which then is also at level 3, since an
-older controller holds the API). A connected session is not that
+that level, with its dispatcher on, in its own pod list: the controller's
+readiness marker is set only after it passed its own order and reached
+the `Lease` (won it, or was validly denied by a peer, which then is also
+at level 3, since an older controller holds the API). A controller whose
+pod template sets `SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED` off (read
+as the dispatcher reads it, `release_order::dispatcher_enabled`) runs no
+operation, so it isn't that evidence either. A value the gate can't read
+from the template (from a reference, or through `envFrom`) counts as off,
+and a chart test refuses one. A connected session is not that
 evidence: a controller connects before it campaigns, so one that can't
 reach the `Lease` would dispatch nothing. With no Ready controller at its
 level (none at all included) the API holds (`no_current_controller`,
@@ -421,12 +476,25 @@ scenario that takes the election's apiserver away does so only for the
 `SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL`: the gate's pod
 read and the caches keep the real apiserver.
 
-The production chart is not in this fork: it needs the same pod label,
-the two selector variables and `SPACE_K8S_POD_NAME` on the API, admin API,
-internal API and controller pods, and `list pods` in their namespace,
-before N ships. Without them an N controller and every N+1 replica hold
-unready, with the old replicas serving. Retained `ecw` rows aged out of an
-admin list page before rolling back past N stay a runbook step.
+The deployable chart is the `space-cluster` umbrella
+(`infra/space/cluster/chart`), whose subcharts are the KinD charts, so
+what the gate needs is one chart test over both:
+`scripts/tests/test_release_pair_chart.py` renders the KinD charts
+together (with every value mix that changes a pair Deployment's replicas
+or strategy) and the umbrella, and holds each render to one assertion
+(`release_pair_chart.py`). For every Deployment whose pods carry the
+reader level: a rolling update with `maxUnavailable: 0` and a nonzero
+surge, a readiness probe, no startup or liveness probe on `/readyz`, and
+the API's and admin API's startup probe on `/healthz`. For each gating
+Deployment: `SPACE_K8S_POD_NAME` from the downward API, both selectors,
+which must select exactly the pair's API pods and its controller pods,
+and a ServiceAccount that may list pods in the namespace. The names it
+checks are the `contract` in `bazel/systemtest/release_order.json`, which
+a control-plane test holds equal to the gate's constants
+(`the_gate_reads_the_names_the_charts_render`). Each requirement has a
+mutation the check must refuse. The smokes and stack checks wait for the
+API on `/readyz`, since `/healthz` answers from the bind while it holds,
+and a test reads every such wait.
 
 During either rollout an N replica's in-request pause or connect can race
 an N+1 replica's shared path on the same sandbox. The row's lifecycle lease
@@ -908,11 +976,9 @@ in-progress answer under a suspend.
   the budget.
 - An ambiguous commit (the store's answer lost) is answered as not
   accepted, and a retry joins the wake if it was recorded.
-- The production chart, outside this fork, needs the release-order pod
-  label, the two selector variables, `SPACE_K8S_POD_NAME` and `list pods`
-  in its namespace on the API, admin API, internal API and controller pods
-  before N ships; until then those replicas hold unready, the old ones
-  serving.
+- Rolling back below N after N+1 wrote rows isn't prevented; it is the
+  operator procedure under [Rolling back past N](#rolling-back-past-n),
+  and the base fails closed over those rows.
 - A rollback's N controller holds until N+1's marked wakes and resumes
   drain, and only an N+1 controller runs them or ages them out (the
   operation deadline runs in the leading controller's dispatcher). Under
@@ -926,18 +992,10 @@ in-progress answer under a suspend.
   timeout answers the recoverable `502` rather than the in-progress `503`.
   Both are retryable, and the restore it reads is the one the next attempt
   continues.
-- The production chart, outside this fork, also needs the controller's
-  readiness probe on the `Lease` marker, as the KinD chart has: the N+1
-  API counts a Ready controller pod as a running executor, so a controller
-  without that probe would read Ready once its container runs.
-- A Ready controller counts as an executor even with its operation
-  dispatcher switched off (`SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED=false`).
-  That kill switch already leaves every queued operation unexecuted at any
-  level, as its documentation says, and a rollback then holds on the
-  marked work it leaves (the safe outcome) until a dispatcher runs again;
-  it is an operator's stop, not a release-order state. The production
-  chart must gate every API and controller Deployment with
-  `maxUnavailable: 0` too, as the KinD charts now do.
+- The executor evidence is a Ready controller with its dispatcher on, read
+  from its pod template: a dispatcher switched off in a running process
+  by other means, or a Ready controller that then loses its `Lease`, is
+  not told apart.
 - A bare-process API or controller of N+1 (or N's controller) now needs
   `SPACE_RELEASE_ORDER_SINGLE_VERSION=true` to start; without it the
   process refuses, by design, since outside a pod it can't prove which

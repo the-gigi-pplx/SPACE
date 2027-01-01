@@ -564,6 +564,33 @@ space_py_test(
     data = ["//:infra/space/kind/scripts/collect-failure-telemetry.py"],
 )
 
+py_library(
+    name = "release_pair_chart",
+    srcs = ["release_pair_chart.py"],
+    data = ["//bazel/systemtest:release_order.json"],
+    deps = [":kind_chart_render"],
+)
+
+space_py_test(
+    name = "test_release_pair_chart_test",
+    timeout = "moderate",
+    srcs = ["test_release_pair_chart.py"],
+    data = [
+        "lib/bootstrap-kind-stack.sh",
+        "run-local-smokes.sh",
+        "//:cluster_chart",
+        "//:kind_charts",
+        "//bazel/systemtest:verify-stack.sh",
+    ],
+    system_tools = ["//bazel/system_tools:helm"],
+    deps = [
+        ":kind_chart_render",
+        ":release_pair_chart",
+        "@pip//pytest",
+        "@pip//pyyaml",
+    ],
+)
+
 space_py_test(
     name = "test_kind_control_plane_ha_test",
     timeout = "moderate",
