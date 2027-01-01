@@ -133,9 +133,28 @@ fn a_controller_that_does_not_dispatch_is_no_executor() {
     let mut off = pod("controller-off", "space-cluster-controller", Some("3"));
     off.ready = true;
     off.dispatches = false;
-    let seen = pair_seen(Role::Api, "api", 3, &api, &[on, off]).expect("seen");
-    assert_eq!(seen.ready_controllers, vec![2]);
+    let seen = pair_seen(Role::Api, "api", 3, &api, &[on.clone(), off.clone()]).expect("seen");
+    // Either may hold the `Lease`, so neither is evidence.
+    assert_eq!(seen.ready_controllers, Vec::<u32>::new());
     assert!(seen.running.contains(&at("space-cluster-controller", 3)));
+    // A standby that dispatches beside a leader that doesn't is no executor
+    // either, nor is one whose switch is off before it is Ready.
+    let mut standby = pod("controller-standby", "space-cluster-controller", Some("3"));
+    standby.ready = true;
+    let mut starting = off.clone();
+    starting.ready = false;
+    for controllers in [
+        vec![off.clone(), standby.clone()],
+        vec![standby.clone(), starting],
+    ] {
+        let seen = pair_seen(Role::Api, "api", 3, &api, &controllers).expect("seen");
+        assert_eq!(seen.ready_controllers, Vec::<u32>::new());
+    }
+    // A finished pod's switch doesn't count.
+    let mut gone = off;
+    gone.finished = true;
+    let seen = pair_seen(Role::Api, "api", 3, &api, &[on, standby, gone]).expect("seen");
+    assert_eq!(seen.ready_controllers, vec![2, 3]);
 }
 
 fn controller_spec(

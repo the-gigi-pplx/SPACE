@@ -201,14 +201,18 @@ impl fmt::Display for PodsError {
 pub(crate) struct Seen {
     /// The releases they run, as [`pair_sessions`] reads them.
     pub(crate) running: Vec<Session>,
-    /// The level of each Ready cluster-controller pod whose dispatcher is
-    /// on, the positive evidence that an executor of that release runs.
+    /// The level of each Ready cluster-controller pod, the positive evidence
+    /// that an executor of that release runs, while every controller pod
+    /// runs its dispatcher; none while any doesn't.
     pub(crate) ready_controllers: Vec<u32>,
 }
 
-/// [`pair_sessions`], and the levels of the Ready controller pods that
-/// dispatch: a controller with its dispatcher off runs no operation, so it
-/// isn't an executor, Ready or not.
+/// [`pair_sessions`], and the levels of the Ready controller pods, provided
+/// every controller pod dispatches. A controller with its dispatcher off
+/// runs no operation, and the pods don't show which controller leads: a
+/// Ready one may be a standby while one with its dispatcher off holds the
+/// `Lease`. So while any controller pod doesn't dispatch, none is evidence
+/// of an executor.
 pub(crate) fn pair_seen(
     role: Role,
     own: &str,
@@ -217,11 +221,15 @@ pub(crate) fn pair_seen(
     controllers: &[PairPod],
 ) -> Result<Seen, PodsError> {
     let running = pair_sessions(role, own, level, api, controllers)?;
-    let mut ready_controllers = controllers
-        .iter()
-        .filter(|pod| pod.ready && pod.dispatches && !pod.finished)
-        .map(PairPod::level)
-        .collect::<Result<Vec<_>, _>>()?;
+    let live = || controllers.iter().filter(|pod| !pod.finished);
+    let mut ready_controllers = if live().all(|pod| pod.dispatches) {
+        live()
+            .filter(|pod| pod.ready)
+            .map(PairPod::level)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
     ready_controllers.sort_unstable();
     ready_controllers.dedup();
     Ok(Seen {

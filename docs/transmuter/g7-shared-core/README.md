@@ -186,7 +186,7 @@ ancestor of N+1:
 
 | Release | Commit | Tree |
 |---|---|---|
-| N | `b831a755f8`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
+| N | `c598104b4a`, the head of `transmuter/g7-release-n` | the base plus readers, the two new columns, the claim filter and the startup order gate; it records nothing new |
 | N+1 | the head of `transmuter/g7-shared-core` | the shared core |
 
 Earlier commits on the branch are superseded cuts of the same pair
@@ -391,7 +391,7 @@ reconciler), it waits while:
 | N cluster controller, always | any newer API pod or session runs, or `SELECT count(*) FROM public_operations WHERE state IN ('queued', 'running') AND requires_level > 2` reads anything but 0 (N+1 marks its wakes, resumes and `ecw` operations) |
 
 The first row is the deploy gate, and it is intended: N+1 requires N
-(`b831a755f8`) deployed everywhere first, because N is its rollback floor.
+(`c598104b4a`) deployed everywhere first, because N is its rollback floor.
 A rolling update straight from the base to N+1 therefore stalls with the
 base replicas serving (wrong-order case A under
 [Mixed versions](#mixed-versions)); that is the designed outcome, not a
@@ -425,7 +425,10 @@ the `Lease` (won it, or was validly denied by a peer, which then is also
 at level 3, since an older controller holds the API). A controller whose
 pod template sets `SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED` off (read
 as the dispatcher reads it, `release_order::dispatcher_enabled`) runs no
-operation, so it isn't that evidence either. A value the gate can't read
+operation, so it isn't that evidence either, and while any controller
+pod runs with its dispatcher off no controller pod is: the pod list
+doesn't show which one holds the `Lease`, so a Ready standby that
+dispatches may stand beside a leader that doesn't. A value the gate can't read
 from the template (from a reference, or through `envFrom`) counts as off,
 and a chart test refuses one. A connected session is not that
 evidence: a controller connects before it campaigns, so one that can't
