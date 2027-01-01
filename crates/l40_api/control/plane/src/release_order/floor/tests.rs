@@ -87,3 +87,26 @@ fn a_floor_that_is_not_a_level_reads_as_unreadable() {
     );
     assert_eq!(recorded(map(None)), Err(FloorError::Unreadable(None)));
 }
+
+#[test]
+fn a_level_reads_only_as_the_admission_policy_admits_it() {
+    // The policy admits a recorded level only if it matches `^[0-9]+$`;
+    // the reader accepts exactly those, within `u32`.
+    use crate::release_order::parse_level;
+    assert_eq!(parse_level("2"), Some(2));
+    assert_eq!(parse_level("02"), Some(2));
+    assert_eq!(parse_level("4294967295"), Some(u32::MAX));
+    for refused in [
+        "",
+        " 2",
+        "2 ",
+        "+2",
+        "-2",
+        "2\n",
+        "two",
+        "4294967296",
+        "\u{0662}",
+    ] {
+        assert_eq!(parse_level(refused), None, "{refused:?}");
+    }
+}

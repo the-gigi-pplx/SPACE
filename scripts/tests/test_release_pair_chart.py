@@ -48,9 +48,13 @@ if str(REPO_ROOT) not in sys.path:
 from space_smoke.adapters import (  # noqa: E402
     BUDGET_CONTENDER_SELECTOR,
     KIND_CONTROLLER_SELECTOR,
+    REFUSED_CONTENDER_NAMESPACES,
     REFUSED_CONTENDER_SELECTOR,
+    REFUSED_CONTENDER_SERVICE_ACCOUNT,
     budget_contender_pod,
+    refused_contender_identity,
     refused_contender_pod,
+    template_service_account,
 )
 
 INTERNAL_API_CHART = KIND_DIR / "charts/space-internal-api-local"
@@ -990,37 +994,36 @@ def test_the_smoke_contenders_are_members_the_pair_policy_admits():
 RELEASE_N_GRANTS = Path(__file__).parent / "fixtures/release_n_grants.json"
 
 
-def pair_grants(documents: list[dict]) -> dict[str, list[list[str]]]:
-    """Every grant the rendered RBAC gives each pair Deployment's ServiceAccount.
+def _namespace(document: dict) -> str:
+    return document["metadata"].get("namespace") or "space"
 
-    One entry per namespace ("" for a ClusterRole's), API group, resource,
-    name ("*" for any) and verb, sorted.
-    """
-    subjects = {
-        d["spec"]["template"]["spec"].get("serviceAccountName") or "default"
-        for d in documents
-        if d.get("kind") == "Deployment"
-        and (d["spec"]["template"]["metadata"].get("labels") or {}).get(NAME_LABEL)
-        in PAIR
-    }
 
-    def namespace(document: dict) -> str:
-        return document["metadata"].get("namespace") or "space"
-
-    roles = {
+def _roles(documents: list[dict]) -> dict[tuple[str, str, str], dict]:
+    # Keyed as the smoke's refused_contender_identity reads them: kind,
+    # namespace ("" for a ClusterRole) and name.
+    return {
         (
             d["kind"],
-            namespace(d) if d["kind"] == "Role" else "",
+            _namespace(d) if d["kind"] == "Role" else "",
             d["metadata"]["name"],
         ): d
         for d in documents
         if d.get("kind") in ("Role", "ClusterRole")
     }
+
+
+def grants_of(documents: list[dict], subjects: set[str]) -> dict[str, list[list[str]]]:
+    """Every grant the rendered RBAC gives each of `subjects`, ServiceAccounts.
+
+    One entry per namespace ("" for a ClusterRole's), API group, resource,
+    name ("*" for any) and verb, sorted.
+    """
+    roles = _roles(documents)
     grants: dict[str, set[tuple[str, ...]]] = {subject: set() for subject in subjects}
     for binding in documents:
         if binding.get("kind") not in ("RoleBinding", "ClusterRoleBinding"):
             continue
-        where = namespace(binding) if binding["kind"] == "RoleBinding" else ""
+        where = _namespace(binding) if binding["kind"] == "RoleBinding" else ""
         ref = binding["roleRef"]
         role = roles[(ref["kind"], where if ref["kind"] == "Role" else "", ref["name"])]
         for subject in binding.get("subjects") or []:
@@ -1040,6 +1043,20 @@ def pair_grants(documents: list[dict]) -> dict[str, list[list[str]]]:
     return {
         subject: sorted(map(list, held)) for subject, held in sorted(grants.items())
     }
+
+
+def pair_grants(documents: list[dict]) -> dict[str, list[list[str]]]:
+    """Every grant the rendered RBAC gives each pair Deployment's ServiceAccount."""
+    return grants_of(
+        documents,
+        {
+            template_service_account(d)
+            for d in documents
+            if d.get("kind") == "Deployment"
+            and (d["spec"]["template"]["metadata"].get("labels") or {}).get(NAME_LABEL)
+            in PAIR
+        },
+    )
 
 
 @pytest.mark.skipif(not RELEASE_N, reason="only N+1 pins a release N")
@@ -1075,3 +1092,50 @@ def test_a_grant_one_release_drops_is_one_the_pair_check_sees():
                 if "space-release-floor" in (rule.get("resourceNames") or []):
                     rule["verbs"] = [v for v in rule["verbs"] if v != "delete"]
     assert pair_grants(documents) != held
+
+
+def test_the_refused_contender_holds_every_controller_grant_but_a_leases():
+    # The leader-election smoke's refused contender runs the controller's
+    # template under a copy of the controller's grants, those that reach a
+    # Lease dropped (refused_contender_identity): so its gate reads what the
+    # controller's reads, the floor and the pods, and its election can't.
+    documents = _kind_pair()
+    controller = next(
+        d
+        for d in pair_deployments(documents)
+        if d["spec"]["template"]["metadata"]["labels"][NAME_LABEL]
+        == "space-cluster-controller"
+    )
+    source = template_service_account(controller)
+    bindings = [
+        {**d, "metadata": {**d["metadata"], "namespace": _namespace(d)}}
+        if d["kind"] == "RoleBinding"
+        else d
+        for d in documents
+        if d.get("kind") in ("RoleBinding", "ClusterRoleBinding")
+    ]
+    identity = refused_contender_identity(bindings, _roles(documents), source)
+    granted = {
+        _namespace(b)
+        for b in bindings
+        if b["kind"] == "RoleBinding"
+        and any(
+            s.get("kind") == "ServiceAccount" and s.get("name") == source
+            for s in b.get("subjects") or []
+        )
+    }
+    assert granted <= set(REFUSED_CONTENDER_NAMESPACES), granted
+    assert {
+        d["metadata"]["namespace"] for d in identity if d["kind"] == "RoleBinding"
+    } == granted
+    held = grants_of(documents, {source})[source]
+    contender = grants_of([*documents, *identity], {REFUSED_CONTENDER_SERVICE_ACCOUNT})[
+        REFUSED_CONTENDER_SERVICE_ACCOUNT
+    ]
+    assert any(grant[2] == "leases" for grant in held), "the controller holds its Lease"
+    assert contender == [grant for grant in held if grant[2] != "leases"]
+    for needed in (
+        ["space", "", "configmaps", "space-release-floor", "get"],
+        ["space", "", "pods", "*", "list"],
+    ):
+        assert needed in contender, needed

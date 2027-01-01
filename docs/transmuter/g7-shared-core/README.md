@@ -502,6 +502,15 @@ Evidence is kept outside this repository, grouped as follows:
   a real CEL evaluator: the chart checks stay contract checks over the
   rendered text, and `kind/cel-ident-n/` drives the policy, the smoke's
   contenders included, on a real apiserver.
+  `round173-n.txt` (at `0961a4d867`) raised no P1. Its P2 asked that the
+  check of the contender's derived grants run where Bazel runs it: it
+  moved to the chart test, whose target declares Helm and the charts, and
+  the smoke's kubectl parsing test now has kubectl declared, failing
+  rather than skipping under Bazel without it. Its P3 asked that the gate
+  read a recorded level as the admission policy does: one `parse_level`,
+  one or more ASCII digits and nothing else, now reads both the floor's
+  record and a pod's level label, so no sign or whitespace reads as a
+  level the policy would refuse.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

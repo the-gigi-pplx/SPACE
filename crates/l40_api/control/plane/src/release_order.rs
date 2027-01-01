@@ -62,6 +62,18 @@ use tokio_util::sync::CancellationToken;
 pub(crate) mod floor;
 pub(crate) mod pods;
 
+/// A release level as the floor's admission policy reads one (`^[0-9]+$`):
+/// one or more ASCII digits and nothing else, within `u32`. Every level the
+/// gate reads, the floor's record and a pod's label, is read through this,
+/// so a value the policy refuses is one the gate can't read either: no
+/// sign, no whitespace.
+pub(crate) fn parse_level(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
 /// How often a held replica reads the sessions again.
 const POLL: Duration = Duration::from_secs(2);
 

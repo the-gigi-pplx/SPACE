@@ -15,7 +15,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,7 +43,6 @@ from space_smoke.adapters import (
     refused_contender_identity,
     refused_contender_pod,
     task_exit,
-    template_service_account,
 )
 from space_smoke.capabilities import NodeContainer
 from space_smoke.leader_election import LeaderElectionAssertions
@@ -379,123 +377,15 @@ class RefusedContenderIdentityTest(unittest.TestCase):
         )
 
 
-class RefusedContenderChartTest(unittest.TestCase):
-    """The contender holds every grant the charts render for the controller but a Lease's."""
-
-    def test_the_controllers_grants_are_all_rendered_for_the_contender(self) -> None:
-        if shutil.which("helm") is None:
-            self.skipTest("helm renders the chart")
-        root = Path(__file__).resolve().parents[2]
-        if not (root / "scripts/tests/kind_chart_render.py").exists():
-            self.skipTest("the chart renderer is outside this target's runfiles")
-        sys.path.insert(0, str(root / "scripts/tests"))
-        try:
-            from kind_chart_render import render
-        finally:
-            sys.path.pop(0)
-        charts = root / "infra/space/kind/charts"
-        # The controller binds roles the api chart renders, so both render.
-        documents = [
-            *render(charts / "space-api-local", "space"),
-            *render(charts / "space-cluster-controller-local", "space"),
-        ]
-        cluster_kinds = ("ClusterRole", "ClusterRoleBinding")
-        for document in documents:
-            if document.get("kind") in ("Role", "RoleBinding"):
-                document["metadata"].setdefault("namespace", "space")
-        controller = next(
-            d
-            for d in documents
-            if d.get("kind") == "Deployment"
-            and d["spec"]["template"]["metadata"]["labels"].get(
-                "app.kubernetes.io/name"
-            )
-            == "space-cluster-controller"
-        )
-        source = template_service_account(controller)
-        bindings = [
-            d
-            for d in documents
-            if d.get("kind") in ("RoleBinding", "ClusterRoleBinding")
-        ]
-        roles = {
-            (
-                d["kind"],
-                "" if d["kind"] in cluster_kinds else d["metadata"]["namespace"],
-                d["metadata"]["name"],
-            ): d
-            for d in documents
-            if d.get("kind") in ("Role", "ClusterRole")
-        }
-
-        def rules(subject: str, extra: list[dict[str, Any]]) -> set[tuple[str, str]]:
-            held = set()
-            for b in [*bindings, *extra]:
-                if not b["kind"].endswith("Binding") or not any(
-                    s.get("kind") == "ServiceAccount" and s.get("name") == subject
-                    for s in b.get("subjects") or []
-                ):
-                    continue
-                namespace = b["metadata"].get("namespace", "")
-                ref = b["roleRef"]
-                key = (
-                    ref["kind"],
-                    namespace if ref["kind"] == "Role" else "",
-                    ref["name"],
-                )
-                role = roles.get(key) or next(
-                    d
-                    for d in extra
-                    if d["kind"] == ref["kind"]
-                    and d["metadata"]["name"] == ref["name"]
-                    and d["metadata"].get("namespace", "") == key[1]
-                )
-                held |= {
-                    (namespace, json.dumps(rule, sort_keys=True))
-                    for rule in role.get("rules") or []
-                }
-            return held
-
-        granted = {
-            b["metadata"]["namespace"]
-            for b in bindings
-            if b["kind"] == "RoleBinding"
-            and any(
-                s.get("kind") == "ServiceAccount" and s.get("name") == source
-                for s in b.get("subjects") or []
-            )
-        }
-        self.assertTrue(granted, "the charts grant the controller's identity somewhere")
-        self.assertLessEqual(granted, set(REFUSED_CONTENDER_NAMESPACES))
-        rendered = refused_contender_identity(bindings, roles, source)
-        self.assertEqual(
-            {
-                d["metadata"]["namespace"]
-                for d in rendered
-                if d["kind"] == "RoleBinding"
-            },
-            granted,
-        )
-        # Exactly the controller's rules, those reaching a Lease dropped: so
-        # whatever its gate reads (the pods, the floor) the contender reads.
-        leases = {
-            (namespace, rule)
-            for namespace, rule in rules(source, [])
-            if "leases" in json.loads(rule).get("resources", [])
-        }
-        self.assertTrue(leases, "the controller holds its Lease")
-        self.assertEqual(
-            rules(REFUSED_CONTENDER_SERVICE_ACCOUNT, rendered),
-            rules(source, []) - leases,
-        )
-
-
 class KubectlArgvTest(unittest.TestCase):
     """Every command line the harness builds parses under a real kubectl."""
 
     def test_both_forms_parse(self) -> None:
         kubectl = shutil.which("kubectl")
         if kubectl is None:
+            # Bazel declares it (system_tools), so there it must be found.
+            if os.environ.get("TEST_SRCDIR"):
+                self.fail("kubectl isn't on the PATH Bazel built for this test")
             self.skipTest("a real kubectl parses the command line")
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "config"

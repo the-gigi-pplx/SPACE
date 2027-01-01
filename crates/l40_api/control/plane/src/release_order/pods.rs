@@ -87,7 +87,7 @@ impl PairPod {
     fn level(&self) -> Result<u32, PodsError> {
         match self.level.as_deref() {
             None => Ok(UNSTAMPED_LEVEL),
-            Some(label) => label.parse().map_err(|_| PodsError::UnreadableLevel {
+            Some(label) => super::parse_level(label).ok_or_else(|| PodsError::UnreadableLevel {
                 pod: self.name.clone(),
                 label: label.to_owned(),
             }),
