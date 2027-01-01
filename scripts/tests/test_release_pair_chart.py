@@ -379,7 +379,25 @@ MUTATIONS = {
                 for rule in _policy(docs)["spec"]["matchConstraints"]["resourceRules"]
                 if "pods" in rule["resources"]
             ],
-            "binding unchecked": lambda docs: _drop_validation(docs, "variables.bound"),
+            "binding unchecked": lambda docs: _drop_validation(
+                docs, "variables.bound", "release-membership"
+            ),
+            "binding waits for the floor": lambda docs: [
+                rule.update(operations=["UPDATE"])
+                for rule in _policy(docs, "release-membership")["spec"][
+                    "matchConstraints"
+                ]["resourceRules"]
+                if "pods" in rule["resources"]
+            ],
+            "binding of unlabelled pods": lambda docs: [
+                v.update(
+                    expression=v["expression"].replace(
+                        "variables.levelLabel == ''", "false"
+                    )
+                )
+                for v in _policy(docs, "release-membership")["spec"]["variables"]
+                if v["name"] == "bound"
+            ],
             "flag on a sidecar": _flag_on_a_sidecar,
             "binding by any container": lambda docs: [
                 v.update(
@@ -387,7 +405,7 @@ MUTATIONS = {
                         "c.name == variables.serviceContainer", "true"
                     )
                 )
-                for v in _policy(docs)["spec"]["variables"]
+                for v in _policy(docs, "release-membership")["spec"]["variables"]
                 if v["name"] == "bound"
             ],
             "level off the build": _level_off_the_build,

@@ -231,7 +231,15 @@ never writes one.
   retention deletes it. That check reads `idx_public_operations_product`
   (`20261231000002_public_operations_product_index`). A raise in between
   changes the version and fails the delete. From then on the rollback to
-  the base is allowed.
+  the base is allowed. The schema stays at N's through it: N's three
+  migrations only add two nullable columns and an index, none of which
+  the base reads, so the base runs over them, but the base's migrator
+  refuses a database whose history holds migrations it doesn't know. So
+  the rollback moves the pair's Deployments to the base first, without the
+  base's migration Job; once no N pod runs, N's migrator runs `down` once
+  per N migration, newest first; only then may the base's migrator run.
+  The KinD lanes take this path (F14: the base's migrator refused before
+  the downs and clean after, then N's `up` forward again).
 - The api chart's admission policy refuses every pair pod created below
   the floor (a rolled-back Deployment, an old ReplicaSet scaled up), any
   pair Deployment whose template moves below it, and N+1's dry-run probe
@@ -241,20 +249,24 @@ never writes one.
   `contract.floor_denial`, which a chart test holds the policy's message
   to); N renders the same policy, since N+1's controller can roll out
   beside N's api chart.
-- Membership of the pair is fixed while the floor stands: the policy
+- Membership of the pair is fixed whether or not a floor is recorded: the
+  api chart's second, param-less pair policy (`release-membership`)
   judges an update by its old object as well as its new one, and refuses
   one that moves a pod or Deployment into or out of the pair, so a running
-  pair pod can't leave the pods N+1 counts.
+  pair pod can't leave the pods N+1 counts. It always refuses its own
+  dry-run probe (`contract.membership_probe`, with
+  `contract.membership_denial`), by which N+1 learns it is in force.
 - A pod's level is its label, and the label is bound to the binary the pod
   runs: each pair chart starts its binary with the level's flag
   (`--reader-level=<level>`, `release::READER_LEVEL_FLAG`, named once per
   template beside the label), a binary refuses a flag that isn't its own
   level's (`release::running_at`, before it does anything else), and the
   base binary, which predates the flag, exits on it as an unknown
-  argument. The policy refuses a labelled pod or template none of whose
-  containers carries its level's flag, and judges again a pod whose
-  update swaps an image or the level label (a status, finalizer or owner
-  update isn't judged). So an image-only rollback (`kubectl set image`,
+  argument. The pair policy, with no floor needed, refuses any creation or
+  update of a labelled pod or template whose service container doesn't
+  carry its level's flag, and the floor policy judges again, against the
+  floor, a pod whose update swaps an image or the level label (a status,
+  finalizer or owner update isn't judged). So an image-only rollback (`kubectl set image`,
   or an in-place pod update) to the base under a chart at or above the
   floor admits a pod whose binary never starts; `maxUnavailable: 0` keeps
   the old replicas serving, and nothing the base misreads is read.
@@ -404,6 +416,17 @@ Evidence is kept outside this repository, grouped as follows:
   always refuses a dry-run membership probe, so the release that records
   the floor can learn that every apiserver enforces it. The floor policy
   judges a pair object as it is.
+  `round166-n.txt` (at `bcf664065f`) raised a P1 and a P2, both fixed. The
+  label-to-binary binding was the floor policy's too, so before a floor a
+  running base pod could take a level label its binary doesn't run. Every
+  pair invariant that needs no floor is now the param-less pair policy's:
+  each pair pod or template, created or updated, that carries a level
+  label must start its service container with that level's flag, and the
+  floor policy judges only the level against the floor. An unlabelled pod
+  still runs, as the oldest release. The P2: the rollback past N left the
+  base's migrator facing N's migrations; the rollback procedure above now
+  takes N's `down` steps before the base's migrator runs, and the KinD
+  lanes take that path.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

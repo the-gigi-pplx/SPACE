@@ -15,17 +15,11 @@
 # created below it, however its creation comes about (a Deployment rolled
 # back, an old ReplicaSet scaled up, a pod made by hand): the release that
 # predates the gate can't check the floor itself. A pod's level is its
-# label, and the label is bound to the binary it runs: the policy refuses a
-# labelled pod or template whose service container (the member's, by
-# releaseFloor.serviceContainers) doesn't start with that level's flag
-# (`--reader-level=<level>`, release.rs READER_LEVEL_FLAG), and
-# a binary refuses a flag not its own level's, while one that predates the
-# levels exits on the unknown flag. So an image-only rollback under a chart
-# at or above the floor admits a pod whose old binary never starts. A pod
-# updated in place (its image, or its level label) is judged as a created
-# one; any other pod update isn't, and no update moves a pod or template
-# into or out of the pair at all (the membership policy after this one,
-# which holds with no floor recorded). It also refuses a pair
+# label, which the pair policy after this one binds to the binary it runs
+# with no floor recorded, as it holds every pod's place in the pair: this
+# policy judges only the level against the floor. A pod updated in place
+# (its image, or its level label) is judged as a created one; any other
+# pod update isn't. It also refuses a pair
 # Deployment whose pod template moves below the floor, so such a rollout
 # is refused at once rather than stalled, though an update that keeps the
 # template's level (a scale, a restart, the Deployment controller's own
@@ -123,35 +117,6 @@ spec:
         || variables.level != variables.oldLevel
         || (object.kind == 'Pod'
           && object.spec.containers.map(c, c.image) != oldObject.spec.containers.map(c, c.image))
-    # A pod's or template's place in the pair ('' without one): the name
-    # the gate's selectors and the floor's clear find it by.
-    - name: member
-      expression: >-
-        object.kind == 'Pod'
-        ? (has(object.metadata.labels) && 'app.kubernetes.io/name' in object.metadata.labels
-          ? object.metadata.labels['app.kubernetes.io/name'] : '')
-        : object.kind == 'Deployment'
-          ? (has(object.spec.template.metadata.labels)
-            && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
-            ? object.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
-          : ''
-    # The containers that run the level the label claims.
-    - name: containers
-      expression: >-
-        object.kind == 'Pod' ? object.spec.containers
-        : object.kind == 'Deployment' ? object.spec.template.spec.containers : []
-    # The container that runs the member's service ('' for none): the one
-    # whose binary the level label names.
-    - name: serviceContainer
-      expression: >-
-        variables.member in {{ $serviceContainers }} ? {{ $serviceContainers }}[variables.member] : ''
-    # Whether the service's container starts with the labelled level's
-    # flag: a flag on any other container binds nothing.
-    - name: bound
-      expression: >-
-        object.kind == 'ConfigMap'
-        || variables.containers.exists(c, c.name == variables.serviceContainer
-          && has(c.args) && c.args.exists(a, a == '--reader-level=' + string(variables.level)))
   validations:
     # `||` absorbs an error on its other side, so a request that isn't
     # judged is allowed even beside an unreadable floor; a judged one is
@@ -163,14 +128,6 @@ spec:
         'the release floor (ConfigMap {{ $configMap }}) is ' + params.data['level']
         + ': this ' + object.kind + ' runs reader level ' + string(variables.level)
         + ', a release that misreads what a newer one wrote. Roll back to a release at or above the floor'
-      reason: Forbidden
-    - expression: >-
-        !variables.judged || variables.bound
-      messageExpression: >-
-        'the release floor (ConfigMap {{ $configMap }}) is recorded: this ' + object.kind
-        + ' claims reader level ' + string(variables.level) + ' but its service container ('
-        + variables.serviceContainer + ') does not start with --reader-level='
-        + string(variables.level) + ', so nothing binds its label to the binary it runs'
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -196,17 +153,26 @@ spec:
         kubernetes.io/metadata.name: {{ .Release.Namespace }}
 
 ---
-# The release pair's membership: no update moves a pod or a pod template
+# The release pair's own invariants, which need no floor: they hold from
+# the moment this chart installs them, whether or not a floor is recorded,
+# since this policy reads no parameter. A pair pod's level is its label,
+# and the label is bound to the binary it runs: every pair pod or template
+# that carries a level label must start its service container (the
+# member's, by releaseFloor.serviceContainers) with that level's flag
+# (`--reader-level=<level>`, release.rs READER_LEVEL_FLAG), and a binary
+# refuses a flag not its own level's, while one that predates the levels
+# exits on the unknown flag. So a pod can't claim a level its binary
+# doesn't run, and an image-only rollback admits a pod whose old binary
+# never starts. An unlabelled pod runs a release before the levels, and
+# the gate reads it as the oldest. And no update moves a pod or template
 # into or out of the pair (its `app.kubernetes.io/name` among the guarded
-# members), or from one member to another. The gate's selectors, the
-# floor's clear and the floor policy above all find a pair pod by that
-# label, so a running pod relabelled out of the pair would run on unseen
-# by every one of them, and one relabelled into it would be counted for a
-# release it doesn't run. Unlike the floor, this holds with no floor
-# recorded, from the moment this chart installs it: it reads no parameter.
-# It also always refuses the dry-run probe ConfigMap named above, which is
-# how the release that records the floor learns that this apiserver
-# enforces membership too. Helm keeps it, as it keeps the floor policy.
+# members), or from one member to another: the gate's selectors, the
+# floor's clear and the floor policy all find a pair pod by that label, so
+# a running pod relabelled out of the pair would run on unseen by every
+# one of them. It also always refuses the dry-run probe ConfigMap named
+# above, which is how the release that records the floor learns that this
+# apiserver enforces these too. Helm keeps it, as it keeps the floor
+# policy.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -222,17 +188,17 @@ spec:
     resourceRules:
       - apiGroups: ["apps"]
         apiVersions: ["v1"]
-        operations: ["UPDATE"]
+        operations: ["CREATE", "UPDATE"]
         resources: ["deployments"]
       - apiGroups: [""]
         apiVersions: ["v1"]
-        operations: ["UPDATE"]
+        operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
       - apiGroups: [""]
         apiVersions: ["v1"]
         operations: ["CREATE"]
         resources: ["configmaps"]
-  # A pair object as it is or as it was.
+  # A pair object as it is or, for an update, as it was.
   matchConditions:
     - name: pair-object
       expression: >-
@@ -241,17 +207,18 @@ spec:
           ? (has(object.metadata.labels)
             && 'app.kubernetes.io/name' in object.metadata.labels
             && object.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
-            || (has(oldObject.metadata.labels)
+            || (oldObject != null && has(oldObject.metadata.labels)
             && 'app.kubernetes.io/name' in oldObject.metadata.labels
             && oldObject.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
           : (has(object.spec.template.metadata.labels)
             && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
             && object.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
-            || (has(oldObject.spec.template.metadata.labels)
+            || (oldObject != null && has(oldObject.spec.template.metadata.labels)
             && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
             && oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
   variables:
-    # The object's place in the pair now and before the update ('' for none).
+    # The object's place in the pair now ('' for none), and before an
+    # update (a creation has no before: its place is its own).
     - name: member
       expression: >-
         object.kind == 'Pod'
@@ -264,14 +231,43 @@ spec:
           : ''
     - name: oldMember
       expression: >-
+        oldObject == null ? variables.member
+        : object.kind == 'Pod'
+          ? (has(oldObject.metadata.labels) && 'app.kubernetes.io/name' in oldObject.metadata.labels
+            ? oldObject.metadata.labels['app.kubernetes.io/name'] : '')
+          : object.kind == 'Deployment'
+            ? (has(oldObject.spec.template.metadata.labels)
+              && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
+              ? oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
+            : ''
+    # The level the object's label claims ('' for none).
+    - name: levelLabel
+      expression: >-
         object.kind == 'Pod'
-        ? (has(oldObject.metadata.labels) && 'app.kubernetes.io/name' in oldObject.metadata.labels
-          ? oldObject.metadata.labels['app.kubernetes.io/name'] : '')
+        ? (has(object.metadata.labels) && 'space.pplx.net/reader-level' in object.metadata.labels
+          ? object.metadata.labels['space.pplx.net/reader-level'] : '')
         : object.kind == 'Deployment'
-          ? (has(oldObject.spec.template.metadata.labels)
-            && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
-            ? oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
+          ? (has(object.spec.template.metadata.labels)
+            && 'space.pplx.net/reader-level' in object.spec.template.metadata.labels
+            ? object.spec.template.metadata.labels['space.pplx.net/reader-level'] : '')
           : ''
+    # The containers that run the level the label claims.
+    - name: containers
+      expression: >-
+        object.kind == 'Pod' ? object.spec.containers
+        : object.kind == 'Deployment' ? object.spec.template.spec.containers : []
+    # The container that runs the member's service ('' for none): the one
+    # whose binary the level label names.
+    - name: serviceContainer
+      expression: >-
+        variables.member in {{ $serviceContainers }} ? {{ $serviceContainers }}[variables.member] : ''
+    # Whether a claimed level is the one the service's container starts
+    # with: a flag on any other container binds nothing.
+    - name: bound
+      expression: >-
+        variables.levelLabel == ''
+        || variables.containers.exists(c, c.name == variables.serviceContainer
+          && has(c.args) && c.args.exists(a, a == '--reader-level=' + variables.levelLabel))
   validations:
     - expression: >-
         object.kind != 'ConfigMap'
@@ -284,6 +280,14 @@ spec:
         'the release pair holds its members: this ' + object.kind + ' is '
         + (variables.oldMember == '' ? 'no pair member' : 'pair member ' + variables.oldMember)
         + ' and may not become ' + (variables.member == '' ? 'none' : variables.member)
+      reason: Forbidden
+    - expression: >-
+        object.kind == 'ConfigMap' || variables.bound
+      messageExpression: >-
+        'the release pair binds a level to its binary: this ' + object.kind
+        + ' claims reader level ' + variables.levelLabel + ' but its service container ('
+        + variables.serviceContainer + ') does not start with --reader-level='
+        + variables.levelLabel
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1
