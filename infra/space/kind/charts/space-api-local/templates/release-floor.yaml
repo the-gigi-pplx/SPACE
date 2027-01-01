@@ -4,6 +4,9 @@
 {{- $guarded := .Values.releaseFloor.deployments | toJson -}}
 {{- $serviceContainers := .Values.releaseFloor.serviceContainers | toJson -}}
 {{- $serviceCommands := .Values.releaseFloor.serviceCommands | toJson -}}
+{{- $serviceAccounts := .Values.releaseFloor.serviceAccounts | toJson -}}
+{{- $accounts := values .Values.releaseFloor.serviceAccounts | uniq | sortAlpha | toJson -}}
+{{- $binaries := values .Values.releaseFloor.serviceCommands | uniq | sortAlpha | toJson -}}
 {{- $name := printf "%s-%s-release-floor" .Release.Namespace .Release.Name -}}
 {{- /* floor::MEMBERSHIP_PROBE and floor::MEMBERSHIP_DENIAL; a chart test keeps them in step. */ -}}
 {{- $membershipProbe := "space-release-membership-probe" -}}
@@ -174,7 +177,14 @@ spec:
 # members), or from one member to another: the gate's selectors, the
 # floor's clear and the floor policy all find a pair pod by that label, so
 # a running pod relabelled out of the pair would run on unseen by every
-# one of them. It also always refuses the dry-run probe ConfigMap named
+# one of them. And a pod is a member by what it runs, not only by its
+# label: one that runs as a member's ServiceAccount (which holds the pair's
+# grants), or runs a member's binary in any container, must be labelled a
+# member and run as that member's account, with a member's binary only as
+# its service container's whole command, so no copy of a pair template
+# with its label dropped or changed runs a pair binary unseen by the gate
+# and the floor. It judges every pod and Deployment in the namespace for
+# that. It also always refuses the dry-run probe ConfigMap named
 # above, which is how the release that records the floor learns that this
 # apiserver enforces these too. Helm keeps it, as it keeps the floor
 # policy.
@@ -203,24 +213,12 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE"]
         resources: ["configmaps"]
-  # A pair object as it is or, for an update, as it was.
+  # Every pod and Deployment (what a pod runs, not its label, makes it a
+  # member), and of ConfigMaps only the probe.
   matchConditions:
     - name: pair-object
       expression: >-
-        object.kind == 'ConfigMap' ? object.metadata.name == '{{ $membershipProbe }}'
-        : object.kind == 'Pod'
-          ? (has(object.metadata.labels)
-            && 'app.kubernetes.io/name' in object.metadata.labels
-            && object.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
-            || (oldObject != null && has(oldObject.metadata.labels)
-            && 'app.kubernetes.io/name' in oldObject.metadata.labels
-            && oldObject.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
-          : (has(object.spec.template.metadata.labels)
-            && 'app.kubernetes.io/name' in object.spec.template.metadata.labels
-            && object.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
-            || (oldObject != null && has(oldObject.spec.template.metadata.labels)
-            && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
-            && oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] in {{ $guarded }})
+        object.kind != 'ConfigMap' || object.metadata.name == '{{ $membershipProbe }}'
   variables:
     # The object's place in the pair now ('' for none), and before an
     # update (a creation has no before: its place is its own).
@@ -245,6 +243,36 @@ spec:
               && 'app.kubernetes.io/name' in oldObject.spec.template.metadata.labels
               ? oldObject.spec.template.metadata.labels['app.kubernetes.io/name'] : '')
             : ''
+    # The ServiceAccount the object's pods run as ('' for none named).
+    - name: account
+      expression: >-
+        object.kind == 'Pod'
+        ? (has(object.spec.serviceAccountName) ? object.spec.serviceAccountName
+          : has(object.spec.serviceAccount) ? object.spec.serviceAccount : '')
+        : object.kind == 'Deployment'
+          ? (has(object.spec.template.spec.serviceAccountName)
+            ? object.spec.template.spec.serviceAccountName
+            : has(object.spec.template.spec.serviceAccount)
+              ? object.spec.template.spec.serviceAccount : '')
+          : ''
+    # Every container the object's pods start, init containers included.
+    - name: everyContainer
+      expression: >-
+        object.kind == 'Pod'
+        ? object.spec.containers
+          + (has(object.spec.initContainers) ? object.spec.initContainers : [])
+        : object.kind == 'Deployment'
+          ? object.spec.template.spec.containers
+            + (has(object.spec.template.spec.initContainers)
+              ? object.spec.template.spec.initContainers : [])
+          : []
+    # The containers that run a member's binary: named anywhere in their
+    # command or arguments, so a wrapper runs it too.
+    - name: runsBinary
+      expression: >-
+        variables.everyContainer.filter(c,
+          (has(c.command) && c.command.exists(a, {{ $binaries }}.exists(b, a.contains(b))))
+          || (has(c.args) && c.args.exists(a, {{ $binaries }}.exists(b, a.contains(b)))))
     # The level the object's label claims ('' for none).
     - name: levelLabel
       expression: >-
@@ -270,13 +298,24 @@ spec:
     - name: serviceCommand
       expression: >-
         variables.member in {{ $serviceCommands }} ? {{ $serviceCommands }}[variables.member] : ''
+    # Whether what the object runs agrees with the member its label names:
+    # one that runs as a member's account or runs a member's binary is that
+    # member, runs as its account, and runs a member's binary only as its
+    # service container's whole command.
+    - name: identified
+      expression: >-
+        (!(variables.account in {{ $accounts }}) && size(variables.runsBinary) == 0)
+        || (variables.member in {{ $serviceAccounts }}
+          && variables.account == {{ $serviceAccounts }}[variables.member]
+          && variables.runsBinary.all(c, c.name == variables.serviceContainer
+            && has(c.command) && c.command == [variables.serviceCommand]))
     # Whether a claimed level is the one the service's binary starts with:
     # the service container runs that binary as its whole command, with the
     # level's flag first. A flag on any other container, or one a wrapper
     # command may drop, binds nothing.
     - name: bound
       expression: >-
-        variables.levelLabel == ''
+        variables.levelLabel == '' || !(variables.member in {{ $guarded }})
         || variables.containers.exists(c, c.name == variables.serviceContainer
           && has(c.command) && c.command == [variables.serviceCommand]
           && has(c.args) && size(c.args) > 0
@@ -289,6 +328,7 @@ spec:
       reason: Forbidden
     - expression: >-
         object.kind == 'ConfigMap' || variables.member == variables.oldMember
+        || (!(variables.member in {{ $guarded }}) && !(variables.oldMember in {{ $guarded }}))
       messageExpression: >-
         'the release pair holds its members: this ' + object.kind + ' is '
         + (variables.oldMember == '' ? 'no pair member' : 'pair member ' + variables.oldMember)
@@ -301,6 +341,14 @@ spec:
         + ' claims reader level ' + variables.levelLabel + ' but its service container ('
         + variables.serviceContainer + ') does not run ' + variables.serviceCommand
         + ' with --reader-level=' + variables.levelLabel + ' first'
+      reason: Forbidden
+    - expression: >-
+        object.kind == 'ConfigMap' || variables.identified
+      messageExpression: >-
+        'the release pair knows its members by what they run: this ' + object.kind
+        + ' runs as ' + (variables.account == '' ? 'no named account' : variables.account)
+        + ' with ' + string(size(variables.runsBinary)) + ' container(s) running a pair binary, but is '
+        + (variables.member in {{ $guarded }} ? 'pair member ' + variables.member : 'no pair member')
       reason: Forbidden
 ---
 apiVersion: admissionregistration.k8s.io/v1

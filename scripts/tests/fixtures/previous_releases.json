@@ -1,0 +1,128 @@
+{
+  "907b1f03d0": [
+    {
+      "kind": "Deployment",
+      "metadata": {
+        "name": "space-admin-api"
+      },
+      "spec": {
+        "template": {
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/name": "space-admin-api"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "args": [
+                  "--surface",
+                  "admin",
+                  "--listen",
+                  "0.0.0.0:8080",
+                  "--shutdown-grace-secs",
+                  "150"
+                ],
+                "command": [
+                  "/space/bin/space-api-svc"
+                ],
+                "name": "api"
+              }
+            ],
+            "serviceAccountName": "space-api"
+          }
+        }
+      }
+    },
+    {
+      "kind": "Deployment",
+      "metadata": {
+        "name": "space-api"
+      },
+      "spec": {
+        "template": {
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/name": "space-api"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "args": [
+                  "--surface",
+                  "shared",
+                  "--listen",
+                  "0.0.0.0:8080",
+                  "--shutdown-grace-secs",
+                  "150"
+                ],
+                "command": [
+                  "/space/bin/space-api-svc"
+                ],
+                "name": "api"
+              }
+            ],
+            "serviceAccountName": "space-api"
+          }
+        }
+      }
+    },
+    {
+      "kind": "Deployment",
+      "metadata": {
+        "name": "space-cluster-controller"
+      },
+      "spec": {
+        "template": {
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/name": "space-cluster-controller"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "command": [
+                  "/space/bin/space-cluster-controller"
+                ],
+                "name": "cluster-controller"
+              }
+            ],
+            "serviceAccountName": "space-cluster-controller"
+          }
+        }
+      }
+    },
+    {
+      "kind": "Deployment",
+      "metadata": {
+        "name": "space-internal-api"
+      },
+      "spec": {
+        "template": {
+          "metadata": {
+            "labels": {
+              "app.kubernetes.io/name": "space-internal-api"
+            }
+          },
+          "spec": {
+            "containers": [
+              {
+                "args": [
+                  "--listen",
+                  "0.0.0.0:9800"
+                ],
+                "command": [
+                  "/opt/space/bin/space-internal-api-svc"
+                ],
+                "name": "internal-api"
+              }
+            ],
+            "serviceAccountName": "space-internal-api"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -332,6 +332,16 @@ releaseFloor:
     space-admin-api: /space/bin/space-api-svc
     space-internal-api: /opt/space/bin/space-internal-api-svc
     space-cluster-controller: /space/bin/space-cluster-controller
+  # And the ServiceAccount each runs as, which holds the pair's grants (its
+  # Lease, the floor, the pod list): a pod that runs as one of these, or
+  # runs one of the binaries above, is a pair member and must be labelled
+  # as the member it runs (a chart test keeps it equal to the rendered
+  # Deployments', and holds every other workload off both).
+  serviceAccounts:
+    space-api: space-api
+    space-admin-api: space-api
+    space-internal-api: space-internal-api
+    space-cluster-controller: space-cluster-controller
 
 # Lifetime of the projected node-api tokens, as deployed; the kubelet
 # refreshes them at 80% of that.

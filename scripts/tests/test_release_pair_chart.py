@@ -9,8 +9,10 @@ over the deployable `space-cluster` umbrella: the two can't drift apart.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import subprocess
+from pathlib import Path
 
 import pytest
 import yaml
@@ -31,9 +33,10 @@ from release_pair_chart import (
     NAME_LABEL,
     PAIR,
     assert_release_pair,
-    bound_or_unlabelled,
     pair_deployments,
+    pair_policy_admits,
     service_binding,
+    trimmed,
 )
 
 INTERNAL_API_CHART = KIND_DIR / "charts/space-internal-api-local"
@@ -192,6 +195,25 @@ def _drop_validation(
 ) -> None:
     validations = _policy(docs, which)["spec"]["validations"]
     validations[:] = [v for v in validations if needle not in v["expression"]]
+
+
+def _membership_variable(docs, name, old, new):
+    (variable,) = [
+        v
+        for v in _policy(docs, "release-membership")["spec"]["variables"]
+        if v["name"] == name
+    ]
+    assert old in " ".join(variable["expression"].split()), (name, old)
+    variable["expression"] = " ".join(variable["expression"].split()).replace(old, new)
+
+
+def _outsider(**pod) -> dict:
+    spec = {"containers": [{"name": "c", "image": "busybox"}], **pod}
+    return {
+        "kind": "Job",
+        "metadata": {"name": "outsider", "namespace": "space"},
+        "spec": {"template": {"spec": spec}},
+    }
 
 
 def _main(documents, name):
@@ -485,9 +507,69 @@ MUTATIONS = {
                 ]["resourceRules"]
                 if "pods" in rule["resources"]
             ],
+            "membership matched by label": lambda docs: [
+                condition.update(
+                    expression=condition["expression"]
+                    + " && has(object.metadata.labels)"
+                )
+                for condition in _policy(docs, "release-membership")["spec"][
+                    "matchConditions"
+                ]
+            ],
+            "identity unchecked": lambda docs: _drop_validation(
+                docs, "variables.identified", "release-membership"
+            ),
+            "identity ignores the account": lambda docs: _membership_variable(
+                docs,
+                "identified",
+                "variables.account == ",
+                "true || variables.account == ",
+            ),
+            "identity ignores the binary": lambda docs: _membership_variable(
+                docs, "identified", "size(variables.runsBinary) == 0", "true"
+            ),
+            "identity ignores the arguments": lambda docs: _membership_variable(
+                docs, "runsBinary", "|| (has(c.args)", "&& (has(c.args)"
+            ),
+            "identity ignores init containers": lambda docs: _membership_variable(
+                docs,
+                "everyContainer",
+                "+ (has(object.spec.initContainers)",
+                "+ [] + (false && has(object.spec.initContainers)",
+            ),
+            "identity ignores the old account field": lambda docs: _membership_variable(
+                docs, "account", ": has(object.spec.serviceAccount) ?", ": false ?"
+            ),
+            "a member under another account": lambda docs: _deployment(
+                docs, "space-internal-api"
+            )["spec"]["template"]["spec"].update(serviceAccountName="space-api"),
+            "a pair binary on a sidecar": lambda docs: _deployment(
+                docs, "space-internal-api"
+            )["spec"]["template"]["spec"]["containers"].append(
+                {"name": "copy", "command": ["/space/bin/space-cluster-controller"]}
+            ),
+            "an outsider runs as a pair account": lambda docs: docs.append(
+                _outsider(serviceAccountName="space-cluster-controller")
+            ),
+            "an outsider runs a pair binary": lambda docs: docs.append(
+                _outsider(
+                    containers=[
+                        {
+                            "name": "c",
+                            "command": [
+                                "sh",
+                                "-c",
+                                "/opt/space/bin/space-internal-api-svc",
+                            ],
+                        }
+                    ]
+                )
+            ),
             "membership left unmatched": lambda docs: [
                 condition.update(
-                    expression=condition["expression"].replace("oldObject.", "object.")
+                    expression=condition["expression"].replace(
+                        "object.kind != 'ConfigMap'", "object.kind == 'Pod'"
+                    )
                 )
                 for condition in _policy(docs, "release-membership")["spec"][
                     "matchConditions"
@@ -680,23 +762,27 @@ PREVIOUS = [
 ]
 
 
-@pytest.mark.skipif(not (PREVIOUS and LEVEL_FLAG), reason="no binding to hold")
-@pytest.mark.parametrize("commit", PREVIOUS)
-def test_every_previous_release_renders_pods_the_pair_policy_admits(commit, tmp_path):
-    # The pair policy stays installed (Helm keeps it) under a rollback and
-    # beside an older chart still rolling, so every pair Deployment a
-    # previous release renders must be one its binding admits, or that
-    # release could never replace a pod again. Read from the commit itself
-    # where the checkout has it.
+# What each previous release renders of the pair, as the pair policy reads
+# it (`trimmed`): declared data, so the check of it holds without a
+# checkout (Bazel's runfiles have none). Regenerate it on each re-pin; the
+# check below holds it to each commit where the checkout has one.
+PREVIOUS_RELEASES = Path(__file__).parent / "fixtures/previous_releases.json"
+
+
+def _previous_pair(commit: str) -> list[dict]:
+    return json.loads(PREVIOUS_RELEASES.read_text())[commit]
+
+
+def _render_previous(commit: str, tmp_path) -> list[dict] | None:
     if not (REPO_ROOT / ".git").exists():
-        pytest.skip("no checkout to read the previous release from")
+        return None
     present = subprocess.run(
         ["git", "cat-file", "-e", f"{commit}^{{commit}}"],
         cwd=REPO_ROOT,
         capture_output=True,
     )
     if present.returncode != 0:
-        pytest.skip(f"the previous release {commit} isn't fetched into this checkout")
+        return None
     archive = subprocess.run(
         ["git", "archive", commit, "infra/space/kind/charts"],
         cwd=REPO_ROOT,
@@ -710,49 +796,100 @@ def test_every_previous_release_renders_pods_the_pair_policy_admits(commit, tmp_
         for chart in KIND_MIXES
         for document in render(charts / chart.name, "space")
     ]
-    deployments = [
-        d
+    return [
+        trimmed(d)
         for d in rendered
         if d.get("kind") == "Deployment"
         and (d["spec"]["template"]["metadata"].get("labels") or {}).get(NAME_LABEL)
         in PAIR
     ]
+
+
+@pytest.mark.skipif(not (PREVIOUS and LEVEL_FLAG), reason="no binding to hold")
+def test_the_previous_releases_are_the_ones_the_fixture_holds():
+    assert set(json.loads(PREVIOUS_RELEASES.read_text())) == set(PREVIOUS)
+
+
+@pytest.mark.skipif(not (PREVIOUS and LEVEL_FLAG), reason="no binding to hold")
+@pytest.mark.parametrize("commit", PREVIOUS)
+def test_every_previous_release_renders_pods_the_pair_policy_admits(commit):
+    # The pair policy stays installed (Helm keeps it) under a rollback and
+    # beside an older chart still rolling, so every pair Deployment a
+    # previous release renders must be one it admits, or that release could
+    # never replace a pod again.
+    deployments = _previous_pair(commit)
     names = {
         d["spec"]["template"]["metadata"]["labels"][NAME_LABEL] for d in deployments
     }
     assert names == PAIR, (commit, names)
-    containers, commands = service_binding(_kind_pair())
+    binding = service_binding(_kind_pair())
     refused = [
-        d["metadata"]["name"]
-        for d in deployments
-        if not bound_or_unlabelled(d, containers, commands)
+        d["metadata"]["name"] for d in deployments if not pair_policy_admits(d, binding)
     ]
     assert not refused, (commit, refused)
 
 
-def test_the_binding_model_refuses_a_level_its_binary_is_not_started_with():
+@pytest.mark.skipif(not (PREVIOUS and LEVEL_FLAG), reason="no binding to hold")
+@pytest.mark.parametrize("commit", PREVIOUS)
+def test_the_fixture_is_what_each_previous_release_renders(commit, tmp_path):
+    # Where the checkout has the commit, the fixture is its render.
+    rendered = _render_previous(commit, tmp_path)
+    if rendered is None:
+        pytest.skip(f"the previous release {commit} isn't in this checkout")
+    key = lambda d: d["metadata"]["name"]  # noqa: E731
+    assert sorted(rendered, key=key) == sorted(_previous_pair(commit), key=key), commit
+
+
+def test_the_pair_policy_model_refuses_what_it_does_not_know_by_what_it_runs():
     # The model the previous-release check applies, against this release's
     # own pair: it admits each as rendered, and refuses each once its flag
-    # is dropped or a wrapper runs its binary; unlabelled, it admits it.
+    # is dropped or a wrapper runs its binary, once its label is dropped or
+    # changed while it runs its binary as its account, once it runs as
+    # another member's account, or once a sidecar runs a pair binary;
+    # without a level, it admits it.
     documents = _kind_pair()
-    containers, commands = service_binding(documents)
+    binding = service_binding(documents)
+    others = {
+        name: next(a for n, a in binding.accounts.items() if a != account)
+        for name, account in binding.accounts.items()
+    }
     for deployment in pair_deployments(documents):
-        assert bound_or_unlabelled(deployment, containers, commands)
+        assert pair_policy_admits(deployment, binding)
         name = deployment["spec"]["template"]["metadata"]["labels"][NAME_LABEL]
-        for broken in ("flag", "wrapper"):
+        for broken in (
+            "flag",
+            "wrapper",
+            "unlabelled",
+            "relabelled",
+            "account",
+            "sidecar",
+        ):
             copy = yaml.safe_load(yaml.safe_dump(deployment))
-            for container in copy["spec"]["template"]["spec"]["containers"]:
-                if container["name"] != containers[name]:
+            labels = copy["spec"]["template"]["metadata"]["labels"]
+            pod = copy["spec"]["template"]["spec"]
+            if broken == "unlabelled":
+                del labels[NAME_LABEL]
+                labels.pop(CONTRACT["level_label"], None)
+            elif broken == "relabelled":
+                labels[NAME_LABEL] = "a-copy"
+            elif broken == "account":
+                pod["serviceAccountName"] = others[name]
+            elif broken == "sidecar":
+                pod["containers"].append(
+                    {"name": "copy", "command": [binding.commands[name]]}
+                )
+            for container in pod["containers"]:
+                if container["name"] != binding.containers[name]:
                     continue
                 if broken == "flag":
                     container["args"] = container["args"][1:]
-                else:
+                elif broken == "wrapper":
                     container["command"] = ["/bin/sh", "-c", *container["command"]]
-            assert not bound_or_unlabelled(copy, containers, commands), (name, broken)
+            assert not pair_policy_admits(copy, binding), (name, broken)
         unlabelled = yaml.safe_load(yaml.safe_dump(deployment))
         del unlabelled["spec"]["template"]["metadata"]["labels"][
             CONTRACT["level_label"]
         ]
         for container in unlabelled["spec"]["template"]["spec"]["containers"]:
             container.pop("args", None)
-        assert bound_or_unlabelled(unlabelled, containers, commands), name
+        assert pair_policy_admits(unlabelled, binding), name

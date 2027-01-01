@@ -253,7 +253,13 @@ never writes one.
   api chart's second, param-less pair policy (`release-membership`)
   judges an update by its old object as well as its new one, and refuses
   one that moves a pod or Deployment into or out of the pair, so a running
-  pair pod can't leave the pods N+1 counts. It always refuses its own
+  pair pod can't leave the pods N+1 counts. It knows a member by what it
+  runs, not only by its label: every pod and Deployment in the namespace
+  is judged, and one that runs as a member's ServiceAccount
+  (`releaseFloor.serviceAccounts`, which hold the pair's grants) or runs a
+  member's binary in any container, init containers and wrappers
+  included, must be labelled as that member, run as its account, and run
+  a binary only as its service container's whole command. It always refuses its own
   dry-run probe (`contract.membership_probe`, with
   `contract.membership_denial`), by which N+1 learns it is in force.
 - A pod's level is its label, and the label is bound to the binary the pod
@@ -450,6 +456,19 @@ Evidence is kept outside this repository, grouped as follows:
   holds each Deployment to the binding's admission (the base's here, the
   base's and N's in N+1), so a previous release the policy would refuse
   fails the gate; pointed at `b12a56477b` it refuses all four.
+  `round170-n.txt` (at `74b44b22df`) raised two findings, both addressed.
+  The first asked for identity by what runs: the pair policy now judges
+  every pod and Deployment and identifies a member by its account and its
+  binaries as well as its label, and the chart check holds each rendered
+  pair Deployment to its account and every other workload in any render
+  off the pair's accounts and binaries, with a mutation per weakened
+  clause. The second: the previous-release check read the commit from the checkout, which Bazel's
+  runfiles don't have, so it always skipped there. What each previous
+  release renders of the pair is now declared data
+  (`scripts/tests/fixtures/previous_releases.json`, regenerated on each
+  re-pin) that the check always reads, and a second check holds the
+  fixture to the commit's own render wherever the checkout has it.
+  `kind/cel-ident-n/` drives the new cases on a real apiserver.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.
