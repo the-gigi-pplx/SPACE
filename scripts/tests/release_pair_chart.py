@@ -31,7 +31,8 @@ only if the chart that deploys it gives it what it reads and lets it hold:
   it runs;
 - the floor's admission policy guards every pair pod's creation and every
   pair Deployment, judges again a pod whose update swaps its image or level,
-  refuses a labelled pod none of whose containers carries the flag, is kept
+  refuses a labelled pod none of whose containers carries the flag, matches
+  a pair object as it was and refuses one that leaves the pair, is kept
   by Helm past the release that installs it, judges
   the probe the gate creates to learn that it
   enforces the floor, refuses it with the denial the gate matches
@@ -354,6 +355,13 @@ def _assert_floor_policy(
         ), where
         assert any(
             " ".join(v["expression"].split()) == "!variables.judged || variables.bound"
+            for v in policy["validations"]
+        ), where
+        # A pair object as it was is matched too, and none leaves the pair.
+        assert condition["expression"].count("oldObject != null") == 2, where
+        assert any(
+            " ".join(v["expression"].split())
+            == "variables.member == variables.oldMember"
             for v in policy["validations"]
         ), where
     if "floor_denial" in CONTRACT:

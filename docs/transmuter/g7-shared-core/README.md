@@ -241,6 +241,10 @@ never writes one.
   `contract.floor_denial`, which a chart test holds the policy's message
   to); N renders the same policy, since N+1's controller can roll out
   beside N's api chart.
+- Membership of the pair is fixed while the floor stands: the policy
+  judges an update by its old object as well as its new one, and refuses
+  one that moves a pod or Deployment into or out of the pair, so a running
+  pair pod can't leave the pods N+1 counts.
 - A pod's level is its label, and the label is bound to the binary the pod
   runs: each pair chart starts its binary with the level's flag
   (`--reader-level=<level>`, `release::READER_LEVEL_FLAG`, named once per
@@ -369,6 +373,17 @@ Evidence is kept outside this repository, grouped as follows:
   `kubernetes` feature: kept, since every deployed binary of either
   substrate runs in a pod its gate must read, and a build without the
   client would be one whose gate can only refuse.
+  `round161-n.txt` (at `059515a036`) raised a P1 and a P2, both fixed. The
+  policy matched a pod by its new name label only, so relabelling a running
+  pair pod out of the pair dropped it from the pods the floor counts: the
+  policy now also matches an update whose old object is a pair member, and
+  refuses any change of membership while the floor stands. The startup
+  listener's handoff let a request reach it after readiness: the service
+  now waits for the startup listener to stop and drop its connections
+  before it serves. The full gate on `059515a036` also found the three
+  service binaries depending on the storage layer for the level flag: they
+  now reach it through their API crate, and the per-change checks run the
+  architecture check too.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

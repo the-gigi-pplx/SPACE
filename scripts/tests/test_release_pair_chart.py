@@ -169,6 +169,13 @@ def _deployment(documents, name):
     return next(d for d in pair_deployments(documents) if d["metadata"]["name"] == name)
 
 
+def _drop_validation(docs: list[dict], needle: str) -> None:
+    validations = next(d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy")[
+        "spec"
+    ]["validations"]
+    validations[:] = [v for v in validations if needle not in v["expression"]]
+
+
 def _main(documents, name):
     return _deployment(documents, name)["spec"]["template"]["spec"]["containers"][0]
 
@@ -336,9 +343,20 @@ MUTATIONS = {
                 )["spec"]["matchConstraints"]["resourceRules"]
                 if "pods" in rule["resources"]
             ],
-            "binding unchecked": lambda docs: next(
-                d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
-            )["spec"]["validations"].pop(),
+            "binding unchecked": lambda docs: _drop_validation(docs, "variables.bound"),
+            "membership unchecked": lambda docs: _drop_validation(
+                docs, "variables.oldMember"
+            ),
+            "membership left unmatched": lambda docs: [
+                condition.update(
+                    expression=condition["expression"].split(" || (oldObject != null")[
+                        0
+                    ]
+                )
+                for condition in next(
+                    d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
+                )["spec"]["matchConditions"]
+            ],
             "policy not kept": lambda docs: next(
                 d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
             )["metadata"].pop("annotations"),

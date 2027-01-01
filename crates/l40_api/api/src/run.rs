@@ -388,7 +388,9 @@ pub async fn run_with(
     };
     // Connect info gives request handlers the TCP peer address — the
     // ECW request log falls back to it when `X-Forwarded-For` is absent.
-    drop(starting);
+    // Only once the startup listener has stopped does the router take the
+    // socket, so no request after a ready answer gets a startup 503.
+    starting.stop().await;
     let server = axum::serve(
         pplx_space_http_server::http_listener::nodelay(listener),
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),

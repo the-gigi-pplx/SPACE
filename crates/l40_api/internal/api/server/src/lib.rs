@@ -1642,3 +1642,10 @@ pub mod test_support;
 mod tests;
 
 use metadata::*;
+
+/// The reader level this binary runs, and the flag its chart binds the pod's
+/// level label with (`release::READER_LEVEL_FLAG`): the service checks it
+/// first, so an app reaches it through this crate.
+pub mod reader_level {
+    pub use pplx_space_postgres_pool::release::{OtherLevel, READER_LEVEL_FLAG, running_at};
+}

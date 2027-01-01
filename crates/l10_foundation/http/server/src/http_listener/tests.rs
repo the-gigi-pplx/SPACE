@@ -36,24 +36,16 @@ async fn a_starting_listener_is_live_and_unready_until_its_router_serves() {
         "HTTP/1.1 503 Service Unavailable"
     );
 
-    drop(starting);
+    starting.stop().await;
     let app = axum::Router::new().route("/readyz", axum::routing::get(|| async { "ok" }));
     tokio::spawn(async move { axum::serve(nodelay(listener), app).await.unwrap() });
-    // The startup handle may still finish a connection it accepted before the
-    // guard dropped; every one after that reaches the router.
-    let mut status = String::new();
-    for _ in 0..50 {
-        status = get(address, "/readyz").await;
-        if status == "HTTP/1.1 200 OK" {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Once the startup listener has stopped, every connection reaches the
+    // router: none is answered by the startup handle.
+    for _ in 0..20 {
+        assert_eq!(get(address, "/readyz").await, "HTTP/1.1 200 OK");
     }
-    assert_eq!(status, "HTTP/1.1 200 OK");
 }
 
-/// Each deadline on its own socket, with one handle answering it, so the
-/// answer is that handle's alone.
 #[tokio::test]
 async fn a_starting_listener_fails_liveness_past_its_deadline() {
     let live_at = |deadline: tokio::time::Instant| async move {
