@@ -254,6 +254,12 @@ never writes one.
   or an in-place pod update) to the base under a chart at or above the
   floor admits a pod whose binary never starts; `maxUnavailable: 0` keeps
   the old replicas serving, and nothing the base misreads is read.
+- The policy and its binding outlive the release that installs them, as
+  the floor's ConfigMap does: Helm keeps them (`helm.sh/resource-policy:
+  keep`) on an uninstall and on an upgrade or rollback to a chart that
+  doesn't render them, so a release reinstalled from a chart before the
+  floor still meets it. Without the ConfigMap they refuse nothing, and a
+  chart that renders them again adopts them.
 - The controller chart grants its own controller what its gate reads and
   writes (list pods, and the floor: `get` and `delete`), in a Role of its
   own, so the controller never waits on a grant only the api chart's new
@@ -353,6 +359,16 @@ Evidence is kept outside this repository, grouped as follows:
   refuses and every later binary checks against its own level. And a pod
   updated in place wasn't judged: an update that swaps an image or the
   level is judged as a creation.
+  `round159-n.txt` (at `1b0ce13078`) raised a P1 and two P2s. The policy
+  and its binding were ordinary Helm resources, so an uninstall and a
+  reinstall from a chart before the floor left the floor unenforced: Helm
+  now keeps them (fixed). The liveness-deadline test shared a socket
+  between two startup handles, so which answered was the scheduler's
+  choice: each deadline now has its own socket (fixed). The control plane
+  depends on the Kubernetes client in every build, not only under the
+  `kubernetes` feature: kept, since every deployed binary of either
+  substrate runs in a pod its gate must read, and a build without the
+  client would be one whose gate can only refuse.
 - `perf/perf-run-12292031/`: the ECW A/B against `907b1f03d0` at the final
   head, with native wake, and `perf/nw-run-12292256/`: the native-wake
   rerun. `perf/perf-run-12281757/` is the earlier A/B against `e499e261de`.

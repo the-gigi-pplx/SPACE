@@ -52,23 +52,23 @@ async fn a_starting_listener_is_live_and_unready_until_its_router_serves() {
     assert_eq!(status, "HTTP/1.1 200 OK");
 }
 
+/// Each deadline on its own socket, with one handle answering it, so the
+/// answer is that handle's alone.
 #[tokio::test]
 async fn a_starting_listener_fails_liveness_past_its_deadline() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let starting = answer_while_starting(&listener).unwrap();
-    starting.live_until(tokio::time::Instant::now() + std::time::Duration::from_secs(3600));
-    assert_eq!(get(address, "/healthz").await, "HTTP/1.1 200 OK");
-    let starting = answer_while_starting(&listener).unwrap();
-    starting.live_until(tokio::time::Instant::now());
-    // Either handle may take a connection; only the one past its deadline
-    // answers 503, so probe until it does.
-    let mut status = String::new();
-    for _ in 0..50 {
-        status = get(address, "/healthz").await;
-        if status == "HTTP/1.1 503 Service Unavailable" {
-            break;
-        }
-    }
-    assert_eq!(status, "HTTP/1.1 503 Service Unavailable");
+    let live_at = |deadline: tokio::time::Instant| async move {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let starting = answer_while_starting(&listener).unwrap();
+        starting.live_until(deadline);
+        let status = get(address, "/healthz").await;
+        drop(starting);
+        status
+    };
+    let now = tokio::time::Instant::now();
+    assert_eq!(
+        live_at(now + std::time::Duration::from_secs(3600)).await,
+        "HTTP/1.1 200 OK"
+    );
+    assert_eq!(live_at(now).await, "HTTP/1.1 503 Service Unavailable");
 }
