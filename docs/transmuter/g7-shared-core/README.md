@@ -395,6 +395,16 @@ controller has no startup probe and waits. A wrong order therefore stalls
 the rollout with the old replicas serving, and the rollout resumes on its
 own once the order is right.
 
+Every controller replica passes the gate before it campaigns, test
+contenders included. The KinD leader-election scenario's contenders are
+derived from the live controller pod template under other names, so the
+fixture extends their release-order controller selector to those names
+(a fixture test checks a contender is under its own selector), and the
+scenario that takes the election's apiserver away does so only for the
+`Lease` client, through the `test-hooks`-only
+`SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL`: the gate's pod
+read and the caches keep the real apiserver.
+
 The production chart is not in this fork: it needs the same pod label,
 the two selector variables and `SPACE_K8S_POD_NAME` on the API, admin API,
 internal API and controller pods, and `list pods` in their namespace,

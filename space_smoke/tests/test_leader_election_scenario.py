@@ -21,9 +21,12 @@ from space_smoke.adapters import (
     CLEANUP_REQUEST_SECONDS,
     LEASE_TTL_ENV,
     LIVENESS_BUDGET_ENV,
+    REFUSED_CONTENDER_NAME,
+    RELEASE_ORDER_CONTROLLER_PODS_ENV,
     KindConfig,
     KindHarness,
     _LeaseOwnership,
+    refused_contender_pod,
     task_exit,
 )
 from space_smoke.capabilities import NodeContainer
@@ -222,6 +225,31 @@ class CleanupRestoreTests(unittest.TestCase):
         with self.assertRaises(SmokeConfigurationError):
             harness.restore_controller_liveness_budget_env(None, wait=False)
         self.assertEqual(len(executor.calls), 2)
+
+
+class RefusedContenderPodTest(unittest.TestCase):
+    """A derived contender meets the release-order gate's preconditions."""
+
+    def test_the_contender_is_under_its_own_release_order_selector(self) -> None:
+        deployment = {"spec": {"template": {
+            "metadata": {"labels": {"app.kubernetes.io/name": "space-cluster-controller"}},
+            "spec": {"containers": [{"name": "controller", "image": "i", "env": [
+                {"name": RELEASE_ORDER_CONTROLLER_PODS_ENV,
+                 "value": "app.kubernetes.io/name=space-cluster-controller"},
+            ]}]},
+        }}}
+        pod = refused_contender_pod(deployment, node=NODE, env={"X": "1"})
+        name = pod["metadata"]["labels"]["app.kubernetes.io/name"]
+        self.assertEqual(name, REFUSED_CONTENDER_NAME)
+        env = {e["name"]: e["value"] for e in pod["spec"]["containers"][0]["env"]}
+        selector = env[RELEASE_ORDER_CONTROLLER_PODS_ENV]
+        self.assertTrue(selector.startswith("app.kubernetes.io/name in ("), selector)
+        names = selector.removeprefix("app.kubernetes.io/name in (").removesuffix(")").split(",")
+        self.assertIn(name, names)
+        self.assertIn("space-cluster-controller", names)
+        self.assertEqual(env["X"], "1")
+        self.assertEqual(sum(e["name"] == RELEASE_ORDER_CONTROLLER_PODS_ENV
+                             for e in pod["spec"]["containers"][0]["env"]), 1)
 
 
 if __name__ == "__main__":

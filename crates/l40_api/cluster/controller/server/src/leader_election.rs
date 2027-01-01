@@ -75,6 +75,12 @@ const LEASE_FAILURE_GRACE_TEST_ENV: &str =
 /// the election at the TTL floor, where the budget's floor is 72 s instead of
 /// 240 s. Inert unless the `test-hooks` feature is compiled in.
 const LEASE_TTL_TEST_ENV: &str = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_LEASE_TTL_SECS";
+/// Test hook (`pplx_space_test_hooks::test_hook`) for the apiserver URL the
+/// Lease client alone calls. Lets a Kind scenario take the election's
+/// apiserver away while every other client (the release-order gate's pod
+/// read, the substrate's caches) keeps the in-cluster one. Inert unless the
+/// `test-hooks` feature is compiled in.
+pub const LEASE_APISERVER_TEST_ENV: &str = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL";
 
 // The renew-deadline margin is sized for the reconciler drain window. Pin the
 // drain window absolutely, so a change there fails the build rather than the
@@ -91,6 +97,13 @@ const _: () =
 const _: () = assert!(
     RENEW_DEADLINE_MARGIN.as_secs() == crate::reconcilers::SHUTDOWN_DRAIN_TIMEOUT.as_secs() + 2
 );
+
+/// The [`LEASE_APISERVER_TEST_ENV`] override, when the test hook sets one.
+pub(crate) fn lease_apiserver_override(
+    env: &dyn pplx_space_env_vars::Environment,
+) -> Option<String> {
+    crate::env_config::EnvConfig(env).test_raw(LEASE_APISERVER_TEST_ENV)
+}
 
 pub fn config_from_env() -> LeaderElectionConfig {
     config_from_environment(&pplx_space_env_vars::ProcessEnvironment)

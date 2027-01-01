@@ -105,6 +105,9 @@ pub enum RunClusterControllerError {
     DrainV2Config(#[source] reconcilers::ReconcilerRuntimeError),
     #[error("failed to build the leadership lease client: {0}")]
     LeaseClient(#[source] kube::Error),
+    /// The Lease client's test-hook apiserver URL isn't a URL.
+    #[error("invalid SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL: {0}")]
+    LeaseApiserver(String),
     /// The leadership lease could not be reached for longer than the liveness
     /// budget. Retrying in-process would not recover a wedged client.
     #[error("{SERVICE_NAME} leadership lease unreachable; exiting to restart")]
@@ -259,10 +262,20 @@ pub async fn run_with(
                 // Renewals and standby polls are the idle steady state, so the
                 // lease gets a client that records spans only for failures.
                 // The renewal in flight at shutdown is abandoned, not failed.
-                let lease_client = pplx_space_kube_client::failure_traced_kube_client_from_env(
+                let mut lease_config = kube::Config::infer().await.map_err(|error| {
+                    RunClusterControllerError::LeaseClient(kube::Error::InferConfig(error))
+                })?;
+                if let Some(url) = leader_election::lease_apiserver_override(
+                    &pplx_space_env_vars::ProcessEnvironment,
+                ) {
+                    lease_config.cluster_url = url.parse().map_err(|error| {
+                        RunClusterControllerError::LeaseApiserver(format!("{error}"))
+                    })?;
+                }
+                let lease_client = pplx_space_kube_client::failure_traced_kube_client(
+                    lease_config,
                     shutdown_token.clone(),
                 )
-                .await
                 .map_err(RunClusterControllerError::LeaseClient)?;
                 let store = std::sync::Arc::new(leader_election::KubeLeaseStore::new(
                     lease_client,

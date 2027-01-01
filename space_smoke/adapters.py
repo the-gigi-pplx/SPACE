@@ -1100,6 +1100,10 @@ _LIVENESS_BUDGET_VALUE = re.compile(r"[1-9][0-9]{0,3}")
 # scenario opens a gate file through the node's CRI, so it is placed while the
 # healthy replicas roll and released once one of them has renewed the Lease.
 REFUSED_CONTENDER_NAME = "space-cluster-controller-refused"
+# The release-order gate's controller selector (release_order/pods.rs).
+RELEASE_ORDER_CONTROLLER_PODS_ENV = "SPACE_RELEASE_ORDER_CONTROLLER_PODS"
+# The Lease client's apiserver test hook (leader_election.rs).
+LEASE_APISERVER_TEST_ENV = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_APISERVER_URL"
 BUDGET_CONTENDER_NAME = "space-cluster-controller-budget"
 REFUSED_CONTENDER_SELECTOR = f"app.kubernetes.io/name={REFUSED_CONTENDER_NAME}"
 REFUSED_CONTENDER_SERVICE_ACCOUNT = "space-api"
@@ -12226,10 +12230,11 @@ console.log(JSON.stringify({
         ]
         spec["volumes"] = [volume for volume in spec["volumes"] if volume["name"] != REFUSED_CONTENDER_GATE_CONTAINER]
         controller = next(container for container in spec["containers"] if container["name"] == CONTROLLER_CONTAINER)
-        # Config::infer builds its client lazily. The caches' bounded startup
-        # wait is shared with the refused contender; the election loop then
+        # Only the Lease client loses the apiserver (a test hook): the
+        # release-order gate must list the pair's pods, and the caches read
+        # the real one, before the election starts. The election loop then
         # classifies actual connection failures and must spend its budget.
-        overrides = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "1"}
+        overrides = {LEASE_APISERVER_TEST_ENV: "https://127.0.0.1:1"}
         controller["env"] = [env for env in controller.get("env", []) if env["name"] not in overrides]
         controller["env"].extend({"name": name, "value": value} for name, value in overrides.items())
         self.remove_budget_contender(wait=True)
@@ -14328,6 +14333,13 @@ def refused_contender_pod(
     spec.pop("serviceAccount", None)
     spec["nodeName"] = node
     controller = (spec.get("containers") or [{}])[0]
+    # The release-order gate finds this replica under its own controller
+    # selector before it campaigns, so a contender renamed out of the
+    # Deployment's selector extends it to the contenders' names, the real
+    # controllers still included.
+    own = ((template.get("metadata") or {}).get("labels") or {}).get("app.kubernetes.io/name")
+    names = ",".join(name for name in (own, REFUSED_CONTENDER_NAME, BUDGET_CONTENDER_NAME) if name)
+    env = {RELEASE_ORDER_CONTROLLER_PODS_ENV: f"app.kubernetes.io/name in ({names})", **(env or {})}
     if env:
         controller["env"] = [
             *(entry for entry in controller.get("env") or [] if entry.get("name") not in env),
