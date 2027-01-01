@@ -401,8 +401,8 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> pods::PairPod {
         level: level.map(str::to_owned),
         finished: false,
         ready: false,
-        // The chart runs every controller's dispatcher.
-        dispatches: true,
+        // The controller that holds the Lease, its dispatcher on.
+        executes: true,
     }
 }
 
@@ -507,8 +507,11 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
         ("controller_pods_env", pods::CONTROLLER_PODS_ENV),
         ("controller_container", pods::CONTROLLER_CONTAINER),
         ("dispatcher_enabled_env", DISPATCHER_ENABLED_ENV),
+        ("leader_election_enabled_env", LEADER_ELECTION_ENABLED_ENV),
+        ("controller_lease", CONTROLLER_LEASE),
         ("floor_config_map", floor::CONFIG_MAP),
         ("floor_level_key", floor::LEVEL_KEY),
+        ("floor_probe", floor::PROBE),
     ] {
         assert_eq!(contract[key].as_str(), Some(name), "{key}");
     }
@@ -527,6 +530,11 @@ fn the_gate_reads_the_names_the_charts_render() -> TestResult {
     let mut listed = serde_json::from_value::<Vec<String>>(contract["gating"].clone())?;
     listed.sort_unstable();
     assert_eq!(listed, gating);
+    // Every replica that reads the pods reads the controller Lease beside
+    // them (`PairPods::seen`), for the holder that dispatches.
+    let mut readers = serde_json::from_value::<Vec<String>>(contract["lease_readers"].clone())?;
+    readers.sort_unstable();
+    assert_eq!(readers, gating);
     let mut grants = std::collections::BTreeMap::new();
     for role in [Role::Api, Role::ClusterController] {
         let mut verbs = Vec::new();

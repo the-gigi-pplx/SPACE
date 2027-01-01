@@ -90,3 +90,36 @@ fn a_floor_that_is_not_a_level_reads_as_unreadable() {
     );
     assert_eq!(recorded(map(None)), Err(FloorError::Unreadable(None)));
 }
+
+/// A raise counts as enforced only once admission refuses a probe one level
+/// below the floor, and only the policy's refusal counts: an RBAC `403`
+/// says nothing about the floor.
+#[test]
+fn only_the_policy_refusing_a_below_floor_probe_proves_the_floor_enforced() {
+    let probe = probe(2);
+    assert_eq!(probe.metadata.name.as_deref(), Some(PROBE));
+    assert_eq!(
+        probe
+            .data
+            .as_ref()
+            .and_then(|data| data.get(LEVEL_KEY))
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        super::probe(0)
+            .data
+            .and_then(|data| data.get(LEVEL_KEY).cloned()),
+        Some("0".to_owned())
+    );
+    assert!(refused_by_policy(
+        403,
+        "configmaps \"space-release-floor-probe\" is forbidden: ValidatingAdmissionPolicy \
+         'space-space-release-floor' with binding 'space-space-release-floor' denied request"
+    ));
+    assert!(!refused_by_policy(
+        403,
+        "configmaps is forbidden: User \"system:serviceaccount:space:api\" cannot create resource"
+    ));
+    assert!(!refused_by_policy(409, "ValidatingAdmissionPolicy"));
+}

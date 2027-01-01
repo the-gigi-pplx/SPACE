@@ -8,6 +8,7 @@ over the deployable `space-cluster` umbrella: the two can't drift apart.
 
 from __future__ import annotations
 
+import re
 import subprocess
 
 import pytest
@@ -22,7 +23,9 @@ from kind_chart_render import (
 )
 from release_pair_chart import (
     CHART_KEY,
+    CONTRACT,
     FLOOR_GRANTS,
+    LEASE_READERS,
     assert_release_pair,
     pair_deployments,
 )
@@ -216,6 +219,30 @@ def _no_floor_verb(verb):
     return mutate
 
 
+def _no_lease_read(documents):
+    for d in documents:
+        if d.get("kind") in ("Role", "ClusterRole"):
+            d["rules"] = [
+                rule
+                for rule in d.get("rules") or []
+                if not (
+                    "leases" in rule.get("resources", [])
+                    and "get" in rule.get("verbs", [])
+                )
+            ]
+
+
+def _policy_without(resource):
+    def mutate(documents):
+        policy = next(
+            d for d in documents if d.get("kind") == "ValidatingAdmissionPolicy"
+        )["spec"]
+        rules = policy["matchConstraints"]["resourceRules"]
+        rules[:] = [rule for rule in rules if resource not in rule["resources"]]
+
+    return mutate
+
+
 # This release's floor grants, each taken away: derived from the contract,
 # so the same cases hold whichever release's chart this is.
 FLOOR_MUTATIONS = {
@@ -231,6 +258,28 @@ FLOOR_MUTATIONS = {
 
 MUTATIONS = {
     **FLOOR_MUTATIONS,
+    **({"no lease read": _no_lease_read} if LEASE_READERS else {}),
+    **(
+        {"policy misses the probe": _policy_without("configmaps")}
+        if "floor_probe" in CONTRACT
+        else {}
+    ),
+    "policy misses pods": _policy_without("pods"),
+    # Only a release whose gate reads the election counts on it.
+    **(
+        {
+            "election from a ref": lambda docs: _main(docs, "space-cluster-controller")[
+                "env"
+            ].append(
+                {
+                    "name": CONTRACT["leader_election_enabled_env"],
+                    "valueFrom": {"configMapKeyRef": {"name": "x", "key": "y"}},
+                }
+            )
+        }
+        if "leader_election_enabled_env" in CONTRACT
+        else {}
+    ),
     "recreate": lambda docs: _deployment(docs, "space-internal-api")["spec"].update(
         strategy={"type": "Recreate"}
     ),
@@ -290,6 +339,24 @@ MUTATIONS = {
         d for d in docs if d.get("kind") == "ValidatingAdmissionPolicy"
     )["spec"].update(failurePolicy="Ignore"),
 }
+
+
+# The scripts that wait for the API before they drive it.
+API_WAITS = [
+    "scripts/tests/run-local-smokes.sh",
+    "scripts/tests/lib/bootstrap-kind-stack.sh",
+    "bazel/systemtest/verify-stack.sh",
+]
+
+
+def test_every_wait_for_the_api_reads_readiness():
+    # The API answers `/healthz` from its bind while it starts (its startup
+    # probe's path) and every other route `503` until it is ready, so a wait
+    # that reads `/healthz` would drive an API that isn't serving yet.
+    for path in API_WAITS:
+        text = (REPO_ROOT / path).read_text()
+        waits = re.findall(r"(?:API_URL[^\s\"]*|:80[89]0)/healthz", text)
+        assert not waits, (path, waits)
 
 
 @pytest.mark.parametrize("mutation", sorted(MUTATIONS))

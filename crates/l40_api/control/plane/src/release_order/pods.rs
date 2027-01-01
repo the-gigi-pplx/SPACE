@@ -81,66 +81,128 @@ pub(crate) struct PairPod {
     pub(crate) finished: bool,
     /// Whether it is Ready and not terminating. A cluster controller is
     /// Ready once it has passed its own release order and reached the
-    /// `Lease` (won it, or been validly denied by a peer), so a Ready one
-    /// is one that dispatches or stands by for a leader that does, if its
-    /// dispatcher is on.
+    /// `Lease` (won it, or been validly denied by a peer): Ready alone
+    /// includes a warm standby, which runs nothing.
     pub(crate) ready: bool,
-    /// Whether its pod spec runs the operation dispatcher
-    /// ([`spec_dispatches`]). Only a controller pod can; an API pod never
-    /// does.
-    pub(crate) dispatches: bool,
+    /// Whether it runs the operation dispatcher now ([`executes`]): its
+    /// spec turns the dispatcher on and it runs the reconcilers, as the
+    /// `Lease` holder or without an election. Only a controller pod can; an
+    /// API pod never does.
+    pub(crate) executes: bool,
 }
 
 /// The switch that turns the cluster controller's public-operation
 /// dispatcher off (the operator's stop for every queued operation).
 pub const DISPATCHER_ENABLED_ENV: &str = "SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED";
 
+/// The switch that turns the cluster controller's leader election off, so
+/// a replica runs the reconcilers without the `Lease`.
+pub const LEADER_ELECTION_ENABLED_ENV: &str = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED";
+
+/// The `Lease` the cluster controllers contend for; its holder is the one
+/// that runs the reconcilers, the dispatcher among them.
+pub const CONTROLLER_LEASE: &str = "cluster-controller";
+
+/// How both controller switches read `raw` (`None`: unset): `1` or `true`
+/// (any case of `true`) turns one on, `0` or `false` turns it off, and
+/// anything else keeps the default, on.
+fn on_by_default(raw: Option<&str>) -> bool {
+    !matches!(raw, Some("0" | "false" | "False" | "FALSE"))
+}
+
 /// Whether [`DISPATCHER_ENABLED_ENV`] set to `raw` (`None`: unset) runs
 /// the dispatcher. The controller's own config reads its environment
 /// through this, and the gate reads a controller pod's spec through it,
-/// so the two can't disagree: `1` or `true` (any case of `true`) turns it
-/// on, `0` or `false` turns it off, and anything else keeps the default,
-/// on, so a malformed value doesn't leave every create queued.
+/// so the two can't disagree; a malformed value keeps the default, on, so
+/// it doesn't leave every create queued.
 #[must_use]
 pub fn dispatcher_enabled(raw: Option<&str>) -> bool {
-    match raw {
-        Some("1" | "true" | "True" | "TRUE") => true,
-        Some("0" | "false" | "False" | "FALSE") => false,
-        _ => true,
-    }
+    on_by_default(raw)
+}
+
+/// Whether [`LEADER_ELECTION_ENABLED_ENV`] set to `raw` runs the election,
+/// read as [`dispatcher_enabled`] reads its switch. The controller's config
+/// and the gate both read it through this.
+#[must_use]
+pub fn leader_election_enabled(raw: Option<&str>) -> bool {
+    on_by_default(raw)
 }
 
 /// The cluster controller's container in its pod (the controller chart's
 /// `containers[].name`), whose env the dispatcher reads.
 pub(crate) const CONTROLLER_CONTAINER: &str = "cluster-controller";
 
-/// Whether a pod spec runs the operation dispatcher, read from its
-/// [`CONTROLLER_CONTAINER`]'s env as the process reads its own. What the
-/// spec can't show (a `valueFrom` or a `$(...)` reference, or no explicit
-/// entry beside an `envFrom` source that could set it) reads as off: the
-/// gate counts an executor only on positive evidence. The kubelet gives the
-/// last of two entries with one name.
-pub(crate) fn spec_dispatches(spec: Option<&k8s_openapi::api::core::v1::PodSpec>) -> bool {
-    let Some(container) = spec.and_then(|spec| {
-        spec.containers
-            .iter()
-            .find(|container| container.name == CONTROLLER_CONTAINER)
-    }) else {
-        return false;
-    };
+/// The literal value a pod spec gives `name` in its
+/// [`CONTROLLER_CONTAINER`]'s env, as the process will read it: `Some(None)`
+/// for unset, `None` for what the spec can't show (no such container, a
+/// `valueFrom` or a `$(...)` reference, or no explicit entry beside an
+/// `envFrom` source that could set it). The kubelet gives the last of two
+/// entries with one name.
+fn spec_var<'a>(
+    spec: Option<&'a k8s_openapi::api::core::v1::PodSpec>,
+    name: &str,
+) -> Option<Option<&'a str>> {
+    let container = spec?
+        .containers
+        .iter()
+        .find(|container| container.name == CONTROLLER_CONTAINER)?;
     let entry = container
         .env
         .iter()
         .flatten()
         .rev()
-        .find(|var| var.name == DISPATCHER_ENABLED_ENV);
+        .find(|var| var.name == name);
     match entry {
-        Some(var) if var.value_from.is_some() => false,
+        Some(var) if var.value_from.is_some() => None,
         Some(var) => {
             let value = var.value.as_deref().unwrap_or("");
-            !value.contains("$(") && dispatcher_enabled(Some(value))
+            (!value.contains("$(")).then_some(Some(value))
         }
-        None => container.env_from.as_ref().is_none_or(Vec::is_empty) && dispatcher_enabled(None),
+        None => container
+            .env_from
+            .as_ref()
+            .is_none_or(Vec::is_empty)
+            .then_some(None),
+    }
+}
+
+/// Whether a pod spec runs the operation dispatcher, read from its
+/// [`CONTROLLER_CONTAINER`]'s env as the process reads its own. What the
+/// spec can't show reads as off: the gate counts an executor only on
+/// positive evidence.
+pub(crate) fn spec_dispatches(spec: Option<&k8s_openapi::api::core::v1::PodSpec>) -> bool {
+    spec_var(spec, DISPATCHER_ENABLED_ENV).is_some_and(dispatcher_enabled)
+}
+
+/// Whether a controller pod (`name`, `spec`) runs the dispatcher now, with
+/// `holder` holding the [`CONTROLLER_LEASE`]: its spec turns the dispatcher
+/// on, and it runs the reconcilers, either as the holder (the election's
+/// identity is its hostname, which the kubelet sets from the spec's
+/// `hostname` or else the pod's name, unless the container's env sets
+/// `HOSTNAME`) or because its spec turns the election off. A warm standby
+/// runs nothing, and what the spec can't show reads as not running.
+pub(crate) fn executes(
+    name: &str,
+    spec: Option<&k8s_openapi::api::core::v1::PodSpec>,
+    holder: Option<&str>,
+) -> bool {
+    if !spec_dispatches(spec) {
+        return false;
+    }
+    match spec_var(spec, LEADER_ELECTION_ENABLED_ENV).map(leader_election_enabled) {
+        Some(false) => true,
+        Some(true) => {
+            let identity = match spec_var(spec, "HOSTNAME") {
+                Some(Some(hostname)) => Some(hostname.trim()),
+                Some(None) => Some(
+                    spec.and_then(|spec| spec.hostname.as_deref())
+                        .unwrap_or(name),
+                ),
+                None => None,
+            };
+            identity.is_some_and(|identity| holder == Some(identity))
+        }
+        None => false,
     }
 }
 
@@ -201,14 +263,15 @@ impl fmt::Display for PodsError {
 pub(crate) struct Seen {
     /// The releases they run, as [`pair_sessions`] reads them.
     pub(crate) running: Vec<Session>,
-    /// The level of each Ready cluster-controller pod whose dispatcher is
-    /// on, the positive evidence that an executor of that release runs.
+    /// The level of each Ready cluster-controller pod that runs the
+    /// dispatcher now ([`PairPod::executes`]), the positive evidence that an
+    /// executor of that release runs.
     pub(crate) ready_controllers: Vec<u32>,
 }
 
 /// [`pair_sessions`], and the levels of the Ready controller pods that
-/// dispatch: a controller with its dispatcher off runs no operation, so it
-/// isn't an executor, Ready or not.
+/// execute: a standby, or a controller with its dispatcher off, runs no
+/// operation, so it isn't an executor, Ready or not.
 pub(crate) fn pair_seen(
     role: Role,
     own: &str,
@@ -219,7 +282,7 @@ pub(crate) fn pair_seen(
     let running = pair_sessions(role, own, level, api, controllers)?;
     let mut ready_controllers = controllers
         .iter()
-        .filter(|pod| pod.ready && pod.dispatches && !pod.finished)
+        .filter(|pod| pod.ready && pod.executes && !pod.finished)
         .map(PairPod::level)
         .collect::<Result<Vec<_>, _>>()?;
     ready_controllers.sort_unstable();
@@ -277,6 +340,7 @@ pub(crate) fn pair_sessions(
 /// The pair's pods, read from the apiserver.
 pub(crate) struct PairPods {
     pods: kube::Api<k8s_openapi::api::core::v1::Pod>,
+    leases: kube::Api<k8s_openapi::api::coordination::v1::Lease>,
     /// The release floor, on the same client.
     pub(crate) floor: super::floor::FloorStore,
     api_selector: String,
@@ -302,6 +366,7 @@ impl PairPods {
         let pods = kube::Api::default_namespaced(client.clone());
         Ok(Self {
             pods,
+            leases: kube::Api::default_namespaced(client.clone()),
             floor: super::floor::FloorStore::new(client, own.clone()),
             api_selector,
             controller_selector,
@@ -312,12 +377,24 @@ impl PairPods {
     /// What the pair's pods show now, seen from a `role` replica at
     /// `level`.
     pub(crate) async fn seen(&self, role: Role, level: u32) -> Result<Seen, PodsError> {
-        let api = self.list(&self.api_selector).await?;
-        let controllers = self.list(&self.controller_selector).await?;
+        let lease = bounded(self.leases.get_opt(CONTROLLER_LEASE)).await?;
+        let holder = lease
+            .and_then(|lease| lease.spec)
+            .and_then(|spec| spec.holder_identity);
+        let api = self.list(&self.api_selector, None).await?;
+        let controllers = self
+            .list(&self.controller_selector, Some(holder.as_deref()))
+            .await?;
         pair_seen(role, &self.own, level, &api, &controllers)
     }
 
-    async fn list(&self, selector: &str) -> Result<Vec<PairPod>, PodsError> {
+    /// The pods `selector` names; `holder` is the controller `Lease`'s
+    /// holder when they are controllers (`None` for API pods).
+    async fn list(
+        &self,
+        selector: &str,
+        holder: Option<Option<&str>>,
+    ) -> Result<Vec<PairPod>, PodsError> {
         let listed = bounded(
             self.pods
                 .list(&kube::api::ListParams::default().labels(selector)),
@@ -329,7 +406,9 @@ impl PairPods {
             .map(|pod| {
                 let terminating = pod.metadata.deletion_timestamp.is_some();
                 let labels = pod.metadata.labels.unwrap_or_default();
-                let dispatches = spec_dispatches(pod.spec.as_ref());
+                let name = pod.metadata.name.unwrap_or_default();
+                let executes =
+                    holder.is_some_and(|holder| executes(&name, pod.spec.as_ref(), holder));
                 let status = pod.status.unwrap_or_default();
                 let ready = status
                     .conditions
@@ -337,14 +416,14 @@ impl PairPods {
                     .flatten()
                     .any(|condition| condition.type_ == "Ready" && condition.status == "True");
                 PairPod {
-                    name: pod.metadata.name.unwrap_or_default(),
+                    name,
                     service: labels.get(NAME_LABEL).cloned(),
                     level: labels.get(LEVEL_LABEL).cloned(),
                     finished: status
                         .phase
                         .is_some_and(|phase| phase == "Succeeded" || phase == "Failed"),
                     ready: ready && !terminating,
-                    dispatches,
+                    executes,
                 }
             })
             .collect())

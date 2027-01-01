@@ -15,9 +15,13 @@
     "controller_pods_env": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
     "controller_container": "cluster-controller",
     "dispatcher_enabled_env": "SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED",
+    "leader_election_enabled_env": "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED",
+    "controller_lease": "cluster-controller",
     "floor_config_map": "space-release-floor",
     "floor_level_key": "level",
+    "floor_probe": "space-release-floor-probe",
     "gating": ["space-api", "space-admin-api", "space-cluster-controller"],
+    "lease_readers": ["space-api", "space-admin-api", "space-cluster-controller"],
     "floor_grants": {
       "space-api": ["get", "patch", "create"],
       "space-cluster-controller": ["get", "patch", "create"]

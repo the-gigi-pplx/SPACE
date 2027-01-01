@@ -10,11 +10,21 @@
 //! rollback removes it. Two readers enforce it:
 //!
 //! - The apiserver. The api chart's `release-floor` admission policy
-//!   refuses any pair Deployment whose pod template's reader level is
+//!   refuses any pair pod, and any pair Deployment whose pod template,
 //!   below the floor. That covers a rollback to a release that predates the
-//!   gate and so can't check the floor itself.
+//!   gate and so can't check the floor itself, however it comes about (a
+//!   Deployment rolled back, or an old ReplicaSet scaled up): every replica
+//!   runs in a pod its creation admitted.
 //! - Every gated replica. A replica whose own level is below the floor
 //!   holds ([`super::Hold::BelowFloor`]).
+//!
+//! The apiserver reads the floor through a cache, so a recorded floor isn't
+//! yet an enforced one. A raise returns only once admission refuses a
+//! dry-run [`PROBE`] ConfigMap one level below it, which the same policy
+//! judges against the same cached floor: from then on the apiserver that
+//! answered refuses every below-floor pod, and until then the replica
+//! holds. A cluster without the policy never refuses the probe, so a
+//! release that needs the floor never goes ready there.
 //!
 //! The floor comes down only once nothing needs it. Release N's cluster
 //! controller deletes it when no pair pod above N runs and no work marked
@@ -34,6 +44,11 @@ pub(crate) const CONFIG_MAP: &str = "space-release-floor";
 
 /// The key that holds the floor: a reader level.
 pub(crate) const LEVEL_KEY: &str = "level";
+
+/// The ConfigMap whose creation, at a `level` below the floor, the floor's
+/// admission policy refuses: created only as a dry run, to learn that the
+/// policy enforces the floor.
+pub(crate) const PROBE: &str = "space-release-floor-probe";
 
 /// Which replica last raised the floor, and when.
 const RAISED_BY: &str = "space.pplx.net/release-floor-raised-by";
@@ -60,6 +75,15 @@ pub(crate) enum FloorError {
     Unreadable(Option<String>),
     #[error("recording the release floor ({CONFIG_MAP}) failed: {0}")]
     Write(String),
+    /// Admission accepted a below-floor probe: the policy isn't enforcing
+    /// the floor (not yet observed, or not installed).
+    #[error(
+        "the release floor ({CONFIG_MAP}) is recorded at {0} but admission accepted a {PROBE} \
+         below it: the release-floor admission policy isn't enforcing it yet, or isn't installed"
+    )]
+    Unenforced(u32),
+    #[error("probing the release floor's admission ({PROBE}) failed: {0}")]
+    Probe(String),
 }
 
 /// The floor a replica at `level` is below, if any.
@@ -111,6 +135,28 @@ async fn bounded<T>(
     }
 }
 
+/// Whether an apiserver refusal of the probe is the floor's admission
+/// policy's: a `403` an admission policy gave, not an RBAC one.
+pub(crate) fn refused_by_policy(code: u16, message: &str) -> bool {
+    code == 403 && message.contains("ValidatingAdmissionPolicy")
+}
+
+/// The probe that tests `floor`: a ConfigMap one level below it, which
+/// admission refuses only while it enforces a floor at least `floor`.
+pub(crate) fn probe(floor: u32) -> ConfigMap {
+    ConfigMap {
+        metadata: ObjectMeta {
+            name: Some(PROBE.to_owned()),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([(
+            LEVEL_KEY.to_owned(),
+            floor.saturating_sub(1).to_string(),
+        )])),
+        ..ConfigMap::default()
+    }
+}
+
 fn is_status(error: &kube::Error, code: u16) -> bool {
     matches!(error, kube::Error::Api(status) if status.code == code)
 }
@@ -155,9 +201,10 @@ impl FloorStore {
             .transpose()
     }
 
-    /// Raise the floor to `level`, or keep a higher one. Every raise writes,
-    /// so it changes the version a pending conditional delete names. A write
-    /// that races another fails, and the replica reads again.
+    /// Raise the floor to `level`, or keep a higher one, and return once
+    /// admission enforces it ([`Self::enforced`]). Every raise writes, so it
+    /// changes the version a pending conditional delete names. A write that
+    /// races another fails, and the replica reads again.
     pub(crate) async fn raise(&self, level: u32) -> Result<(), FloorError> {
         let current = self.read().await?;
         let floor = raised(current.as_ref(), level);
@@ -196,7 +243,32 @@ impl FloorStore {
         };
         written.map(drop).map_err(FloorError::Write)?;
         tracing::info!(floor, pod = self.own, "release floor recorded");
+        self.enforced(floor).await?;
+        tracing::info!(floor, pod = self.own, "release floor enforced");
         Ok(())
+    }
+
+    /// Whether admission refuses a pod below `floor` now: a dry-run
+    /// [`probe`] one level below it, which nothing persists, must be refused
+    /// by the floor's policy.
+    async fn enforced(&self, floor: u32) -> Result<(), FloorError> {
+        let params = PostParams {
+            dry_run: true,
+            ..PostParams::default()
+        };
+        match tokio::time::timeout(CALL_BUDGET, self.maps.create(&params, &probe(floor))).await {
+            Ok(Ok(_)) => Err(FloorError::Unenforced(floor)),
+            Ok(Err(kube::Error::Api(status)))
+                if refused_by_policy(status.code, &status.message) =>
+            {
+                Ok(())
+            }
+            Ok(Err(error)) => Err(FloorError::Probe(error.to_string())),
+            Err(_) => Err(FloorError::Probe(format!(
+                "no answer within {}s",
+                CALL_BUDGET.as_secs()
+            ))),
+        }
     }
 
     /// Take the floor down if it is still at `version`. Returns whether it

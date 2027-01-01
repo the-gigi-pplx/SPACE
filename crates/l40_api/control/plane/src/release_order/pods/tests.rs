@@ -7,8 +7,8 @@ fn pod(name: &str, service: &str, level: Option<&str>) -> PairPod {
         level: level.map(str::to_owned),
         finished: false,
         ready: false,
-        // The chart runs every controller's dispatcher.
-        dispatches: true,
+        // The controller that holds the Lease, its dispatcher on.
+        executes: true,
     }
 }
 
@@ -116,17 +116,17 @@ fn a_replica_labelled_with_another_level_proves_nothing() {
     }
 }
 
-/// A Ready controller whose dispatcher is off runs no operation, so it is
-/// no evidence that its release's executor runs; it still counts as a
-/// running release.
+/// A Ready controller that doesn't run the dispatcher (a standby, or its
+/// switch off) runs no operation, so it is no evidence that its release's
+/// executor runs; it still counts as a running release.
 #[test]
-fn a_controller_that_does_not_dispatch_is_no_executor() {
+fn a_controller_that_does_not_execute_is_no_executor() {
     let api = [pod("api", "space-api", Some("3"))];
     let mut on = pod("controller-on", "space-cluster-controller", Some("2"));
     on.ready = true;
     let mut off = pod("controller-off", "space-cluster-controller", Some("3"));
     off.ready = true;
-    off.dispatches = false;
+    off.executes = false;
     let seen = pair_seen(Role::Api, "api", 3, &api, &[on, off]).expect("seen");
     assert_eq!(seen.ready_controllers, vec![2]);
     assert!(seen.running.contains(&at("space-cluster-controller", 3)));
@@ -228,4 +228,105 @@ fn the_dispatcher_switch_parses_as_the_controller_reads_it() {
         assert!(!dispatcher_enabled(Some(off)), "{off}");
     }
     assert!(dispatcher_enabled(None));
+}
+
+fn switch(name: &str, value: &str) -> k8s_openapi::api::core::v1::EnvVar {
+    k8s_openapi::api::core::v1::EnvVar {
+        name: name.to_owned(),
+        value: Some(value.to_owned()),
+        value_from: None,
+    }
+}
+
+/// Only the controller that runs the reconcilers dispatches: the `Lease`
+/// holder, or any replica whose election is off. A warm standby, Ready and
+/// with its dispatcher on, runs nothing; so does the holder with its
+/// dispatcher off. The holder is named by the election's identity, the
+/// hostname.
+#[test]
+fn only_the_lease_holder_or_an_unelected_controller_executes() {
+    use k8s_openapi::api::core::v1::{ConfigMapKeySelector, EnvVar, EnvVarSource};
+    let spec = |env| controller_spec(CONTROLLER_CONTAINER, env, false);
+    let on = spec(vec![]);
+    assert!(executes("leader", Some(&on), Some("leader")));
+    assert!(
+        !executes("standby", Some(&on), Some("leader")),
+        "a warm standby"
+    );
+    assert!(!executes("leader", Some(&on), None), "no holder");
+    let off = spec(vec![var("false")]);
+    assert!(
+        !executes("leader", Some(&off), Some("leader")),
+        "the holder, switched off"
+    );
+    let unelected = spec(vec![switch(LEADER_ELECTION_ENABLED_ENV, "false")]);
+    assert!(executes("any", Some(&unelected), None), "no election");
+    assert!(
+        executes("any", Some(&unelected), Some("other")),
+        "no election"
+    );
+    let elected = spec(vec![switch(LEADER_ELECTION_ENABLED_ENV, "junk")]);
+    assert!(
+        !executes("any", Some(&elected), Some("other")),
+        "malformed reads as on"
+    );
+    let referenced = spec(vec![EnvVar {
+        name: LEADER_ELECTION_ENABLED_ENV.to_owned(),
+        value: None,
+        value_from: Some(EnvVarSource {
+            config_map_key_ref: Some(ConfigMapKeySelector {
+                name: "switch".to_owned(),
+                key: "on".to_owned(),
+                optional: None,
+            }),
+            ..EnvVarSource::default()
+        }),
+    }]);
+    assert!(
+        !executes("any", Some(&referenced), Some("other")),
+        "an election switch the spec can't show"
+    );
+    assert!(
+        !executes("any", Some(&referenced), Some("any")),
+        "an election switch the spec can't show"
+    );
+    let mut hosted = spec(vec![]);
+    hosted.hostname = Some("host".to_owned());
+    assert!(
+        executes("pod", Some(&hosted), Some("host")),
+        "the spec's hostname"
+    );
+    assert!(
+        !executes("pod", Some(&hosted), Some("pod")),
+        "the spec's hostname"
+    );
+    let renamed = spec(vec![switch("HOSTNAME", "named")]);
+    assert!(
+        executes("pod", Some(&renamed), Some("named")),
+        "the env's HOSTNAME"
+    );
+    assert!(
+        !executes("pod", Some(&renamed), Some("pod")),
+        "the env's HOSTNAME"
+    );
+    assert!(!executes("pod", None, Some("pod")));
+}
+
+#[test]
+fn both_controller_switches_parse_as_the_controller_reads_them() {
+    for raw in [
+        None,
+        Some("1"),
+        Some("true"),
+        Some("TRUE"),
+        Some("junk"),
+        Some(""),
+    ] {
+        assert!(leader_election_enabled(raw), "{raw:?}");
+        assert_eq!(leader_election_enabled(raw), dispatcher_enabled(raw));
+    }
+    for raw in ["0", "false", "False", "FALSE"] {
+        assert!(!leader_election_enabled(Some(raw)), "{raw}");
+        assert!(!dispatcher_enabled(Some(raw)), "{raw}");
+    }
 }

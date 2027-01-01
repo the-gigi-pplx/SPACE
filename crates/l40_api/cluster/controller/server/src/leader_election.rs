@@ -56,10 +56,11 @@ use std::path::PathBuf;
 
 use pplx_space_control_plane::controllers::substrate::SubstrateCapabilities;
 
-/// The single logical lease every cluster-controller replica contends for.
-const LEASE_NAME: &str = "cluster-controller";
+/// The single logical lease every cluster-controller replica contends for;
+/// the release-order gate reads its holder as the one that dispatches.
+const LEASE_NAME: &str = pplx_space_control_plane::release_order::CONTROLLER_LEASE;
 
-const ENABLED_ENV: &str = "SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED";
+const ENABLED_ENV: &str = pplx_space_control_plane::release_order::LEADER_ELECTION_ENABLED_ENV;
 
 /// Test hook (`pplx_space_test_hooks::test_hook`) for the budget
 /// `Timings::derive` is asked for, in whole seconds; it is bounded and
@@ -124,7 +125,10 @@ pub(crate) fn config_from_environment(
     LeaderElectionConfig::new(
         LEASE_NAME.to_string(),
         identity,
-        config.truthy_default(ENABLED_ENV, true),
+        // Read as the release-order gate reads a controller pod's spec.
+        pplx_space_control_plane::release_order::leader_election_enabled(
+            env.var(ENABLED_ENV).ok().as_deref(),
+        ),
         requested_ttl,
         requested_grace,
         Some(PathBuf::from("/tmp/space-cluster-controller-ready")),

@@ -374,7 +374,11 @@ install hold about 90 s, are gone. A fresh
 install rolls the controller first (the order above), so the N+1 API
 finds a Ready controller pod at level 3 and starts at once. The API's
 evidence that an executor at its level runs is a Ready controller pod at
-that level in its own pod list whose dispatcher is on: the controller's readiness marker is set
+that level in its own pod list that runs the dispatcher now: its
+dispatcher is on and it runs the reconcilers, as the holder of the
+`cluster-controller` `Lease` (which the gate reads beside the pods) or
+with its election switched off. A warm standby is Ready too but runs
+nothing, so it isn't that evidence. The controller's readiness marker is set
 only after it passed its own order and reached the `Lease` (won it, or
 was validly denied by a peer, which then is also at level 3, since an
 older controller holds the API). A connected session is not that
@@ -383,9 +387,12 @@ reach the `Lease` would dispatch nothing. Nor is a Ready controller with
 its dispatcher switched off (`SPACE_PUBLIC_OPERATION_DISPATCHER_ENABLED`):
 the gate reads the switch from the pod spec's `cluster-controller`
 container through the parser the controller's own config uses
-(`release_order::dispatcher_enabled`), so the two can't disagree, and
-whatever the spec can't show (a `valueFrom`, a `$(...)` reference, or no
-entry beside an `envFrom` source) reads as off. The controller stays
+(`release_order::dispatcher_enabled`, and `leader_election_enabled` for
+`SPACE_CLUSTER_CONTROLLER_LEADER_ELECTION_ENABLED`), so the two can't
+disagree, and whatever the spec can't show (a `valueFrom`, a `$(...)`
+reference, or no entry beside an `envFrom` source) reads as not
+executing. The holder is matched on the election's identity, the pod's
+hostname (`release_order::pods::executes`). The controller stays
 Ready with its dispatcher off: making it unready would stall, under
 `maxUnavailable: 0`, the very rollout that switches the dispatcher off,
 so the old dispatching pods would keep running. With no Ready, dispatching controller at its
@@ -448,10 +455,13 @@ the API's and admin API's startup probe on `/healthz`. For each gating
 Deployment (API, admin API, controller): `SPACE_K8S_POD_NAME` from the
 downward API, both selectors, which must select exactly the pair's API
 pods and its controller pods, and a ServiceAccount that may list pods and
-record the floor in the namespace (resolved through the rendered Roles and
-bindings). The controller runs in the `cluster-controller` container with
-a literal dispatcher switch, and the floor's admission policy guards every
-pair Deployment. A mutation test breaks each of these in turn and checks
+record the floor in the namespace, and may read the controller `Lease`
+(resolved through the rendered Roles and bindings). The controller runs in
+the `cluster-controller` container with literal dispatcher and election
+switches, and the floor's admission policy guards every pair pod's
+creation, every pair Deployment and the floor's probe. The scripts that
+wait for the API before driving it read `/readyz`, not the `/healthz` the
+API answers while it starts. A mutation test breaks each of these in turn and checks
 the assertion refuses it. The names come from `contract` in
 `bazel/systemtest/release_order.json`, which a control-plane test holds
 the gate's constants to. Retained `ecw` rows aged out of an admin list
@@ -473,14 +483,28 @@ rollback removes it.
 
 Two readers enforce it. The api chart's `ValidatingAdmissionPolicy`
 (`templates/release-floor.yaml`, bound to the release namespace, with the
-ConfigMap as its parameter and `failurePolicy: Fail`) refuses any pair
-Deployment whose pod template moves to a reader level below the floor: the
-rollback to a release before the gate (the base), which can't check the
-floor itself. An update that keeps the template's level (a scale, a
-restart, the Deployment controller's writes) is never refused, and
-without the ConfigMap nothing is. And every gated replica holds while its
-own level is below the floor (`below_floor`), which covers a future
-release's floor over N+1.
+ConfigMap as its parameter and `failurePolicy: Fail`) refuses every pair
+pod created below the floor, the replica of a release before the gate
+(the base), which can't check the floor itself, however its creation
+comes about: a Deployment rolled back, an old ReplicaSet scaled up, or a
+pod made by hand. It also refuses a pair Deployment whose pod template
+moves below the floor, so that rollout is refused at once rather than
+stalled; a Deployment update that keeps its level (a scale, a restart,
+the Deployment controller's writes) passes there, and its pods are judged
+as they are created. Without the ConfigMap nothing is refused. And every
+gated replica holds while its own level is below the floor
+(`below_floor`), which covers a future release's floor over N+1.
+
+The apiserver reads the ConfigMap through a cache, so a recorded floor
+isn't yet an enforced one. A raise returns only once admission refuses a
+dry-run create of the probe ConfigMap `space-release-floor-probe` one
+level below the floor, which the same policy judges against the same
+cached floor (`FloorStore::enforced`); only the policy's refusal counts,
+not an RBAC one. Until then the replica holds (`floor_unrecorded`) and
+reads again, so no N+1 replica goes ready, and none writes a row the base
+misreads, before the apiserver it talks to enforces the floor. A cluster
+without the policy never refuses the probe, so N+1 never goes ready
+there.
 
 The floor comes down only once nothing needs it: N's cluster controller
 (the release whose rules drain a rollback), after its own order is met,
@@ -638,7 +662,20 @@ Evidence is kept outside this repository, grouped as follows:
   rows the base can't parse remained, and a declared single-version run
   skipped the rows as well as the pods. Its P2 (the chart test doesn't
   evaluate the policy's CEL) is covered by the Kind run, whose API server
-  evaluates the rendered policy on every move.
+  evaluates the rendered policy on every move. `round152.txt` (at `9bb5339540`)
+  raised two P1s, fixed: the floor's policy judged only Deployment writes,
+  so an old ReplicaSet or Deployment scaled back up started a below-floor
+  replica (the policy now judges every pair pod's creation, since every
+  replica runs in a pod its creation admitted), and a Ready warm standby
+  with its dispatcher on counted as the executor while a switched-off
+  leader held the `Lease` (the gate now reads the holder). `round153-n.txt`
+  (N at `59432f0e9f`) raised a P1, fixed: the apiserver reads the floor
+  through a cache, so a recorded floor wasn't yet an enforced one (a raise
+  now waits until admission refuses a below-floor probe). Its two P2s are
+  fixed too: N's floor clear ran on every replica rather than under the
+  `Lease` as every controller loop does, and the smoke runner and stack
+  checks waited on `/healthz`, which the API answers while it starts (they
+  read `/readyz`, and a chart test holds them to it).
   `round145.txt` (at `2331f8e04e`) raised one P1, fixed: the admin API,
   and the shared API with autoscaling off, still rolled with `Recreate`,
   so a held N+1 replica left that surface with none serving; the P2 (a
@@ -1016,20 +1053,22 @@ in-progress answer under a suspend.
   timeout answers the recoverable `502` rather than the in-progress `503`.
   Both are retryable, and the restore it reads is the one the next attempt
   continues.
-- With every N+1 controller's dispatcher switched off, an N+1 API
-  replica that starts then holds (no dispatching controller at its
-  level); the replicas already serving keep serving. That is the switch
+- With every N+1 controller's dispatcher switched off, or while the
+  `Lease` holder isn't a dispatching N+1 controller, an N+1 API replica
+  that starts then holds (no dispatching controller at its level); the replicas already serving keep serving. That is the switch
   stopping all operation execution, as documented, now also read by the
   gate.
 - The rollback floor can't stop what admission doesn't see. The base and
   main binaries don't check that their pod's reader-level label matches
-  the binary, so replacing the image of an N+ Deployment with a base image
-  under the N+ template label (`kubectl set image`) passes the policy,
-  and nothing in main can be changed to refuse it. A cluster without the
-  admission policy (a bare process, or the chart's policy removed) isn't
-  covered either; a bare process already needs a declared single-version
-  run. N's API runs no gate (its rules hold on nothing), so only the
-  policy covers its Deployment.
+  the binary, so replacing the image of an N+ Deployment (or pod) with a
+  base image under the N+ label (`kubectl set image`) passes the policy,
+  and nothing in main can be changed to refuse it. A bare process isn't
+  covered either; it already needs a declared single-version run. The
+  probe proves the floor enforced on the apiserver that answered it; with
+  several apiservers, one whose cache lags further behind than the probe's
+  answer could still admit a below-floor pod in that moment. A policy
+  removed after the floor was recorded isn't noticed. N's API runs no
+  gate (its rules hold on nothing), so only the policy covers its pods.
 - A bare-process API or controller of N+1 (or N's controller) now needs
   `SPACE_RELEASE_ORDER_SINGLE_VERSION=true` to start; without it the
   process refuses, by design, since outside a pod it can't prove which
