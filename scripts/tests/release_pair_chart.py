@@ -99,9 +99,13 @@ def _selects(selector: str, labels: dict) -> bool:
     apiserver (`k=v`, `k!=v`, `k in (a,b)`, `k notin (a,b)`, `k`) selects
     `labels`."""
     terms = re.findall(r"[^,(]+(?:\([^)]*\))?", selector)
+    # The terms, with the commas between them, are the whole selector, so a
+    # stray or trailing separator the apiserver refuses is refused here too.
+    if ",".join(terms) != selector:
+        raise AssertionError(f"selector {selector!r} isn't one the apiserver parses")
     for term in (term.strip() for term in terms):
         if not term:
-            continue
+            raise AssertionError(f"selector {selector!r} has an empty term")
         if match := re.fullmatch(r"([\w./-]+)\s+(in|notin)\s+\(([^)]*)\)", term):
             key, op, values = match.groups()
             members = {value.strip() for value in values.split(",")}
