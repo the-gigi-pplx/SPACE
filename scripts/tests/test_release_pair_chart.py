@@ -199,6 +199,19 @@ MUTATIONS = {
             "(space-api,space-admin-api,space-internal-api)",
         }
     ),
+    "controller selector malformed": lambda docs: _main(docs, "space-api")[
+        "env"
+    ].append(
+        {
+            "name": "SPACE_RELEASE_ORDER_CONTROLLER_PODS",
+            "value": next(
+                e["value"]
+                for e in _main(docs, "space-api")["env"]
+                if e["name"] == "SPACE_RELEASE_ORDER_CONTROLLER_PODS"
+            )
+            + ",",
+        }
+    ),
     "startup on readyz": lambda docs: _main(docs, "space-api")["startupProbe"][
         "httpGet"
     ].update(path="/readyz"),
@@ -252,7 +265,6 @@ MUTATIONS = {
 }
 
 
-# The scripts that wait for the API before they drive it.
 @pytest.mark.parametrize("mutation", sorted(MUTATIONS))
 def test_the_pair_check_refuses_each_broken_render(mutation):
     documents = _umbrella("space")

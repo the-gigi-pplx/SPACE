@@ -16158,14 +16158,15 @@ def kubectl_namespace_guard(
     kubectl parses, so the call's namespace is the one checked: a short
     option is taken only on its own (`-o json`, never `-ojson` or `-wA`),
     which leaves each namespace flag one spelling, and a long one with or
-    without its `=value`.
+    without its `=value`, its name read with `_` as `-` as kubectl reads it
+    (`--all_namespaces` is `--all-namespaces`).
     """
 
     before = list(args)[: list(args).index("--")] if "--" in args else list(args)
     for arg in before:
         if len(arg) > 2 and arg[0] == "-" and arg[1] != "-":
             raise ValueError(f"refusing an attached short option in kubectl arguments: {arg!r}")
-        if arg.split("=", 1)[0] in _KUBECTL_NAMESPACE_FLAGS:
+        if arg.split("=", 1)[0].replace("_", "-") in _KUBECTL_NAMESPACE_FLAGS:
             raise ValueError(f"refusing a namespace flag in kubectl arguments: {arg!r}")
     if namespace not in (KIND_NAMESPACE, KIND_SANDBOX_NAMESPACE, *also_allow):
         raise ValueError(f"refusing kubectl in namespace {namespace!r}")

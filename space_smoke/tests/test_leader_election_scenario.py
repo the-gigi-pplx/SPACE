@@ -272,7 +272,9 @@ class KubectlNamespaceGuardTest(unittest.TestCase):
                      ("delete", "roles", "-A"), ("delete", "roles", "--all-namespaces"),
                      ("create", "configmap", "p", "-nother"), ("apply", "-n=other"),
                      ("delete", "roles", "-An"), ("delete", "roles", "-wA"),
-                     ("delete", "roles", "--all-namespaces=true"), ("get", "pods", "-ojson")):
+                     ("delete", "roles", "--all-namespaces=true"), ("get", "pods", "-ojson"),
+                     ("delete", "roles", "--all_namespaces"),
+                     ("delete", "roles", "--all_namespaces=true")):
             with self.assertRaises(ValueError, msg=str(args)):
                 kubectl_namespace_guard(args, "space")
         # After `--` the arguments are the command's own.
